@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>構造と開発運用 — Databricks Development Harness</title>
+  <meta name="description" content="Databricks開発ハーネスの設計思想、SkillsとHooks、工程・設計書・テスト結果・知識の管理、他の開発支援との比較と出典。">
+  <link rel="stylesheet" href="./guide.css"><link rel="stylesheet" href="./developer.css"><script src="./guide.js" defer></script>
+</head>
+<body class="developer-guide">
+<a class="skip" href="#main">本文へ移動</a>
+<aside class="sidebar" aria-label="詳しい解説の目次">
+  <a class="brand" href="./index.html"><span class="mark" aria-hidden="true">D / H</span><span>Databricks<br>Development Harness</span></a>
+  <span class="edition">ARCHITECTURE &amp; OPERATIONS</span>
+  <nav><a href="#overview">01　役割と境界</a><a href="#principles">02　重要な考え方</a><a href="#components">03　エージェントとSkills</a><a href="#hooks">04　Hooksと実行制御</a><a href="#workflow">05　工程と追加依頼</a><a href="#artifacts">06　文書とテスト結果</a><a href="#knowledge">07　記憶・知識・更新</a><a href="#comparison">08　他の仕組みとの比較</a><a href="#evidence">09　実装と検証の根拠</a><a href="#sources">10　出典と深く読む資料</a></nav>
+  <div class="sidebar-footer"><a href="./index.html">使い始めるためのガイドへ ←</a><a href="../USAGE.md">日常の利用手順 ↗</a></div>
+</aside>
+<main id="main">
+<header><span>設計・保守担当者向けの解説</span><a href="../harness/releases/0.18.0.md">説明の基準：配布版 0.18.0 ↗</a></header>
+<section id="overview" class="hero">
+  <p class="eyebrow">HOW THE HARNESS WORKS</p>
+  <h1>会話を、<br><em>継続できる開発</em>へ。</h1>
+  <p class="lead">AIの返答ではなく、案件の要件・設計・進捗・検証結果をつなぐ。<br>そのために、何を残し、どこで確認し、何を自動化するかを説明します。</p>
+  <p>このページは、利用者に開発の流れを説明する方、ハーネスを保守する方、導入可否を判断する方を対象にしています。最初の設定は<a href="./index.html#setup">セットアップガイド</a>へ。以下は2026-09-27にソースと一次資料を照合した説明です。</p>
+  <div class="split"><article><h3>ハーネスが担当すること</h3><p>自然言語の依頼を案件全体の要求・設計・タスクへ結び付け、工程、確認対象の版、証拠、再開、更新を管理します。共通手順をClaude CodeとGitHub Copilotへ供給します。</p></article><article><h3>担当しないこと</h3><p>LLM本体、エディター、Databricksの権限管理基盤の代替ではありません。ハーネス自身をDatabricksへ配備しません。配備するのは、このハーネスを使って作ったアプリ・API・データ処理などです。</p></article></div>
+  <p>エディターは固定しません。ただし、CLI・IDE・cloudで同じイベントや権限機能が使えるとは限りません。利用hostでinstructions・Skills・Hooksが読み込まれることを確認します。<a href="../harness/operations/PROVIDER_COMPATIBILITY.md">対応環境の確認方法</a></p>
+</section>
+
+<section id="principles">
+  <div class="section-heading"><span>02 / DESIGN PRINCIPLES</span><h2>品質と効率を、工程の目的で両立する。</h2></div>
+  <div class="workloads">
+    <article><span class="tag">CANONICAL STATE</span><h3>案件全体を正本にする</h3><p>会話やセッションは作業の単位であり、製品全体ではありません。要件・設計の索引、全タスク、リリース範囲を別に保持し、「最後に頼まれたこと」だけで完了を判断しません。</p></article>
+    <article><span class="tag">PURPOSE BEFORE IMPLEMENTATION</span><h3>その工程の疑問だけを解く</h3><p>レイアウト確認では実際に採用する部品とスタイル、架空データで配置・導線を確認します。DB接続や業務処理を先に作り込みません。全画面・状態の台帳を持ち、少しずつ確認しても対象を欠落させません。</p></article>
+    <article><span class="tag">EVIDENCE, NOT DECLARATION</span><h3>記述と実行結果を混同しない</h3><p>「テストを書く」「テストを実行する」「期待結果と照合する」「独立確認する」は別です。未実施、失敗、モックだけの確認を、実データや配備先での成功に読み替えません。</p></article>
+    <article><span class="tag">SMALL CORE, EXPLICIT BOUNDARIES</span><h3>文章だけに頼らず、制御を絞る</h3><p>工程判定やファイルの整合性は共通CLIに集約し、provider別の設定を薄くします。一方、業務要件の意味や見た目の妥当性までhashで証明しようとはせず、独立レビューと人の判断に残します。</p></article>
+  </div>
+  <h3>Databricks専用であることの意味</h3>
+  <p>画面の既定配備先はDatabricks Apps、豊かなUIの既定はAppKitです。Appsそのものは特定のUIフレームワークを強制するサービスではなく、AppKitはこのハーネスの標準選択です。別ホスティングや別フレームワークを選ぶ場合は理由と境界を設計に残します。<a href="https://docs.databricks.com/aws/en/dev-tools/databricks-apps/">Databricks Apps公式</a></p>
+  <p>更新系はLakebase、分析・バッチ・ストリームはDelta/Lakeflow、再利用する指標はUnity Catalog metric viewsを優先します。利用者本人とアプリのservice principal、workspace・profile・target、ローカルとDatabricks上の証拠を分けます。技術名を固定するだけでなく、環境と検証の責任を分ける方針です。<a href="../harness/operations/PLATFORM_PLAYBOOK.md">ワークロード別手順</a></p>
+  <h3>トークンを減らす前に、手戻りを減らす</h3>
+  <p>短い入口から必要な文書だけを読む、巨大な会話ログを常時投入しない、影響のないレビュー結果は条件付きで持ち越す、長い実行ログと人向け要約を分ける。これらで判断材料を減らしすぎず、読み直しと作り直しを抑えます。構造化した外部記憶と必要時の参照は、Anthropicの<a href="https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents">context engineeringの解説</a>も参考にしています。</p>
+  <p>headless loopは明示して使う追加機能です。反復数・時間・費用予約を管理しますが、別checkoutや直接CLI、Databricks computeなどを含む組織全体の課金上限ではありません。効率はトークン数だけでなく、確認できた成果と手戻りを含めて評価します。</p>
+</section>
+
+<section id="components">
+  <div class="section-heading"><span>03 / COMPONENTS</span><h2>エージェント・Skills・CLIの役割。</h2></div>
+  <p><strong>エージェント</strong>は依頼を解釈して実際の作業を行うClaude Code / GitHub Copilotです。<strong>Skill</strong>は工程ごとの再利用可能な手順、<strong>Hook</strong>はhostのイベントで呼ばれる確認処理、<strong>CLI</strong>は記録と判定を再現可能に実行する道具です。Skillが9個あることは、常時9体のエージェントが動くことを意味しません。</p>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="構成要素の一覧"><table class="detail-table"><caption>実際の構成と責任</caption><thead><tr><th scope="col">構成</th><th scope="col">正本・実装場所</th><th scope="col">すること／しないこと</th></tr></thead><tbody>
+    <tr><th scope="row">入口と経路選択</th><td><code>AGENTS.md</code> / <code>harness/router.json</code></td><td>関連記録とSkillへ誘導。キーワード一致だけで実行承認や工程の完了を決めない。</td></tr>
+    <tr><th scope="row">共通ワークフロー</th><td><code>harness/skills/</code></td><td>以下の9手順を正本として管理。モデルの都度の思いつきだけで工程を決めない。</td></tr>
+    <tr><th scope="row">provider別アダプター</th><td><code>.claude/skills/</code> / <code>.github/skills/</code>、instructions・Hooks設定</td><td>共通資材から生成。コピー先を個別修正して方針を分岐させない。イベント対応はhost別に確認。</td></tr>
+    <tr><th scope="row">Databricksの専門技能</th><td><code>vendor/databricks-skills/</code></td><td>固定した公式Skillsを参照。上流の新機能を無条件に導入済みとは扱わない。</td></tr>
+    <tr><th scope="row">決定的な検査・記録</th><td><code>tools/harness.mjs</code> / <code>tools/lib/</code> / <code>harness/schemas/</code></td><td>状態遷移、参照、工程レビュー、証拠、統合範囲、更新の検査。業務仕様の正しさは別途レビュー。</td></tr>
+    <tr><th scope="row">独立レビュー担当</th><td><code>work/reviews/</code>、工程レビュー記録</td><td>別コンテキストで元の要求・設計・結果を照合。実装者が名前だけ変えて自己承認することは禁止。</td></tr>
+  </tbody></table></div>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="共通Skillsの一覧"><table class="detail-table"><caption>9の共通Skillと使いどころ</caption><thead><tr><th scope="col">Skill</th><th scope="col">入口</th><th scope="col">主な成果</th></tr></thead><tbody>
+    <tr><th scope="row"><code>orchestrate-work</code></th><td>新しい依頼・追加依頼・再開</td><td>現工程と全体の未完事項を確認し、適切な経路と記録を選ぶ。</td></tr>
+    <tr><th scope="row"><code>define-work</code></th><td>要件・設計を決める</td><td>業務目的、受入条件、機能・UI・データ・API・環境の定義。</td></tr>
+    <tr><th scope="row"><code>mock-ui</code></th><td>画面・動きを確認する</td><td>実部品＋架空データのプレビュー、画面・状態の確認記録。</td></tr>
+    <tr><th scope="row"><code>build-work</code></th><td>確認済み仕様を実装する</td><td>小さい完結した機能単位、試験、実装と文書の対応。</td></tr>
+    <tr><th scope="row"><code>review-work</code></th><td>独立確認する</td><td>要求との照合、欠落・退行・リスクの指摘と根拠。</td></tr>
+    <tr><th scope="row"><code>release-work</code></th><td>案件成果物をリリースする</td><td>対象環境・承認・配備手順・動作確認・復旧方法。実配備は権限と承認の範囲内。</td></tr>
+    <tr><th scope="row"><code>investigate-work</code></th><td>原因や可否を調べる</td><td>事実と仮説、再現・診断結果。調査依頼だけで修正や配備へ進まない。</td></tr>
+    <tr><th scope="row"><code>improve-harness</code></th><td>ハーネスの失敗を改善する</td><td>再現、最小変更、回帰検査、独立レビュー、採用判断の根拠。</td></tr>
+    <tr><th scope="row"><code>update-harness</code></th><td>既存案件へ新版を取り込む</td><td>配布元検証、差分計画、競合確認、backup、保持と適用結果。</td></tr>
+  </tbody></table></div>
+  <p>機械処理は<code>npm run harness:context</code>で状態確認、<code>npm run harness:check</code>で資材の整合性確認。案件全体、タスク、工程レビュー、品質契約などの操作は<a href="../harness/operations/CLI_REFERENCE.md">CLIリファレンス</a>にまとめています。通常はエージェントが行い、利用者が全コマンドを覚える必要はありません。</p>
+</section>
+
+<section id="hooks">
+  <div class="section-heading"><span>04 / ENFORCEMENT</span><h2>依頼・編集・終了の前後で、何を確認するか。</h2></div>
+  <p>両providerのイベント入力を<code>tools/agent-hook.mjs</code>へ集約します。下表はリポジトリにある設定の対応であり、すべてのhostで実発火を確認済みという意味ではありません。</p>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Hookイベントの対応"><table class="detail-table"><caption>イベントと共通処理</caption><thead><tr><th scope="col">Claude / Copilotの設定イベント</th><th scope="col">処理</th><th scope="col">目的と境界</th></tr></thead><tbody>
+    <tr><th scope="row"><code>SessionStart</code> / <code>sessionStart</code></th><td><code>context</code></td><td>日本語で回答する規則と、保存済みの作業記録への入口を短く提示。古いチャットの記憶だけで再開しない。</td></tr>
+    <tr><th scope="row"><code>UserPromptSubmit</code> / <code>userPromptSubmitted</code></th><td><code>route</code></td><td>依頼の種類の候補を示し、利用者が別の言語を明示したかだけを記録（発言本文は保存しない）。編集前の届け出は0.9.0で廃止。</td></tr>
+    <tr><th scope="row"><code>PreToolUse</code> / <code>preToolUse</code></th><td><code>policy</code></td><td>本番反映・破壊的な操作・権限回避・hook設定と管理記録の直接編集を拒否。通常の編集・テストは届け出なしで通し、開発中プロジェクトでは編集したファイルと、応答の最初の時点のGitの差分（基準）を覚える。</td></tr>
+    <tr><th scope="row"><code>Stop</code> / <code>agentStop</code></th><td><code>stop</code></td><td>最終回答が英語中心なら1回だけ日本語での回答を求める。記録の無い製品変更（シェルでの改名・移動もGitの差分から数える）は、3件以下なら作業ログへ自動記録、注意が必要な箇所なら作業メモを1回求める。3件を超えれば、開いている作業記録があればその作業記録への記録を（作業ログでは済まない）、無ければ作業メモを1回求める。headlessでは反復の停止条件も扱う。</td></tr>
+    <tr><th scope="row"><code>PreCompact</code> / <code>preCompact</code></th><td><code>compact</code></td><td>有効なセッション指定があればイベントのメタデータを残し、引継ぎを促す。全文の自動保存や完全な会話復元ではない。</td></tr>
+    <tr><th scope="row"><code>PostToolUseFailure</code> / <code>postToolUseFailure</code></th><td><code>failure</code></td><td>失敗のメタデータと再確認の入口。秘密を含み得る出力全文を自動で蓄積しない。</td></tr>
+  </tbody></table></div>
+  <div class="note"><strong>Hookは実行基盤の代わりにはなりません。</strong><p>設定の存在、CLIへの模擬入力試験、実hostでの動作は別の確認です。host側がイベントや出力を扱わなければ、想定した停止は働きません。同じOS権限のエージェントに対するsandboxでもありません。開発専用資格情報、OS/containerの隔離、CI・branch protection・環境承認を組み合わせます。</p></div>
+  <p>公式のイベント仕様：<a href="https://code.claude.com/docs/en/hooks">Claude Code Hooks</a> / <a href="https://docs.github.com/en/copilot/reference/hooks-reference">GitHub Copilot Hooks</a>。導入時は利用hostの版と対応イベントを確認し、案件の実際の編集操作で確かめます。任意のshellスクリプト内の副作用まで、この判定器だけで証明することはできません。</p>
+</section>
+
+<section id="workflow">
+  <div class="section-heading"><span>05 / LIFECYCLE</span><h2>一度きりの生成ではなく、変更を繰り返せる工程。</h2></div>
+  <p>開始時は資料を<code>docs/product/intake/</code>等へ置き、案件のチャットから目的と参照先を伝えます。以後は修正の大きさ（小・中・大）で工程と確認の量を選びます。列幅や文言のような小さな修正は、意図の確認（曖昧な時だけ）→ 変更 → 画面での確認だけで終え、全工程をやり直しません。下の表は新機能などの大きな変更の流れです。</p>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="工程ごとの入力と出力"><table class="detail-table"><caption>基本の流れと確認点</caption><thead><tr><th scope="col">工程・目的</th><th scope="col">入力 → 残すもの</th><th scope="col">次へ進むための確認</th></tr></thead><tbody>
+    <tr><th scope="row">依頼の確認・現状確認</th><td>自然言語と資料 → 依頼項目、対象案件、調査か変更か、修正の大きさ、未回答・保留</td><td>既存の計画・タスクと照合。質問だけなら不要な製品編集をしない。</td></tr>
+    <tr><th scope="row">要件</th><td>業務目的・利用者・資料 → 範囲、利用方法、用語、機能、検証可能な受入条件</td><td>独立コンテキストで元要求との欠落を確認。業務上の意図は人が判断。</td></tr>
+    <tr><th scope="row">設計・UI確認</th><td>要件 → 機能・画面・データ・API・環境・運用設計、UIプレビュー</td><td>UIとデータ等の意味を合わせる。配置の相談は本実装の許可ではない。画面承認と独立設計レビューを区別する。</td></tr>
+    <tr><th scope="row">計画・実装</th><td>確認済み設計 → 全体計画、終了条件と依存を持つタスク、コード・試験</td><td>大きな変更では実装前に設計を別contextで確認。小さい完結した単位で実装し、変更の大きさに合った確認をする。</td></tr>
+    <tr><th scope="row">統合・受入</th><td>全機能・関係・環境の対象集合 → ケース別の実行結果、統合証拠、独立確認</td><td>保存→再読取、権限、異常系を含める。一部fixtureのまま、未実施のまま完成としない。</td></tr>
+    <tr><th scope="row">リリース・運用</th><td>受入と承認 → 配備対象・手順・結果・観測・復旧手順</td><td>対象環境を明示。本番や破壊的操作は人の承認。ローカル成功とDatabricks上の成功を分ける。</td></tr>
+  </tbody></table></div>
+  <h3>追加依頼が来たとき</h3>
+  <ol class="narrative-list">
+    <li><strong>依頼を分解する。</strong>「分類を増やす、検索も変える、今は帳票は保留」のような依頼を、実装する項目と保留へ分け、作業記録の「次の作業」かtaskに残します。</li>
+    <li><strong>大きさを決める。</strong>影響する業務・データ・画面・API・テストを確かめ、小・中・大を決めます。共有部品・データ・権限・外部との約束に触れるなら一段上げます。</li>
+    <li><strong>必要な文書だけ直す。</strong>中・大では要件・設計の該当箇所を先に直します。大きな変更では設計を別contextで確認します。小さな変更では設計書に書かれた値だけを直します。</li>
+    <li><strong>実装・確認・記録。</strong>届け出なしで編集し、大きさに合った確認をします。終了時にhookが記録漏れを確かめ、小さな変更は作業ログへ自動記録します。3件を超える変更は、開いている作業記録があればその作業記録への記録を、無ければ作業メモを求めます。完了していない項目は次の会話へ残します。</li>
+  </ol>
+  <p>仕組みの正本：<a href="../harness/operations/FOLLOWUP_CONTROL.md">追加依頼の進め方</a> / <a href="../harness/operations/PROJECT_INDEX.md">案件索引（任意）</a>。編集の前の届け出は0.9.0でやめ、安全はhookの自動の拒否で守り、手順は修正の大きさで決めます。関係はファイル上のIDと参照で管理します。専用graph DBを動かす構成ではありません。</p>
+  <h3>画面確認とデータ接続を混ぜない</h3>
+  <p>モック段階は架空データで構いません。ただし、承認用の見た目は本番で使う部品・スタイルを前提とし、似せただけのHTMLを本番UIの確認に代用しません。初期のレイアウト確認にDB接続、全業務バリデーション、全E2Eを持ち込まないことも同じくらい重要です。<a href="../harness/operations/UI_RUNTIME_FIDELITY.md">UIの再現性と段階の境界</a></p>
+  <p>データ接続後は、リリース対象の全画面・機能・API・データと参照関係を母集合にします。ローカル永続DBで確認できるCRUDはそこで確認し、Databricks固有の認証・権限・ネットワークはdevで確認します。接続失敗をfixtureへ黙って戻す実装や、関連マスターだけ埋め込みの状態は統合完了ではありません。<a href="../harness/operations/INTEGRATION_CONTRACT.md">統合契約</a></p>
+</section>
+
+<section id="artifacts">
+  <div class="section-heading"><span>06 / DOCUMENTS &amp; EVIDENCE</span><h2>設計は設計、タスクはタスクとして残す。</h2></div>
+  <p>人が確認する文書は日本語を基本にし、コード・API名・機械処理用キーは原表記を保ちます。文書の役割を分け、IDでつなぎます。下の製品側パスは配置例です。既存案件では登録した正本パスを尊重し、文書を重複作成しません。</p>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="文書と記録の保存先"><table class="detail-table"><caption>役割ごとの正本と読む目的</caption><thead><tr><th scope="col">文書・記録</th><th scope="col">場所</th><th scope="col">残す内容</th></tr></thead><tbody>
+    <tr><th scope="row">要件・業務</th><td><code>docs/product/requirements/</code></td><td>誰が何をするか、対象・対象外、用語、利用シナリオ、受入条件。</td></tr>
+    <tr><th scope="row">全体構成・環境</th><td><code>docs/product/architecture/</code>、環境設計</td><td>コンポーネントと外部境界、認証・認可、local/dev/prod、依存・非機能・運用条件。</td></tr>
+    <tr><th scope="row">機能設計</th><td><code>docs/product/functions/</code></td><td>機能一覧、業務ルール、前提・入出力・正常/異常系、状態遷移。</td></tr>
+    <tr><th scope="row">画面設計</th><td><code>docs/product/ui/</code></td><td>全画面と状態の一覧、レイアウト、項目・操作、画面遷移、部品・スタイル、プレビューと承認の範囲。</td></tr>
+    <tr><th scope="row">データ設計</th><td><code>docs/product/data/</code></td><td>データ一覧、項目の意味・型・制約、キーと関係、ER図、保持・変更・移行。UI実装の後で初めて考えるものではない。</td></tr>
+    <tr><th scope="row">API・外部IF</th><td><code>docs/product/interfaces/</code></td><td>提供/利用側、操作、認証、request/response、エラー、冪等性、版・互換性。必要に応じOpenAPI等を参照。</td></tr>
+    <tr><th scope="row">試験観点・ケース</th><td><code>work/quality/</code>と登録した試験仕様</td><td>要件・リスクとの対応、試験環境、前提、操作、期待結果。実施前に何を確かめるかを定義。</td></tr>
+    <tr><th scope="row">試験結果・根拠</th><td><code>work/evidence/</code></td><td>実施したケース、pass/fail/not-run、対象版と環境、コマンド・結果・ログ参照、残課題。単に「全件green」とだけ書かない。テストの画像・trace・レポートは<code>test-results/</code>に出し、ここには証拠として残すものだけを実行ごとに新しいフォルダー（<code>HARNESS_EVIDENCE_DIR</code>で指定）で置き、既存の証拠は上書きしない。</td></tr>
+    <tr><th scope="row">レビューと工程状態</th><td><code>work/reviews/</code> / <code>work/project-state/</code></td><td>独立コンテキストの指摘・判断と根拠、対象hash、snapshot、現在の工程レビューへの参照。snapshotは文書本文のbackupではない。</td></tr>
+    <tr><th scope="row">全体の計画とタスク</th><td><code>work/project.json</code> / <code>work/plans/</code> / <code>work/tasks/</code></td><td>索引、リリース範囲、依存・終了条件・状態。セッションをまたぐ未完タスクの一覧。</td></tr>
+    <tr><th scope="row">作業の記録</th><td><code>work/sessions/</code> / <code>work/log/</code></td><td>作業記録（中・大の変更）: 判断、確認済みの状態、次の作業、止まっている理由。作業ログ（小さな変更）: 日時・変えたこと・主なファイルの1行。全体タスクの代わりにしない。旧版の <code>work/changes/</code> は残すだけで使わない。</td></tr>
+    <tr><th scope="row">運用・判断・知識</th><td><code>docs/product/runbooks/</code> / <code>decisions/</code> / <code>knowledge/</code></td><td>監視・障害対応・復旧、採用理由、再利用できる業務・環境知識。ハーネス共通知識は<code>docs/harness/</code>へ分離。</td></tr>
+  </tbody></table></div>
+  <h3>例えば「売上保存」をどう追うか</h3>
+  <p>要件の受入ID → 保存機能ID → 画面・API・テーブルID → 実装タスク → 試験ケース → 結果と独立レビュー、を対応させます。試験は「保存ボタンが動いた」だけでなく、保存後の再読取、明細とマスターの参照、重複送信、権限不足などを仕様に応じて確認します。ここで挙げたものは例であり、案件の全ケースを置き換えません。</p>
+  <p>画面がないAPI案件にUI文書を無理に作る必要はありません。採用する文書と適用外の理由を索引に登録します。ファイルがあるだけ、行数が多いだけでは十分としません。<a href="../harness/operations/DOCUMENTATION_STANDARD.md">文書標準</a> / <a href="../harness/operations/DELIVERY_ASSURANCE.md">品質契約と試験記録</a></p>
+</section>
+
+<section id="knowledge">
+  <div class="section-heading"><span>07 / CONTINUITY &amp; LEARNING</span><h2>セッションが変わっても、案件は続く。</h2></div>
+  <h3>再開時は、要約を信用する前に照合する</h3>
+  <p>案件索引と未完タスク、関連セッションのcheckpoint、正本の要件・設計を読み、現在のファイル・ブランチ・証拠の状態を確認します。「完了」と書かれていても根拠が古ければ再確認へ戻します。<code>running</code>は保存されたタスク状態であり、OS上のプロセスが今動いているという監視結果ではありません。</p>
+  <h3>知識へ昇格させるものを選ぶ</h3>
+  <p>セッションの気付きのうち、再現できる事実・信頼できる出典・他でも使える判断を、業務側またはハーネス側のknowledgeへ移します。出典、確度、確認日、適用範囲、例外、再確認日を付け、矛盾した旧知識は明示的に置き換えます。生の会話、秘密、顧客行データを丸ごと保存する機能ではありません。<a href="../harness/operations/SESSION_AND_KNOWLEDGE.md">セッションと知識の管理</a></p>
+  <h3>改善は、ルールを長くすることではない</h3>
+  <p>失敗の再現 → 原因と対象範囲 → 最小の変更 → 同じ失敗を検出する試験 → 独立確認 → 採用判断、の順です。文章で注意を足すだけでなく、schema・Hook・検査・generatorのどこで検出すべきかを選びます。模擬試験の成功と、実providerでの有効性を分けて記録します。<a href="../harness/operations/IMPROVEMENT_LOOP.md">改善の手順</a></p>
+  <h3>更新と配布を分ける</h3>
+  <p>ハーネス開発元で修正しただけでは、利用中の案件は変わりません。配布時に版とstampを固定し、案件側は信頼するclone・ZIP展開先から差分計画を確認して取り込みます。案件コード・設計・作業記録を保持し、所有対象外や競合を無言で上書きしません。適用前backupと適用後の照合を行います。</p>
+  <p>旧版案件で正本索引が未整備なら、移行診断を行い、既存文書とtaskを対応させます。過去の「完了」を新しい工程レビューに自動昇格しません。更新直後は対応hostで設定を再読込し、現在の工程と証拠を確認してから再開します。<a href="../harness/operations/SAFE_LOCAL_UPDATE.md">安全な更新</a> / <a href="../harness/operations/PROJECT_MIGRATION.md">案件状態の移行</a>（ハーネスの配布工程の手順書は開発元だけにあり、案件には配りません）</p>
+</section>
+
+<section id="comparison">
+  <div class="section-heading"><span>08 / COMPARISON</span><h2>どの点で、この組合せが役立つか。</h2></div>
+  <p>比較軸は<strong>Databricksの案件を、追加要望・実データ検証・運用・更新まで継続すること</strong>です。汎用性や実行速度の順位表ではありません。以下は2026-09-27の一次資料と当リポジトリ実装に基づく仕様比較です。他製品を同じ課題で実行したベンチマークではなく、未掲載の拡張で同じ目的を実現できないとも断定しません。</p>
+  <p class="caption">横に長い表は表の中でスクロールできます。各行の「このハーネスの利点」は、右端の適用条件と合わせて読んでください。</p>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="他の開発支援との比較表"><table class="detail-table comparison-table"><caption>他の仕組みの強みと、Databricks開発で追加できる価値</caption><thead><tr><th scope="col">比較対象・一次資料</th><th scope="col">相手の強み／参考にした考え方</th><th scope="col">このハーネスの利点と根拠</th><th scope="col">優劣を逆転させる条件・代償</th></tr></thead><tbody>
+    <tr><th scope="row"><a href="https://github.com/github/spec-kit">GitHub Spec Kit</a></th><td>仕様・計画・taskから実装へ進む構造化された開発。拡張やワークフローによる適応。</td><td>仕様駆動に加え、Databricksの環境・データ接続・権限の区別と、工程の版・証拠の鮮度を一つの案件記録へ接続。<a href="#proof-project">案件制御</a>＋<a href="#proof-integration">統合範囲</a>。</td><td>汎用言語・広いagent選択や既存Spec Kit拡張を優先する場合は、その環境が適する。本ハーネスはDatabricks向けの確認負担を持つ。</td></tr>
+    <tr><th scope="row"><a href="https://github.com/Fission-AI/OpenSpec">OpenSpec</a></th><td>提案・仕様差分・設計・taskを変更単位で管理し、変更と確定仕様を分ける柔軟な流れ。</td><td>変更の大きさ（小・中・大）で工程と確認の量を選び、大きな変更だけを要件・設計・計画・工程レビューへ戻す。<a href="#proof-project">追加依頼から全体へ戻す流れ</a>。</td><td>軽い変更管理が主目的ならOpenSpecの柔軟性が利点。本ハーネスはDatabricks固有の安全装置・画面の承認・証拠の保存を持つ。</td></tr>
+    <tr><th scope="row"><a href="https://github.com/obra/superpowers">Superpowers</a></th><td>設計相談、細分化した計画、TDD、新しいコンテキストによるレビュー。徹底経路と低コスト経路の選択。</td><td>作業手順に加え、レビュー対象のhash、最新工程、task証拠をファイルとCLIで照合。Databricks環境別の統合完了も区別。<a href="#proof-review">工程・証拠の検査</a>。</td><td>対応agentの幅や汎用実装支援を優先する場合は相手に利点。hashは意味的な品質やreviewer本人性を証明しない。</td></tr>
+    <tr><th scope="row"><a href="https://github.com/bmad-code-org/BMAD-METHOD">BMad Method</a></th><td>規模に応じた流れ、製品・UX・設計・開発・試験などの専門視点、継続する文脈と修正・学習。</td><td>専門視点を固定人数のagentとして常駐させず、共通Skillと小さな判定器へ整理。Databricksの配備境界と既存案件更新まで同梱。<a href="#components">構成</a>＋<a href="#proof-update">配布・更新</a>。</td><td>多様な専門ロールやBMadの拡張を使う組織では相手が適する。少ない必須構成が、常に速いという実測結果ではない。</td></tr>
+    <tr><th scope="row"><a href="https://kiro.dev/docs/specs/">Kiro Specs</a></th><td>要件・設計・taskを結ぶ仕様開発。Feature / Bugfix / Quick等の入口があり、IDE・CLI・Webで提供。</td><td>Claude Code / GitHub Copilot間で同じGit管理の正本と検査CLIを使い、Databricksの環境と受入条件へ接続。<a href="#hooks">hostアダプター</a>＋<a href="#artifacts">文書正本</a>。</td><td>統合された操作体験を求める場合はKiroが候補。本ハーネスは別のUI製品ではなく、host別の読込確認が必要。</td></tr>
+    <tr><th scope="row"><a href="https://github.com/gastownhall/beads">Beads</a></th><td>Doltを用いた依存グラフ付きの課題管理、着手可能項目の抽出、JSONによるagent連携。</td><td>別の制御用DBを必須にせず、Markdown/JSONとGitで設計・task・レビューを一緒に読める。<a href="#proof-project">案件索引とtask依存</a>。</td><td>多数writerやclone間の分散同期を重視するならBeadsの構成が候補。本ハーネスのlockは分散DBや分散leaseではない。</td></tr>
+    <tr><th scope="row"><a href="https://aider.chat/docs/repomap.html">Aider repository map</a></th><td>コードのsymbol・関係を用い、token予算内で関連性の高いコード地図を与える。</td><td>コード検索の外側にある業務要件・画面・データ・試験・未完義務の関係を正本として管理。<a href="#artifacts">文書と証拠の対応</a>。</td><td>コード文脈の抽出能力を置き換えるものではない。本ハーネスはAider相当のAST検索・ランキングを新設していない。役割が補完的。</td></tr>
+    <tr><th scope="row"><a href="https://ghuntley.com/ralph/">Ralphのループ手法</a></th><td>仕様・計画を再読込し、反復を小さな作業に絞る継続実行の考え方。</td><td>反復をopt-inとし、停止条件、予算予約、承認境界、証拠に接続。<a href="#proof-loop">ループの境界</a>。単に繰り返せることと完了を区別。</td><td>手法の比較であり、Ralphを名乗る全実装の機能比較ではない。組織全体の実課金上限や外部操作の完全な一回実行は保証しない。</td></tr>
+    <tr><th scope="row"><a href="https://github.com/databricks/databricks-agent-skills">Databricks AI Tools / Agent Skills</a></th><td>Databricks公式の専門Skills、plugins・Hooks・commands等と開発tooling。最新の製品技能の供給源。</td><td>固定した公式技能を取り込み、その前後の業務要件・全体task・独立確認・データ統合・案件更新をつなぐ。<a href="#components">専門技能と案件制御の分担</a>。</td><td>競合置換ではなく基盤として利用。公式上流が更新されても同梱版は自動で同等にならない。提供機能・preview・権限はworkspaceで確認。</td></tr>
+  </tbody></table></div>
+  <h3>比較から残した方針</h3>
+  <p>仕様駆動、変更単位の管理、独立レビュー、依存task、外部記憶、反復制御をそれぞれ参考にし、Databricksの環境・データ・運用境界へ接続しています。一方、全工程の一律再実行、全文の常時投入、専用制御DBの必須化、無制限の反復は採っていません。配布状況は<a href="../harness/releases/0.18.0.md">リリース案内</a>が基準です。</p>
+</section>
+
+<section id="evidence">
+  <div class="section-heading"><span>09 / TRACEABILITY</span><h2>説明を、実装と試験へ辿れるようにする。</h2></div>
+  <p>以下の検査名はリポジトリrootからのパスです。ファイルの存在を成功の根拠にはしません。実行結果と配布状態は<a href="../harness/releases/0.18.0.md">0.18.0のリリース案内</a>と<a href="../harness/operations/VALIDATION_STATUS.md">検証状況</a>を参照してください。配布物は版番号ではなく、<code>harness/base-release.json</code> のstampと内容の一致で識別します。</p>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="実装と回帰試験の対応"><table class="detail-table"><caption>主な利点を支える実装と、証明しないこと</caption><thead><tr><th scope="col">対象</th><th scope="col">実装・回帰試験</th><th scope="col">検出できる例／残る境界</th></tr></thead><tbody>
+    <tr id="proof-project"><th scope="row">全体制御・追加依頼</th><td><code>tools/lib/project-index.mjs</code>、<code>tools/lib/tasks.mjs</code>、<code>tools/lib/edit-records.mjs</code><br><code>tests/project-index.test.mjs</code>、<code>tests/task-visibility.test.mjs</code>、<code>tests/edit-records.test.mjs</code></td><td>案件索引の形と参照の欠け、taskの依存・状態・終了条件、終了時の記録漏れ（記録の無い製品の変更）を検査。編集の前の届け出は0.9.0で廃止し、編集そのものは止めない。自然言語の要件抽出漏れは独立した意味レビューが必要。</td></tr>
+    <tr id="proof-review"><th scope="row">工程・完了の鮮度</th><td><code>tools/lib/project-stages.mjs</code>、<code>tools/lib/task-evidence.mjs</code><br><code>tests/project-stages.test.mjs</code>、<code>tests/project-review-impact.test.mjs</code>、<code>tests/task-evidence.test.mjs</code></td><td>変更済み対象の古いpass、同じactor/context、不十分な根拠。文字列やhashは本人認証でも意味的正しさの証明でもない。</td></tr>
+    <tr id="proof-integration"><th scope="row">データ統合の全体範囲</th><td><code>tools/lib/integration-closure.mjs</code><br><code>tests/integration-closure.test.mjs</code>、<code>tests/integration-contract.test.mjs</code></td><td>FN/UI/IF/DATAと関係の漏れ、環境・世代の混在、fixtureだけの統合完了。検査器自身がDB接続や全業務ケースを実行するわけではない。</td></tr>
+    <tr id="proof-loop"><th scope="row">反復・予算・隔離</th><td><code>tools/lib/loop-budget.mjs</code><br><code>tests/loop-budget.test.mjs</code>、<code>tests/loop-isolation.test.mjs</code>、<code>tests/loop-concurrency.test.mjs</code></td><td>同一checkoutの共有予約や実行隔離、上限停止。別環境の利用額や、Databricks側の課金を一括強制する機能ではない。</td></tr>
+    <tr id="proof-update"><th scope="row">保持して更新・移行</th><td><code>tools/lib/project-migration.mjs</code>、配布・更新CLI<br><code>tests/update-entry.test.mjs</code>、<code>tests/distribution.test.mjs</code>、<code>tests/project-migration.test.mjs</code></td><td>競合停止、案件記録保持、旧状態を無断昇格しない移行。各案件の実更新とその製品の受入は別途必要。</td></tr>
+  </tbody></table></div>
+  <div class="note"><strong>実装済みと未検証を分けて判断してください。</strong><p>ローカルの契約検査、provider形式の模擬入力、実Claude Code/Copilotでの操作、実Databricksでの動作は別の段階です。実host・実workspaceの受入や性能・費用の改善率を、この説明ページで保証しません。利用前の残条件は<a href="../harness/operations/VALIDATION_STATUS.md">検証状態</a>と対象案件の証拠を確認します。</p></div>
+</section>
+
+<section id="sources">
+  <div class="section-heading"><span>10 / FURTHER READING</span><h2>出典と、より詳しい設計・運用資料。</h2></div>
+  <p>比較の一次出典は各行、context・Hooks・Appsの一次出典は該当説明に付けています。検索件数だけを調査の十分性とは扱いません。</p>
+  <ul class="narrative-list">
+    <li><a href="../harness/design/ARCHITECTURE.md">ハーネスの構成</a>：依頼から完了までの流れ、層、安全装置とhook、配布。</li>
+    <li><a href="../harness/operations/DOCUMENTATION_STANDARD.md">文書標準</a> / <a href="../harness/operations/TASK_VISIBILITY.md">タスクと進捗</a> / <a href="../harness/operations/DELIVERY_ASSURANCE.md">品質・試験・証拠</a>：案件で運用するための詳細。</li>
+  </ul>
+  <p>新しい情報で前提が変わったら、出典の版・確認日と適用範囲を更新し、影響する設計と試験を見直します。説明を先に強くするのではなく、実装と確認できた範囲に合わせて説明を保守します。</p>
+</section>
+<footer><span>Databricks Development Harness</span><a href="./index.html">利用ガイドへ戻る</a></footer>
+</main><div id="announcement" role="status" aria-live="polite" class="sr-only"></div>
+</body></html>

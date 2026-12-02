@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/databricks-dev-harness/drive.schema.json",
+  "title": "Drive state (work/drive/<session>.json)",
+  "type": "object",
+  "required": ["schemaVersion", "session", "id", "provider", "status", "reason", "branch", "budgets", "budgetBinding", "startedAt", "updatedAt", "iterations", "tasks"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "session": { "type": "string", "minLength": 1 },
+    "id": { "type": "string", "pattern": "^drive-[0-9]{8}-[0-9]{6}-[0-9]{3}$" },
+    "provider": { "enum": ["claude", "copilot", "vscode", null] },
+    "status": { "enum": ["running", "stopped", "awaiting-human", "completed"] },
+    "reason": {
+      "type": ["object", "null"],
+      "required": ["code", "text"],
+      "properties": {
+        "code": { "enum": ["prerequisite", "nothing-runnable", "provider-missing", "provider-exit", "hook-deny", "frozen-changed", "touches-outside", "verdict-stale", "merge-conflict", "retry-limit", "budget-iterations", "budget-wall", "budget-ledger", "design-heading-missing", "too-many-artifacts", "post-merge-verdict", "review-unusable", "seal-failed", "reviewer-modified", "phase-f-verdict", "phase-f-integration", "vscode-handoff", "dependency-stale", "once", "error"] },
+        "text": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "branch": { "type": ["string", "null"] },
+    "stops": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["code", "text"],
+        "properties": {
+          "task": { "type": "string", "minLength": 1 },
+          "code": { "enum": ["prerequisite", "nothing-runnable", "provider-missing", "provider-exit", "hook-deny", "frozen-changed", "touches-outside", "verdict-stale", "merge-conflict", "retry-limit", "budget-iterations", "budget-wall", "budget-ledger", "design-heading-missing", "too-many-artifacts", "post-merge-verdict", "review-unusable", "seal-failed", "reviewer-modified", "phase-f-verdict", "phase-f-integration", "vscode-handoff", "dependency-stale", "once", "error"] },
+          "text": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "required": ["maxIterations", "maxWallMinutes", "maxProcessMinutes"],
+      "properties": {
+        "maxIterations": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "maxWallMinutes": { "type": "number", "exclusiveMinimum": 0, "maximum": 1440 },
+        "maxProcessMinutes": { "type": "number", "exclusiveMinimum": 0, "maximum": 240 },
+        "maxParallel": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "maxUsd": { "type": "number", "exclusiveMinimum": 0 },
+        "maxAiCredits": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "budgetBinding": {
+      "type": ["object", "null"],
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "const": "work/budgets/headless-policy.json" },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "startedAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "iterations": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["number", "role", "task", "attempt", "budgetReservation"],
+        "properties": {
+          "number": { "type": "integer", "minimum": 1, "maximum": 32 },
+          "role": { "enum": ["implementer", "reviewer"] },
+          "task": { "type": "string", "minLength": 1 },
+          "attempt": { "type": "integer", "minimum": 1 },
+          "budgetReservation": { "type": ["object", "null"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "tasks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["attempts", "totalAttempts", "branch", "worktree", "lastResult"],
+        "properties": {
+          "attempts": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "totalAttempts": { "type": "integer", "minimum": 0 },
+          "reviewAttempts": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "reviewRound": { "type": "integer", "minimum": 0 },
+          "artifacts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "merged": {
+            "type": "object",
+            "required": ["head", "mode", "attempt"],
+            "properties": {
+              "head": { "type": "string", "pattern": "^[a-f0-9]{40,64}$" },
+              "mode": { "enum": ["ff", "squash"] },
+              "attempt": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": false
+          },
+          "branch": { "type": "string", "pattern": "^drive/" },
+          "worktree": { "type": "string", "pattern": "^tmp/worktrees/" },
+          "base": { "type": "string", "pattern": "^[a-f0-9]{40,64}$" },
+          "reviewHead": { "type": "string", "pattern": "^[a-f0-9]{40,64}$" },
+          "merge": {
+            "type": "object",
+            "required": ["mode", "before"],
+            "properties": {
+              "mode": { "enum": ["ff", "squash"] },
+              "before": { "type": "string", "pattern": "^[a-f0-9]{40,64}$" }
+            },
+            "additionalProperties": false
+          },
+          "lastResult": { "enum": [null, "provider-exit", "hook-deny", "frozen-changed", "touches-outside", "verdict-fail", "merge-conflict", "post-merge-verdict", "review-retry", "review-fail", "done"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,841 @@
+#!/usr/bin/env node
+
+import {
+  access,
+  appendFile,
+  cp,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { constants } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { connectDatabricks, doctorDatabricks } from "./lib/databricks.mjs";
+import { assertSetupEntry } from './lib/project-creation.mjs';
+import { createIntake, answerIntake, approveIntake, showIntake } from "./lib/intake.mjs";
+import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
+import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
+import * as memory from "./lib/memory.mjs";
+import { sessionRecords as readSessionRecords } from "./lib/session-state.mjs";
+import { workState, renderWorkState, writeStatus } from "./lib/work-state.mjs";
+import { createTask, updateTask, noteTask, listTasks, taskRecords, taskProofCommand, taskCoverage } from "./lib/tasks.mjs";
+import { appendWorkLog } from './lib/edit-records.mjs';
+import { checkIntegration } from './lib/integration-contract.mjs';
+import { sealEvidence } from "./lib/evidence.mjs";
+import { hashArtifacts } from './lib/artifact-hashes.mjs';
+import { instructionAssets, agentAssets } from "./lib/assets.mjs";
+import { readGitState, renderGitState, summarizeGitState, readTrackedEvidenceChanges, renderTrackedEvidenceChanges } from "./lib/git-state.mjs";
+import { createApproval } from "./lib/approval.mjs";
+import { scopeCommand } from "./lib/scoped-approval.mjs";
+import { validateDurableArtifacts } from "./lib/schema.mjs";
+import { prepareEvaluation, recordEvaluation, compareEvaluations } from "./lib/evaluation.mjs";
+import { createRelease, registerBaseline, normalizeManagedText, planUpdate, applyUpdate } from "./lib/distribution.mjs";
+import { writeJson as atomicWriteJson, redact, renameWithRetry } from "./lib/shared.mjs";
+import { platformInit, platformUpdate, platformImport, platformShow, platformCheck, platformStatusLine } from "./lib/platform.mjs";
+import { stageVendorLegal, verifyVendorLegal } from "./lib/vendor-legal.mjs";
+import { vendorPatches } from './lib/vendor-patches.mjs';
+import { syncSkillsSafely } from './lib/skill-sync.mjs';
+import { loadWorkloads, resolveWorkloads, resolveRoute } from "./lib/workloads.mjs";
+import { deploymentCommand } from "./lib/deployment-simulation.mjs";
+import { deliveryCommand } from "./lib/delivery-assurance.mjs";
+import { testSpecCommand } from "./lib/test-spec.mjs";
+import { inspectProductDocuments, renderDocumentWarnings } from "./lib/document-shape.mjs";
+import { documentReformatCommand } from "./lib/document-reformat.mjs";
+import { runVerdictCommand } from "./lib/verdict.mjs";
+import { runDriveCommand } from "./lib/drive.mjs";
+import { runBenchmarkCommand } from "./lib/benchmark.mjs";
+import { runExpectCommand } from "./lib/expectations.mjs";
+import { inspectProject, projectImpact, renderProject } from './lib/project-index.mjs';
+import { captureProject, projectBaseline, recordStageReview, checkProjectStage,reviewReuse } from './lib/project-stages.mjs';
+import { migrationStatus,initializeProject } from './lib/project-migration.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const canonicalSkills = join(root, "harness", "skills");
+const vendorSkills = join(root, "vendor", "databricks-skills");
+const skillTargets = [join(root, ".claude", "skills"), join(root, ".github", "skills")];
+
+const requiredFiles = [
+  "README.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "ARCHITECTURE.md",
+  ".github/copilot-instructions.md",
+  ".github/hooks/harness.json",
+  ".github/agents/independent-verifier.agent.md",
+  ".claude/settings.json",
+  ".claude/agents/independent-verifier.md",
+  "harness/agents/independent-verifier.md",
+  "harness/agents/implementer.md",
+  "harness/agents/investigator.md",
+  "docs/USAGE.md",
+  "docs/harness/design/ARCHITECTURE.md",
+  "docs/harness/operations/OPERATING_MODEL.md",
+  "docs/harness/operations/PLATFORM_RULES.md",
+  "harness/schemas/platform.schema.json",
+  "harness/schemas/platform-check.schema.json",
+  "docs/harness/operations/IMPROVEMENT_LOOP.md",
+  "docs/harness/operations/SESSION_AND_KNOWLEDGE.md",
+  "docs/product/README.md",
+  "docs/product/standards/DATABRICKS.md",
+  "docs/product/standards/FRONTEND.md",
+  "docs/product/standards/QUALITY.md",
+  "docs/product/standards/SECURITY.md",
+  "harness/router.json",
+  "harness/evals/golden-tasks.json",
+  "harness/templates/session.md",
+  "harness/templates/product-requirement.md",
+  "harness/templates/product-architecture.md",
+  "harness/templates/execution-plan.md",
+  "harness/templates/evidence.md",
+  "harness/templates/knowledge.md",
+  "harness.config.json",
+  "package-lock.json",
+  "vendor/databricks-skills.lock.json",
+];
+
+async function exists(path) {
+  try {
+    await access(path, constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function listFiles(base, current = base) {
+  if (!(await exists(base))) return [];
+  const entries = await readdir(current, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const path = join(current, entry.name);
+    if (entry.isDirectory()) files.push(...(await listFiles(base, path)));
+    else files.push(relative(base, path).replaceAll("\\", "/"));
+  }
+  return files.sort();
+}
+
+async function readJson(path) {
+  return JSON.parse(await readFile(path, "utf8"));
+}
+
+function parseOptions(args) {
+  const options = { _: [] };
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index];
+    if (!token.startsWith("--")) {
+      options._.push(token);
+      continue;
+    }
+    const [rawKey, inlineValue] = token.slice(2).split(/=(.*)/s, 2);
+    const key = rawKey.replaceAll("-", "_");
+    let value;
+    if (inlineValue !== undefined) value = inlineValue;
+    else if (args[index + 1] && !args[index + 1].startsWith("--")) value = args[++index];
+    else value = true;
+    if (Object.hasOwn(options, key)) {
+      options[key] = Array.isArray(options[key]) ? [...options[key], value] : [options[key], value];
+    } else options[key] = value;
+  }
+  return options;
+}
+
+function cleanInline(value, fallback = "") {
+  return String(value ?? fallback).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function slugify(value) {
+  const slug = cleanInline(value)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9\p{L}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return slug || "work";
+}
+
+function projectSlug(value) {
+  const slug = cleanInline(value)
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 63);
+  if (!slug) throw new Error("Project name must contain an ASCII letter or number.");
+  return slug;
+}
+
+function timestamp() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function compactTimestamp() {
+  const iso = new Date().toISOString();
+  return `${iso.slice(0, 10).replaceAll("-", "")}-${iso.slice(11, 19).replaceAll(":", "")}-${iso.slice(20, 23)}`;
+}
+
+async function skillSources() {
+  const sources = [{ name: "harness", path: canonicalSkills }];
+  if (await exists(vendorSkills)) sources.push({ name: "databricks", path: vendorSkills });
+  return sources;
+}
+
+async function expectedSkills() {
+  const expected = new Map();
+  for (const source of await skillSources()) {
+    for (const file of await listFiles(source.path)) {
+      if (expected.has(file)) throw new Error(`Skill collision: ${file}`);
+      expected.set(file, join(source.path, file));
+    }
+  }
+  return expected;
+}
+
+async function syncAgentAssets() {
+  if (await exists(vendorSkills)) {
+    const lock = await readJson(join(root, 'vendor/databricks-skills.lock.json'));
+    await vendorPatches(root, vendorSkills, lock.resolvedVersion, { write: true });
+  }
+  const sources = await skillSources();
+  const expected = new Map();
+  for (const [name, path] of await expectedSkills()) expected.set(name, await readFile(path));
+  await syncSkillsSafely(root, skillTargets, expected);
+  await instructionAssets(root, true);
+  await agentAssets(root, true);
+  console.log(
+    `Synchronized ${sources.map((item) => item.name).join(" + ")} skills and harness agents to Claude Code and GitHub Copilot.`,
+  );
+}
+
+async function compareSkillTarget(target) {
+  const lock = await readJson(join(root, 'vendor/databricks-skills.lock.json'));
+  await vendorPatches(root, vendorSkills, lock.resolvedVersion);
+  const expected = await expectedSkills();
+  const targetFiles = await listFiles(target);
+  const expectedFiles = [...expected.keys()].sort();
+  const problems = [];
+  if (JSON.stringify(expectedFiles) !== JSON.stringify(targetFiles)) {
+    problems.push(`${relative(root, target)} file list differs from canonical skill sources`);
+    return problems;
+  }
+  for (const [file, sourcePath] of expected) {
+    const source = await readFile(sourcePath);
+    const generated = await readFile(join(target, file));
+    if (!source.equals(generated)) problems.push(`${relative(root, join(target, file))} is stale`);
+  }
+  return problems;
+}
+
+async function writeIfMissing(path, content) {
+  if (await exists(path)) return false;
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, content, "utf8");
+  return true;
+}
+
+async function availablePath(path) {
+  if (!(await exists(path))) return path;
+  const extensionIndex = path.lastIndexOf(".");
+  const stem = extensionIndex > path.lastIndexOf(sep) ? path.slice(0, extensionIndex) : path;
+  const extension = extensionIndex > path.lastIndexOf(sep) ? path.slice(extensionIndex) : "";
+  for (let suffix = 2; suffix < 1000; suffix += 1) {
+    const candidate = `${stem}-${suffix}${extension}`;
+    if (!(await exists(candidate))) return candidate;
+  }
+  throw new Error(`Could not allocate a unique path for ${path}`);
+}
+
+function bundleYaml(projectName) {
+  return `bundle:
+  name: ${projectName}
+  engine: direct
+  databricks_cli_version: '>= 1.6.0, < 2.0.0'
+  deployment:
+    lock:
+      enabled: true
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Unity Catalog catalog for this deployment
+  schema:
+    description: Unity Catalog schema for this deployment
+  dev_suffix:
+    description: Unique suffix for an isolated developer/session deployment
+    default: local
+  team_root:
+    description: Team-owned workspace root required for test and production
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      root_path: /Workspace/Users/\${workspace.current_user.userName}/.bundle/\${bundle.name}/\${bundle.target}/\${var.dev_suffix}
+
+  test:
+    mode: production
+    presets:
+      trigger_pause_status: PAUSED
+    workspace:
+      root_path: \${var.team_root}/\${bundle.name}/\${bundle.target}
+
+  prod:
+    mode: production
+    git:
+      branch: main
+    workspace:
+      root_path: \${var.team_root}/\${bundle.name}/\${bundle.target}
+`;
+}
+
+async function installDatabricksSkills(refresh = false) {
+  if ((await exists(vendorSkills)) && !refresh) {
+    console.log("Official Databricks skills already vendored; use --refresh-skills to update.");
+    return true;
+  }
+  const staging = join(root, ".harness", "runtime", "databricks-skills-download");
+  const stagingResolved = resolve(staging);
+  if (!stagingResolved.startsWith(root + sep)) throw new Error("Invalid skills staging path.");
+  await rm(stagingResolved, { recursive: true, force: true });
+  await mkdir(stagingResolved, { recursive: true });
+  const result = spawnSync(
+    "databricks",
+    ["aitools", "install", "--path", relative(root, stagingResolved)],
+    { cwd: root, encoding: "utf8", shell: false },
+  );
+  if (result.error || result.status !== 0) {
+    console.warn(
+      "Could not vendor official Databricks skills. Continue offline, then rerun setup --refresh-skills.",
+    );
+    if (result.error) console.warn(result.error.message);
+    else console.warn((result.stderr || result.stdout).trim());
+    return false;
+  }
+  const output = result.stdout || "";
+  const resolvedVersion = output.match(/Using skills version\s+([^\s]+)/i)?.[1] || "unknown";
+  let legal;
+  try {
+    legal = await stageVendorLegal(stagingResolved, resolvedVersion);
+    await vendorPatches(root, stagingResolved, resolvedVersion, { write: true });
+  } catch (error) {
+    console.warn(`Official skill legal files could not be verified; the current vendor and lock were preserved. ${error.message}`);
+    return false;
+  }
+  const vendorResolved = resolve(vendorSkills);
+  if (!vendorResolved.startsWith(root + sep)) throw new Error("Invalid vendored skills path.");
+  await rm(vendorResolved, { recursive: true, force: true });
+  await mkdir(dirname(vendorResolved), { recursive: true });
+  await renameWithRetry(stagingResolved, vendorResolved);
+  const cliVersion = commandVersion("databricks", ["-v"]);
+  await writeFile(
+    join(root, "vendor", "databricks-skills.lock.json"),
+    JSON.stringify(
+      {
+        source: "https://github.com/databricks/databricks-agent-skills",
+        resolvedVersion,
+        resolvedBy: cliVersion,
+        retrievedAt: timestamp(),
+        updateCommand: "npm run setup -- --refresh-skills",
+        legal,
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+  console.log((output || "Vendored official Databricks skills.").trim());
+  return true;
+}
+
+async function setup(options) {
+  await assertSetupEntry(root);
+  const projectName = projectSlug(options.project_name || basename(root));
+  const displayName = cleanInline(options.display_name, projectName);
+  const profile = cleanInline(options.profile);
+  const host = cleanInline(options.host);
+  if ((profile && !host) || (!profile && host)) throw new Error("Provide both --profile and --host.");
+  if (options.auth && (!host || !profile)) throw new Error("--auth requires both --host and --profile.");
+  const existingProduct = await exists(join(root, "product.config.json")) ? await readJson(join(root, "product.config.json")) : null;
+  if (existingProduct && options.project_name && existingProduct.name !== projectName) throw new Error("Setup will not rename an existing product. Review product.config.json and Bundle names separately.");
+
+  await writeIfMissing(
+    join(root, "product.config.json"),
+    JSON.stringify({ schemaVersion: 1, name: projectName, displayName, initializedAt: timestamp() }, null, 2) + "\n",
+  );
+  await writeIfMissing(join(root, "databricks.yml"), bundleYaml(projectName));
+  for (const directory of [
+    "apps",
+    "src",
+    "resources",
+    "tests",
+    "work/sessions",
+    "work/plans",
+    "work/evidence",
+    "work/reviews",
+  ]) {
+    await mkdir(join(root, directory), { recursive: true });
+  }
+  if ((profile && !host) || (!profile && host)) throw new Error("Provide both --profile and --host.");
+
+  if (!options.skip_agent_skills) {
+    const installed = await installDatabricksSkills(Boolean(options.refresh_skills));
+    if (!installed && (options.refresh_skills || !(await exists(vendorSkills)))) {
+      throw new Error("Official Databricks skills could not be installed or refreshed.");
+    }
+  }
+  await syncAgentAssets();
+
+  // Preserve the original template snapshot. Never fingerprint downstream edits
+  // or replace the newer installed baseline when setup is rerun after an update.
+  if (!(await exists(join(root, ".harness", "installed-release.json"))) && await exists(join(root, "harness", "base-release.json"))) {
+    await registerBaseline(root, { manifest: "harness/base-release.json" });
+  }
+
+  if (options.auth && (!host || !profile)) throw new Error("--auth requires both --host and --profile.");
+  if (profile) await connectDatabricks(root, { profile, host, auth: Boolean(options.auth), allow_default: options.allow_default });
+
+  await check({ exitOnFailure: true });
+  console.log("\nローカル設定が完了しました。アプリの作成やDatabricksへの配備はまだ行っていません。");
+  console.log("1. 選択したCLIまたはIDEで、この案件フォルダーを作業対象にしてください。");
+  console.log("2. Claude CodeまたはGitHub Copilotでinstructions・Skills・Hooksが読み込まれることを確認し、やりたいことを自然言語で伝えてください。");
+  console.log("3. エージェントが既存記録を確認し、作業セッションを作成・再開して工程へ進みます。");
+  if (!profile) console.log("4. Databricksの接続設定は後から行えます: npm run setup -- --profile <name> --host <url> --auth");
+}
+
+async function sessionRecords() {
+  return readSessionRecords(root);
+}
+
+async function resolveSession(id) {
+  const matches = (await sessionRecords()).filter(
+    (item) => item.id === id || item.id.startsWith(id) || basename(item.path).startsWith(id),
+  );
+  if (matches.length !== 1) {
+    throw new Error(matches.length ? `Session id is ambiguous: ${id}` : `Session not found: ${id}`);
+  }
+  return matches[0];
+}
+
+async function listSessions() {
+  const records = await sessionRecords();
+  if (!records.length) return console.log("No durable sessions.");
+  for (const item of records) {
+    console.log(`${item.status.padEnd(10)} ${item.intent.padEnd(16)} ${item.id} — ${item.title}`);
+  }
+}
+
+async function context(options = {}) {
+  if (options.write) throw new Error("context is read-only; use status --write explicitly.");
+  const state = await workState(root, options);
+  if (options.json) return console.log(JSON.stringify(state, null, 2));
+  const config = await readJson(join(root, "harness.config.json"));
+  const product = (await exists(join(root, "product.config.json"))) ? await readJson(join(root, "product.config.json")) : null;
+  console.log(`Harness ${config.harnessVersion} (${config.maturityLevel})`);
+  console.log(`Product: ${product ? `${product.displayName} [${product.name}]` : "not initialized"}`);
+  console.log(await platformStatusLine(root));
+  console.log("Canonical product docs: docs/product/");
+  console.log("Canonical harness docs: docs/harness/");
+  console.log(renderWorkState(state));
+  console.log("Knowledge indexes: docs/product/knowledge/INDEX.md, docs/harness/knowledge/INDEX.md");
+}
+
+async function status(options = {}) {
+  const state = options.write ? await writeStatus(root, options) : await workState(root, options);
+  console.log(options.json ? JSON.stringify(state, null, 2) : renderWorkState(state));
+}
+
+async function route(options) {
+  const prompt = cleanInline(options.prompt || options._.join(" "));
+  if (!prompt) throw new Error("route requires --prompt with a sanitized task summary.");
+  const selected = await resolveRoute(root, prompt, options);
+  console.log(JSON.stringify({ route: selected.id, skill: selected.skill, firstGate: selected.firstGate,
+    reason: selected.reason, workloads: selected.workload.selectedIds, executionAuthorized: false }, null, 2));
+}
+
+async function check({ exitOnFailure = false } = {}) {
+  const problems = [];
+  try { await taskRecords(root); } catch (error) { problems.push(error.message); }
+  try { await loadWorkloads(root); } catch (error) { problems.push(error.message); }
+  problems.push(...await instructionAssets(root));
+  try { problems.push(...await agentAssets(root)); } catch (error) { problems.push(error.message); }
+  problems.push(...await validateDurableArtifacts(root));
+  problems.push(...await verifyVendorLegal(root));
+  for (const file of requiredFiles) {
+    if (!(await exists(join(root, file)))) problems.push(`Missing required file: ${file}`);
+  }
+  for (const jsonFile of [
+    "package.json",
+    "harness.config.json",
+    "harness/router.json",
+    "harness/evals/golden-tasks.json",
+    ".github/hooks/harness.json",
+    ".claude/settings.json",
+    "vendor/databricks-skills.lock.json",
+  ]) {
+    try {
+      await readJson(join(root, jsonFile));
+    } catch (error) {
+      problems.push(`Invalid JSON in ${jsonFile}: ${error.message}`);
+    }
+  }
+  if (await exists(join(root, "AGENTS.md"))) {
+    const lines = (await readFile(join(root, "AGENTS.md"), "utf8")).split(/\r?\n/).length;
+    if (lines > 140) problems.push(`AGENTS.md has ${lines} lines; keep the map at 140 or fewer`);
+  }
+  if (await exists(join(root, "CLAUDE.md"))) {
+    const text = await readFile(join(root, "CLAUDE.md"), "utf8");
+    if (!text.includes("@AGENTS.md")) problems.push("CLAUDE.md must import @AGENTS.md");
+  }
+  if (await exists(canonicalSkills)) {
+    for (const target of skillTargets) problems.push(...(await compareSkillTarget(target)));
+  }
+  for (const record of await sessionRecords()) {
+    if (!["active", "completed", "blocked", "superseded"].includes(record.status)) {
+      problems.push(`Invalid session status in ${relative(root, record.path)}: ${record.status}`);
+    }
+  }
+  // commit 済みの証拠（work/evidence/）の変更は指摘ではなく警告として stdout に出す。終了コードは変えない。
+  // 更新後の検査は stderr の "- " 行を指摘として拾うので、problems には入れない。ハーネス本体は work/ を追跡しないので常に 0 件。
+  let evidenceWarning = null;
+  try { evidenceWarning = renderTrackedEvidenceChanges(readTrackedEvidenceChanges(root)); } catch { evidenceWarning = null; }
+  if (evidenceWarning) console.log(evidenceWarning);
+  // 設計書の形。新しい形（doc_format: 2）の error は指摘にして失敗にする。旧形式と本文の経緯らしき記述は stdout の警告だけ。
+  // ハーネス本体には役割のフォルダー（docs/product/requirements など）が無いので何も出ない。
+  try {
+    const documents = await inspectProductDocuments(root);
+    for (const item of documents.errors) problems.push(`${item.path}: ${item.message}`);
+    const documentWarning = renderDocumentWarnings(documents);
+    if (documentWarning) console.log(documentWarning);
+  } catch (error) { problems.push(`設計書の形を確かめられない: ${error.message}`); }
+  if (problems.length) {
+    console.error("Harness check failed:\n" + problems.map((item) => `- ${item}`).join("\n"));
+    if (exitOnFailure) throw new Error("Harness conformance failed.");
+    process.exitCode = 1;
+    return false;
+  }
+  console.log("Harness check passed.");
+  return true;
+}
+
+function commandVersion(command, args = ["--version"]) {
+  const result = spawnSync(command, args, { cwd: root, encoding: "utf8", shell: false });
+  if (result.error) {
+    const reason = result.error.code ? ` (${result.error.code})` : "";
+    return `not executable in this environment${reason}`;
+  }
+  return (result.stdout || result.stderr || `exit ${result.status}`).trim().split(/\r?\n/)[0];
+}
+
+function help() {
+  console.log(`Databricks Development Harness
+
+Commands:
+  setup [--project-name NAME] [--profile NAME] [--host URL] [--auth]
+        [--skip-agent-skills] [--refresh-skills]
+  sync-agent-assets   (harness/skills → .claude/skills・.github/skills、harness/agents → .claude/agents・.github/agents を生成。生成物は手で編集しない)
+  check | doctor [--profile NAME] [--strict] [--json] | context
+  connect --profile NAME --host URL [--auth] [--allow-default]
+  context [--session ID] [--all] [--json]
+  status [--session ID] [--all] [--json] [--write]
+  board [--port 4180]   (案件の board: 作業記録・人の判断待ち・設計とテストの閲覧・関門の応答を1画面で。127.0.0.1 だけで待ち受け、token 付きの URL を出す。0 は空いている番号。止めるには Ctrl+C。待ち受けられない時は終了 2。手引きは docs/harness/operations/PROJECT_BOARD.md)
+  task create --id TV-01 --title TEXT --session ID --done-when TEXT [--depends-on TV-00] [--touches glob,uc:...]
+    [--integration-contract PATH --integration-release ID --integration-environment local-persistent|databricks-dev]
+  task note --id ID --expected-revision SHA256 --summary TEXT
+  task review-context --id ID --design-heading TEXT --artifact PATH
+  task seal --id ID --review PATH [--output work/reviews/NAME.json]
+  task reverify --id ID --expected-revision SHA256 --verifier-evidence PATH --summary TEXT
+    [--verification-session ID] (done task proof only; preserves implementation session)
+  log --summary TEXT [--file RELATIVE_PATH (repeat)]   # 小さな変更を作業ログ work/log/ に1行記録
+  platform init|update --file 環境の一覧.json --actor PERSON --evidence PATH   # 基盤の決め事 platform.config.json（利用者の判断の記録つき）
+  platform import --source PATH --sha256 HASH --actor PERSON --evidence PATH [--targets JSON]
+  platform show | platform check --target NAME --profile NAME [--var KEY=VALUE (repeat)] [--bundle PATH]   # 配備前の確認（読み取りだけ、60分有効）。入れ子の Bundle は --bundle apps/x
+  git-state [--json]   # 出す版が履歴に残っているか（未コミット・HEAD・リモート・未 push）。読み取りだけで止めない。platform check でも表示
+  integration check --contract PATH
+  project check [--index work/project.json]
+  project status [--index work/project.json] [--json]
+  project impact --id FN-01 [--id DATA-01] [--index work/project.json]
+  project snapshot --actor ACTOR --context CONTEXT --expected-current HASH_OR_none [--policy EXTRA_PATH] [--index PATH]
+  project baseline
+  project review-record --input PATH --expected-current HASH --expected-review HASH_OR_none [--capture-evidence]
+  project stage-check --stage requirements|design
+  project review-reuse --stage requirements|design --from-review HASH
+  project migration-status
+  project initialize --index work/CANDIDATE.json --expected-hash SHA256
+  task list [--session ID] | show --id TV-01
+  task coverage --session ID   (読み取りだけ。要件の受入条件ごとに task の無い ID と cancelled の task だけの ID を JSON で返す。session をまたいで同じ要件の task を数える)
+  task update --id TV-01 --status STATE --expected-revision SHA256 --summary TEXT
+  route --prompt "sanitized task summary"
+  workload list|resolve [--prompt TEXT] [--workload ID (repeat)] [--without ID (repeat)]
+  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)]
+  intake show|answer|approve --id ID [--question Q-01 --answer TEXT --actor PERSON]
+  scaffold plan --kind app|api|analysis|data-update|genie|metric-view|local-db --name NAME [--feature FEATURE] [--set KEY=VALUE]
+  scaffold apply --plan work/scaffolds/ID.json --yes
+  loop init --session ID --provider manual|claude|copilot [--max-iterations 8]
+  loop show|run|record|gate|approve|stop --id ID (run defaults to dry-run; --execute opts in)
+  drive --session ID [--provider claude|copilot|vscode] [--max-usd N] [--max-ai-credits N] [--max-iterations N] [--max-wall-minutes N] [--max-parallel N] [--once] [--dry-run]
+        (駆動役: task を依存順に worktree で実装させ（touches が交わらない task は --max-parallel（1〜4、既定 2）まで同時に）、審判に合格したものだけを 1 本ずつ依頼の枝へ merge し、独立レビューの後に done にする。全 task done で局面 F。0 = 人の確認待ち・--once・--dry-run、1 = 止まって人へ、2 = 引数の誤り)
+  evidence seal --review work/reviews/FILE.json --session ID --requirement PATH
+  evidence hashes --path RELATIVE_PATH [--path RELATIVE_PATH] (agent-operated, read-only; not approval)
+  delivery check --contract work/quality/FILE.json [--phase design|verify] (read-only diagnostic)
+  delivery hashes --contract work/quality/FILE.json (hashes are not execution evidence)
+  delivery ui-init --contract docs/product/ui/FILE.json --session ID --app-root apps/NAME (draft only)
+  delivery ui-check --contract docs/product/ui/FILE.json --phase preview|mock
+  delivery ui-hash --contract docs/product/ui/FILE.json (review snapshot only)
+  delivery ui-approval-check --approval RECEIPT --session ID --app-root apps/NAME
+  testspec check|contract|plan|report|coverage|draft ... (テスト仕様書 docs/product/tests/ の検査・契約生成・計画・結果・網羅・逆起こし。引数は docs/harness/operations/TEST_SPECIFICATION.md)
+  docs reformat-plan [--out work/evidence/NEW_DIR] [--doc docs/product/ROLE/FILE.md (repeat)]   # 旧形式の設計書の作り直しの計画（docs/product/ は変えない）
+  docs reformat-check --plan work/evidence/DIR [--json]   # 作り直しの照合（手順は docs/harness/operations/DOCUMENT_REFORMAT.md）
+  verdict init --session ID [--reset]   (審判: accepted 要件の受入条件ごとの検査と、終了コードだけで決まる合否。work/verdict/ID.json。--reset は要件が変わった後に作り直す。承認済みなら先に revise)
+  verdict check add --session ID --ac AC-01 --kind test|e2e|benchmark|expect|bundle-validate|manual [--file PATH]... [--note TEXT] -- ARGV...
+  verdict check remove --session ID --ac AC-01 --index N | status --session ID | revise --session ID --reason TEXT
+  verdict run --session ID [--task ID] [--ac AC-01] [--expect-fail] [--cwd DIR]   (--cwd は検査を起こすフォルダー（案件の中）。記録は案件の root に書く。fail ありは終了 1、拒否・stale は 2。--expect-fail は全件 fail を確かめて baseline を書く。検査と検査ファイルが変わっていない AC は引き継ぐ)
+  benchmark run --spec <Markdown> [--section ベンチマーク] --profile P --warehouse W [--min-pass 0.8] [--out PATH] [--fixture DIR]   (正解 SQL と対象 SQL の結果集合を比べる。合格率 < min-pass は終了 1、失敗は 2。--fixture は API を呼ばず CSV を比べる)
+  expect run --pipeline <名前または ID> --profile P --warehouse W [--max-failed 0] [--out PATH]   (Lakeflow expectations の failed_records 合計。上限超えは終了 1、update 無しは 2。読むだけで更新は起こさない)
+  deployment simulate --id RUN_ID --session SESSION_ID --scenario success|validation-failed|deployment-failed|deployment-pending|start-failed|health-failed|deployment-timeout|scope-mismatch   （合成の模擬。Databricks へは配備しない。実配備は release-work）
+  deployment show --id RUN_ID (read-only; synthetic observations, never live)
+  approval create --session ID --gate GATE --actor PERSON --evidence PATH --artifact PATH
+                  [--ui-contract docs/product/ui/FILE.json] (required for ui-mock; verdict-contract は work/verdict/ID.json の baseline と要件・テスト仕様・検査ファイルを固定する)
+  approval-scope record --id ID --session ID --request PATH --actor PERSON --evidence PATH --expires-at UTC
+  approval-scope check --id ID --session ID --request PATH (read-only; not execution permission)
+  approval-scope revoke --id ID --actor PERSON --evidence PATH
+  eval prepare [--id ID] [--revision COMMIT] | record --plan PATH --result PATH
+  eval compare --baseline PATH --candidate PATH
+  release create [--version VERSION] [--stamp-template]
+  release normalize --yes
+  release baseline --manifest ORIGINAL_UPSTREAM_MANIFEST
+  update plan --source RELEASE_DIRECTORY [--baseline ORIGINAL_MANIFEST]
+  update apply --plan .harness/updates/PLAN.json --yes
+  session start --title TITLE --intent ROUTE --objective OUTCOME [--provider NAME]
+  session checkpoint --id ID --summary TEXT --next TEXT [--decision TEXT] [--evidence TEXT]
+                     [--blocker TEXT] [--task TASK_ID|none] [--expected-revision SHA256]
+                     （1 回の上限: --summary・--next・--decision・--blocker は各 500 字、--evidence は 1000 字。超えたら書かずに拒む。詳しい内容は task・work/evidence/・実行計画に置き、参照だけを書く）
+  session close --id ID --outcome completed|blocked|superseded --summary TEXT
+                [--verifier-evidence RECEIPT]
+  session list
+  session resume --id ID --expected-revision SHA256 --summary TEXT --owner-stopped [--correct-completion]
+  knowledge add --scope product|harness --title TITLE --body TEXT
+                --source PATH --applies-to SCOPE --confidence high|medium|low
+                [--kind fact|decision|pattern|pitfall] [--review-after YYYY-MM-DD]
+                [--verified-at YYYY-MM-DD]   # 出典を実際に確かめた日（省略時は未確認）
+`);
+}
+
+const [command = "help", subcommand, ...rest] = process.argv.slice(2);
+const options = parseOptions(rest);
+try {
+  if (command === "setup") await setup(parseOptions(process.argv.slice(3)));
+  // 案件の board。読むことと、人の関門の答えを既存の CLI で記録することだけをする。待ち受けを続け、Ctrl+C で止める。
+  // 番号の誤り・使用中など、待ち受けられない時は日本語の理由で終了 2。
+  else if (command === "board") {
+    try {
+      const boardOptions = parseOptions(process.argv.slice(3));
+      const unknown = [...boardOptions._, ...Object.keys(boardOptions).filter((key) => !["_", "port"].includes(key))];
+      if (unknown.length) throw new Error(`board で指定できるのは --port だけです: ${unknown.join(" ")}`);
+      const { parseBoardPort, startProjectBoard } = await import("./lib/project-board-server.mjs");
+      const board = await startProjectBoard(root, { port: parseBoardPort(boardOptions.port === true ? "" : boardOptions.port) });
+      console.log(`案件の board: ${board.url}`);
+      console.log("この URL（#token= の付いたもの）をブラウザーで開いてください。待ち受けは 127.0.0.1 だけです。止めるには Ctrl+C。");
+    } catch (error) { console.error(`board: ${redact(error.message)}`); process.exitCode = 2; }
+  }
+  else if (command === "sync-agent-assets") await syncAgentAssets();
+  else if (command === "check") await check();
+  else if (command === "doctor") await doctorDatabricks(root, parseOptions(process.argv.slice(3)));
+  else if (command === "connect") await connectDatabricks(root, parseOptions(process.argv.slice(3)));
+  else if (command === "context") await context(parseOptions(process.argv.slice(3)));
+  else if (command === "status") await status(parseOptions(process.argv.slice(3)));
+  else if (command === 'project' && ['migration-status','initialize'].includes(subcommand)) {
+    if(subcommand==='migration-status' && (options._.length||Object.keys(options).some(k=>k!=='_')))throw new Error('migration-status accepts no arguments.');
+    console.log(JSON.stringify(subcommand==='initialize'?await initializeProject(root,options):await migrationStatus(root),null,2));
+  }
+  else if (command === 'project' && ['check','status','impact'].includes(subcommand)) {
+    const config = options.index ? { indexPath: options.index } : {};
+    const report = subcommand === 'impact'
+      ? await projectImpact(root, Array.isArray(options.id) ? options.id : options.id ? [options.id] : [], config)
+      : await inspectProject(root, config);
+    console.log(subcommand === 'status' && !options.json ? renderProject(report) : JSON.stringify(report,null,2));
+  }
+  else if (command === 'project' && ['snapshot','baseline','review-record','stage-check','review-reuse'].includes(subcommand)) {
+    const allowed = { snapshot:['policy','actor','context','expected_current','index'], baseline:[], 'review-record':['input','expected_current','expected_review','capture_evidence'], 'stage-check':['stage'],'review-reuse':['stage','from_review'] }[subcommand];
+    if (Object.keys(options).some(k=>k!=='_'&&!allowed.includes(k)) || options._.length) throw new Error('Unsupported project lifecycle argument.');
+    const report = subcommand==='snapshot' ? await captureProject(root,options)
+      : subcommand==='baseline' ? await projectBaseline(root)
+      : subcommand==='review-record' ? await recordStageReview(root,options)
+      : subcommand==='review-reuse' ? await reviewReuse(root,options)
+      : await checkProjectStage(root,options.stage);
+    console.log(JSON.stringify(report,null,2));
+    if (['baseline','stage-check'].includes(subcommand) && report.status!=='current') process.exitCode=1;
+  }
+  else if (command === "task" && subcommand === "create") console.log(JSON.stringify(await createTask(root, options), null, 2));
+  else if (command === "task" && subcommand === "update") console.log(JSON.stringify(await updateTask(root, options), null, 2));
+  else if (command === 'task' && subcommand === 'note') console.log(JSON.stringify(await noteTask(root, options), null, 2));
+  else if (command === 'task' && subcommand === 'coverage') {
+    if (options._.length || Object.keys(options).some(key => !['_', 'session'].includes(key))) throw new Error('task coverage で指定できるのは --session だけです。');
+    console.log(JSON.stringify(await taskCoverage(root, options), null, 2));
+  }
+  else if (command === 'task' && ['review-context', 'seal', 'reverify'].includes(subcommand)) console.log(JSON.stringify(await taskProofCommand(root, subcommand, options), null, 2));
+  else if (command === 'change') throw new Error('0.9.0で編集前の届け出（change record/current/list）は廃止しました。届け出なしで編集し、終了時に作業記録（session checkpoint）または作業ログ（log）へ残してください。');
+  else if (command === 'log') {
+    const logOptions = parseOptions(process.argv.slice(3));
+    if (logOptions._.length || Object.keys(logOptions).some(key => !['_', 'summary', 'file'].includes(key))) throw new Error('log で指定できるのは --summary と --file（複数可）だけです。');
+    const files = logOptions.file === undefined ? [] : Array.isArray(logOptions.file) ? logOptions.file : [logOptions.file];
+    const entry = await appendWorkLog(root, { summary: logOptions.summary === true ? '' : logOptions.summary, files });
+    console.log(entry.path + '\n' + entry.line);
+  }
+  else if (command === 'integration' && subcommand === 'check') {
+    const result = await checkIntegration(root, options.contract);
+    console.log(JSON.stringify(result, null, 2)); if (!result.valid) process.exitCode = 1;
+  }
+  else if (command === "task" && ["list", "show"].includes(subcommand)) {
+    if (subcommand === "show" && !options.id) throw new Error("task show requires --id.");
+    // task単位の引継ぎの読取（--handoff）は設計中で、0.9.0には入っていない。黙って無視せず止める。
+    if (options.handoff !== undefined) throw new Error("--handoff（task単位の引継ぎの読取）は設計中で、この版にはありません。task show --id だけを使ってください。");
+    console.log(JSON.stringify(await listTasks(root, options), null, 2));
+  }
+  else if (command === "route") await route(parseOptions(process.argv.slice(3)));
+  else if (command === "workload" && subcommand === "list") console.log(JSON.stringify(await loadWorkloads(root), null, 2));
+  else if (command === "workload" && subcommand === "resolve") {
+    if (!options.prompt && !options.workload) throw new Error("workload resolve requires --prompt or --workload.");
+    console.log(JSON.stringify(await resolveWorkloads(root, options.prompt ?? "", options), null, 2));
+  }
+  else if (command === "session" && subcommand === "start") await memory.startSession(root, options);
+  else if (command === "session" && subcommand === "checkpoint") {
+    // 1 回分の欄の長さを入口で検査し、超えたら作業記録を書かずに拒む（駆動役の直接の呼び出しには掛けない）。
+    memory.assertCheckpointTextLimits(options);
+    await memory.checkpointSession(root, options);
+  }
+  else if (command === "session" && subcommand === "close") await memory.closeSession(root, options);
+  else if (command === 'session' && subcommand === 'resume') console.log(JSON.stringify(await memory.resumeSession(root,options),null,2));
+  else if (command === "session" && subcommand === "list") await listSessions();
+  else if (command === "knowledge" && subcommand === "add") await memory.addKnowledge(root, options);
+  else if (command === "intake" && subcommand === "create") await createIntake(root, options);
+  else if (command === "intake" && subcommand === "answer") await answerIntake(root, options);
+  else if (command === "intake" && subcommand === "approve") await approveIntake(root, options);
+  else if (command === "intake" && subcommand === "show") await showIntake(root, options);
+  else if (command === "delivery") {
+    try {
+      const report = await deliveryCommand(root, subcommand, rest);
+      console.log(JSON.stringify(report, null, 2));
+      if (report.findings?.length) process.exitCode = 1;
+    } catch { console.error("品質契約または引数を読み取れません。外部接続・記載commandの実行は行いません。"); process.exitCode = 2; }
+  }
+  else if (command === "testspec") {
+    try {
+      const result = await testSpecCommand(root, subcommand, rest);
+      console.log(result.text);
+      process.exitCode = result.exitCode;
+    } catch (error) { console.error(`テスト仕様: ${redact(error.message)} 外部接続・記載commandの実行は行いません。`); process.exitCode = 2; }
+  }
+  // 設計書の作り直し。手順は docs/harness/operations/DOCUMENT_REFORMAT.md。
+  else if (command === "docs") {
+    const result = await documentReformatCommand(root, subcommand, rest);
+    if (result.stdout) console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
+    process.exitCode = result.exitCode;
+  }
+  // 審判。run の fail ありは 1、拒否・stale・引数の誤りは 2。
+  else if (command === "verdict") {
+    try {
+      const result = await runVerdictCommand(root, subcommand, rest);
+      console.log(result.text);
+      process.exitCode = result.exitCode;
+    } catch (error) { console.error(`審判: ${redact(error.message)}`); process.exitCode = 2; }
+  }
+  // 駆動役。0 = 人の確認待ち・--once・--dry-run、1 = 止まって人へ、引数・読み取りの失敗は 2。
+  else if (command === "drive") {
+    try {
+      const result = await runDriveCommand(root, [subcommand, ...rest].filter((value) => value !== undefined));
+      console.log(result.text);
+      process.exitCode = result.exitCode;
+    } catch (error) { console.error(`駆動役: ${redact(error.message)}`); process.exitCode = 2; }
+  }
+  // ベンチマーク。合格率が --min-pass 未満なら 1、引数・解析・接続の失敗は 2。--fixture 以外は SQL warehouse で SELECT だけを実行する。
+  else if (command === "benchmark") {
+    try {
+      const result = await runBenchmarkCommand(root, subcommand, rest);
+      console.log(result.text);
+      process.exitCode = result.exitCode;
+    } catch (error) { console.error(`ベンチマーク: ${redact(error.message)}`); process.exitCode = 2; }
+  }
+  // Lakeflow expectations。failed_records の合計が --max-failed を超えれば 1、update が無い・読めない・引数の誤りは 2。pipeline の更新は起こさない。
+  else if (command === "expect") {
+    try {
+      const result = await runExpectCommand(root, subcommand, rest);
+      console.log(result.text);
+      process.exitCode = result.exitCode;
+    } catch (error) { console.error(`expectations: ${redact(error.message)}`); process.exitCode = 2; }
+  }
+  else if (command === "scaffold" && subcommand === "plan") await planScaffold(root, options);
+  else if (command === "scaffold" && subcommand === "apply") await applyScaffold(root, options);
+  else if (command === "loop" && subcommand === "init") await initLoop(root, options);
+  else if (command === "loop" && subcommand === "show") await showLoop(root, options);
+  else if (command === "loop" && subcommand === "run") await runLoopIteration(root, options);
+  else if (command === "loop" && subcommand === "record") await recordLoop(root, options);
+  else if (command === "loop" && subcommand === "gate") await setLoopGate(root, options);
+  else if (command === "loop" && subcommand === "approve") await approveLoopGate(root, options);
+  else if (command === "loop" && subcommand === "stop") await stopLoop(root, options);
+  else if (command === 'evidence' && subcommand === 'hashes') {
+    if (options._.length || Object.keys(options).some(k=>!['_','path'].includes(k))) throw new Error('evidence hashes accepts only repeated --path.');
+    console.log(JSON.stringify(await hashArtifacts(root,Array.isArray(options.path)?options.path:[options.path]),null,2));
+  }
+  else if (command === "evidence" && subcommand === "seal") await sealEvidence(root, options);
+  else if (command === "deployment") {
+    const record = await deploymentCommand(root, subcommand, rest);
+    console.log(JSON.stringify(record, null, 2));
+    if (subcommand === "simulate" && record.status !== "simulated-success") process.exitCode = 1;
+  }
+  else if (command === "approval" && subcommand === "create") await createApproval(root, options);
+  else if (command === "approval-scope") {
+    const result = await scopeCommand(root, subcommand, rest);
+    console.log(JSON.stringify(result, null, 2));
+    if (subcommand === "check" && !result.eligibleForReuse) process.exitCode = 1;
+  }
+  else if (command === "eval" && subcommand === "prepare") await prepareEvaluation(root, options);
+  else if (command === "eval" && subcommand === "record") await recordEvaluation(root, options);
+  else if (command === "eval" && subcommand === "compare") { const report = await compareEvaluations(root, options); console.log(JSON.stringify(report, null, 2)); if (!report.promotable) process.exitCode = 1; }
+  else if (command === "release" && subcommand === "create") {
+    if (options.stamp_template && await exists(join(root, "product.config.json"))) throw new Error("--stamp-template is for the harness source repository, not an initialized downstream product.");
+    const release = await createRelease(root, options);
+    if (options.stamp_template) {
+      await atomicWriteJson(join(root, "harness", "base-release.json"), release.manifest);
+      console.log("harness/base-release.json stamped; review and include it in the template release commit.");
+    }
+  }
+  else if (command === "release" && subcommand === "baseline") await registerBaseline(root, options);
+  // 基盤の決め事（platform.config.json）。init/update/import は利用者の判断の記録（--actor --evidence）が要る。check は配備前の確認（読み取りだけ）。
+  else if (command === "platform") {
+    if (subcommand === "init") await platformInit(root, options);
+    else if (subcommand === "update") await platformUpdate(root, options);
+    else if (subcommand === "import") await platformImport(root, options);
+    else if (subcommand === "show") { if (options._.length || Object.keys(options).some(key => key !== "_")) throw new Error("platform show は引数を取りません。"); await platformShow(root); }
+    else if (subcommand === "check") {
+      // 出す版が履歴に残っているかの要約。チェック自身が書く証拠（work/evidence/deployments/）を未コミットとして数えないよう、
+      // チェックの前に読み、チェックが戻った後（合格・不合格とも）に標準エラーへ出す。標準出力の JSON・合否・終了コード・記録は変えない。
+      const gitSummary = summarizeGitState(root);
+      await platformCheck(root, options);
+      try { console.error(gitSummary); } catch { /* 要約の表示の失敗で platform check の結果を変えない */ }
+    }
+    else throw new Error("platform init|update|import|show|check のどれかを指定してください。");
+  }
+  // 出す版が履歴に残っているか（未コミット・HEAD・リモート・未 push）を示す。読み取りだけで、状態にかかわらず終了コード 0。
+  else if (command === "git-state") {
+    const gitOptions = parseOptions(process.argv.slice(3));
+    if (gitOptions._.length || Object.keys(gitOptions).some((key) => !["_", "json"].includes(key))) throw new Error("git-state で指定できるのは --json だけです。");
+    const state = readGitState(root);
+    console.log(gitOptions.json ? JSON.stringify(state, null, 2) : renderGitState(state));
+  }
+  else if (command === "release" && subcommand === "normalize") await normalizeManagedText(root, options);
+  else if (command === "update" && subcommand === "plan") await planUpdate(root, options);
+  else if (command === "update" && subcommand === "apply") await applyUpdate(root, options);
+  else if (command === "help" || command === "--help") help();
+  else throw new Error(`Unknown command: ${command} ${subcommand ?? ""}. Run --help.`);
+} catch (error) {
+  console.error(`Harness error: ${error.message}`);
+  process.exitCode = 1;
+}

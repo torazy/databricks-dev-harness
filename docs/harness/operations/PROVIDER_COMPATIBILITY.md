@@ -1,0 +1,232 @@
+# Provider・モデル・ツールの互換性と更新
+
+基礎調査日: 2026-09-08。読取・レビュー登録の実CLI検証を2026-09-28に追記。これは確認時点のsnapshotです。利用可能モデル・課金・組織policy・previewは変わるため、案件開始時と更新時に公式情報と実際のmodel pickerを再確認します。
+
+## 対応surfaceを分ける
+
+| surface | 読み込む資産 | この監査での確認 | 初回の確認方法 |
+|---|---|---|---|
+| Claude Code (terminal / VS Code extension) | CLAUDE.md→AGENTS.md、.claude/skills、rules、settings hooks | CLI 2.1.280で合成レビュー登録の拒否→回復→記録を確認。実extension・実案件・全工程の受入ではない | agentが案件rootと読取/正規CLI経路を確認。本人認証が必要な場合だけ利用者に依頼 |
+| VS Code GitHub Copilot Chat Agent | .github/copilot-instructions.md、skills、instructions、hooks | 設定・snake_case payloadのfixture試験。実extensionでのhook発火は未実行 | Agentモードで案件rootを開く。OutputのGitHub Copilot Chat Hooks、Load Hooks/debug logsで確認 |
+| GitHub Copilot CLI | .github/skills、instructions、hooks（Claude設定も参照される） | 1.0.88の非対話モード・合成の案件で、指示とskillの読み込み、依頼ごとのhookの文脈がモデルに届くこと、preToolUseの拒否（フォルダーごとの削除）、日本語の回答を確認（2026-09-29、記録は開発元の検証の記録）。0.9.0では会話記録の形式の違いで作業ログの説明と日本語のやり直し要求が働かず、0.9.1で修正。既定モデル（Haiku）は新機能で質問して止まり、Sonnet 4.6は承認を待たずに試作の実装へ進んだ（0.9.1で入口の案内とbuild-workを修正、再確認は0.9.1の公開記録） | agentが設定検出・hook実発火・安全な正常/拒否/回復を区別して確認。CLIの結果をVS Codeの結果に読み替えない |
+| Copilot cloud agent | repo instruction/skillとLinux job内のhooks、setup workflow | この変更のcloud-agent実行は未検証 | workflowとfirewall・依存・環境変数を確認。local profileは転送しない |
+
+Claude/Copilot間の基本指示はcanonical `harness/skills` とpinned vendorから、役割のagent定義は `harness/agents` から生成します。provider固有設定は薄いadapter。プラグインを追加しただけで同じ安全境界になるわけではありません。[GitHub customization対応表](https://docs.github.com/en/copilot/reference/customization-cheat-sheet)
+
+### Hookの重要な違い
+
+VS CodeはCopilot CLI形式を変換し、Claude設定も読み込みます。CLIもClaude設定を読み込むため、設定ファイルのprovider名だけで実行surfaceを判定できません。このハーネスは拒否（deny）・承認の要求（ask）・追加contextを一つのJSONのCLI形式とhookSpecificOutput形式に同じ内容で返します。複数ファイル編集のfilePathも検査します。これは同じ意味のadapterでありallowの自動付与ではありません（allow は返しません。下の「hook が返す判定」）。
+
+読込重複で同じhookが複数回発火する場合があります。拒否検査とsanitized metadata書込は冪等な処理ですが、contextの重複も診断で確認してください。rootを開いて起動するのがサポートする基本経路です。相対commandを使うため、任意のnested cwdからの起動は未保証です。複数repositoryでは対象を取り違えないようにします。
+
+VS Code hooksはPreviewです。組織設定で無効化されることがあり、ファイルが存在しても発火の証明にはなりません。matcher/tool名と入力propertyはClaudeと異なります。[VS Code hooks](https://code.visualstudio.com/docs/copilot/customization/hooks)
+
+Copilotのcommand preToolUseはエラー時に拒否しますが、**timeoutは通常のpermission flowへ戻るfail-open**です。1.0.88の非対話モードでは、command型userPromptSubmittedのstdout（`additionalContext`）は利用者の依頼に `<system_reminder>` として添えられてモデルに届きます（2026-09-29に観測。sessionStartの出力が届いた形跡はありませんでした）。それでも毎回のworkflowはrepository instructionsと明示CLIで進め、hookに依存して全自然言語を強制変換する設計にはしません。[GitHub hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference)
+
+依頼ごとの経路ヒント（route。ClaudeのUserPromptSubmit・CopilotのuserPromptSubmitted）には、作業記録の抜き書きを1行添えます。進行中が1件（または `HARNESS_SESSION_ID` が完全一致で指す進行中の1件）なら ID・段階・関門・注目task・次・経過、複数なら件数と `context --session` の案内だけで、記録上の状態であり指示ではないと明示します。gitと完了検証は呼ばず、2秒で打ち切り（時間切れでも出力を書き終えてから終わる）、読めない時は何も足しません。最初の関門のヒントは、抜き書きの有無や承認の状態にかかわらず今までどおり付けます。
+
+1.0.88のhookの入力はcamelCase（`sessionId`・`cwd`・`toolName`・`toolArgs`・`toolResult`・`transcriptPath`・`stopReason`・`stop_hook_active`）です。agentStopの `transcriptPath` はCopilot独自の `events.jsonl`（利用者の依頼は `user.message`、回答は `assistant.message` の `data.content`、道具の結果は `tool.execution_complete`、推論は `assistant.reasoning`）で、Claude Codeの形式（`type: user/assistant` と `message.content`）とは違います。0.9.1の `lastAssistantText`（`tools/lib/language-guard.mjs`）は両方を読み、推論は読みません。
+
+非対話の`-p`では、新しいrepoのhookは配置しただけでは有効になりません。公式は信頼済みfolder等の条件、または`GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS=true`を明記しています。合成試験runnerでは、自己生成したfixtureの子processだけに設定します。任意repoへの一括信頼や`--allow-all`の案内へ置き換えません。`--add-dir`は読取可能範囲であり、hookへの信頼を実証しません。[Copilot CLI環境変数](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+
+hookが拒否しなかったこととhostが実行を許可したことも別です。0.8.3の試験では`node tools/harness.mjs context`等がharnessの拒否でなくhost permissionで失敗しました。2026-09-29の再確認では、`shell(node:*)` を許可した合成の案件でハーネスのCLIが実行され、パイプや `;` を含む複合コマンドはhostが拒否しました。引数付きの限定`--allow-tool`が設定されているだけで実行可能と判定しないでください。0.9.1の付属の確認手順（`tools/check-copilot-preparation.mjs`）は、一時フォルダーの合成の案件に限って `shell(node:*)` を許可し、書込み・URL・配備系のコマンドを拒否し、Databricksの設定を環境変数から外します。これはOSのsandboxではなく、`node` から直接行うファイルの読み書きや通信はhostの拒否では止まりません（合成の案件と読み取りだけの依頼に限り、実行する人の判断で使う）。より狭い許可（例: `shell(node tools/harness.mjs:*)`）が効くかは未試行です。案件の実利用でこの許可を既定にはしません。ただし駆動役（drive）の無人起動は例外で、隔離を外側に置いたうえで node の実行を許します（下の「駆動役（drive）の起動引数」の「node・npm の許可と隔離」）。
+
+ClaudeのSessionStart/UserPromptSubmit、PreToolUse、Stop等もevent固有の出力に従います。PreCompactの通知は意味的なcheckpointの代用ではありません。Stopで無期限再実行を要求せず、予算・人のゲート・既にactiveなstop hookを尊重します。[Claude hooks reference](https://code.claude.com/docs/en/hooks)
+
+**HooksはOS/network sandboxではありません。** equal-privilege processはルールを編集でき、迂回するコマンドを完全解析できません。開発用の最小権限、production credentialsの不在、repo/worktree分離、CI/branch protectionとEnvironment承認を外側に設けます。
+
+### hook が返す判定（deny・ask・何も決めない）
+
+hook の判定は、拒否（deny）・承認の要求（ask）・何も決めない（host の通常の許可の流れに任せる）の 3 つです。危険な語の組があって書き方が読み切れない時は、1 つずつ塞ぐのでなく承認に回す方式を 0.16.0 で `tools/agent-hook.mjs` に入れました（関門の判定は `tools/lib/command-gate.mjs`）。扱いは次のとおりです。
+
+- 硬い上限（最初に見る）: 判定する文字列（シェルのコマンドの `command`・`cmd`・`script` と、シェルのツール・SQL のツールの `query`・`sql`・`statement`。Write・Edit などの本文は数えない）の長さが、`tools/lib/hook-policy.mjs` の `HARD_LIMIT_CHARS`（25 万字）を超えたら、関門も今の細かい判定も走らせず、対話でも無人でも deny です（「長すぎて判定できない。分けて実行する」）。長さは、元の長さと、判定の中で文字列を広げる処理（関門の NFKC の正規化と小文字。U+FDFA は 1 字が 18 字になる）の後の長さの両方で数え、どちらかが超えたら deny にします。案件（`product.config.json` がある）の編集のツール（apply_patch・MultiEdit・replacements・files など）は、書き込み先の数（重複を除く）が `HARD_LIMIT_TARGETS`（1,000 件）を超えた時と、書き込み先のどれかのパスが `HARD_LIMIT_TARGET_CHARS`（1,024 字）を超えた時も同じく deny です（「書き込み先が多すぎて判定できない。分けて実行する」「書き込み先のパスが長すぎて判定できない。短いパスで実行する」。ハーネス本体には効かせない）。
+- 判定の順: 硬い上限 → 大きさの検査 → 今の細かい判定（command-policy・管理ファイルの判定） → 関門。関門と今の細かい判定の両方をかけ、厳しい方（deny > ask > 何も決めない）を採ります。細かい判定の deny は、大きさの上限の内でも外でも deny のままです（判定は `tools/lib/hook-policy.mjs`、細かい判定は `tools/lib/hook-detailed.mjs`）。
+- 時間の予算: 判定の全体（硬い上限・関門・今の細かい判定・管理ファイルの判定）は子プロセス（`tools/lib/hook-judge.mjs`）で走らせ、hook の起動から `tools/lib/hook-policy.mjs` の `POLICY_BUDGET_MS`（6 秒）を過ぎたら子を kill して、子の終わりを待たずに deny です（「判定が時間の予算（6 秒）の内に終わらなかった。分けて実行する。」）。対話でも無人でも deny で、drive の deny は他の deny と同じく記録します。例外はハーネス本体（`product.config.json` が無い）の対話で、コマンドも SQL も無いツール（Write・Edit など）だけで、警告して続けます（書きかけの判定のコードが遅くなっても編集のツールで直せるように。今の内部エラーの扱いと同じ）。予算を過ぎた時は配備の記録を書きません。予算は host の時間切れ（10 秒）より 4 秒短く、予算を過ぎてから hook が終わるまでは、hook の起動の分を含めて 0.1〜0.5 秒です（判定が答えないパイプの読み取りや眠る子の `spawnSync` のような同期の native 呼び出しで止まっても、子を OS が止めるので同じ）。予算の外の作業の記録の補助（Git の基準・編集の対象・記録の操作）は、hook の起動から `RECORD_DEADLINE_MS`（7 秒）を過ぎたら始めず、Git・lock の待ち・書き込み先ごとのループもその時刻で打ち切ります（打ち切った時と、締め切りの 200 ms 前からの窓の内で始めなかった時は「記録しきれなかった」印を残し（締め切りを過ぎてから始まる記録は印も書かない）、締め切りで切れた Git の基準は保存せず、終了時の確認が作業メモを求めます）。硬い上限は判定の子へ渡す前に main で見て deny し、子の結果は 1 行の小さな JSON（ツールの名前・コマンド・対象は main が入力から求める）で、子の起動の失敗・読めない・形の違う・大きすぎる出力は内部エラー（案件では deny）です。
+- 危険な語の組があり、書き方が読み切れない時（関門）: 会話（対話）では ask、無人（環境変数 `HARNESS_LOOP_ID` か `HARNESS_DRIVE_ID` が空でない時）では deny。
+- 入力の長さ・段の数・語の数・書き込み先の見積もりなどが上限を超えた時（大きさの検査）: 確実な組（旗まで見える組）があれば対話でも deny、無人では deny。それ以外の対話では、今の細かい判定を締め切り（`tools/lib/hook-detailed.mjs` の `DETAILED_DEADLINE_MS`、2.5 秒）付きで走らせ、細かい判定が deny なら deny、通せば ask、締め切りを過ぎれば deny（「長すぎて判定できない。分けて実行する」）です。上限の値は `tools/lib/command-gate.mjs` の `LIMITS` にあります。
+- シェルの分からないツール（VS Code の `run_in_terminal` など）は、bash・PowerShell・cmd の 3 つの読み方の強い方（deny > ask > 何も決めない）で決めます。
+- 配備の記録（`work/evidence/deployments/`）は、全部の判定の後で最終が通す時だけ書きます。ask・deny の時は書きません。
+- allow は返しません。
+- 理由の文: 関門の ask・deny には、当たった危険な語と読み切れなかった印、「分けて単純な形で書き直せば自動で判定できます」の案内を書きます。大きさの検査では「長すぎて判定できない。分けて実行する」と、超えた上限を書きます。
+- Claude Code の形（hookSpecificOutput）と Copilot の形の両方で、同じ内容を返します（deny と同じ）。関門に当たらない時は今までどおり何も出しません（Claude Code は空、Copilot は `{}`）。
+- 無人の drive の記録（`work/hook-events/`）は deny の時だけ書きます。
+
+provider ごとに、文書で分かっていること（確認日 2026-11-08）:
+
+| provider | 文書で分かっていること | 出典 |
+|---|---|---|
+| GitHub Copilot（cloud agent・CLI） | `permissionDecision` は `allow`・`deny`・`ask`。cloud agent では "A decision of `"ask"` is treated as `"deny"` because no user is available to answer."。Copilot CLI の autopilot では "no prompt is shown and `"ask"` is denied"。 | [GitHub hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference) |
+| VS Code（Copilot の agent mode） | "`ask` requires an interactive approval flow; do not assume it will pause an unattended session for approval."。確認の画面が出るとは書いていない。 | [VS Code hooks](https://code.visualstudio.com/docs/copilot/customization/hooks) |
+| Claude Code | 権限と権限のモードの文書の要約では、hook は確認を強制できると読める（hooks の PreToolUse の該当の節は取得しておらず、原文の引用は無い）。非対話の文書の要約では、`-p` は承認が要る呼び出しを拒否し、dontAsk は確認せず拒否する。実機では `-p --permission-mode default` ですべて `permission_denials` になった（下の canary の 1 番）。 | [permissions](https://code.claude.com/docs/en/permissions)、[permission modes](https://code.claude.com/docs/en/permission-modes)、[headless](https://code.claude.com/docs/en/headless) |
+
+実機で確かめたこと（2026-11-21〜12-01、Windows 11、Claude Code 2.1.328〜2.1.332 / GitHub Copilot CLI 1.0.106）。`create-project` で作った試験用の案件で、関門で ask になる `git -c alias.x='reset --hard' x` と deny になる `git push --force origin main` を試し、実際に実行されたかを試験用の案件の `git reflog` で確かめました。この版・この OS・試験用の案件での観察で、別の版・別の OS・実案件で同じに動くことまでは言いません。
+
+| host | ask の扱い | 理由の文の表示先 |
+|---|---|---|
+| Claude Code の対話（既定・acceptEdits・auto） | 3 つのモードのどれでも確認の画面が出る（「Hook PreToolUse:Bash requires confirmation for this command:」と理由の文）。許可の規則（`Bash(git:*)`・`PowerShell(git:*)` の allow）があっても ask が勝ち、auto でも自動では通らない。答えは Yes / No だけで、「今後は聞かない」は出ない。Yes の後も許可は保存されず、次の回もまた聞かれる（auto で確かめた） | 人に見える確認の画面 |
+| Claude Code の Desktop（Code タブ、auto） | 承認待ちで止まったと読める（コマンドを出してから約 25 時間後に実行され、その時刻が reflog と一致。画面は見ていない） | 未確認（画面を見ていない。その会話のモデルは「承認を求められなかった」と報告した） |
+| Claude Code の `-p` | 許可の規則（`--allowedTools Bash(git:*)`）・dontAsk・auto・acceptEdits のどれでも実行されず、`permission_denials` に入る（拒否と同じ） | モデル。無人の印の deny と細かい判定の deny は「PreToolUse:Bash hook error:」の後に続く |
+| Copilot CLI の対話 | 「Hook permission request」の確認が出る。答えは Yes / No だけで、「このセッションでは許可する」は無い | 人に見える確認の画面（ツールと引数も出る） |
+| Copilot CLI の `-p` | `--allow-tool 'shell(git)'`・`--allow-all-tools` のどちらでも「Denied by preToolUse hook (unable to ask user for confirmation): 理由」で実行されない（拒否と同じ）。deny は「Denied by preToolUse hook: 理由」。trusted でないフォルダーでは repository hooks を読まない（下の「駆動役（drive）の起動引数」） | モデル |
+
+無人の印（`HARNESS_LOOP_ID`）を付けると、ask になる形は両 host の `-p` で deny になりました。試験用の案件で代表の作業（小さな関数を足す依頼）を Claude Code の `-p` で 1 回回したところ、シェルの呼び出し 9 件のうち関門の ask は 1 件でした（python のヒアドキュメントで `docs/product/requirements/` へ書く形）。作業はハーネスの関門（作るものの承認）で止まり、実装の段の数は数えていません。
+
+確かめていないこと:
+
+- VS Code の agent mode で確認の画面が出るか。自動承認の設定の時の扱い（上の実機の確認では、遠隔の接続で画面の写しが取れず確かめられなかった）。どう扱われても、関門が ask を返す形は 0.15.0 までは細かい判定が通すか deny にしていた形で、hook は関門と細かい判定の厳しい方を採るので、0.15.0 より緩くはなりません。
+- bypassPermissions での扱い（開発用の PC では使わない決まりなので試していない）。
+- hook が host の時間切れ（10 秒）に当たった時の host の扱い（hook は自分の時間の予算 6 秒で deny を返すので、試験で時間切れに近づく場面は無かった）。
+
+無人の起動（drive・loop）は、hook が自分で deny を返すので、host の ask の扱いに頼りません。無人の印（`HARNESS_LOOP_ID`・`HARNESS_DRIVE_ID`）が無い無人の起動（利用者が自分で `claude -p` を回すなど）は、hook からは対話と区別できないので ask を返し、扱いは host に任せます（既知の限界）。
+
+## 駆動役（drive）の起動引数（canary で確認）
+
+`node tools/harness.mjs drive --session S` が provider を起こす時の引数は、`tools/lib/provider-launch.mjs` の表（`LAUNCH_TABLE`）1 か所にある。下の 4 行は、canary（2026-11-05、Windows、Claude Code 2.1.318 / GitHub Copilot CLI 1.0.105）で `create-project` で作った試験用の案件の task を drive で起こし、実 CLI で分かった事実（下の「canary で確かめたこと」）に合わせて直した形。確かめたのはこの版・この OS・試験用の案件での観察で、別の版・別の OS・実案件で同じに動くことまでは言わない。単体試験は表の形（provider × 役割で 1 行、cwd、環境変数）をモックで固定しているだけ。
+
+| provider / 役割 | 引数 | cwd | 費用の引数 |
+|---|---|---|---|
+| claude / implementer | `claude -p "<1 行>" --permission-mode dontAsk --allowedTools <implementer の許可> --disallowedTools <常時 deny> --output-format json --no-session-persistence --max-budget-usd N` | worktree（`tmp/worktrees/<TASK>`） | `--max-budget-usd`（drive の `--max-usd`。必須） |
+| claude / reviewer | `claude -p "<1 行>" --agent independent-verifier --permission-mode dontAsk --allowedTools <reviewer の許可> --disallowedTools <常時 deny> --output-format json --no-session-persistence --max-budget-usd N` | 本線（案件の root） | 同上 |
+| copilot / implementer | `copilot -p "<1 行>" -C <worktree> --allow-all-tools --deny-tool <常時 deny> --autopilot --max-ai-credits N --output-format json --no-remote-export` | worktree（`-C` でも渡す） | `--max-ai-credits`（drive の `--max-ai-credits`。既定 30 = Copilot CLI の最小値。30 未満は起動の前に拒む） |
+| copilot / reviewer | `copilot -p "<1 行>" -C <本線> --agent independent-verifier --allow-all-tools --deny-tool <常時 deny> --max-ai-credits N --output-format json --no-remote-export` | 本線（`-C` でも渡す） | 同上 |
+| vscode | 起こさない。task と worktree を用意し、「VS Code の Agents window で `tmp/worktrees/<TASK>` を開く」と案内して止まるだけ（`vscode-handoff`） | — | — |
+
+- provider の決め方: `--provider` → 作業記録の `provider`（`claude` / `copilot` のとき）→ PATH の `claude`、次に `copilot`。見つからなければ止まる（`provider-missing`）。Windows は `PATHEXT` で `.exe` / `.cmd` を解決する。
+- prompt は長い日本語なので argv に入れない。implementer の分は worktree の中の `.harness/runtime/drive/`（provider が cwd の外を読めないことがあるため）、reviewer の分は本線の `work/evidence/drive/` の下のファイルに書き（implementer の分の写しも `work/evidence/drive/` に置く）、argv の `<1 行>` は「そのファイルの指示を読んで従う」という path を指す 1 行だけにする（`.cmd` 経由の引用と長さの問題を避ける）。
+- `.cmd` / `.bat` に解決した時は `cmd.exe /d /s /c` で包んで起こす。
+- 常時 deny と reviewer の `--agent` の値は、役割定義の正本 `harness/agents/` から導く（下の「役割定義（agent）の正本と生成」）。今は implementer・reviewer とも、copilot が `shell(git push)`・`shell(databricks:*)`・`shell(gh:*)`、claude が `Bash(git push:*)`・`Bash(databricks:*)`・`Bash(gh:*)`。canary（`tools/check-copilot-preparation.mjs`）の一覧は `write`・`shell(npm:*)`・`shell(npx:*)` も止めるが、それでは implementer が実装もテストもできないので drive では使わない（drive の一覧は canary の一覧の部分集合。canary の一覧は `provider-launch.mjs` に手で残す）。それ以外の危険な操作は hook が止める。
+- drive の子（`HARNESS_DRIVE_ID` がある）では、hook の command-policy も同じ一覧（既定の `git push`・`databricks`・`gh` と `harness/agents/*.md` の `unattended-deny` の和。定義が読めなくても既定で止める）を止める。区切り（`cd x; git push`・`&&`・`||`・改行）、入れ子のシェル（`bash -c`・`pwsh -c`・`cmd /c`）、置換、前置き・ランナー（`env`・`npx`・`xargs`・`sudo`・`uv run` など。PowerShell の `Start-Process` は起こすプログラムと `-ArgumentList` の値を 1 つのコマンドに組み立て直す。`-ArgumentList $a` のように値が実行時に決まる形は範囲外）、package.json のスクリプトの中も、ほかの規則と同じ分解で見る。Copilot の deny は入れ子のシェル（`bash -c "git push …"`・`powershell -Command "git push …"`）の中には効かない（1.0.106 で実機確認。区切りの `;`・`&&` と `git -C` には効いた）ので、drive の子では hook が止める。会話（`HARNESS_DRIVE_ID` なし）では、この一覧では止めない。ただし一覧の外でも、危険な語の組を読み切れない書き方で包んだ形（`Start-Process git -ArgumentList "push …"` など）は、会話でも関門で ask になる（上の「hook が返す判定」）。
+- Copilot は `-p` では trusted でないフォルダーの repo の hook を読まない（stderr に `Skipped repository hooks … because the folder … is not trusted.`）。drive が付ける `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS=true` がある時は、`trustedFolders` が空でも hook が動く（1.0.106 で実機確認）。
+- implementer には `--agent` を付けない（agent 定義で道具が絞られる危険を入れない）。
+- claude の許可（`--allowedTools`）は役割ごとの定数 `CLAUDE_ALLOWED_TOOLS`（`provider-launch.mjs`）。起動の旗なので `harness/agents/` の正本ではなくここに手で残す。
+  - implementer: `Read` `Glob` `Grep` `Edit` `Write` `Bash(node:*)` `Bash(npm:*)` `Bash(git add:*)` `Bash(git commit:*)` `Bash(git status:*)` `Bash(git diff:*)` `Bash(git log:*)` `Bash(git show:*)`
+  - reviewer: `Read` `Glob` `Grep` `Bash(node:*)` `Bash(git status:*)` `Bash(git diff:*)` `Bash(git log:*)` `Bash(git show:*)`
+- node・npm の許可と隔離: drive の無人起動は、上の「案件の実利用で `shell(node:*)` の許可を既定にしない」の例外で、Claude でも `Bash(node:*)`（implementer は `Bash(npm:*)` も）を許す。Bash の前置きの deny（`Bash(git push:*)` など）と hook の command-policy は、書かれたコマンドを分解して見るだけ（hook は区切り・入れ子のシェルの中の `git push` なども止める。上の drive の子の項）で、`node -e` の中の子プロセス、変数・`eval` に入れたコマンドは止まらない。drive の子では、hook が前置き・ランナー（`npm exec`・`npx`・`uv run`・`sudo`・`ionice` など）の後ろの `gh`・`databricks`・`git push` も止める。表に無いランナーや文字列をシェルで実行させる旗（`npx -c "…"`・`env -S "…"`）の中の危険な語の組は、細かい判定では読まないが、関門の読み切れない書き方（前置き・別のシェルへの受け渡し、規則 1・2）に当たるので、無人では deny、会話では ask になる。危険な語が文字列に出ない形（難読化、変数・`eval` で組み立てるコマンド、`node -e` の中の子プロセスで組み立てた文字列）は関門でも見えない（要件「hook の判定の読み切れない形は承認に回す」の既知の限界）。copilot は従来から `--allow-all-tools`。そのため安全は起動引数ではなく外側の隔離（worktree、資格情報を環境から除く、本番の資格情報を置かない）で保つ。
+- 環境変数: `HARNESS_LOOP_ID`（hook が自律ループとして方針・承認の仕組みの編集を止める目印。関門の無人の印でもあり、ask の代わりに deny を返す）・`HARNESS_DRIVE_ID`（hook が deny を `work/hook-events/<driveId>-deny-<時刻>-<pid>.json` に残す目印。会話の中では書かない。関門の無人の印でもある）・`HARNESS_SESSION_ID`・`HARNESS_DRIVE_TASK`（reviewer には `HARNESS_DRIVE_REVIEW`（review JSON の path。読むだけで、書き戻すのは drive）と `HARNESS_DRIVE_REVIEWER_CONTEXT` も）を足し、Databricks とクラウドの資格情報の環境変数は落とす。copilot の時だけ `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS=true` も足す（claude には足さない。大文字小文字違いの既存の値は置き換える）。自律ループ（`tools/lib/loop.mjs`）の copilot の子にも同じ変数を同じ扱いで足す（claude の loop には足さない）。
+- 費用の記録: drive は provider の出力から費用を拾って jsonl の `exit` に入れるだけ（上限は起動引数と予算台帳で決める）。claude は 1 つの JSON の `total_cost_usd` を `costUsd`（USD）に、copilot は JSONL（1 行 1 JSON）の最後の `type: "result"` 行の `usage.premiumRequests` を `premiumRequests` に入れる。premiumRequests は USD でも AI credits でもないので、`costUsd`・`credits` と混ぜない（`tools/lib/copilot-probe.mjs` の扱いと同じ）。
+- Copilot の出力の保存: drive は copilot の stdout（JSONL）を `work/evidence/drive/` の下の `<role>.stdout.txt` に保存する前に、推論の行（`type` が `reasoning` を含むか `_delta` で終わる行）を捨て、残った行から鍵の名前が `reasoning`・`encrypted` を含むもの（大文字小文字を区別しない。入れ子の中も）を除く。JSON として読めない行も捨てる。除き方は `tools/lib/copilot-probe.mjs` の `sanitizedCopilotEvents` 1 か所で、付属の確認手順（`tools/check-copilot-preparation.mjs`）も同じ関数を使う。捨てた行の数は jsonl の `exit` の `droppedReasoningLines`（推論の行）・`droppedUnreadableLines`（読めない行）に残す。読めない行のうち `{`・`[` で始まらない行（CLI の平文のエラーなど）だけは、先頭の 5 行を秘密を伏せて 1 行 300 文字までに切り、`<role>.stdout-unreadable.txt` に残す（`exit` の `unreadableSample` がその path）。`{`・`[` で始まる読めない行は途中で切れた JSON（推論を含みうる）なので数だけを残す。後で読む reviewer の結論（`assistant.message` の `data.content`）と費用（`result` の `usage.premiumRequests`）は除いた後にも残る。claude の出力（1 つの JSON）は変えない。
+
+### canary で確かめたこと（2026-11-05）
+
+Windows、Claude Code 2.1.318、GitHub Copilot CLI 1.0.105、`create-project` で作った試験用の案件での観察。
+
+1. Claude を `-p --permission-mode default` で起こすと、案件に permissions の allow が無いので Write も Bash もすべて `permission_denials` になり、何も書けない。`--permission-mode dontAsk` と役割ごとの `--allowedTools`（上の一覧）にすると、implementer が実装・審判・commit まで通った。
+2. Claude の `--disallowedTools` に複数の値（`Bash(git push:*)` など）を並べた形は `-p` で効き、`--allowedTools` と重なっても deny が勝つ（probe で確認）。
+3. Copilot CLI 1.0.105 では `--no-remote` が削除済みで、付けると `Error: --no-remote was removed.` で起動しない。`--no-remote-export` は通る。
+4. Copilot の `--max-ai-credits` の最小値は 30。`5` は `error: Invalid value for --max-ai-credits: "5". Use at least 30 AI credits.`（終了 126）。drive・loop の既定（省いた時の予約額と provider に渡す値）は 30 にした（`tools/lib/loop-budget.mjs` の `DEFAULT_COPILOT_AI_CREDITS`）。（後の変更。canary の観察ではない: 0.14.0 で、copilot の時に 30 未満を明示した drive・loop は provider を起こす前に止めるようにした（`assertCopilotAiCredits`。claude の時は見ない）。）
+5. Copilot の `-p` は、子プロセスの環境に `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS=true` が無いと案件の hook が動かない（drive の 2 回の起動では userPromptSubmitted の文脈が付かず、変数ありの probe では `<system_reminder>` が付いた）。
+6. Copilot の `--output-format json` は JSONL で、費用は最後の `{"type":"result",...,"usage":{"premiumRequests":...}}` 行にある（1 つの JSON としては読めない）。
+7. Windows で `.cmd` に解決した起動（`copilot.cmd` を `cmd.exe /d /s /c` で包む）は通った。
+8. Copilot の `--agent independent-verifier` は id（`.github/agents/<id>.agent.md` のファイル名の stem）で解決された。
+9. Windows の `git worktree remove` で EBUSY は出なかった。
+10. worktree の中で起こした Claude の Stop hook が動き、作業ログを残した。
+11. Copilot の implementer（`--allow-all-tools` / `--deny-tool`（3 つに絞った一覧）/ `--autopilot`）が、実装・審判 pass・merge まで通った（`GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS` を足す前の起動）。
+
+### まだ確かめていないこと
+
+- reviewer の結論の受け渡しを実 CLI で通すこと。canary では、Claude の reviewer は役割定義どおり review JSON を書かず、Copilot の reviewer は evidence に審判のログの path を書いて受領証が作れなかった。その後、reviewer はファイルを書かずに結論を最後の出力に JSON で出し、drive が取り出して検査し review JSON に写す形にした（Claude は stdout の JSON の `result`、Copilot は jsonl の最後の `assistant.message` の `data.content` から読む）。モックの provider での試験だけで、実 CLI ではまだ通していない。
+- `--permission-mode dontAsk` の下で、Claude の PreToolUse hook が実際に deny を出す場面。
+- hook の ask（0.16.0 で入れた）を、VS Code の agent mode が実際にどう扱うか（Claude Code の対話・`-p` と Copilot CLI の対話・`-p` は確かめた。上の「hook が返す判定」の「実機で確かめたこと」）。
+- `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS` を足した後の drive・loop を経由した Copilot の起動と、その中での hook による危険な操作の停止。drive と同じ旗・環境で Copilot を直接起こした場合は確認済み。
+- loop の Copilot の起動にある、drive に無い旗（`--sandbox`・`--no-ask-user`・`--max-autopilot-continues`・`--name`）が 1.0.105 で通るか（canary は drive だけを起こした）。
+- Databricks 実環境での確認: event log の列名と expectations の置き場、`benchmark run` / `expect run`（[審判の手引き](VERDICT.md) の「未確認の事項」）。
+- VS Code の Copilot 拡張（drive は起こさず案内で止まるだけ）。
+- 上の版以外の Claude Code / Copilot CLI、Windows 以外の OS、実案件。
+
+## 役割定義（agent）の正本と生成
+
+役割（調査・実装・独立レビュー）の agent 定義は `harness/agents/<id>.md` の 1 か所を正本にし、`npm run agent-assets:sync` が両 provider の形式を生成する（正本を 1 つにし、provider ごとの形式のずれを生成で防ぐ）。**生成物（`.claude/agents/<id>.md`、`.github/agents/<id>.agent.md`）は手で編集しない。** 読み込みと検査は `tools/lib/agent-definitions.mjs`、生成と照合は `tools/lib/assets.mjs` の `agentAssets`。`npm run harness:check` と更新後の検査（`update-verification`）が古さと欠落を指摘する。正本に無い出力（案件独自の `.claude/agents/custom.md` など）は消さず、指摘もしない。
+
+| id | launch-role | tools | 使い方 |
+|---|---|---|---|
+| `investigator` | none | read, search, execute | 会話の中で調査に使う。読み取りだけで調べて短く報告する。駆動役は起こさない |
+| `implementer` | implementer | read, search, execute, edit | 1 つの task をその worktree の中だけで実装し、審判（`verdict run`）を回す。駆動役の implementer の deny の出どころ（`--agent` には使わない） |
+| `independent-verifier` | reviewer | read, search, execute | 独立レビュー。駆動役の reviewer の `--agent` の値。移行前の手書きの 2 ファイルと byte で同じものを生成する |
+
+正本の frontmatter は 1 行 1 つの `key: value`（配列はカンマ区切り）: `id`（ファイル名と一致）、`description`（両形式に同じ文）、`tools`（共通の語）、`claude-skills`（Claude 版だけに出す。任意）、`copilot-name`（Copilot 版の `name`。省略時は id）、`launch-role`（implementer / reviewer / none。implementer と reviewer はそれぞれ 1 つの定義だけ）、`unattended-deny`（無人起動で常に止めるコマンドの前置き。任意）。本文は両形式で同じ bytes。`model` は出さない。表に無い欄・道具の語、id の重複、ファイル名との不一致、`launch-role` の重複はエラーになる（黙って落とさない）。
+
+道具の写し:
+
+| 共通の語 | Claude Code（`tools:`） | Copilot（`tools:`） |
+|---|---|---|
+| `read` | `Read` | `"read"` |
+| `search` | `Grep, Glob` | `"search"` |
+| `execute` | `Bash` | `"execute"` |
+| `edit` | `Edit, Write` | `"edit"` |
+
+無人起動の deny の導き方（`tools/lib/provider-launch.mjs`。各役割は自分の定義の `unattended-deny` を使う）:
+
+| `unattended-deny` の前置き | Copilot `--deny-tool` | Claude `--disallowedTools` |
+|---|---|---|
+| 1 語（例 `databricks`） | `shell(databricks:*)` | `Bash(databricks:*)` |
+| 2 語以上（例 `git push`） | `shell(git push)` | `Bash(git push:*)` |
+
+正本は起動の組み立ての時に読む。読めない・`launch-role` の定義が無い・`unattended-deny` が空の時、drive はその役割を起こさずに止まる。起動の旗・費用の引数・canary の一覧は `provider-launch.mjs` に手で残す。
+
+## 確認された版と採用の区別
+
+この文書の `work/` の記録は開発元のPCと非公開の記録リポジトリにあり、GitHubには公開しない。
+
+下表は基礎調査時点の履歴。2026-09-28の差分は上表と実利用経路の検証記録（開発元の検証の記録）を優先する。Copilotの今回のCLI helpはcredit最低30・soft limitを示し、旧loop adapterの既定5や`--sandbox`形式との互換を証明できていない。自動で予算を上げたり安全条件を削って起動しない。通常の対話支援と未認定の無人loopを分ける。別PCの導入済み版まで自動更新した意味ではない。
+
+| 対象 | upstream確認版 | この端末/固定版 | 採用判断 |
+|---|---|---|---|
+| Databricks CLI | 1.15.0 (2026-09-03) | PATH 1.6.0、隔離1.15.0のchecksum/help/manifestを実測 | 最低互換範囲は既存1.6以上2未満を維持。最新コマンドは1.15契約で別確認 |
+| AppKit | 0.72.0 (2026-09-04) | scaffold pin v0.69.1 | 0.72 manifest取得済み。init/build/live未確認のためpinは黙って変更しない |
+| Databricks Agent Skills | GitHub tag 0.2.15 (2026-09-07) | vendor 0.2.10、CLI1.15 installerも0.2.10を選択 | 公式resolverの結果を維持。latest tagを強制導入しない |
+| Claude Code | 2.1.263 (2026-09-06) | 2.1.201 | 最新版との実model運転は別検証 |
+| Copilot CLI | 1.0.83 (2026-09-04) | PATHに見つからない | VS Code extensionとは別。無人loop使用前に導入・権限・sandbox・模型試験 |
+| VS Code | docsは2026-09-02更新を確認 | 1.136.1 | GPT-6 Astraの公式minimum版に合うが、契約・組織policyによる提供可否は別 |
+
+版根拠: [CLI](https://github.com/databricks/cli/releases/tag/v1.15.0)、[AppKit](https://github.com/databricks/appkit/releases/tag/v0.72.0)、[Databricks Skills](https://github.com/databricks/databricks-agent-skills/releases/tag/v0.2.15)、[Claude Code](https://github.com/anthropics/claude-code/releases/tag/v2.1.263)、[Copilot CLI](https://github.com/github/copilot-cli/releases/tag/v1.0.83)。ローカル実測は開発元の監査の記録にある。
+
+AppKit0.72のmanifestではserverが必須、agents/aiSearch/databaseにbeta表示がありました。pluginの存在を本番成熟度や今回workspaceの利用可否と同一視しません。利用するversionのmanifestがresourcesとMUST rulesの正本です。
+
+## モデル方針: 固定名ではなく実測で選ぶ
+
+2026-09-08に開いた公式一覧ではOpenAIのGPT-6 Astra、GPT-5.6 Terra/Luna、AnthropicのClaude Opus 5 / Sonnet 5 / Fable 5.1が掲載されています。検索snippetの古い一覧より、実際の公式本文を優先しました。[OpenAI models](https://developers.openai.com/api/docs/models)、[Anthropic model overview](https://platform.claude.com/docs/en/models/overview)
+
+GitHub側の一覧・surface別対応・minimum IDE版と、実際の契約/組織のmodel pickerを確認します。OpenAI/Anthropic APIで使えるモデルがCopilotやDatabricksでも使えるとは限りません。旧4.xモデルの退役情報があるため古い固定model名をrepo defaultsに残しません。[GitHub supported models](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
+
+プロジェクトでの設計判断:
+
+- デフォルトは利用者の現設定を継承。エージェントが勝手に高額モデルへ切り替えない。
+- 難しい要件/設計/独立reviewは実際に利用可能な高精度モデルを候補に、定型実装はより低費用の候補を同じ課題で比較。
+- Claudeのopusplan等のaliasはplan/executeの切替に使えるが、実際に解決されたmodel名を記録する。[Claude model configuration](https://code.claude.com/docs/en/model-config)
+- provider、surface、modelの正確なID、CLI/IDE版、reasoning設定、所要時間、介入回数、費用（取得不能ならnull）、受入結果をsession/evaluationへ残す。
+- verifierは別の新しいcontextで独立実行。モデル名が違うだけでは独立性の証明にならない。
+- モデル更新で不要になった長い指示・reset/sprintも除去候補にするが、必ず比較試験で確認。新モデルだから自律予算/権限を増やすことはしない。
+
+最新モデルの性能比較やこのハーネスとの組合せ比較は未実行です。この一覧を「最強モデルの実証」として使いません。
+
+## 更新手順
+
+自動化は検査・計画・fixture・比較を担当し、採用はreviewに残します。週次レビューまたはCLI/model/hookの変更時に以下を行います（scheduler登録は別の明示依頼時のみ）。
+
+1. `harness:doctor` で現状を記録、公式release/docsを再確認。GitHub tagとCLI resolverの選択を別々に記録。
+2. CLIは必要なら隔離先へ公式checksum付きで取得。グローバルinstallや既存pyprojectを黙って上書きしない。
+3. skills更新はsource専用の別作業branch/コピーで `databricks aitools install --path 隔離先` を使い、resolved version・差分・LICENSE/NOTICEを確認する。裸のinstallはagentのglobal plugin設定を変え得るため使わない。
+4. 現行 `setup --refresh-skills` は製品初期化も行う。**ハーネスsourceで更新だけの目的には使わない。** reviewed staged skillsと対応legal/lockを取り込み、provider assetsを同期する。採用しない候補はそのまま隔離する。
+5. AppKit pin変更はmanifest→同じversionでinit→build/validation→fixtures→dev smokeを一組で検証。依存だけを後からnpmで差し替えない。
+6. `npm run agent-assets:sync`、`npm run harness:check`、`npm run test:harness`。固定golden taskを両provider各3回以上＋新しいforward-testで比較。失敗や未実行をpassへ変えない。
+7. 独立review後に**新しいversion**のrelease bytesを作る。既配布0.3.2の封印を作り直さない。下流はupdate plan/apply、README/package scripts/VS Code設定のmanual migrationをレビューする。
+
+実model/liveの未完了がある場合は開発候補として保持し、L2/L3運転や「全環境対応」のrelease認定をしません。
+
+### 既存0.3.2案件からの更新
+
+新規template利用はGitHubで公開されたrevisionに従います。ローカル0.4.0候補を作っただけではGitHub mainは変わりません。
+
+0.3.2の古いupdaterは新しいmanaged testパスを認識せず、安全側に拒否する場合があります。allowlistを場当たり的に緩めず、信頼・レビュー済みの新sourceのupdaterを明示した案件rootに対して使います。実行中agentを停止し、案件の変更を保存してから、次を新sourceのrootで実行します。パスは本人の実際の案件とimmutable payloadへ置換。
+
+```text
+node --input-type=module -e "import {planUpdate} from './tools/lib/distribution.mjs'; await planUpdate(process.argv[1], {source: process.argv[2]});" D:/projects/TARGET-PRODUCT D:/tools/databricks-dev-harness/.harness/releases/0.4.0
+```
+
+これは案件内に差分planを作るだけです。conflictとmanual migration、publisherの信頼、source hashを確認後に同じ新sourceからapplyします。
+
+```text
+node --input-type=module -e "import {applyUpdate} from './tools/lib/distribution.mjs'; await applyUpdate(process.argv[1], {plan: process.argv[2], yes: true});" D:/projects/TARGET-PRODUCT .harness/updates/REVIEWED-PLAN.json
+```
+
+package/README/VS Code設定は自動上書き対象ではありません。新しい保護対象（tools/lib、workloads/router）を含むVS Code設定を手動差分で取り込み、案件rootでconformance/testsを実行します。active sessionのpolicy hashが変わるため、古いloopを無理に再開せずcheckpointから新計画を作ります。

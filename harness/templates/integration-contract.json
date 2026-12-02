@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "session": "REPLACE_SESSION_ID",
+  "stage": "mock",
+  "producer": { "actor": "REPLACE_ACTOR", "context": "REPLACE_CONTEXT" },
+  "features": [
+    { "id": "FN-01", "consumer": "ui", "writes": true, "backend": "fixture", "checks": [
+      { "id": "consumer-call", "status": "not-run", "reason": "レイアウト確認中。統合時に実呼出元を確認", "evidence": [] },
+      { "id": "read", "status": "not-run", "reason": "永続データ読取は後続", "evidence": [] },
+      { "id": "write", "status": "not-run", "reason": "実保存は後続", "evidence": [] },
+      { "id": "persisted-readback", "status": "not-run", "reason": "保存後に別読取で検証する", "evidence": [] },
+      { "id": "identity", "status": "not-run", "reason": "実利用者を統合時に確認", "evidence": [] },
+      { "id": "authorization", "status": "not-run", "reason": "許可と拒否の両方を検証する", "evidence": [] },
+      { "id": "status", "status": "not-run", "reason": "業務状態を検証する", "evidence": [] },
+      { "id": "no-fixture-fallback", "status": "not-run", "reason": "接続失敗時にfixtureへ戻らないことを確認", "evidence": [] }
+    ] }
+  ],
+  "isolation": null,
+  "reviews": []
+}

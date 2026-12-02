@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Databricks Development Harness — 開発ガイド</title>
+  <meta name="description" content="普通の依頼から、要件・モック・実装・検証へ。Claude CodeとGitHub Copilotで使うDatabricks開発ハーネスのガイド。">
+  <link rel="stylesheet" href="./guide.css"><script src="./guide.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">本文へ移動</a>
+<aside class="sidebar" aria-label="ガイドの目次">
+  <a class="brand" href="#overview"><span class="mark" aria-hidden="true">D / H</span><span>Databricks<br>Development Harness</span></a>
+  <span class="edition">DEVELOPER GUIDE · 2026.09</span>
+  <nav><a href="#overview">01　全体像</a><a href="#setup">02　最初のセットアップ</a><a href="#workflow">03　普通の言葉で始める</a><a href="#stack">04　作るもの・標準技術</a><a href="#memory">05　記録と再開</a><a href="#quality">06　検証と改善</a><a href="#limits">07　運用前の確認</a></nav>
+  <div class="sidebar-footer"><span class="status-dot"></span> ローカル開発ガイド<br><a href="./developer.html">構造・工程・記録・比較の詳細 →</a><a href="../USAGE.md">Markdown版を読む ↗</a></div>
+</aside>
+<main id="main">
+<header><span>INTENT → EVIDENCE</span><a href="./developer.html#sources">調査と設計判断の根拠 ↗</a></header>
+<section id="overview" class="hero">
+  <p class="eyebrow">BUILD WITH CONFIDENCE</p>
+  <h1>やりたいことから、<br><em>確かめられる</em>成果へ。</h1>
+  <p class="lead">要件を伝えたら、AIが設計・モック・実装・検証を進める。<br>人は、業務の意味と重要な決定に集中する。</p>
+  <div class="hero-actions"><a class="button" href="#setup">セットアップを始める <span aria-hidden="true">→</span></a><a class="text-link" href="#workflow">普段の使い方を見る</a></div>
+  <div class="summary-strip"><div><span class="small-label">TARGET</span><strong>Databricks</strong></div><div><span class="small-label">AGENTS</span><strong>Claude Code / GitHub Copilot</strong></div><div><span class="small-label">DISTRIBUTION</span><strong>固定版から案件生成・差分更新</strong></div></div>
+  <div class="note"><strong>人が判断するところを残して、自動化します。</strong> 通常作業は進め、重要な未回答・画面承認・機密権限・破壊的変更・本番反映で止まります。エディターは固定しません。利用するCLI・IDE等でinstructions・Skills・Hooksの読込確認が必要です。</div>
+  <p class="setup-intro">仕組みを詳しく知りたい方へ：<a href="./developer.html">ハーネスの構造と開発運用</a>。エージェント・Skills・Hooks、工程ごとの文書、テスト結果、知識の蓄積、他のハーネスとの比較を別ページにまとめています。</p>
+</section>
+<section id="setup">
+  <div class="section-heading"><span>02 / START</span><h2>案件フォルダーを用意してから、setup。</h2></div>
+  <div class="note"><strong>生成元と案件を分けます。</strong><p>ハーネスのフォルダーでは開発しません。検証済みハーネスのclone/ZIPから、まだ存在しない案件フォルダーへ生成し、その中でsetupします。元ハーネスの作業履歴・接続設定はコピーしません。アプリやDatabricksリソースは後の工程です。</p></div>
+  <p>詳しい生成・中断復旧は<a href="../harness/operations/NEW_PROJECT.md">新規案件の作成</a>へ。既存案件は作り直さず<a href="../harness/operations/SAFE_LOCAL_UPDATE.md">更新手順</a>を使います。</p>
+  <ol class="steps"><li><strong>1. ハーネスを取得</strong><p><code>git clone https://github.com/torazy/databricks-dev-harness.git &lt;ハーネスを置くフォルダー&gt;</code>。PCに1つでよく、更新は<code>git pull</code>で行えます。</p></li><li><strong>2. 案件を作る</strong><p><code>tools/new-project.mjs</code>の1行で、案件のファイルの作成・生成した案件のルートでのsetup・<code>npm ci</code>まで済みます。同じ製品のアプリ・処理・Genieを一緒に管理できます。</p></li><li><strong>3. 要件を伝える</strong><p>案件のフォルダーをClaude CodeかGitHub Copilotで開きます。接続前に要件・設計を開始できます。必要時にprofile/hostを指定し、本人がOAuth承認します。</p></li></ol>
+
+  <h3>利用するworkspaceの値を、ここに指定します</h3>
+  <table class="setup-table"><caption>workspace画面とローカル設定の対応</caption><thead><tr><th scope="col">取り出すもの</th><th scope="col">設定例</th><th scope="col">指定先</th></tr></thead><tbody>
+    <tr><th scope="row">workspace URL</th><td><code>https://your-workspace.example.invalid</code>（置換用の例）</td><td><code>-HostUrl</code> / <code>--host</code>。<code>/browse/...</code>や<code>?o=...</code>は除く</td></tr>
+    <tr><th scope="row">profile名</th><td><code>harness-dev</code>は候補名。本人が決める</td><td><code>-Profile</code> / <code>--profile</code>。以降も同じ名前を使う</td></tr>
+    <tr><th scope="row">Sharedフォルダー</th><td><code>/Workspace/Shared/test/dev-harness</code></td><td>Bundle変数<code>team_root</code>。host引数ではない</td></tr>
+    <tr><th scope="row">Catalog / Schema</th><td>Catalog画面から実在する対象を選ぶ</td><td>後述のローカル変数ファイル。Sharedのフォルダー名から推測しない</td></tr>
+  </tbody></table>
+  <p>パスはDatabricksの対象フォルダーを右クリック → <strong>Copy URL/path → Full path</strong>で確認します。<code>harness-dev</code>、<code>sales-operations</code>はこのガイドの例で、既に作成・認証したという意味ではありません。<code>your-workspace.example.invalid</code>は接続できない例です。以下のコマンドを実行する前に、本人が確認したworkspaceのURLへ置換します。</p>
+
+  <h3>新しい案件を作る</h3>
+  <div class="tabs" role="tablist" aria-label="セットアップ方法"><button id="tab-win" role="tab" aria-selected="true" aria-controls="panel-win">Windows</button><button id="tab-existing" role="tab" aria-selected="false" aria-controls="panel-existing" tabindex="-1">既存案件</button><button id="tab-unix" role="tab" aria-selected="false" aria-controls="panel-unix" tabindex="-1">macOS / Linux</button></div>
+  <div id="panel-win" role="tabpanel" aria-labelledby="tab-win" class="code-panel"><p>Node.js 22以上と検証済み配布版を用意します。path/nameは例です: <code>D:/tools/databricks-dev-harness</code>はハーネスを取得して置いたフォルダー、<code>D:/projects/sales-operations</code>はまだ無い案件のフォルダー、<code>sales-operations</code>は案件名（英小文字・数字・ハイフン。省くとフォルダー名）。<strong>保存先自体は先に作りません。</strong>親のフォルダー（例の<code>D:/projects</code>）が無ければ作ります。GitHub repoやDatabricksリソースは作成しません。</p><pre><code>node D:/tools/databricks-dev-harness/tools/new-project.mjs --target D:/projects/sales-operations --name sales-operations
+</code></pre><button class="copy" type="button">コマンドをコピー</button><p>作成・setup（同梱Skills、接続なし）・<code>npm ci</code>を順に行い、成功すると案件のフォルダーと次にすることを表示します。案件のフォルダーが既にあれば（空でも）何も書かずに止まり、途中で失敗した時は済んだ段・止まった段・次に打つコマンドを表示します。</p></div>
+  <div id="panel-existing" role="tabpanel" aria-labelledby="tab-existing" class="code-panel" hidden><p>既存案件は再生成しません。先にハーネスを置くフォルダーで<code>git pull</code>を打って最新にし（ZIPなら新しいフォルダーへ展開し）、案件側のエージェントへ<a href="../harness/operations/SAFE_LOCAL_UPDATE.md">更新手順</a>に従って依頼します。エージェントは案件のフォルダーで<code>node tools/update-harness.mjs plan --source &lt;ハーネスを置くフォルダー&gt;</code>と<code>apply --plan … --yes</code>を打ちます。下の文章はターミナルでなくチャットへの指示です。</p><pre><code>この案件のハーネスを、D:/tools/databricks-dev-harness から更新して。
+更新元の docs/harness/operations/SAFE_LOCAL_UPDATE.md に従い、
+案件の記録を引き継ぎ、更新後の確認まで実行してください。
+</code></pre><button class="copy" type="button">指示をコピー</button></div>
+  <div id="panel-unix" role="tabpanel" aria-labelledby="tab-unix" class="code-panel" hidden><p>同じNode CLIの1行です。以下のpathは例です: <code>$HOME/tools/databricks-dev-harness</code>はハーネスを取得して置いたフォルダー、<code>$HOME/projects/sales-operations</code>はまだ無い案件のフォルダー、<code>sales-operations</code>は案件名（英小文字・数字・ハイフン。省くとフォルダー名）。<strong>保存先自体は先に作りません。</strong>親のフォルダー（例の<code>$HOME/projects</code>）が無ければ作ります。初回は接続せず、同梱Skillsで要件・設計を始められます。</p><pre><code>node $HOME/tools/databricks-dev-harness/tools/new-project.mjs --target $HOME/projects/sales-operations --name sales-operations
+</code></pre><button class="copy" type="button">コマンドをコピー</button></div>
+  <p class="caption">接続とOSツールの準備は生成先のsetup.ps1/setup.shで行います。Nodeは事前必須。PowerShellの-InstallPrerequisitesは不足ツール導入への明示同意。shellはOSツールを導入しません。認証時は本人が承認します。</p>
+
+  <h3>setupでできること・別途行うこと</h3>
+  <p>接続が必要になったら生成先で実行します。hostを確認済みの値に置換し、本人がOAuthを承認します。Nodeは事前必須です。</p>
+  <pre class="setup-example"><code>.\scripts\setup.ps1 -ProjectName sales-operations -Profile harness-dev -HostUrl https://your-workspace.example.invalid -Authenticate -InstallPrerequisites
+bash scripts/setup.sh --project-name sales-operations --profile harness-dev --host https://your-workspace.example.invalid --auth</code></pre>
+  <p>上の2行はOS別の選択肢です。Windowsでは1行目、macOS/Linuxでは2行目だけ実行します。</p>
+  <div class="split"><div><h3>setupが整える</h3><p>案件名の<code>product.config.json</code>、rootの<code>databricks.yml</code>ひな型、両エージェントのSkills、記録用ディレクトリ、元テンプレートの更新基準。指定したprofile/hostの接続確認後、非秘密のメタデータを<code>.harness/local.json</code>へ保存します。</p></div><div><h3>setupでは行わない</h3><p><code>npm ci</code>、AppKitアプリ生成、アプリ固有の依存導入、Catalog/Schema・warehouse・Lakebase・Genie・Apps作成、権限付与、データ更新、deploy。案件のルートの<code>npm ci</code>は、setupではなく<code>new-project.mjs</code>がsetupの後に別の段として行います（個別に打つ時は自分で打ちます）。アプリの依存は生成後のlockfileに従ってエージェントが導入します。</p></div></div>
+  <p><code>Harness check passed.</code>と<code>ローカル設定が完了しました</code>を確認します。接続を指定した場合はConnectedも確認します。これで要件・設計へ進めますが、アプリ完成や配備の証明とは別です。</p>
+
+  <h3>データ利用前：Catalogと配置先を保存する</h3>
+  <p>Databricksの<strong>Catalog → catalog → schema</strong>で対象を選びます。案件repo内に<code>.databricks/bundle/dev/variable-overrides.json</code>を作成し、次の例のcatalog/schemaを確認済みの実名へ置き換えます。setupはこのファイルを作りません。作成はエージェントに任せられます。</p>
+  <pre class="setup-example"><code>{
+  "catalog": "workspace",
+  "schema": "sales_dev",
+  "team_root": "/Workspace/Shared/test/dev-harness",
+  "dev_suffix": "my-pilot-01"
+}</code></pre>
+  <p><code>workspace</code>と<code>sales_dev</code>は例で、存在や権限を確認した値ではありません。ファイルはGit対象外。tokenは書きません。<code>.env</code>は自動読込されず、別shellへexportが引き継がれる保証もないため、このtarget別ファイルを使います。</p>
+  <div class="note"><strong>team_rootを設定しても、devの配置先は変わりません。</strong><p>既定のdevは <code>/Workspace/Users/.../.bundle/案件名/dev/作業ID</code>。team_rootを使うのはtest/prodです。最初はUsers配下のdevを維持するのが簡単です。devもShared配下にしたい場合だけ、<a href="../harness/operations/SETUP_WALKTHROUGH.md">実践ガイドの5-3</a>に従い、案件の<code>databricks.yml</code>にある<code>targets.dev.workspace.root_path</code>を変更します。</p></div>
+  <p class="setup-intro">値と必要なresource定義を整えた段階で、案件rootから確認します。要件整理を始める前にすべてのBundle検証を終える必要はありません。設定未完でstrict validateが止まった場合は、指摘内容をエージェントと解消します。以下はdeployやデータ更新を行いません。</p>
+  <pre class="setup-example"><code>databricks workspace get-status /Workspace/Shared/test/dev-harness --profile harness-dev
+databricks bundle validate --strict -t dev --profile harness-dev
+npm run harness:doctor -- --profile harness-dev --json</code></pre>
+  <p>フォルダー参照・認証の成功は、書込権限やアプリ稼働の証明ではありません。生成後の<code>apps/&lt;app-name&gt;/</code>は独立Bundleなので、rootの変数は自動継承されません。</p>
+
+  <details><summary>アプリ・処理ごとのDatabricks準備は？</summary><p>データ処理は対象Catalog/Schema・入力・computeと読書き権限。分析アプリはSQL warehouseとデータ権限。Genieは参照データ・warehouse・質問と期待結果。入力系アプリはLakebaseのproject/branch/databaseを選択します。既存利用か新規作成かは人が決め、最初から全部作る必要はありません。</p><p>warehouse IDは<strong>SQL → SQL Warehouses → 対象 → Connection Details</strong>にあるHTTP pathの<code>/warehouses/</code>より後です。workspace IDやフォルダーIDとは別で、setupの引数ではなく後のscaffoldに指定します。App専用service principalの権限も個人の権限とは別に確認します。</p></details>
+  <details><summary>Free Editionで始められる？</summary><p>非商用のサンプル検証を始める環境として考えます。2026-09-04確認の公式案内では非商用限定・SLAなし、serverless限定、SQL warehouse 1つ、Apps最大3つで最大24時間後停止、Lakebase 1 projectなどの制限があります。業務本番や全AppKit pluginの動作を保証するものではありません。<a href="https://docs.databricks.com/aws/en/getting-started/free-edition-limitations">公式の制限を見る</a>。</p></details>
+  <details><summary>workspace未準備でも進められる？</summary><p><code>new-project.mjs</code>で作った案件は、接続なしのsetupと<code>npm ci</code>が済んだ状態で、Nodeと同梱Skillsを使って要件・設計を進められます。接続もUIアプリ本体もまだできていない状態です。公式AppKitの初期化はfixtureモックでも明示dev profile/hostと認証が必要です。個別に打った時やsetupをやり直す時は、案件のフォルダーで次を実行します。</p><pre><code>npm ci --ignore-scripts
+npm run setup -- --project-name sales-operations --skip-agent-skills</code></pre></details>
+  <details><summary>生成やsetupが途中で止まったら？</summary><p>preparing markerがある出力はsetupしません。出力を削除せず原因確認後、別の未作成先へ生成します。生成完了後にsetupだけが失敗した場合は、その案件内でsetupを再実行します。詳細は<a href="../harness/operations/NEW_PROJECT.md">新規生成と回復</a>へ。権限不足をtoken貼付で回避しません。</p></details>
+  <h3>最後に、同じ案件フォルダーでエージェントへ</h3>
+  <blockquote>この案件のAGENTS.mdとactive sessionを確認して。profileはharness-dev、開発はdevのUsers配下。営業データの分析アプリを作りたい。要件と設計から始め、架空データのモックを見せて。本データ接続・権限変更・deployは承認を待って。</blockquote>
+  <p>CLIのprofileは本人が決めた名前に合わせます。Claude CodeとCopilotは同じ案件repoを開いて利用し、切替時は先の作業をcheckpointしてから記録を引き継ぎます。</p>
+  <a class="text-link" href="../harness/operations/SETUP_WALKTHROUGH.md">取得元・設定先・失敗時の再開を含む実践ガイド全文 →</a>
+</section>
+<section id="workflow">
+  <div class="section-heading"><span>03 / DAILY WORK</span><h2>特別な呪文は、いりません。</h2></div>
+  <p>資料をrepoに置き、目的・利用者・制約を普通に伝えます。エージェントが既存記録を探し、適切な手順と必要なSkillsを読み込みます。</p>
+  <blockquote>営業責任者が地域別の売上異常を見つけるアプリを作って。資料はdocs/product/intakeに置いた。まず架空データで操作できるモックを見せて。要件と設計から進めて。</blockquote>
+  <div class="flow" aria-label="開発の流れ"><div><b>01</b><strong>意図を固める</strong><span>資料・質問・受入条件</span></div><div class="human"><b>HUMAN</b><strong>要件・モック承認</strong><span>重要な意味と画面を確認</span></div><div><b>02</b><strong>小さく作る</strong><span>実装・テスト・修正</span></div><div><b>03</b><strong>別の目で確かめる</strong><span>独立検証・証拠・記録</span></div></div>
+  <div class="split"><div><h3>AIが進めること</h3><p>既存調査、要件・設計のドラフト、fixtureモック、承認済み範囲の実装、機械チェック、失敗修正、checkpoint、知識の整理。</p></div><div><h3>人が決めること</h3><p>業務上の正しさ・対象範囲、未確定の重要事項、モック、機密データと権限、破壊的変更、本番反映。</p></div></div>
+  <p class="caption">「調べるだけ」「レビューだけ」の依頼から、勝手に実装・デプロイへ進むことはありません。</p>
+</section>
+<section id="stack">
+  <div class="section-heading"><span>04 / GOLDEN PATHS</span><h2>作るたびに、選び直さない。</h2></div>
+  <div class="workloads"><article><span class="tag">DATA</span><h3>登録・更新処理</h3><p>Delta / Lakeflow Jobs。主キー、重複、遅延、再実行、照合を先に契約化。transactional CRUDはLakebase。</p></article><article><span class="tag">INTELLIGENCE</span><h3>Genie</h3><p>参照範囲とspace定義を管理。代表質問・言い換え・曖昧さ・権限のbenchmarkを持つ。</p></article><article><span class="tag">ANALYTICS</span><h3>分析ダッシュボード</h3><p>AppKit UIのchart/tableを使うrich app。共有KPIはMetric Viewsで意味を揃える。</p></article><article><span class="tag">APPLICATION</span><h3>業務アプリ</h3><p>AppKit / React / TypeScript。Lakebase Autoscalingで更新、認可・競合・監査を設計。</p></article></div>
+  <div class="stack-line"><span>AppKit UI</span><span>ECharts系 charts</span><span>TanStack系 tables</span><span>Vitest / Playwright</span></div>
+  <p>固定versionの公式manifestからscaffoldし、APIは生成後のinstalled docsを確認します。mockは本番用部品＋架空データ。画像だけで終えず、空・読込・エラー・権限不足・部分データ・狭い画面も確認します。別のlibraryが必要なら理由をADRに残します。</p>
+</section>
+<section id="memory">
+  <div class="section-heading"><span>05 / DURABLE MEMORY</span><h2>会話が変わっても、続きから。</h2></div>
+  <p>Chatは入口。全体の正本は案件索引・設計・タスクで、セッションは実行の記録です。ClaudeからCopilotへ切り替えても、同じ未完事項・要件・設計・checkpointを読みます。完了の根拠はテストと証拠です。</p>
+  <div class="file-map"><div><code>docs/harness/</code><span>ハーネス自身の要件・設計・調査・ADR・運用・知識</span></div><div><code>docs/product/</code><span>開発対象の要件・設計・UI・データ契約・運用・知識</span></div><div><code>work/project.json</code><span>案件の文書・機能・リリース範囲・関係・taskへの索引</span></div><div><code>work/tasks/ · plans/</code><span>会話をまたぐ全体タスクの状態・依存・終了条件と計画</span></div><div><code>work/sessions/</code><span>目的・確認済み状態・判断・証拠・次の行動・ブロッカー</span></div><div><code>work/evidence/ · reviews/</code><span>実際の結果と独立検証。自己申告の完了を分離</span></div><div><code>work/loops/ · approvals/</code><span>反復の残予算・停止理由・人の決定・内容hash</span></div></div>
+  <blockquote class="small-quote">前回の売上アプリを再開して。記録を再確認し、次の未完了項目から進めて。</blockquote>
+  <p>ナレッジには出典・確度・適用範囲・再確認日を付けます。繰り返す失敗は実行可能なチェックへ。生チャット全文・token・本番データを自動で永続化しません。</p>
+</section>
+<section id="quality">
+  <div class="section-heading"><span>06 / IMPROVEMENT</span><h2>改善にも、合格条件を。</h2></div>
+  <ol class="quality-loop"><li><strong>失敗を残す</strong><span>最小の再現例と人の手戻り</span></li><li><strong>小さく変える</strong><span>test・schema・hook・generator</span></li><li><strong>同じ課題で測る</strong><span>providerごと3回以上・独立判定</span></li><li><strong>差分で配る</strong><span>version固定・conflict検出・backup</span></li></ol>
+  <p>通常はassisted mode。headless loopはopt-inで、反復数・壁時計・process時間を制限します。pending gate・policy変更・失敗で停止。未記録の中断反復を黙って再実行しません。費用のsoft limitをhard capとは扱いません。</p>
+  <p>更新は案件側の変更を保護します。案件コード、product設計、work記録、接続設定はupdaterの所有外です。snapshot作成だけで公開や品質認定はされません。</p>
+  <p>0.6.0からは、ローカルのclone／ZIP展開先を指定して更新できます。「案件固有は保持」と毎回書く必要はありません。競合時は停止し、適用前backupと適用後hash照合を行います。旧版案件も新版実行器から直接更新できます。</p>
+  <a class="text-link" href="../harness/operations/SAFE_LOCAL_UPDATE.md">初回・次回の安全な更新手順 →</a>
+  <a class="text-link" href="../harness/operations/CLI_REFERENCE.md">詳しいコマンドとreceipt形式 →</a>
+</section>
+<section id="limits">
+  <div class="section-heading"><span>07 / BEFORE PRODUCTION</span><h2>できたことと、確かめること。</h2></div>
+  <div class="note warning"><strong>ローカル実装 ≠ 本番導入済み。</strong><p>実workspaceの権限と接続、Claude/Copilot各hostでの実行、実モデルのgolden trials、GitHub側の保護設定・OIDC、実データ/UIの受入試験は、対象環境を指定したうえで確認します。</p></div>
+  <p>hookやhashは改変・誤操作の検出に有用ですが、同じOS権限で動くagentへの完全なsecurity境界ではありません。開発限定credentials、OS/container隔離、branch protection、CI、Environment承認を組み合わせます。</p>
+  <details><summary>「完了」はどう決まる？</summary><p>受入条件の全項目に、実在する証拠・独立review・変更されていないhashが必要です。not-runはpassになりません。業務上の妥当性とreviewerの本人性は人・CI・組織側の管理で担保します。</p></details>
+  <details><summary>どこから始めればいい？</summary><p>まず小さい1案件をテンプレートから作り、要件→mock→dev検証を一巡します。workspace URLと開発profile、案件repo、利用providerを指定すれば、その環境の導入確認へ進めます。</p></details>
+  <div class="reference-links"><a href="../harness/operations/PLATFORM_PLAYBOOK.md">API・分析・ML・MCPの開発手順 ↗</a><a href="../harness/operations/PROVIDER_COMPATIBILITY.md">Claude・Copilot・モデルと版の互換性 ↗</a><a href="../harness/operations/VALIDATION_STATUS.md">検証結果・未検証項目 ↗</a><a href="./developer.html#sources">調査の一次情報と判断 ↗</a><a href="../USAGE.md">運用手順全文 ↗</a></div>
+</section>
+<footer><span>Databricks Development Harness</span><span>Intent is human. Progress is durable. Completion needs evidence.</span></footer>
+</main><div id="announcement" role="status" aria-live="polite" class="sr-only"></div>
+</body></html>

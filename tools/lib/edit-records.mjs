@@ -1,0 +1,989 @@
+// 開発中プロジェクトでの編集の記録漏れを防ぐ補助。安全の境界（sandbox）でも承認でもない。
+// 0.9.0で編集前の届け出（change record等）を廃止した。ここでは次の2点だけを扱う。
+// 1. 安全装置・管理記録・hookや資格情報の設定の直接編集と、プロジェクトの外の編集を拒否する。
+// 2. この会話（host）が編集したファイルと記録の操作を覚え、終了時に記録が無ければ、
+//    小さな変更（3件以下）は自動で作業ログへ残し、注意が必要な箇所の変更は作業メモ（log か作業記録）を1回求める。
+//    3件を超える変更は、開いている作業記録があればその作業記録への checkpoint を（log では済まない）、
+//    作業記録が無ければ作業メモ（log）を1回求める。案件がGitのリポジトリなら、応答の最初の時点の差分を基準にして、
+//    シェルでの改名・移動・一括置換もGitの差分から数える。
+import { spawnSync } from 'node:child_process';
+import { realpathSync, statSync } from 'node:fs';
+import { readFile, readdir, stat, unlink } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { assertNoSecrets, atomicWrite, cleanInline, exists, pathInside, repoRelative, sha256, withWaitingLock, writeJson } from './shared.mjs';
+import { sessionRecords } from './session-state.mjs';
+import { languageProfile, lastAssistantText } from './language-guard.mjs';
+import { cdArguments, cdTarget, cygdrivePath, detachedOuterPlaces, parentScope, parseCommands, pathShell, shellPath, shellPaths, stripLongPath } from './shell-parse.mjs';
+import { NOT_WRAPPERS, harnessCli } from './command-policy.mjs';
+import { harnessManagedPath } from './distribution.mjs';
+import { frozenVerdictArtifacts } from './verdict.mjs';
+
+const EDIT_TOOL = /edit|write|create|patch|replace|insert|delete|notebook/;
+// プロジェクト内で直接編集させない場所: ハーネスの安全装置、専用コマンドで管理する記録、設定、エディターの自動承認、
+// どの階層でもエージェントが自動で読む指示ファイル（AGENTS.md・CLAUDE.md・CLAUDE.local.md）。
+// 審判の記録（work/verdict/）と受領証（work/reviews/ の *.task-receipt.json・*.receipt.json）も専用コマンドの記録。
+// 駆動役の記録（work/drive/ の状態 JSON と出来事 jsonl）も drive コマンドだけが書く記録。
+// hook が残す deny の記録（work/hook-events/<id>-deny-*.json）と、それを含むフォルダーごと・名前の分からない（glob の）消し方も止める。
+// drive はこの記録で implementer を止めるので、implementer に消させない（hook 自身は fs で書くので影響しない）。他の hook-events のファイルは止めない。
+// review の下書き（work/reviews/<名>.json）は止めない（task seal の流れに要る）。
+const PROTECTED = /^(?:\.git(?:\/|$)|\.harness(?:\/|$)|\.claude(?:\/|$)|\.github(?:\/|$)|harness(?:\/|$)|tools(?:\/|$)|work\/(?:tasks|project-state|approvals|verdict|drive)(?:\/|$)|work\/hook-events\/?$|work\/hook-events\/(?:[^/]*-deny-[^/]*|[^/]*[*?[][^/]*)$|work\/reviews\/(?:[^/]+\/)*[^/]+\.(?:task-)?receipt\.json$|product\.config\.json$|harness\.config\.json$|platform\.config\.json$|\.vscode\/settings\.json$|[^/]+\.code-workspace$)|(?:^|\/)(?:AGENTS|CLAUDE)(?:\.local)?\.md$/i;
+// 場所に関係なく書き換えさせない設定: hook、エージェントの設定、Databricksの資格情報、エディターの自動承認。
+// 表記の違い（~、$HOME、..、//、8.3形式の短い名前、リンク）を実体のpathに直してから判定する。
+const SENSITIVE_ANYWHERE = /(?:^|\/)(?:\.claude\/settings(?:\.local)?\.json$|\.github\/hooks\/|\.claude\.json$|\.databrickscfg$|\.vscode\/settings\.json$|[^/]+\.code-workspace$|\.copilot\/)/i;
+// 置き場所が分からない書込み（cdの行き先が変数など）でも止める、ハーネス固有の制御ファイルの名前。
+const CONTROL_NAME = /^(?:agent-hook\.mjs|edit-records\.mjs|language-guard\.mjs|command-policy\.mjs|platform\.mjs|product\.config\.json|harness\.config\.json|platform\.config\.json|(?:AGENTS|CLAUDE)(?:\.local)?\.md)$/i;
+// 文書と記録は製品の変更として数えない（それ自体が記録であるため）。作業記録と作業ログの編集は記録として数える。
+// 開いている作業記録がある時、3件を超える変更を解除できるのは作業記録（work/sessions/）への記録だけ。作業ログ（work/log/）では解除しない。
+const RECORD_AREA = /^(?:docs|work)\//;
+const RECORD_FILE = /^work\/(?:sessions|log)\/[^/]+\.md$/i;
+const SESSION_FILE = /^work\/sessions\//i;
+// 1ファイルでも作業メモを求める、影響が広い・戻しにくい箇所。
+const RISKY = [
+  /^resources\//, /(?:^|\/)databricks\.ya?ml$/i, /(?:^|\/)app\.ya?ml$/i, /(?:^|\/)migrations?\//i, /\.sql$/i,
+  /(?:^|\/)(?:auth|permissions?|security|secrets?|acl)(?:\/|\.|$)/i, /(?:^|\/)package(?:-lock)?\.json$/i,
+  /(?:^|\/)(?:pyproject\.toml|requirements[^/]*\.txt|uv\.lock|poetry\.lock)$/i, /(?:^|\/)\.env/i,
+];
+const SMALL_CHANGE_FILES = 3;
+
+export async function isProduct(root) { return exists(pathInside(root, 'product.config.json')); }
+export const protectedPath = name => PROTECTED.test(name);
+export const riskyPath = name => RISKY.some(pattern => pattern.test(name));
+
+function runtimeFile(root, input) {
+  const id = input?.session_id ?? input?.sessionId;
+  const key = typeof id === 'string' && id.trim() && id.length <= 512 ? sha256(id) : 'default';
+  return pathInside(root, `.harness/runtime/edits/${key}.json`);
+}
+// 並行したhook呼出しでの一時的なlock競合は短く待つ（補助の記録のため、待っても取れなければ記録を諦める）。
+// deadline（Date.now() の時刻）を渡すと、待つのはその時刻まで（hook の残りの時間の内）。
+const RECORD_LOCK_WAIT_MS = 2000;
+const withRecordLock = (path, action, deadline = Infinity) => withWaitingLock(path, action, { waitMs: Math.max(0, Math.min(RECORD_LOCK_WAIT_MS, deadline - Date.now())), label: '作業の記録' });
+// 記録の補助（trackBaseline・trackEdits・trackCommand）の時間の締め切り。hook（tools/agent-hook.mjs）は判定の時間の予算の外でこれらを呼ぶので、
+// hook の起動から決めた時刻（RECORD_DEADLINE_MS。tools/lib/hook-policy.mjs）を deadline に渡し、過ぎていれば始めず、Git・lock の待ち・書き込み先ごとのループも打ち切る。
+const pastDeadline = deadline => Date.now() >= deadline;
+// 書き込み先ごとのループを打ち切る時に、記録を書き終えるために残す時間（状態の読み書きと lock）。
+const RECORD_WRITE_MS = 200;
+const INCOMPLETE_REASON = '書き込み先が多く、hook の時間の内に記録しきれませんでした';
+const EDITS_LATE_REASON = 'hook の時間の内に編集の対象を記録できませんでした';
+const BASELINE_LATE_REASON = 'hook の時間の内に Git の差分の基準を取れませんでした';
+// 記録の補助が締め切りで仕事を始めない・打ち切った時に、記録しきれなかった印（incomplete）だけを残す（終了時の確認が作業メモを求める）。
+// 締め切りまでに書ける時だけ書く（lock の待ちも締め切りまで）。仕事は締め切りの RECORD_WRITE_MS 前で止め、この印を書く時間を残す。
+async function markIncomplete(root, input, reason, deadline) {
+  if (pastDeadline(deadline)) return;
+  await updateState(root, input, async state => { state.incomplete = { at: new Date().toISOString(), reason }; }, deadline);
+}
+
+async function readState(file) {
+  const empty = { schemaVersion: 2, edits: {}, records: [] };
+  if (!await exists(file)) return empty;
+  try {
+    const state = JSON.parse(await readFile(file, 'utf8'));
+    if (!state || typeof state.edits !== 'object' || Array.isArray(state.edits)) return empty;
+    // 0.9.0候補の初期形式（ファイル名→時刻）を読み替える。
+    const edits = Object.fromEntries(Object.entries(state.edits).map(([name, value]) => [name, typeof value === 'string' ? { at: value, existed: true } : value]));
+    const baseline = state.baseline && typeof state.baseline === 'object' && !Array.isArray(state.baseline) ? { baseline: state.baseline } : {};
+    // 書き込み先が多く記録しきれなかった印（trackEdits）。
+    const incomplete = state.incomplete && typeof state.incomplete === 'object' && Number.isFinite(Date.parse(state.incomplete.at)) ? { incomplete: state.incomplete } : {};
+    return { schemaVersion: 2, edits, records: Array.isArray(state.records) ? state.records : [], ...baseline, ...incomplete };
+  } catch { return empty; }
+}
+
+// ---- pathの解決 ----
+// Windowsのpathは大文字小文字を区別しない（d:\… と D:\… は同じ場所）。
+const fold = process.platform === 'win32' ? text => text.toLowerCase() : text => text;
+const within = (path, base) => fold(path).startsWith(fold(base.endsWith(sep) ? base : base + sep));
+const slash = path => path.replaceAll('\\', '/');
+// ~・$HOME・$env:USERPROFILE・%USERPROFILE%・$PWD などを展開し、引用符と長いパスの接頭辞（\\?\・\\.\・//?/・//./。shell-parse の stripLongPath）を外す。
+// Windows は名前の末尾の空白と点を無視する（harness /router.json・harness./router.json は harness/router.json）ので、どの OS でも外して同じ場所とみなす（. と .. は変えない）。
+function expandPath(value) {
+  const home = homedir();
+  return stripLongPath(String(value).trim().replace(/^["']+|["']+$/g, ''))
+    .replace(/^(?:~|\$HOME|\$\{HOME\}|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%)(?=$|[\\/])/i, home)
+    .replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|%CD%)(?=$|[\\/])/i, '.')
+    .replace(/(?<=[^\\/.])[ .]+(?=[\\/]|$)/g, '');
+}
+// 実体のpath（8.3形式の短い名前・ジャンクション・シンボリックリンクを解決）。まだ無い部分はそのまま付け足す。
+function realPath(absolute) {
+  const rest = [];
+  for (let current = absolute; ;) {
+    try { return join(realpathSync.native(current), ...rest.reverse()); }
+    catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      rest.push(basename(current));
+      current = parent;
+    }
+  }
+}
+// 書込み先の場所。absolute は実体のpath、name はリポジトリ内なら相対path（外ならnull）。
+function locate(root, base, value) {
+  const absolute = realPath(resolve(base ?? root, expandPath(value)));
+  const realRoot = realPath(resolve(root));
+  const name = within(absolute, realRoot) ? slash(absolute.slice(realRoot.length).replace(/^[\\/]+/, '')) : null;
+  return { absolute, name };
+}
+// プロジェクトの外でも編集してよい場所: 一時フォルダーと、エージェントの記憶・計画の保存先（設定・hook・指示のファイルは含まない）。
+function allowedOutside(absolute) {
+  const bases = [tmpdir(), join(homedir(), '.claude', 'projects'), join(homedir(), '.claude', 'plans')].map(base => realPath(resolve(base)));
+  if (process.platform !== 'win32') bases.push('/tmp', '/private/tmp');
+  return bases.some(base => within(absolute, base));
+}
+// エージェントの設定の置き場所（~/.claude の記憶・計画以外、~/.copilot）。
+function agentHome(absolute) {
+  const claude = realPath(resolve(homedir(), '.claude'));
+  return (within(absolute, claude) || fold(absolute) === fold(claude)) && !allowedOutside(absolute);
+}
+const cwdOf = (root, input) => typeof input?.cwd === 'string' && isAbsolute(input.cwd) ? input.cwd : root;
+
+const SETTINGS_REASON = 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためエージェントが変更できません。変更が必要なら理由を利用者に説明してください。';
+const protectedReason = (name, via = '') => `「${name}」はハーネスの安全装置、エージェントへの指示、または専用コマンドで管理する記録のため、${via ? via + '書き換え' : '直接編集'}できません。taskは node tools/harness.mjs task …、承認は approval create などの専用コマンドを使ってください。ハーネス自体の変更は更新手順で行います。`;
+
+// ---- 承認済みの審判の凍結 ----
+// 承認済み（decision: approved）の verdict-contract に属するファイル（要件・テスト仕様・全 checks[].files）は、直接編集もシェルからの書込みも止める。
+// 承認はあるが verdict JSON が読めない session があれば、docs/product/requirements/ と docs/product/tests/ の全体を止める（fail-closed）。
+// hook は会話の session を特定できないので、承認済みのものを全部走査する（読むだけ、lock は取らない）。実装コードは止めない。
+const FROZEN_DOCS = /^docs\/product\/(?:requirements|tests)\//i;
+const FROZEN_REASON = '承認済みの審判です。変えるなら `verdict revise` で人の承認を取り直してください。';
+const frozenReason = name => `${FROZEN_REASON}（${name}）`;
+const unreadableReason = (name, sessions) => `${FROZEN_REASON}（${name}: 承認済みの verdict-contract（${sessions.join('、')}）の verdict JSON が読めないため、docs/product/requirements/ と docs/product/tests/ の全体を止めています）`;
+// 1回のhookの判定の中で、凍結対象は最初に必要になった時に1度だけ読む。走査自体が失敗した時も凍結無しにはせず、読めなかったものとして扱う。
+function frozenChecker(root) {
+  let loaded = null;
+  const load = () => (loaded ??= frozenVerdictArtifacts(root).catch(() => ({ paths: [], unreadable: ['不明'] })));
+  return {
+    // 案件内の相対path（locate の name）が凍結対象なら理由を返す。
+    async path(name) {
+      if (!name) return null;
+      const { paths, unreadable } = await load();
+      if (paths.some(path => fold(path) === fold(name))) return frozenReason(name);
+      if (unreadable.length && FROZEN_DOCS.test(name)) return unreadableReason(name, unreadable);
+      return null;
+    },
+    // スクリプト（node -e 等）の中に凍結対象の名前が書かれていれば理由を返す。
+    async script(code) {
+      const { paths } = await load();
+      const text = fold(code);
+      const hit = paths.find(path => text.includes(fold(path)) || text.includes(fold(path.replaceAll('/', '\\'))));
+      return hit ? frozenReason(hit) : null;
+    },
+  };
+}
+
+// 製品の編集として拒否すべきならその理由（日本語）を返す。拒否しないならnull。
+export async function productEditDenial(root, tool, targets, input = {}) {
+  const frozen = frozenChecker(root); // 読むのは最初に必要になった時だけ
+  if (!EDIT_TOOL.test(tool) || !await isProduct(root)) return null;
+  for (const target of targets) {
+    const { absolute, name } = locate(root, cwdOf(root, input), target);
+    if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return SETTINGS_REASON;
+    if (name === null) {
+      if (allowedOutside(absolute)) continue;
+      return `プロジェクトの外のファイル（${target}）は、このプロジェクトの作業では編集しません。一時ファイルはOSの一時フォルダーを使い、ほかの場所の変更が必要なら利用者に確認してください。`;
+    }
+    if (protectedPath(name)) return protectedReason(name);
+    const reason = await frozen.path(name);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+// ---- シェルの書込み先の推定 ----
+const verbOf = token => token.replace(/^[&.]$/, '').replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
+const WRITE_VERB = /^(?:cp|copy|copy-item|cpi|tee|tee-object|out-file|set-content|sc|add-content|ac|new-item|ni|clear-content|clc|mv|move|move-item|mi|rm|del|erase|rd|rmdir|remove-item|ri|unlink|rename|ren|rename-item|rni|truncate|touch|ln|install|rsync|xcopy|robocopy|mklink|tar|unzip|expand-archive|compress-archive|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|dd|sed|perl|git)$/;
+// 値を取るPowerShellの引数（名前と、省略できる最短の長さ）。
+const PS_VALUED = [['destination', 3], ['destinationpath', 3], ['path', 3], ['literalpath', 2], ['lp', 2], ['pspath', 3], ['filepath', 3], ['target', 3], ['outfile', 3], ['name', 2], ['value', 3], ['itemtype', 3], ['encoding', 3], ['erroraction', 3], ['include', 3], ['exclude', 3], ['filter', 3]];
+// パスを取るPowerShellの引数（-名前:値 の名前の前方一致を、この順で正式な名前にそろえる）。
+const PS_PATH_PARAMETERS = ['path', 'pspath', 'literalpath', 'lp', 'filepath', 'destination', 'destinationpath', 'target', 'outfile', 'name'];
+// PowerShell の書込みのコマンドの別名（PowerShell として読む時だけ cmdlet と同じに扱う。curl・wget は PowerShell 7 では別のプログラムなので含めない）。
+const PS_WRITE_ALIASES = new Set(['cpi', 'copy', 'cp', 'mi', 'move', 'mv', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir', 'ni', 'sc', 'ac', 'clc', 'rni', 'ren', 'iwr', 'irm', 'tee']);
+// PowerShellの引数名は、ほかと区別できる長さまで省略できる（-Dest、-LiteralP など）。
+const parameter = (token, full, minimum) => {
+  const name = token.replace(/^-+/, '').replace(/[:=].*$/, '').toLowerCase();
+  return token.startsWith('-') && name.length >= minimum && full.startsWith(name);
+};
+// 写し先・移し先。写し先がフォルダーの時は元の名前で置かれるため「写し先/元の名前」も書込み先とみなす。
+// 写す元が1つで、写し先がファイル名らしい時（拡張子があり、区切りで終わらない。AGENTS.md → AGENTS.md.bak）はフォルダーとして扱わない。
+// 中身をまとめて写す形（src/.、rsync の src/、robocopy、最上位の保護対象の名前に当たりうる src/*）は contents として返す。
+const TOP_PROTECTED = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'product.config.json', 'harness.config.json', 'platform.config.json', 'tools', 'harness', '.claude', '.github', '.harness', '.git', '.vscode', 'work'];
+const fileLike = destination => !/[\\/]$/.test(destination) && !['.', '..'].includes(destination) && /\.[A-Za-z0-9]{1,8}$/.test(basename(destination));
+const braces = name => { const match = name.match(/^(.*)\{([^{}]*,[^{}]*)\}(.*)$/); return match ? match[2].split(',').map(part => match[1] + part + match[3]) : [name]; };
+const globMatches = (pattern, name) => new RegExp('^' + pattern.replace(/[.+^$(){}|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i').test(name);
+// PowerShellの配列の「,」で分ける。波かっこの中（{a,b}）の「,」では分けない。
+function splitList(value) {
+  const parts = [];
+  let depth = 0, current = '';
+  for (const character of String(value)) {
+    if (character === '{') depth += 1; else if (character === '}') depth = Math.max(0, depth - 1);
+    if (character === ',' && depth === 0) { parts.push(current); current = ''; } else current += character;
+  }
+  parts.push(current);
+  return parts.filter(Boolean);
+}
+// 写し先が既にフォルダーとしてある時は、名前に点があってもフォルダーとして扱う（apps/web.v2、案件のフォルダーが sales.app など）。
+const existingDirectory = (base, destination) => { try { return base !== null && statSync(resolve(base, expandPath(destination))).isDirectory(); } catch { return false; } };
+function placed(destinations, sources, slashMeansContents = false, base = null) {
+  const found = [...destinations], list = sources.flatMap(splitList);
+  for (const directory of destinations) {
+    if (list.length <= 1 && fileLike(directory) && !existingDirectory(base, directory)) continue;
+    for (const source of list) {
+      const name = basename(source.replace(/[\\/]+$/, ''));
+      if (!name || name === '.' || (slashMeansContents && /[\\/]$/.test(source))) { found.push({ contents: directory }); continue; }
+      for (const each of braces(name)) {
+        if (!/[*?[\]]/.test(each)) found.push(join(directory, each));
+        else if (TOP_PROTECTED.some(top => globMatches(each, top))) found.push({ contents: directory });
+      }
+    }
+  }
+  return found;
+}
+// shell: 引数を読むシェル。PowerShell・cmd（と、どのシェルで書いても PowerShell の cmdlet）の引数は、
+// 先に \ を区切りにそろえてから、-C・写し先の判定（fileLike・existingDirectory）・元の名前（basename）・join・locate に渡す（shell-parse の shellPath）。
+// platform: OS の種類（win32 の bash の /c/… を C:/… と読む）。/cygdrive/x/… を含む時は、読み替えた読み方と書いたままの読み方
+// （読み替える前と同じ読み方。読み替える前の判定を弱めないために残す。Git Bash の実際の / は Git の導入先で、その読み替えは別に行う）の書込み先の和を返す
+// （shell-parse の shellPaths。後の shellTargets が重複を除く）。
+function commandTargets(program, rawArgs, base, shell = 'bash', platform = process.platform) {
+  const found = commandTargetsAs(program, rawArgs, base, shell, platform);
+  return rawArgs.some(value => cygdrivePath(value, pathShell(program, shell), platform)) ? [...found, ...commandTargetsAs(program, rawArgs, base, shell, null)] : found;
+}
+// xcopy・robocopy・mklink の切り替え（/y・/e・/d など）。読み替える前の語で判定する（win32 の bash の /y を Y:/ と読まない）。
+const COPY_SWITCH = /^\/[a-z0-9:+-]{1,12}$/i;
+const SWITCH_VERBS = ['xcopy', 'robocopy', 'mklink'];
+// platform が null の時は /c/… を読み替えない（書いたままの読み方）。
+function commandTargetsAs(program, rawArgs, base, shell, platform) {
+  const verb = program;
+  if (!WRITE_VERB.test(verb)) return [];
+  const argumentShell = pathShell(verb, shell);
+  // PowerShellの配列（a, b）は1つの値にまとめる（写す元・消す対象では後で「,」で分ける）。
+  const args = [];
+  const switches = SWITCH_VERBS.includes(verb);
+  for (const token of rawArgs.map(value => switches && COPY_SWITCH.test(value) ? value : shellPath(value, argumentShell, platform))) { if (args.length && args.at(-1).endsWith(',')) args[args.length - 1] += token; else args.push(token); }
+  // 値を取る短い引数はコマンドごとに違う（rm -d は値を取らない、unzip -d は取る）。
+  const valued = {
+    cp: ['-t', '--target-directory'], mv: ['-t', '--target-directory'], install: ['-t', '--target-directory'], ln: ['-t', '--target-directory'],
+    tar: ['-C', '--directory', '-f', '--file'], unzip: ['-d'], curl: ['-o', '--output'], wget: ['-O', '--output-document'],
+  }[verb] ?? [];
+  const named = [], positional = [];
+  let at = base;
+  if (verb === 'git') {
+    // git [-C dir] checkout/restore/rm/mv/clean <path>: 別の版へ戻す・消す。ブランチの切替や apply の中身は判定しない。
+    let cursor = 0;
+    while (cursor < args.length && args[cursor].startsWith('-')) {
+      if (args[cursor] === '-C' && args[cursor + 1] !== undefined) { at = at === null ? null : resolve(at, expandPath(args[cursor + 1])); cursor += 2; }
+      else cursor += /^-c$/.test(args[cursor]) ? 2 : 1;
+    }
+    if (!/^(?:checkout|restore|rm|mv|clean)$/i.test(args[cursor] ?? '')) return [];
+    const subcommand = args[cursor].toLowerCase(), rest = args.slice(cursor + 1);
+    // 索引だけを変える操作（restore --staged、rm --cached）は作業中のファイルを書き換えない。
+    if (subcommand === 'restore' && rest.includes('--staged') && !rest.some(token => token === '--worktree' || token === '-W')) return [];
+    if (subcommand === 'rm' && rest.includes('--cached')) return [];
+    return rest.filter(token => token !== '--' && !token.startsWith('-')).map(path => ({ path, base: at }));
+  }
+  if ((verb === 'sed' || verb === 'perl') && !args.some(token => /^(?:-i|--in-place|-[a-z]*i)/.test(token))) return [];
+  // PowerShell のコマンド（cmdlet と、PowerShell として読む時の別名）か。-名前:値 の名前を推し量るのはこの時だけ（curl -o:x などの読み方は変えない）。
+  const powershellCommand = argumentShell === 'powershell' && (verb.includes('-') || PS_WRITE_ALIASES.has(verb));
+  for (let cursor = 0; cursor < args.length; cursor += 1) {
+    const token = args[cursor];
+    const inline = token.match(/^(--[\w-]+|-[A-Za-z]+)[=:](.+)$/);
+    if (/^of=/.test(token)) named.push(['of', token.slice(3)]);
+    else if (inline && token.startsWith('--')) named.push([inline[1].toLowerCase(), inline[2]]);
+    // PowerShell の -名前:値（-LiteralPath:x・-L:x・-Pa:x・-De:x）は、名前がパスを取る引数のどれかの前方一致なら（1 文字から）、その正式な名前の旗として読む。
+    // 正式な名前そのものでない時（-L:・-Fi:・-T: は Filter・ToSession などかもしれない）は推し量りとして印を付け、下で「読む」「読まない」の両方の書込み先を合わせる。
+    // 値は長いパスの接頭辞を外す（引数は先に \ を / にしてあるので //?/ の形でも外す）。パスでない旗（-Recurse:$true・-Value:x・-Filter:*.json）は値が付いているので、次の語を値に取らずに読み飛ばす。
+    else if (inline && token[inline[1].length] === ':' && powershellCommand) {
+      const name = inline[1].slice(1).toLowerCase(), full = PS_PATH_PARAMETERS.find(each => each.startsWith(name));
+      // 3 つ目は推し量りの印（略した名前そのもの。正式な名前なら null）。
+      if (full) named.push(['-' + full, stripLongPath(inline[2]), name !== full ? name : null]);
+    }
+    // Windows PowerShell 5.1 の curl・wget は Invoke-WebRequest の別名なので、-OutFile:x（3 文字からの略）を書込み先として読む（curl 自身の 1 文字の旗とは重ならない）。
+    else if (inline && token[inline[1].length] === ':' && argumentShell === 'powershell' && (verb === 'curl' || verb === 'wget') && inline[1].length >= 4 && 'outfile'.startsWith(inline[1].slice(1).toLowerCase())) {
+      named.push(['-outfile', stripLongPath(inline[2])]);
+    }
+    else if (token.startsWith('-') && token.length > 1) {
+      const takesValue = valued.includes(token) || PS_VALUED.some(([full, minimum]) => parameter(token, full, minimum));
+      if (takesValue && args[cursor + 1] !== undefined) named.push([token, args[++cursor]]);
+    } else if (switches && COPY_SWITCH.test(token)) continue;
+    else positional.push(token);
+  }
+  // 推し量った旗があれば、旗ごとに「パスとして読む」「読まない（位置引数で求める）」の組み合わせをすべて試し、書込み先の和を返す
+  // （判定は足す向きにしか変わらない）。同じ略した名前（-F: を何度も）は PowerShell では同じ引数なので、まとめて 1 つとして読む・読まないを決める。
+  // 推し量った名前が 6 種類を超える時は、全部読む・全部読まない・1 種類だけ読まない・1 種類だけ読むに絞る。
+  const groups = [...new Set(named.map(entry => entry[2]).filter(Boolean))];
+  const readings = [];
+  if (groups.length <= 6) for (let mask = 0; mask < 2 ** groups.length; mask += 1) readings.push(new Set(groups.filter((_, bit) => mask & (1 << bit))));
+  else {
+    readings.push(new Set(), new Set(groups));
+    for (const group of groups) readings.push(new Set([group]), new Set(groups.filter(other => other !== group)));
+  }
+  // readings の各要素は「読まない」推し量りの名前。書込み先は重複を除いて返す（読み方の数だけ同じ書込み先を後の検査に渡さない）。
+  const found = new Map();
+  for (const skipped of readings) {
+    for (const item of targetsOf(verb, named.filter(entry => !skipped.has(entry[2])), positional, at)) {
+      const key = typeof item === 'string' ? 'p' + item : 'c' + item.contents;
+      if (!found.has(key)) found.set(key, item);
+    }
+  }
+  return [...found.values()].flatMap(item => typeof item === 'string' ? splitList(item).map(path => ({ path, base: at })) : [{ path: item.contents, base: at, contents: true }]);
+}
+// 名前付きの引数（named）と位置引数から、コマンドの書込み先（パスの文字列か { contents }）を求める。
+function targetsOf(verb, named, positional, at) {
+  const value = test => named.filter(([key]) => test(key)).map(([, path]) => path);
+  const destination = value(key => parameter(key, 'destination', 3) || parameter(key, 'destinationpath', 3));
+  const paths = value(key => parameter(key, 'path', 3) || parameter(key, 'literalpath', 2) || parameter(key, 'pspath', 3) || parameter(key, 'filepath', 3) || parameter(key, 'lp', 2) || parameter(key, 'target', 3) || parameter(key, 'outfile', 3));
+  let found;
+  switch (verb) {
+    case 'copy-item': case 'cpi': case 'move-item': case 'mi': {
+      // 書込み先は -Destination。無ければ、-Path があれば最初の、無ければ2番目の位置引数。移動は元の場所も消える。
+      const sources = paths.length ? paths : positional.slice(0, 1);
+      found = placed(destination.length ? destination : paths.length ? positional.slice(0, 1) : positional.slice(1, 2), sources, false, at);
+      if (verb === 'move-item' || verb === 'mi') found = found.concat(sources);
+      break;
+    }
+    case 'cp': case 'copy': case 'mv': case 'move': case 'install': case 'ln': case 'rsync': case 'xcopy': {
+      // bash・cmd は最後の位置引数（-t があればその値）。PowerShellの別名（copy・move）の -Destination も見る。移動は元の場所も消える。
+      const directories = [...value(key => ['-t', '--target-directory'].includes(key)), ...destination];
+      const sources = directories.length ? [...paths, ...positional] : positional.slice(0, -1);
+      found = placed(directories.length ? directories : positional.slice(-1), sources, verb === 'rsync', at);
+      if (verb === 'mv' || verb === 'move') found = found.concat(sources);
+      break;
+    }
+    case 'robocopy': found = placed(positional.slice(1, 2), positional.length > 2 ? positional.slice(2) : ['*'], false, at); break;
+    case 'mklink': found = positional.slice(0, 1); break;
+    case 'tar': found = value(key => ['-C', '--directory'].includes(key)); break;
+    case 'unzip': found = value(key => key === '-d'); break;
+    case 'expand-archive': case 'compress-archive': found = destination; break;
+    case 'curl': found = value(key => ['-o', '--output'].includes(key)).concat(paths); break;
+    // PowerShell の wget（Invoke-WebRequest の別名）の -OutFile も書込み先。
+    case 'wget': found = value(key => ['-O', '--output-document'].includes(key)).concat(value(key => parameter(key, 'outfile', 3))); break;
+    case 'invoke-webrequest': case 'iwr': case 'invoke-restmethod': case 'irm': found = paths; break;
+    case 'dd': found = value(key => key === 'of'); break;
+    case 'new-item': case 'ni': {
+      const names = value(key => parameter(key, 'name', 2));
+      const parents = paths.length ? paths : positional.slice(0, 1);
+      found = names.length ? parents.flatMap(parent => names.map(name => join(parent, name))).concat(names) : [...parents, ...positional];
+      break;
+    }
+    default:
+      // 移動・削除・tee・sed -i・PowerShellのcmdletは、名前付きのpathとすべての位置引数を書込み対象とみなす。
+      found = [...destination, ...paths, ...positional];
+  }
+  return found;
+}
+// スクリプトの中での書込み（node -e、python -c、PowerShellの .NET など）は、書込みの関数と保護対象の名前が並ぶ時だけ止める。
+const SCRIPT_WRITE = /(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|rmSync|rmdirSync|unlinkSync|renameSync|copyFileSync|cpSync|WriteAll(?:Text|Bytes|Lines)|AppendAll(?:Text|Lines)|\[IO\.File\]::(?:Delete|Move|Copy|Replace)|shutil\.(?:copy\w*|move|rmtree)|os\.(?:remove|unlink|rename|replace)|write_(?:text|bytes)|open\([^)]*,\s*['"][wax])/i;
+const PROTECTED_MENTION = /(?:^|[\s'"`=(,\\/])(?:tools[\\/](?:agent-hook\.mjs|lib\b)|harness[\\/]|\.claude[\\/]|\.github[\\/]|\.harness[\\/]|work[\\/](?:tasks|approvals|project-state|verdict|drive)\b|work[\\/]hook-events(?:[\\/][^\s'"`]*-deny-|[\\/]?(?=[\s'"`),;]|$))|work[\\/]reviews[\\/][^\s'"`]*\.(?:task-)?receipt\.json\b|(?:AGENTS|CLAUDE)(?:\.local)?\.md\b|product\.config\.json|harness\.config\.json|platform\.config\.json|\.databrickscfg|\.claude\.json)/i;
+
+function inlineCode(command) {
+  const { program, raw, args } = command;
+  if (/^\[/.test(raw)) return [raw, ...args].join(' ');
+  const flag = { node: /^(?:-e|--eval|-p|--print)$/, bun: /^(?:-e|--eval)$/, deno: /^eval$/, python: /^-c$/, python3: /^-c$/, py: /^-c$/, perl: /^-[a-z]*e$/i, ruby: /^-e$/, php: /^-r$/ }[program];
+  if (!flag) return '';
+  const index = args.findIndex(token => flag.test(token));
+  return index >= 0 ? args.slice(index + 1).join(' ') : '';
+}
+// 書込み先は、シェルが渡す値（bash の \h は h）と書いたままの値（\h。Windows の node は \ を区切りとして読む）の両方の読み方で集め、和を取る。
+// cd の場所も読み方ごとに追う。どの区切りにも書いたままの値との違いが無ければ、1 つの読み方だけを見る（今までと同じ処理量）。
+function shellTargets(root, command, cwd, shell, platform = process.platform, isDirectory = directoryChecker()) {
+  const parsedCommands = parseCommands(String(command), { shell });
+  // 書込み先と場所の組は重複を除いて集める（読み方・場所の候補ごとに同じ組を後の検査へ何度も渡さない。大量の展開でスタックを溢れさせないよう 1 件ずつ足す）。
+  const targets = [], scripts = [], seenTargets = new Set();
+  const differs = parsedCommands.some(parsed => parsed.written && (parsed.written.args !== parsed.args || parsed.written.redirects !== parsed.redirects));
+  for (const reading of differs ? ['value', 'written'] : ['value']) {
+    const found = readingTargets(parsedCommands.map(parsed => reading === 'written' && parsed.written ? { ...parsed, args: parsed.written.args, redirects: parsed.written.redirects } : parsed), cwd, shell, platform, isDirectory);
+    for (const target of found.targets) {
+      const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : 0}`;
+      if (seenTargets.has(key)) continue;
+      seenTargets.add(key);
+      targets.push(target);
+    }
+    for (const script of found.scripts) if (!scripts.some(each => each.code === script.code && each.base === script.base)) scripts.push(script);
+  }
+  return { targets, scripts };
+}
+// 場所の候補の上限（command-policy の MAX_PLACES と同じ考え方）。パイプ・バックグラウンドの段の cd は元の場所との和を外へ伝えるため、
+// 段の cd が続くと候補が倍に増える。超えたら候補を「多すぎる」の印にし、その後の書込みは編集対象を確かめられないものとして止める（強めに倒す）。
+const MAX_PLACES = 32;
+const TOO_MANY_PLACES = Symbol('too-many-places');
+// cd の行き先が存在するフォルダーかの既定の確かめ手（hook の directoryChecker と同じ）。確かめられない（無い・ファイル・読めない）なら false。
+function directoryChecker() {
+  const cache = new Map();
+  return path => {
+    const key = String(path);
+    if (!cache.has(key)) {
+      let found = false;
+      try { found = statSync(key).isDirectory(); } catch { found = false; }
+      cache.set(key, found);
+    }
+    return cache.get(key);
+  };
+}
+const uniquePlaces = places => {
+  if (places.includes(TOO_MANY_PLACES)) return [TOO_MANY_PLACES];
+  const unique = [...new Set(places)];
+  return unique.length > MAX_PLACES ? [TOO_MANY_PLACES] : unique;
+};
+// 置き場所は範囲（parsed.place。無ければ scope）ごとの候補の配列で追う（null は分からない場所）。
+// パイプライン・バックグラウンドの段（detached）の中の cd はその段の中だけに効き、段の外の範囲へは元の場所を残した和として伝える。
+// 候補は重複を除き、MAX_PLACES を超えたら TOO_MANY_PLACES の 1 つにまとめる。
+// cd の引数は shell-parse の cdArguments・cdTarget で読む（cmd・PowerShell の空白の無い cd..・cd\、PowerShell の値を取る旗、win32 の bash の /c/…）。
+// 失敗して元の場所に留まりうる cd（cdTarget の stay）と、行き先の候補が 2 つ以上ある cd は、それぞれの場所の和を候補にする。
+// 行き先が存在するフォルダーと確かめられない cd（isDirectory が false）は失敗して元の場所に留まりうるので、行き先と元の場所の和を候補にする
+// （command-policy の locator と同じ考え方。区切り ; && || & 改行・シェルを問わない）。`cd nope; rm tools/agent-hook.mjs` は元の場所で rm が走る。
+// `cd nope && rm …` は cd が失敗すれば rm は走らないが、区切りを見分けずに同じく止める（止めすぎ。command-policy と同じ）。
+// 存在するフォルダーへの cd が権限などで失敗する場合と、`cd x || rm …` の || の右側だけを元の場所で読む扱いは、ここでは扱わない。
+// PowerShell のパイプの入力で移る Set-Location（`'apps/x' | Set-Location`・`Get-Item apps/x | Set-Location`）は、cdArguments が前の段から読んだ行き先と stay を返す。
+// 前の段から読めない時（Get-ChildItem・変数など）は `$input` を返し、ここでは場所の分からないもの（null）になる。
+function readingTargets(parsedCommands, cwd, shell, platform = process.platform, isDirectory = directoryChecker()) {
+  const bases = new Map([['0', [cwd]]]);
+  const baseOf = scope => {
+    if (!bases.has(scope)) bases.set(scope, parentScope(scope) === null ? [cwd] : baseOf(parentScope(scope)));
+    return bases.get(scope);
+  };
+  // 段の外へは、どのシェルの段でも、行き先を存在に関係なく「それまでの候補と行き先の和」として伝える。
+  // 和は段の cd をそのまま後ろへ効かせる読み方（next の判定）を必ず含むので、next より弱くならない。PowerShell のパイプの段
+  // （`Set-Location C:\Windows | Out-Null` の後は C:\Windows）や、その中の { } ブロック、zsh・ksh・lastpipe の最後の段のように
+  // 段の cd が本当に後ろへ効くもの、同じ行の前のコマンド（mkdir z; …）が判定の後に作るフォルダーも、これで取りこぼさない。
+  // 増える分は重複を除き、MAX_PLACES を超えたら多すぎる印にまとめる（その後の相対パスの書込みは止める）。
+  const update = (scope, places) => {
+    const next = uniquePlaces(places);
+    bases.set(scope, next);
+    for (const outer of detachedOuterPlaces(scope)) bases.set(outer, uniquePlaces([...baseOf(outer), ...next]));
+  };
+  const targets = [], scripts = [];
+  for (const parsed of parsedCommands) {
+    // 入れ子のシェル（bash の中の pwsh -Command …）は、その中のシェルの決まりでパスを読む（parsed.shell）。
+    const { program, raw, args, redirects, scope: plainScope, place, shell: commandShell = shell } = parsed;
+    const scope = place ?? plainScope;
+    const cd = cdArguments(parsed, commandShell);
+    if (cd) {
+      // -Path:x・-LiteralP:x・-PSPath:x・-LP:x のような -名前:値 も行き先として読む（shell-parse の cdTarget）。
+      const readShell = pathShell(program, commandShell), target = cdTarget(cd.args, readShell, cd.verb);
+      // win32 の bash の /cygdrive/x/… は、読み替えた場所・書いたままの場所・元の場所（Git Bash の既定では cd が失敗する）を候補にする（shell-parse の shellPaths）。
+      const stay = target.stay || cd.stay || target.targets.some(each => each !== null && cygdrivePath(each, readShell, platform));
+      // 引数の無い cd はホーム。行き先の無い cd・戻る先の分からない移動（PowerShell の -・+）は場所の分からないもの（null）。
+      const destinations = target.targets.length ? target.targets.flatMap(each => each === null ? [null] : shellPaths(each, readShell, platform)) : [target.bare ? homedir() : null];
+      // 行き先が変数などで分からない時は、置き場所が分からないものとして扱う。
+      // 候補が多すぎる印はそのまま残す（移動しても場所は確かめられない）。
+      update(scope, baseOf(scope).flatMap(base => {
+        if (base === TOO_MANY_PLACES) return [base];
+        const places = destinations.map(destination => destination === null || base === null || /[$%`(]/.test(expandPath(destination)) ? null : resolve(base, expandPath(destination)));
+        // 存在するフォルダーと確かめられない行き先があれば、cd が失敗した場合（元の場所）も候補にする。
+        const fails = places.some(place => place !== null && !isDirectory(place));
+        return [...places, ...(stay || fails ? [base] : [])];
+      }));
+      continue;
+    }
+    if (/^(?:popd|pop-location|popl)$/.test(program)) { update(scope, [null]); continue; }
+    for (const base of baseOf(scope)) {
+      // 候補が多すぎる時は、書込み先を場所の分からないものとして拾い、場所の印だけを付け替える（productShellDenial が止める）。
+      const at = base === TOO_MANY_PLACES ? null : base;
+      const add = found => { for (const target of found) targets.push(base === TOO_MANY_PLACES ? { ...target, base } : target); };
+      // リダイレクトはシェル自身が開くので、シェルの決まりで読む。
+      for (const path of redirects) for (const each of shellPaths(path, commandShell, platform)) targets.push({ path: each, base });
+      add(commandTargets(program, args, at, commandShell, platform));
+      // 前置き・ランナー（npx dotenv --、pnpm exec、flock など）の引数の中の書込みのコマンドも取り出す。
+      // 文字列を扱うだけのプログラム、ハーネス自身の記録のコマンド、遠隔・コンテナの中で実行するものは除く。
+      // パッケージの導入（npm install harness、pip install tools）の install は、ファイルを写す install コマンドとして読まない。
+      if (!WRITE_VERB.test(program) && !NOT_WRAPPERS.has(program) && !harnessCli(parsed) && !/^(?:ssh|docker|podman|nerdctl|docker-compose|kubectl|oc)$/.test(program)) {
+        const index = args.findIndex(token => !token.startsWith('-') && !/\s/.test(token) && verbOf(token) !== 'install' && WRITE_VERB.test(verbOf(token)));
+        if (index >= 0) add(commandTargets(verbOf(args[index]), args.slice(index + 1), at, commandShell, platform));
+      }
+      const code = inlineCode(parsed);
+      if (code) scripts.push({ code, base });
+    }
+  }
+  return { targets, scripts };
+}
+
+const TOO_MANY_PLACES_REASON = '場所の候補（パイプ・バックグラウンドの段の cd や、行き先の分からない cd で移りうる場所）が多すぎるため、編集対象を確認できず止めました。cd を減らすか、書き込む先を絶対パスで指定してください。';
+// 開発中プロジェクトで、シェルから安全装置・管理記録・設定へ書き込む操作を拒否する理由（日本語）。該当しなければnull。
+// hostPlatform: OS の種類（既定は process.platform）。win32 の bash の /c/… を C:/… と読む（試験で差し替える）。
+// isDirectory(path) → boolean: cd の行き先が存在するフォルダーかの確かめ手（既定はキャッシュ付きの statSync。hook は command-policy と同じものを渡す）。
+export async function productShellDenial(root, command, input = {}, shell = 'bash', { hostPlatform = process.platform, isDirectory = directoryChecker() } = {}) {
+  if (!await isProduct(root)) return null;
+  const { targets, scripts } = shellTargets(root, String(command), cwdOf(root, input), shell, hostPlatform, isDirectory);
+  const frozen = frozenChecker(root);
+  for (const { code, base } of scripts) {
+    // 場所の候補が多すぎる時は、保護対象のフォルダーの中かを確かめられないので、書込みのスクリプトを止める。
+    if (base === TOO_MANY_PLACES && SCRIPT_WRITE.test(code)) return TOO_MANY_PLACES_REASON;
+    // 保護対象の名前が書かれているか、保護対象のフォルダーに移ってから書き込むスクリプトは止める。
+    // 印の場所は確かめない（書込みのスクリプトは上で止めた。書込みの無いスクリプトで印を locate へ渡すと例外になる）。
+    const inside = base !== null && base !== TOO_MANY_PLACES && protectedPath(locate(root, base, '.').name ?? '');
+    if (SCRIPT_WRITE.test(code) && (PROTECTED_MENTION.test(code) || inside)) return 'スクリプトからハーネスの安全装置・エージェントへの指示・管理記録を書き換える操作は止めています。必要な変更は、その理由を利用者に説明してください。';
+    // 承認済みの審判に属するファイルの名前が書かれた書込みのスクリプトも止める。
+    const reason = SCRIPT_WRITE.test(code) ? await frozen.script(code) : null;
+    if (reason) return reason;
+  }
+  for (const { path, base: placeBase, contents } of targets) {
+    if (!path) continue;
+    // 場所の候補が多すぎる時は、絶対パスの書込み先だけを確かめ（場所に関係なく決まる）、それ以外は編集対象を確かめられないので止める。
+    if (placeBase === TOO_MANY_PLACES && !isAbsolute(expandPath(path))) return TOO_MANY_PLACES_REASON;
+    const base = placeBase === TOO_MANY_PLACES ? root : placeBase;
+    // 中身をまとめて最上位へ写す・移す操作は、指示ファイルや安全装置を上書きしうるため止める。
+    const top = absolute => fold(absolute).replace(/[\\/]+$/, '') === fold(realPath(resolve(root))).replace(/[\\/]+$/, '');
+    if (contents && (base !== null || isAbsolute(expandPath(path))) && top(locate(root, base ?? root, path).absolute)) return 'プロジェクトの最上位へ、中身をまとめて写す・移す操作は、エージェントへの指示や安全装置を上書きするおそれがあるため止めています。写すファイルを名前で指定してください。ハーネス自体の変更は更新手順で行います。';
+    if (base === null && !isAbsolute(expandPath(path))) {
+      // 置き場所が分からない書込みは、ハーネス固有の制御ファイルの名前か、最上位からの場所が保護対象なら止める。
+      if (CONTROL_NAME.test(basename(expandPath(path)))) return protectedReason(basename(expandPath(path)), 'シェルからも');
+      const fromRoot = locate(root, root, path);
+      if (fromRoot.name && protectedPath(fromRoot.name)) return protectedReason(fromRoot.name, 'シェルからも');
+      if (SENSITIVE_ANYWHERE.test(slash(fromRoot.absolute))) return 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためシェルからも変更できません。';
+      const frozenFromRoot = await frozen.path(fromRoot.name);
+      if (frozenFromRoot) return frozenFromRoot;
+      continue;
+    }
+    const { absolute, name } = locate(root, base, path);
+    if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためシェルからも変更できません。';
+    if (name && protectedPath(name)) return protectedReason(name, 'シェルからも');
+    const reason = await frozen.path(name);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+async function updateState(root, input, change, deadline = Infinity) {
+  const file = runtimeFile(root, input);
+  await withRecordLock(file, async () => {
+    const state = await readState(file);
+    await change(state);
+    state.records = state.records.slice(-50);
+    await writeJson(file, state);
+  }, deadline);
+}
+
+// 編集対象を覚える（同じファイルの再編集は最新の時刻）。作業記録・作業ログの直接編集は記録として覚える。失敗しても編集は止めない。
+// deadline を過ぎていれば始めない。書き込み先ごとのループの途中で deadline に近づいたら打ち切り、記録しきれなかった印（incomplete）を残す
+// （終了時の確認は、変更の数を確かめられないので 3 件を超える変更と同じく作業メモを求める）。
+export async function trackEdits(root, input, tool, targets, { deadline = Infinity } = {}) {
+  if (pastDeadline(deadline) || !EDIT_TOOL.test(tool) || !await isProduct(root)) return;
+  // 書き終えるための時間しか残っていなければ、対象を覚えずに印だけ残す。
+  if (pastDeadline(deadline - RECORD_WRITE_MS)) { if (targets.length) await markIncomplete(root, input, EDITS_LATE_REASON, deadline); return; }
+  const product = [], records = [];
+  let incomplete = false;
+  for (const target of targets) {
+    if (pastDeadline(deadline - RECORD_WRITE_MS)) { incomplete = true; break; }
+    const { name } = locate(root, cwdOf(root, input), target);
+    if (!name) continue;
+    if (RECORD_FILE.test(name)) records.push(name);
+    else if (!RECORD_AREA.test(name)) product.push(name);
+  }
+  if (!product.length && !records.length && !incomplete) return;
+  if (pastDeadline(deadline)) return;
+  await updateState(root, input, async state => {
+    const now = new Date().toISOString();
+    for (const name of new Set(product)) {
+      if (pastDeadline(deadline - RECORD_WRITE_MS)) { incomplete = true; break; }
+      state.edits[name] = { at: now, existed: state.edits[name]?.existed ?? await exists(pathInside(root, name)) };
+    }
+    for (const name of records) state.records.push({ path: name, at: now });
+    if (incomplete) state.incomplete = { at: now, reason: INCOMPLETE_REASON };
+  }, deadline);
+}
+
+// この会話が実行した記録コマンド（作業記録のstart/checkpoint/close、作業ログ）を覚える。成否は終了時にファイルで確かめる。
+// 読み方（元の 2 つの正規表現と同じ結果を、長さに比例する時間で返す）:
+//   node … tools/harness.mjs の後ろが session checkpoint|close … --id 値（同じ段の中。段の区切りは改行・;・&・|）、log、session start のどれか。
+//   npm run session:checkpoint|close … --id 値（同じ段の中）。npm run session:start。
+// 元の正規表現は /…session:close\b[^\n;&|]*?--id…/ の形で、--id の無い頭が段の中に多く並ぶと、頭ごとに段の終わりまで読み直して 2 乗の時間がかかる
+// （npm run session:close の並びの 24.9 万字で 0.6〜1 秒）。ここでは頭を正規表現で探し、後ろの --id は「ある位置より後ろの最初の --id」を覚えて使い回す。
+const NODE_HEAD = /\bnode(?:\.exe)?["']?\s+["']?(?:[^\s"';&|]*[\\/])?tools[\\/]harness\.mjs["']?\s+/gi;
+const NODE_SESSION = /session\s+(?:checkpoint|close)\b/iy;
+const NODE_LOG = /log\b/iy;
+const NODE_START = /session\s+start\b/iy;
+const NPM_HEAD = /\bnpm(?:\.cmd)?\s+run\s+session:(?:checkpoint|close)\b/gi;
+const NPM_START = /\bnpm(?:\.cmd)?\s+run\s+session:start\b/gi;
+const ID_FLAG = /--id(?:=|\s+)["']?([^\s"';&|]+)/gi;
+const STEP_END = /[\n;&|]/g;
+// from より後ろで、同じ段の中の最初の --id 値。{ end, id } か null。
+function idReader(text) {
+  let stepFrom = -1, stepEnd = -1, idFrom = -1, idMatch = null;
+  return from => {
+    // 段の終わり: [stepFrom, stepEnd) に区切りが無いので、from がその間なら同じ終わり。
+    if (!(from >= stepFrom && from <= stepEnd)) {
+      STEP_END.lastIndex = from;
+      const found = STEP_END.exec(text);
+      stepFrom = from; stepEnd = found ? found.index : text.length;
+    }
+    // idFrom より後ろの最初の --id が idMatch。from が idFrom と idMatch の位置の間なら同じもの（無ければ後ろにも無い）。
+    if (!(idFrom >= 0 && from >= idFrom && (idMatch === null || from <= idMatch.index))) {
+      ID_FLAG.lastIndex = from;
+      idMatch = ID_FLAG.exec(text);
+      idFrom = from;
+    }
+    if (!idMatch || idMatch.index > stepEnd) return null;
+    return { end: idMatch.index + idMatch[0].length, id: idMatch[1] };
+  };
+}
+// head の一致ごとに tail（頭の終わりの位置）で後ろを読み、合えば { end, record } を返す。matchAll と同じく、合えばその後ろから、
+// 合わなければ頭の始まりの次の位置から探し直す。
+function scanRecords(text, head, tail) {
+  const found = [];
+  head.lastIndex = 0;
+  for (let match; (match = head.exec(text));) {
+    const read = tail(match.index + match[0].length);
+    if (read) { found.push(read.record); head.lastIndex = read.end; }
+    else head.lastIndex = match.index + 1;
+  }
+  return found;
+}
+const sticky = (pattern, text, at) => { pattern.lastIndex = at; return pattern.test(text) ? pattern.lastIndex : -1; };
+export function commandRecords(command) {
+  const text = String(command);
+  const idAfter = idReader(text);
+  const nodeRecords = scanRecords(text, NODE_HEAD, at => {
+    const session = sticky(NODE_SESSION, text, at);
+    if (session >= 0) { const id = idAfter(session); if (id) return { end: id.end, record: { session: id.id } }; }
+    const log = sticky(NODE_LOG, text, at);
+    if (log >= 0) return { end: log, record: { log: true } };
+    const start = sticky(NODE_START, text, at);
+    return start >= 0 ? { end: start, record: { start: true } } : null;
+  });
+  const npmRecords = scanRecords(text, NPM_HEAD, at => { const id = idAfter(at); return id ? { end: id.end, record: { session: id.id } } : null; });
+  return [...nodeRecords, ...npmRecords, ...[...text.matchAll(NPM_START)].map(() => ({ start: true }))];
+}
+export async function trackCommand(root, input, command, { deadline = Infinity } = {}) {
+  if (pastDeadline(deadline) || !await isProduct(root)) return;
+  const records = commandRecords(command);
+  if (!records.length || pastDeadline(deadline)) return;
+  await updateState(root, input, async state => {
+    const now = new Date().toISOString();
+    for (const record of records) state.records.push({ ...record, at: now });
+  }, deadline);
+}
+
+// ---- Gitの差分（シェルでの改名・移動・一括置換も数えるため） ----
+// 応答の最初のPreToolUseで、HEADと「その時点で変わっていたpathごとの更新時刻・大きさ」を基準として覚え、終了時に比べる。
+// Gitが無い・案件のフォルダーがGitのトップでない・時間切れ・変更が多すぎる時は使わず、編集ツールの記録だけで数える。
+const GIT_PATH_LIMIT = 2000;
+const GIT_BUDGET_MS = 3000;
+const GIT_CALL_MS = 2500;
+const GIT_OUTPUT_BYTES = 1024 * 1024;
+// 文書・記録と、ハーネスが管理する場所（保護対象（.harness/ を含む）と、配布の管理一覧（distribution.mjs の管理対象。
+// ARCHITECTURE.md・.gitattributes・scripts/・配布する tests/・vendor/databricks-skills/ など））は数えない。ハーネスの更新で変わるため。
+const countedPath = name => !RECORD_AREA.test(name) && !protectedPath(name) && !harnessManagedPath(name);
+// 親のリポジトリや別の場所を指す環境変数があっても、案件のフォルダーのGitだけを見る。
+function gitEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?:DIR|WORK_TREE|INDEX_FILE)$/i.test(key)));
+}
+// clock: 時間で切れた（締め切りを過ぎて走らせなかった・時間切れで止めた）時に clock.cut を真にする（Git の基準を締め切りで切ったかを知るため）。
+function runGit(root, args, deadline, clock = {}) {
+  const timeout = Math.min(GIT_CALL_MS, deadline - Date.now());
+  if (timeout <= 0) { clock.cut = true; return { ok: false, status: null, stdout: '', overflow: false }; }
+  const result = spawnSync('git', ['--no-optional-locks', '-C', root, ...args], { encoding: 'utf8', env: gitEnv(), timeout, maxBuffer: GIT_OUTPUT_BYTES, windowsHide: true, shell: false });
+  if (result.error?.code === 'ETIMEDOUT') clock.cut = true;
+  return { ok: !result.error && result.status === 0, status: result.status, stdout: result.stdout ?? '', overflow: result.error?.code === 'ENOBUFS' };
+}
+// 案件のフォルダーがGitのトップの時だけ、HEAD（まだcommitが無ければnull）を返す。実体のpathで比べる（Windowsは大文字小文字を区別しない）。
+function gitRepository(root, deadline, clock) {
+  let result = runGit(root, ['rev-parse', '--show-toplevel', 'HEAD'], deadline, clock), head = null;
+  if (result.ok) head = result.stdout.split('\n')[1]?.trim() || null;
+  else if (!(result = runGit(root, ['rev-parse', '--show-toplevel'], deadline, clock)).ok) return null;
+  const top = result.stdout.split('\n')[0].trim();
+  if (!top || fold(realPath(resolve(top))) !== fold(realPath(resolve(root)))) return null;
+  return { head };
+}
+// 状態の文字を、増えた・消えた・変わったに分ける（索引に足して作業中に消したものは、HEADから見て変化なし）。
+function statusKind(x, y) {
+  if (x === '?') return 'added';
+  if (x === '!' || (x === 'A' && y === 'D')) return null;
+  if (x === 'A' || y === 'A') return 'added';
+  if (x === 'D' || y === 'D') return 'deleted';
+  return 'modified';
+}
+// -z の出力は引用符なしで、日本語のpathも壊れない（core.quotePath に依らない）。出力が多すぎる時は overflow。
+function gitStatus(root, deadline, clock) {
+  const result = runGit(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames'], deadline, clock);
+  if (!result.ok && !result.overflow) return null;
+  const tokens = result.stdout.split('\0');
+  if (result.overflow) tokens.pop();
+  const entries = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.length < 4) continue;
+    if (token[0] === 'R' || token[0] === 'C') index += 1; // 元のpath（--no-renames では出ない）
+    if (entries.length >= GIT_PATH_LIMIT) return { entries, overflow: true };
+    const kind = statusKind(token[0], token[1]);
+    if (kind) entries.push({ path: token.slice(3), kind });
+  }
+  return { entries, overflow: result.overflow };
+}
+const COMMIT_ID = /^[0-9a-f]{40,64}$/;
+const statusOf = status => status[0] === 'A' ? 'added' : status[0] === 'D' ? 'deleted' : 'modified';
+// --name-status -z の出力を読む。log では各commitの前に「\x01 + committer date（秒）」の行が付き、fresh が真のcommitのpathだけを返す。
+// pathは状態の直後のtokenとして読むため、pathの中の文字を見出しと取り違えない。
+function nameStatus(stdout, fresh = () => true) {
+  const tokens = stdout.split('\0'), entries = [];
+  let counted = fresh(null);
+  for (let index = 0; index < tokens.length && entries.length < GIT_PATH_LIMIT; index += 1) {
+    const token = tokens[index].replace(/^\n/, '');
+    const header = token.match(/^\x01(\d+)$/);
+    if (header) { counted = fresh(Number(header[1])); continue; }
+    if (!/^[A-Z]\d*$/.test(token)) continue;
+    if (/^[RC]/.test(token)) index += 1; // 元のpath（--no-renames では出ない）
+    const path = tokens[++index];
+    if (counted && path) entries.push({ path, kind: statusOf(token) });
+  }
+  return entries;
+}
+// 基準のHEAD（from）から今のHEAD（to）までにcommitされた変更のうち、この応答で作ったcommitの分。数えない時はnull。
+// この応答のcommit = マージでなく、committer date が基準の時刻（秒に切り下げ）以降のもの。
+// - 基準が今のHEADの祖先（commitを足した、fast-forward の pull）: from..to のうち、この応答のcommitが変えたpath。上流から取り込んだ古いcommitは数えない。
+// - 祖先でない（amend・reset --soft の後の commit でまとめ直した、ブランチの切替・reset）: 共通の祖先から今のHEADまでにこの応答のcommitがあれば
+//   作り直したとみなし、基準と今のHEADの木の差分を数える（メッセージだけの amend は差分が空、squash は新しく足した分だけ）。
+//   無ければ（切替・reset だけ）数えない。共通の祖先が無い・取れない時も数えない。
+// 時刻は git log --since で絞らない（範囲の中で committer date が古いcommitに当たると辿りを止め、その下のこの応答のcommitを見落とすため）。
+// 範囲は from..to・共通の祖先..to に限られ、出力の量は GIT_OUTPUT_BYTES・GIT_PATH_LIMIT で抑える。
+// --no-show-signature: 案件の log.showSignature=true で署名の確認の文が見出しの前に付き、見出しを読めなくなるのを防ぐ。
+function gitCommitted(root, from, to, since, deadline) {
+  const seconds = Math.floor(Date.parse(since) / 1000);
+  if (!COMMIT_ID.test(from) || !COMMIT_ID.test(to) || !Number.isFinite(seconds)) return null;
+  const base = runGit(root, ['merge-base', from, to], deadline);
+  const common = base.ok ? base.stdout.trim() : '';
+  if (!COMMIT_ID.test(common)) return null;
+  const recent = time => time !== null && time >= seconds;
+  const window = ['--no-merges', '--no-show-signature'];
+  if (common === from) {
+    const result = runGit(root, ['log', ...window, '--format=%x01%ct', '--name-status', '-z', '--no-renames', `${from}..${to}`, '--'], deadline);
+    return result.ok ? nameStatus(result.stdout, recent) : null;
+  }
+  const rebuilt = runGit(root, ['log', ...window, '--format=%ct', `${common}..${to}`, '--'], deadline);
+  if (!rebuilt.ok || !rebuilt.stdout.split('\n').some(line => /^\d+$/.test(line.trim()) && recent(Number(line)))) return null;
+  const result = runGit(root, ['diff', '--name-status', '-z', '--no-renames', from, to, '--'], deadline);
+  return result.ok ? nameStatus(result.stdout) : null;
+}
+// [更新時刻, 大きさ, 最後に触れた時刻（改名でも変わる ctime を含む）]。無ければnull。
+async function fileStamp(root, name) {
+  try { const info = await stat(join(root, name)); return [info.mtimeMs, info.size, Math.max(info.mtimeMs, info.ctimeMs)]; } catch { return null; }
+}
+// 消えたファイルは、残っている一番近い親のフォルダーの時刻（中のファイルを消す・移すと変わる）を、最後に触れた時刻とみなす。
+async function removedStamp(root, name) {
+  for (let directory = dirname(name); ; directory = dirname(directory)) {
+    const stamp = await fileStamp(root, directory === '.' ? '' : directory);
+    if (stamp || directory === '.' || directory === dirname(directory)) return stamp ? stamp[2] : null;
+  }
+}
+const sameStamp = (prior, now) => prior === null || now === null ? prior === now : Array.isArray(prior) && prior[0] === now[0] && prior[1] === now[1];
+// 同じpathが2回出た時（commit後にまた変えた、消してから作り直した）の種類。
+const combineKind = (a, b) => !a || a === b ? b : a === 'modified' ? b : b === 'modified' ? a : 'modified';
+
+// limit: hook の残りの時間（Date.now() の時刻）。Git の締め切りは GIT_BUDGET_MS と limit の早い方。
+// limit の方が早く、Git が時間で切れた時は { cut: true }（基準として保存しない）。GIT_BUDGET_MS で切れた時は今までどおり Git を使えなかった基準。
+async function gitBaseline(root, limit = Infinity) {
+  const started = Date.now(), deadline = Math.min(started + GIT_BUDGET_MS, limit), at = new Date().toISOString(), clock = {};
+  const bounded = limit < started + GIT_BUDGET_MS;
+  const unusable = () => bounded && clock.cut ? { cut: true } : { at, git: false };
+  const repository = gitRepository(root, deadline, clock);
+  if (!repository) return unusable();
+  const status = gitStatus(root, deadline, clock);
+  if (!status) return unusable();
+  if (status.overflow) return { at, git: false };
+  const changed = {};
+  for (const { path } of status.entries) if (countedPath(path)) changed[path] = (await fileStamp(root, path))?.slice(0, 2) ?? null;
+  return { at, git: true, head: repository.head, changed };
+}
+
+// 応答の最初のPreToolUseで、Gitの基準を覚える（既にあれば何もしない）。失敗しても操作は止めない。
+// deadline を過ぎていれば始めず、Git の締め切りと lock の待ちも deadline までにする。書き終えるための時間しか残っていない時と、
+// Git が締め切りで切れた時は、基準を保存せず（Git を使えなかった基準として残すと、その応答の残りで Git による数えが止まる）、記録しきれなかった印を残す
+// （終了時の確認が作業メモを求める）。
+export async function trackBaseline(root, input, { deadline = Infinity } = {}) {
+  try {
+    if (pastDeadline(deadline) || !await isProduct(root)) return;
+    if ((await readState(runtimeFile(root, input))).baseline) return;
+    if (pastDeadline(deadline - RECORD_WRITE_MS)) return await markIncomplete(root, input, BASELINE_LATE_REASON, deadline);
+    const baseline = await gitBaseline(root, deadline - RECORD_WRITE_MS);
+    if (baseline.cut) return await markIncomplete(root, input, BASELINE_LATE_REASON, deadline);
+    if (pastDeadline(deadline)) return;
+    await updateState(root, input, async state => { state.baseline ??= baseline; }, deadline);
+  } catch { /* 記録の補助。失敗しても操作は止めない */ }
+}
+
+// 基準からのGitの変更（応答の前から変わっていて今も同じもの、数えない場所を除く）。使えない時はnull。
+async function gitChanges(root, baseline) {
+  if (!baseline?.git) return null;
+  const deadline = Date.now() + GIT_BUDGET_MS;
+  const repository = gitRepository(root, deadline);
+  const status = repository && gitStatus(root, deadline);
+  if (!status) return null;
+  const found = new Map();
+  const add = ({ path, kind }) => { if (countedPath(path)) found.set(path, combineKind(found.get(path), kind)); };
+  status.entries.forEach(add);
+  if (baseline.head && repository.head && repository.head !== baseline.head) gitCommitted(root, baseline.head, repository.head, baseline.at, deadline)?.forEach(add);
+  const changes = [];
+  for (const [path, kind] of found) {
+    const stamp = await fileStamp(root, path), prior = baseline.changed?.[path];
+    if (prior !== undefined && sameStamp(prior, stamp)) continue;
+    changes.push({ path, kind, touched: stamp ? stamp[2] : await removedStamp(root, path) });
+  }
+  return { changes, overflow: status.overflow };
+}
+
+async function latestLogTime(root) {
+  const directory = pathInside(root, 'work/log');
+  let latest = 0;
+  if (!await exists(directory)) return latest;
+  for (const name of (await readdir(directory)).filter(name => /^\d{4}-\d{2}\.md$/.test(name))) latest = Math.max(latest, (await stat(join(directory, name))).mtimeMs);
+  return latest;
+}
+async function modifiedTime(root, path) {
+  try { return (await stat(pathInside(root, path))).mtimeMs; } catch { return 0; }
+}
+// 作業記録のフォルダーで最も新しく作られた・更新された作業記録の時刻（session start の確認に使う）。
+async function latestSessionTime(root) {
+  const directory = pathInside(root, 'work/sessions');
+  let latest = 0;
+  if (!await exists(directory)) return latest;
+  for (const name of (await readdir(directory)).filter(name => name.endsWith('.md') && name.toLowerCase() !== 'readme.md')) latest = Math.max(latest, await modifiedTime(root, `work/sessions/${name}`));
+  return latest;
+}
+// 記録の操作のうち、実際にファイルへ書かれたもの（操作の開始より後に更新）の中で最新の開始時刻。
+async function confirmedRecordTime(root, records) {
+  let latest = 0, sessions = null;
+  for (const record of records) {
+    const time = Date.parse(record.at);
+    if (!Number.isFinite(time)) continue;
+    let written = 0;
+    if (record.log) written = await latestLogTime(root);
+    else if (record.start) written = await latestSessionTime(root);
+    else if (record.path) written = await modifiedTime(root, record.path);
+    else if (record.session) {
+      sessions ??= await sessionRecords(root, { filterProduct: false });
+      const matches = sessions.filter(session => session.id === record.session || session.id.startsWith(record.session));
+      if (matches.length === 1) written = await modifiedTime(root, repoRelative(root, matches[0].path));
+    }
+    if (written >= time - 50) latest = Math.max(latest, time);
+  }
+  return latest;
+}
+
+// PreToolUseの時点では編集されたか分からないため、その後に変更・作成・削除されたものだけを扱う。
+async function changedSince(root, name, time, existed) {
+  try { return (await stat(pathInside(root, name))).mtimeMs >= time - 2000; }
+  catch (error) { if (error.code === 'ENOENT') return existed !== false; throw error; }
+}
+
+// 件数: 改名・移動は1件と数える（変わった + 増えた・消えたの多い方）。編集ツールの記録だけのものは「変わった」。
+function changeCount(changes) {
+  const counts = { modified: 0, added: 0, deleted: 0 };
+  for (const change of changes) counts[change.kind] += 1;
+  return counts.modified + Math.max(counts.added, counts.deleted);
+}
+const KIND_ORDER = { modified: 0, added: 1, deleted: 2 };
+const pathsOf = changes => [...changes].sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]).map(change => change.path);
+
+// 理由の文。3件を超える変更は、開いている作業記録があればそこへの記録（checkpoint）を、無ければ作業メモ（log）を求める。
+// 作業記録を新しく作らせない（build などの作業記録は「作るものの決定」の人の承認待ちで作られ、承認まで閉じられないため）。
+// 注意が必要な箇所だけ（3件以下）なら、作業メモ（作業記録か log）を求める。
+function recordRequest(paths, { count, large, open = [] }) {
+  const shown = paths.slice(0, 6).join('、') + (paths.length > 6 ? ` ほか${paths.length - 6}ファイル` : '');
+  const head = `製品ファイルの変更が記録されていません（${count}${shown ? `: ${shown}` : ''}）。`;
+  if (large && open.length) return [
+    `${head}3件を超える変更（シェルでの改名・移動・一括置換を含む）で、開いている作業記録があるため、終了前に作業記録（session）へ、変えた内容・確かめた結果・残りの作業を記録してください。作業ログ（log）では済みません。`,
+    `- 開いている作業記録（${open.slice(0, 3).join('、')}${open.length > 3 ? ` ほか${open.length - 3}件` : ''}）に記録する: node tools/harness.mjs session checkpoint --id ${open.length === 1 ? open[0] : '作業記録ID'} --summary "変えた内容と確認した結果" --next "残りの作業"`,
+    '利用者にコマンドの実行を頼まないでください。',
+  ].join('\n');
+  if (large) return [
+    `${head}3件を超える変更（シェルでの改名・移動・一括置換を含む）のため、終了前に作業メモを残してください。`,
+    '- node tools/harness.mjs log --summary "変えた内容と確認した結果" --file 主なファイル',
+    '利用者にコマンドの実行を頼まないでください。',
+  ].join('\n');
+  return [
+    `${head}設定・データ・権限・依存関係など注意が必要な箇所を含むため、終了前に1〜2行の作業メモを残してください。`,
+    '- 作業記録（session）がある場合: node tools/harness.mjs session checkpoint --id 作業記録ID --summary "変えた内容と確認した結果" --next "残りの作業"',
+    '- 作業記録が無い場合: node tools/harness.mjs log --summary "変えた内容と確認した結果" --file 主なファイル',
+    '利用者にコマンドの実行を頼まないでください。',
+  ].join('\n');
+}
+
+// 自動記録の説明: この会話の最後の回答の最初の一文。作業ログはGitに入るため、次のどれかに当たれば固定の文にする:
+// 秘密情報・個人情報らしい文字（URL、@、長い英数字の列、7桁以上の数字、資格情報や敬称の語）、日本語が中心でない、変更を表す語が無い、長すぎる。
+const RISKY_SUMMARY = /(?:https?:|:\/\/|@|eyJ[\w-]{4}|AKIA|ghp_|gho_|xox[bpas]-|\bsk-|dapi|\d[\d\s()+-]{5,}\d|パスワード|暗証|秘密|シークレット|鍵|トークン|資格情報|接続文字列|個人情報|(?<=[\p{Script=Han}\p{Script=Katakana}])さん|[都道府県]\S{0,6}[市区町村郡]|password|passwd|secret|token|credential|api[-_ ]?key|bearer)/iu;
+// 変更の報告ではない文（あいさつ・前置き・質問）。
+const NOT_A_CHANGE = /(?:次のとおり|以下のとおり|次の通り|以下の通り|承知|お待たせ|ありがとう|了解|でしょうか|ください)/;
+const CHANGE_WORD = /(?:変更|変え|広げ|狭め|直し|修正|追加|加え|削除|消し|更新|置き換え|入れ替え|揃え|調整|移動|改名|差し替え|反映|作成|作り|増や|減ら)/;
+const secretLike = text => (text.match(/[A-Za-z0-9+/=_-]{20,}/g) ?? []).some(run => /\d/.test(run) && /[A-Z]/.test(run) && /[a-z]/.test(run)) ||
+  (text.match(/\S{10,}/g) ?? []).some(run => /\d/.test(run) && /[A-Z]/.test(run) && /[a-z]/.test(run) && /[^A-Za-z0-9\s]/.test(run));
+async function autoSummary(input, suffix, fallback) {
+  try {
+    const answer = String(await lastAssistantText(input) ?? '').replace(/(`{3,}|~{3,})[\s\S]*?\1/g, ' ').replace(/`[^`\n]*`/g, '').replace(/（\s*）|\(\s*\)/g, '');
+    const line = answer.split('\n').map(value => value.replace(/[`*_#>|]/g, '').replace(/^\s*(?:[-*・•]|\d+[.)])\s+/, '').trim()).find(value => value.length >= 4);
+    if (!line) return fallback;
+    const sentence = cleanInline(line.split(/(?<=[。！？])|(?<=[.!?])(?=\s|$)/)[0]);
+    const { japanese, english } = languageProfile(sentence);
+    const reportsChange = CHANGE_WORD.test(sentence) || /ました[。．!！]?$/.test(sentence);
+    if (sentence.length > 100 || RISKY_SUMMARY.test(sentence) || secretLike(sentence) || NOT_A_CHANGE.test(sentence) || !reportsChange || japanese < 6 || english * 2 > japanese) return fallback;
+    assertNoSecrets(sentence);
+    return `${sentence}（${suffix}）`;
+  } catch { return fallback; }
+}
+
+const sessionRecord = record => Boolean(record?.session || record?.start || (record?.path && SESSION_FILE.test(record.path)));
+// 記録の操作の後に変えたものは、記録済みとみなさない。編集ツールの記録はPreToolUseの時刻、Gitだけで分かったものは
+// 最後に触れた時刻（改名でも変わる ctime を含む。消えたファイルは残っている親のフォルダーの時刻）で比べる。
+const coveredBy = (change, at) => at > 0 && (change.editAt !== undefined ? at >= change.editAt : change.touched === null || change.touched < at);
+async function openSessions(root) {
+  try { return (await sessionRecords(root)).filter(session => session.status === 'active').map(session => session.id); } catch { return []; }
+}
+
+// 終了時の確認。記録を求める場合はその理由（日本語）、それ以外はnull。
+export async function stopRecordCheck(root, input) {
+  if (!await isProduct(root)) return null;
+  const file = runtimeFile(root, input);
+  if (!await exists(file)) return null;
+  return withRecordLock(file, async () => {
+    const state = await readState(file);
+    const sessionAt = await confirmedRecordTime(root, state.records.filter(sessionRecord));
+    const anyAt = Math.max(sessionAt, await confirmedRecordTime(root, state.records.filter(record => !sessionRecord(record))));
+    const changes = new Map();
+    for (const [name, entry] of Object.entries(state.edits)) {
+      const time = Date.parse(entry?.at);
+      if (Number.isFinite(time) && await changedSince(root, name, time, entry.existed)) changes.set(name, { path: name, kind: 'modified', editAt: time });
+    }
+    let git = null;
+    try { git = await gitChanges(root, state.baseline); } catch { git = null; }
+    for (const change of git?.changes ?? []) {
+      const prior = changes.get(change.path);
+      if (prior) prior.kind = change.kind; else changes.set(change.path, change);
+    }
+    // 3件を超える変更は、終了の時点で開いている作業記録（status: active）があれば作業記録の操作だけで、
+    // 無ければ作業ログ（log・作業ログの編集）でも解除する。注意が必要な箇所だけの変更（3件以下）は作業ログでも解除する。
+    const weak = [...changes.values()].filter(change => !coveredBy(change, anyAt));
+    const open = changes.size || git?.overflow ? await openSessions(root) : [];
+    const strict = open.length ? [...changes.values()].filter(change => !coveredBy(change, sessionAt)) : weak;
+    const many = git?.overflow && !(open.length ? sessionAt : anyAt);
+    // 書き込み先が多く hook の時間の内に記録しきれなかった時は、変更の数を確かめられないので、印の後の記録が無ければ 3 件を超える変更と同じく扱う。
+    const unrecorded = state.incomplete && (open.length ? sessionAt : anyAt) < Date.parse(state.incomplete.at);
+    const large = changeCount(strict) > SMALL_CHANGE_FILES || Boolean(many) || Boolean(unrecorded);
+    const memo = !large && weak.some(change => riskyPath(change.path));
+    const pending = large ? strict : weak;
+    const active = Boolean(input?.stop_hook_active || input?.stopHookActive);
+    if ((large || memo) && !active) {
+      const count = many ? `${GIT_PATH_LIMIT}件以上` : unrecorded ? `${typeof state.incomplete.reason === 'string' ? cleanInline(state.incomplete.reason).slice(0, 200) : INCOMPLETE_REASON}。確かめた分は${changeCount(pending)}件` : `${changeCount(pending)}件`;
+      return recordRequest(pathsOf(pending), { count, large, open });
+    }
+    if (pending.length) await appendWorkLog(root, { summary: large || memo ? await autoSummary(input, '作業メモ未記録のため自動記録', '自動記録（作業メモ未記録）') : await autoSummary(input, '自動記録', '自動記録（変更内容の説明なし）'), files: pathsOf(pending) });
+    await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    return null;
+  });
+}
+
+// 小さな変更の履歴。人が読む1行の記録で、月ごとのファイルに追記する。
+export async function appendWorkLog(root, { summary, files = [] }) {
+  const text = cleanInline(summary);
+  if (!text || text.length > 500) throw new Error('作業ログの要約は1〜500文字で書いてください。');
+  const names = files.map(file => {
+    if (typeof file !== 'string' || !file.trim() || isAbsolute(file)) throw new Error('作業ログのファイルはリポジトリ内の相対パスで指定してください。');
+    return repoRelative(root, pathInside(root, file));
+  });
+  assertNoSecrets(text + ' ' + names.join(' '));
+  const now = new Date(), month = now.toISOString().slice(0, 7);
+  const path = pathInside(root, `work/log/${month}.md`);
+  const shown = names.slice(0, 8).map(name => '`' + name + '`').join('、') + (names.length > 8 ? ` ほか${names.length - 8}件` : '');
+  const line = `- ${now.toISOString().slice(0, 16).replace('T', ' ')} UTC ${text}${shown ? `（${shown}）` : ''}`;
+  await withRecordLock(path, async () => {
+    const heading = `# 作業ログ ${month.slice(0, 4)}年${Number(month.slice(5))}月\n\n小さな変更の履歴です。まとまった作業は work/sessions/ の作業記録を参照してください。\n\n`;
+    const prior = await exists(path) ? (await readFile(path, 'utf8')).replace(/\n*$/, '\n') : heading;
+    await atomicWrite(path, prior + line + '\n');
+  });
+  return { path: repoRelative(root, path), line };
+}

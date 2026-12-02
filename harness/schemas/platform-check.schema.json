@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/databricks-dev-harness/platform-check.schema.json",
+  "title": "配備前の確認の記録（判定用）",
+  "type": "object",
+  "required": ["schemaVersion", "fingerprint", "target", "profile", "vars", "environmentId", "role", "observed", "checkedAt", "executableOverride", "result"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "target": { "type": "string", "minLength": 1 },
+    "profile": { "type": "string", "minLength": 1 },
+    "vars": { "type": "array", "items": { "type": "string" } },
+    "bundle": { "type": "string", "minLength": 1, "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\]+$" },
+    "environmentId": { "type": "string", "minLength": 1 },
+    "role": { "enum": ["development", "test", "production"] },
+    "observed": {
+      "type": "object",
+      "properties": {
+        "workspaceHost": { "type": ["string", "null"] },
+        "workspaceId": { "type": ["string", "null"] },
+        "rootPath": { "type": ["string", "null"] },
+        "mode": { "type": ["string", "null"] },
+        "catalogs": { "type": "array", "items": { "type": "string" } },
+        "runAs": { "type": ["object", "null"] },
+        "userName": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "productionWriteChecks": { "type": "array", "items": { "type": "object" } },
+    "checkedAt": { "type": "string", "format": "date-time" },
+    "executableOverride": { "const": false },
+    "result": { "const": "pass" }
+  },
+  "additionalProperties": false
+}

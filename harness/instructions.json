@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "product",
+      "paths": [
+        "apps/**",
+        "src/**",
+        "resources/**"
+      ],
+      "body": "関係する要件・設計（docs/product）と進行中の作業記録を読む。docs/product/standards に従う。UIライブラリを足す前にAppKit UIを使い、取引データの更新はLakebase、分析用の書込みはDeltaにする。画面の承認前に実データへ接続しない。Bundleを変えたら明示したプロファイルで strict な検証をする。秘密情報やワークスペース・リソースのIDをコードに書かない。修正の大きさ（小・中・大）に合った確認だけを行い、変更の無い全体の再実行を繰り返さない。テストの出力（画像・trace・レポート・ログ）は test-results/ に出し、証拠として残すと決めた時だけ HARNESS_EVIDENCE_DIR で work/evidence/ の下の新しいフォルダー（日付と内容で名付け、実行ごとに別）を指定して書く。既存の証拠は上書きせず、訂正は新しいファイルで残す。receipt・承認・UI契約・taskに証拠として指定するのは work/evidence/ のファイルだけにし、test-results/ のファイルは指定しない。"
+    },
+    {
+      "id": "documentation",
+      "paths": [
+        "docs/**",
+        "work/**"
+      ],
+      "body": "ハーネスの設計は docs/harness、開発中の製品の要件・設計は docs/product に置く。work/sessions は作業の現在地と引継ぎで、恒久的な知見ではない。観測した事実・提案・未実行の確認・承認済みの判断を分けて書く。知見には出典・確からしさ・適用範囲・見直し日を付ける。資格情報、本番データの生の行、隠れた推論を記録しない。人が読む文章・表・テストの説明・レビュー・手順書は日本語を既定とし、機械のキー・コード・API・正確な引用は原文のまま必要に応じて日本語の説明を添える。普段使う言葉で書き、作業手順の注意書きを製品の文書に混ぜない。docs/harness/operations/DOCUMENTATION_STANDARD.md に従う。承認済みの既存文書を自動で翻訳しない。"
+    },
+    {
+      "id": "harness",
+      "paths": [
+        "harness/**",
+        "tools/**",
+        "tests/*test.mjs",
+        ".github/**",
+        ".claude/**"
+      ],
+      "body": "ハーネスの変更には、その変更の要件と証拠が要る。hook・安全装置・配布・複数モジュールにまたがる変更は独立レビューを受ける。共通のskillの正本は harness/skills で、providerごとのコピーを手で編集しない。確認は変更の大きさに合わせる: skill・文書の文言だけなら npm run agent-assets:sync と関係するテスト、1モジュールならそのテストと npm run harness:check、hook・安全装置・配布・複数モジュールなら関係テストと全回帰（npm run test:harness）を1回。tools/agent-hook.mjs とその読込み先は、一時コピーで試験してから1回で置き換える。実装した作業者は、方針・検証器・予算・リリースの基準を弱められない。"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+# Local credentials and environment
+.env
+.env.*
+!.env.example
+.databrickscfg
+databricks.env
+.harness/local.json
+.harness/runtime/
+.harness/releases/
+.harness/discarded-candidates/
+.harness/updates/
+.harness/backups/
+.harness/installed-release.json
+.harness/agent-assets/
+*.tmp-*
+
+# Agent-local state
+.claude/settings.local.json
+*.agent-session.jsonl
+
+# Agent worktrees
+tmp/
+
+# Node and Python
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Builds and test output
+dist/
+build/
+coverage/
+test-results/
+playwright-report/
+
+# Databricks local state
+.databricks/
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/

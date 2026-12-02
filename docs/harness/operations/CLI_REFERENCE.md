@@ -1,0 +1,323 @@
+# コマンド一覧（エージェント用）
+
+0.9.0で編集前の届け出（`change record/current/list`）は廃止した。製品ファイルの編集・テスト実行の前に登録は要らない。記録は作業記録（`session checkpoint`）か作業ログ（`log`）に残す。3件を超える変更（シェルでの改名・移動を含む）は、開いている作業記録があればその作業記録へ `session checkpoint` で残す（`log` では済まない）。作業記録が無ければ `log` でよい（[FOLLOWUP_CONTROL](FOLLOWUP_CONTROL.md)）。
+
+```text
+node tools/harness.mjs log --summary "列幅を120pxから160pxへ変更。画面で確認" --file apps/sales/src/SalesTable.tsx
+```
+
+ローカル更新入口（0.6.0）: `node tools/update-harness.mjs plan --source LOCAL_FOLDER`、確認後に `apply --plan PLAN_PATH --yes`。対象はcwdまたは`--target`で明示した初期化済み案件。保持指定は不要。`apply` の成功後は更新後検査が自動で走り、更新レポートを案件の `work/evidence/harness-updates/<更新ID>.md` と `.json` に書く。終了コードは 0（成功。未確認はあってよい）、3（更新は済んだが検査に不合格あり。applyの成功は取り消さない）、1（計画の競合）、2（停止）。`verify --plan PLAN_PATH [--target 案件]` はapply済みの計画から検査とレポートを作り直す（旧版の実行器で更新した案件向け）。旧版からの起動・競合・復旧・検査の項目は[安全な更新手順](SAFE_LOCAL_UPDATE.md)を参照。
+
+品質契約: `node tools/harness.mjs delivery check --contract work/quality/FEATURE.json --phase design|verify` は読取専用の参考診断。`delivery hashes --contract ...` はbasis/review hashの計算。終了0でも実行や業務受入の証明ではない。[形式と運用](DELIVERY_ASSURANCE.md)を参照。agentが日本語で観点と結果を説明し、利用者にJSON編集を求めない。
+
+テスト仕様書: `node tools/harness.mjs testspec check|contract|plan|report|coverage|draft` は `docs/product/tests/<機能名>-テスト仕様.md` を正本に、検査・品質契約の `testCases` の生成・改修の大きさ別の計画（小|中|大）・実行結果のレポート（承認者向け／開発者向け）・製品全体の網羅・既存テストからの逆起こしを行う参考記録。終了 0 / 1（指摘・空きあり）/ 2（引数・読取の失敗）。引数と形式は[テスト仕様書の使い方](TEST_SPECIFICATION.md)。
+
+設計書の作り直し: 旧形式（front matterに `doc_format: 2` が無い）の設計書を新しい形にする時に使う。ハーネスの更新の中では使わず、更新の後に別の作業として行う。手順・前提・承認のやり直しは[設計書の作り直し](DOCUMENT_REFORMAT.md)。
+
+```text
+node tools/harness.mjs docs reformat-plan [--out <フォルダー>] [--doc <path>…]   # before/・inventory.json・対応表.md を work/evidence/ の下の新しいフォルダー（既定 work/evidence/<YYYY-MM-DD>-設計書の作り直し/。日付はローカル日付。既にあれば拒否）に書く。docs/product/ は変えない
+node tools/harness.mjs docs reformat-check --plan <フォルダー> [--json]          # 写しの hash・対応表・移した先・作り直した文書の形を照合。すべて満たす時だけ終了 0、満たさない項目があれば一覧を出して終了 1
+```
+
+照合の要点: 見出しの移した先は `path#節` だけ（節の文字を変えたら「理由・備考」が必須）。表のキーは移した先にキーの文字列が、受入条件は旧と同じ本文（空白の違いは無視）が要る。`path` だけの移した先は「変更の履歴」と質問台帳の節の外を探し、質問台帳の節を指せるのは質問 `Q-xx` だけ。同じ文字の見出しが複数ある節は指せない。両方のコマンドは、承認待ち（`gate_status: pending`）の作業記録があると警告に一覧を出す（終了コードは変えない）。照合するのは inventory の項目だけで、箇条書き・説明文などは独立レビューが確かめる。
+
+`node tools/harness.mjs check` は役割のフォルダーの設計書の形も確かめる。新しい形（`doc_format: 2`）の文書の誤り（変更の履歴の節・見出し・日付・位置、役割の図と表の節、図の種類、閉じていない囲み、ディシジョンテーブルの列、理由の無い `該当なし`）は指摘になり失敗する。旧形式の件数と、本文の経緯らしき記述（日付付きの箇条書き・「から変更」など）は stdout の警告だけで、終了コードは変えない。
+
+審判: `node tools/harness.mjs verdict init|check add|check remove|run|status|revise --session ID` は、accepted 要件の受入条件ごとに検査コマンド（argv）を登録し、合否を検査の終了コードだけで `work/verdict/ID.json` に記録する。検査ファイルは `check add` の前に置く（`argv` 中の案件内の path の形のファイルが無ければ拒否）。`verdict run [--task ID] [--ac AC-01]` は fail ありで終了 1、拒否・stale・drift（承認で固定したファイルが変わった）で 2。`verdict run --expect-fail` は全件 fail を確かめて `baseline` を書く（AC ごとの記録を持ち、検査と検査ファイルが変わっていない AC は走らせずに前回の確認を引き継ぐ。報告の `ran` / `carried`）。要件が変わった後は `verdict init --reset`（承認済みなら先に `revise`）。人の関門は `approval create --gate verdict-contract`（承認後は要件・テスト仕様・ベンチマーク・検査ファイルを hook が凍結し、`check add / remove` を拒否。変えるなら `verdict revise --reason`）。検査の種類として `benchmark run --spec PATH --profile P --warehouse W [--min-pass 0.8] [--fixture DIR]`（正解 SQL と対象 SQL の結果集合の比較。合格率未満で 1、失敗で 2）と `expect run --pipeline 名前またはID --profile P --warehouse W [--max-failed 0]`（Lakeflow expectations の `failed_records` 合計。上限超えで 1、update 無しで 2。読むだけ）がある。形式・凍結・task の done との順序・未確認の事項は[審判の使い方](VERDICT.md)。`verdict run --cwd DIR` は検査の argv を DIR で起こす（verdict JSON・承認・drift・`result`・ログは本線のまま。DIR は案件の中の既存フォルダーだけで、外・存在しない path・ファイルは拒否。`--expect-fail` とは併用できない）。DIR が root 以外の時に記録した result は `cwd` 付きになり、task の done と依存の確認では pass と数えない（本線で `--cwd` なしで回し直す）。drive の worktree の審判は同じ検査を記録しない run で回す。
+
+駆動役: `node tools/harness.mjs drive --session ID [--provider claude|copilot|vscode] [--max-usd N] [--max-ai-credits N] [--max-iterations N] [--max-wall-minutes N] [--max-parallel N] [--once] [--dry-run]` は、作るもの（`product-intent`）と審判（`verdict-contract`）が承認済みの session の task を、依存順に無人で回す（touches が交わらない task は `--max-parallel`（1〜4、既定 2）まで同時に。依頼の枝への merge から review-context までと、seal から done・片付けまでは 1 本ずつ。独立 reviewer はその外で並行に走る）。task ごとに `tmp/worktrees/<TASK>` の worktree で implementer を起こし、`verdict run --task T --cwd <worktree>` と同じ検査（と回帰）を審判の記録（`work/verdict/<S>.json`）に書かない形で回し（記録しない run。報告の形・終了コードは同じで、ログは本線の `work/evidence/verdict/`、根拠は出来事 `verdict`・`regression` に残る）、合格した実装だけを依頼の枝へ merge し、merge の後に本線（`--cwd` なし）でその task と done 済みの task の AC を回し直して記録に書いてから、別プロセスの独立 reviewer の受領証で done にする（done と依存の根拠は merge の後の本線の審判の結果だけ）。全 task が done になると全件の `verdict run` と統合契約を確かめ（局面 F）、人の確認待ち（`awaiting-human`）で止まる。終了コードは 0（局面 F に合格して人の確認待ち、または `--dry-run` / `--once` の正常終了）、1（止まって人へ。理由コード付き）、2（引数・読み取りの失敗）。止まる理由の例: `prerequisite`（承認・git・task の前提が欠けた）、`nothing-runnable`（進められる task が無い）、`retry-limit`（同じ task が 3 回 fail）、`provider-exit`、`hook-deny`、`frozen-changed`、`touches-outside`（ファイルの glob を宣言した task の枝が宣言の外のファイルを変えた。審判と merge の前に止まり、task は `blocked`）、`verdict-stale`、`merge-conflict`、`budget-iterations`・`budget-wall`・`budget-ledger`、`design-heading-missing`（終わっていない task の設計書に task ID か AC を本文に含む見出しが無い。起動の前の前提検査で見る）、`too-many-artifacts`、`post-merge-verdict`（merge の後の本線の審判が不合格。task は `blocked`）、`review-unusable`（reviewer の出力が 3 回とも使えない）・`seal-failed`（受領証を作れない）・`reviewer-modified`（reviewer が review worktree の `work/` の外を変えた・review worktree で commit や checkout をした・reviewer の間に新しい枝ができた（`git switch -c`、切り替えない `git branch`、作ってから detached に戻したものも。本線の枝と、drive の状態にある（この drive が扱っている・前回から引き継いだ）task のうち reviewer の起動の時点で終わっていない（`done`・`cancelled` でない）ものの `drive/<TASK>`（並行の lane が作る・消す。状態にまだ無い task の名前の枝は数える）は数えない。起動の時点で終わっていた task の名前の `drive/<TASK>` と、reviewer の対象の task 自身の `drive/<TASK>`が新しくできたら数える）・review worktree で既にある枝に切り替えた・reviewer の間に既にある枝を動かした・消した（本線の枝と、drive の状態にある task のうち reviewer の対象の task 以外の `drive/<TASK>` は、終わった task のものも数えない。対象の task 自身の `drive/<TASK>` は数える）・reviewer の間にタグ（`refs/tags`）を作った・動かした・消した（drive はタグを作らないので、どのタグも数える）・reviewer の間に本線の `work/` の外が変わった。新しくできた枝は review worktree を消しても repo に残るので、停止の文言のとおり `git log <枝>` で中身を確かめ、要らなければ `git branch -d <枝>` で消す。`-d` が拒む（本線に無い commit がある）時は消さずに残し、捨てるかは人が決める（強制削除は案内しない。名前に英数字と `/._-` 以外を含む枝はコマンドの形で示さない）。既にある枝への切り替えは、前からある枝なので削除を案内しない。動いた枝は停止の文言に元の commit と今の commit を示す。消えた枝は停止の文言のとおり `git branch <枝> <元の commit>` で作り直せる（名前に英数字と `/._-` 以外を含む枝はコマンドの形で示さない）。どちらも戻すかは人が決める。タグの変化も review worktree を消しても repo に残り、停止の文言に、作ったタグは今の値、動いたタグは元と今の値、消したタグは元の値を示す。どうするかは人が決める（強制の操作は案内しない）。drive は枝・タグを消さない・戻さない。本線の `work/` の外の変化は、他の task の本線の審判が ignore されない副産物を残しても止まるので、そういう副産物は `.gitignore` に入れる。reviewer が非 0 で終わった時も先に review worktree の HEAD・枝・`work/` の外を見て、変化があれば `provider-exit` ではなく reviewer-modified にし、元の停止（`provider-exit` とその文言）を停止の文言に残す。本線の変化が reviewer の他の停止（`provider-exit` など）や fail と重なった時は、元の停止のコードと文言（fail は要約と所見）を停止の文言と出来事 `mainline-modified` の `replaced` に残す。いずれも task は `blocked`）、`dependency-stale`（drive の中の task の遷移で依存先の受領証の検査が通らない。記録を commit して終了 1）、`phase-f-verdict`・`phase-f-integration`、`vscode-handoff`。implementer の枝が task の設計書を変えても `frozen-changed` で止まる。merge の後に止まった時は、drive が記録を commit してから worktree と `drive/<TASK>` の枝を片付ける。人が原因を直し、task が `blocked` なら `ready` に戻して同じ drive を打つと、implementer を起こさずに本線の審判と独立レビューから再開する（試行の番号・レビューの回は前回の続きで、既存の証拠・review を上書きしない）。git などの想定外の失敗は状態に `error` を残して終了 2。状態は `work/drive/<S>.json`、出来事は `work/drive/<S>.jsonl`（`drive` だけが書き、AI の直接編集は hook が止める）。provider の起動引数は canary で実 CLI を起こして分かった事実に合わせてある（2026-11-05、Windows、Claude Code 2.1.318 / GitHub Copilot CLI 1.0.105、試験用の案件）。確かめたこととまだ確かめていないことは provider の互換性の文書にある。Copilot で `--max-ai-credits` を省くと 30（Copilot CLI の最小値）を予約して渡し、copilot の時に 30 未満を渡すと起動の前に拒む。流れと止まった時の戻し方は[タスクと現在地の運用](TASK_VISIBILITY.md)、起動引数は[provider の互換性](PROVIDER_COMPATIBILITY.md)、順序は下の「Bounded loop」の節。
+
+通常はユーザーではなくエージェントが操作します。以下は1行コマンドです。Windowsでbashの `\` 継続を使わないでください。
+
+## 案件を作る（new-project.mjs）
+
+ハーネスを置くフォルダー（clone・ZIP展開先）のCLIで、まだ無いフォルダーに案件を作る。ハーネスのフォルダーでは開発せず、案件のフォルダーで開発する。案件の中の `tools/new-project.mjs` は使わない（ハーネスのフォルダーでないと止まる）。
+
+```text
+node <ハーネスを置くフォルダー>/tools/new-project.mjs --target <案件を作るフォルダー> [--name <案件名>]
+node <ハーネスを置くフォルダー>/tools/new-project.mjs --help
+```
+
+- `<ハーネスを置くフォルダー>`: ハーネスを取得して置いた場所（例 `D:/tools/databricks-dev-harness`）。取得先は検証済みの配布版であること（`--source` は取らず、この script のある所を取得先にする。配布物の `<版>/files/tools/new-project.mjs` から起動した時は、`manifest.json` のある `<版>` を取得先にする）。
+- `--target <案件を作るフォルダー>`: まだ無いフォルダー（例 `D:/projects/sales-operations`）。親のフォルダーが無ければ作る（始める前の確認をすべて通った後、[1/3] の中で作り、作ったことを表示する。リンクを通る場所・親がファイルの時は作らずに止まる）。ハーネスのフォルダー自身・その内側・外側は不可（配布物の形 `<版>/files/tools/new-project.mjs` から起動した時は、`<版>` を置いたハーネスのフォルダーとも比べる）。
+- `--name <案件名>`: 英小文字で始め、英小文字か数字で終わる、英小文字・数字・ハイフンの1〜63文字（例 `sales-operations`）。省くと `--target` の最後のフォルダー名。
+- 3段を順に行う: [1/3] 案件のファイルを作る（`create-project` と同じ）、[2/3] 案件のフォルダーで `node tools/harness.mjs setup --project-name <案件名> --skip-agent-skills`（同梱Skills。外部に接続しない）、[3/3] 案件のフォルダーで `npm ci --ignore-scripts --no-audit --no-fund`。
+- 終了コード: 0（3段とも成功。案件のフォルダーと次にすること（そのフォルダーを Claude Code か GitHub Copilot で開く、日本語で依頼する、接続は後でsetup、更新は[安全な更新手順](SAFE_LOCAL_UPDATE.md)）を表示）、2（停止）。始める前の確認で止まる時は何も書かない: 案件を作るフォルダーが既にある（空でも）、ハーネスのフォルダーと重なる、案件の中の配布物の写し（`.harness/updates/sources/` の下など）から起動した、取得先が配布版でない、名前が規則に合わない、未知の引数・同じ旗の重複・値の無い旗、`--profile`・`--host`、親（か、その上）がファイル、リンクを通る場所。取得先の検証も親のフォルダーを作る前に行う。親のフォルダーを作った後に [1/3] で止まった時（作っている間に別のものが同じ場所を作ったなど）は、作った親のフォルダー（中は空）を済んだこととして表示する。setup・`npm ci` の段で止まった時は、済んだ段・止まった段・理由・次に打つコマンドを日本語で表示する（作ったファイルは消さない。同じ `new-project.mjs` をやり直すとフォルダーが既にあるので始める前の確認で止まるため、表示されたコマンドで続ける）。
+- しないこと: GitHub・Databricksへの接続（`--profile`・`--host` は受け付けない）、ハーネスのフォルダーへの書き込み、既にある案件の作り直し（更新は[安全な更新手順](SAFE_LOCAL_UPDATE.md)）、アプリの依存の導入。
+- Databricksへの接続は、作った後に案件のフォルダーで `node tools/harness.mjs setup --project-name <案件名> --profile <プロファイル名> --host <ワークスペースのURL>`。
+
+個別に打つ方法（途中の段からやり直す時など）。値は上と同じ:
+
+```text
+node <ハーネスを置くフォルダー>/tools/create-project.mjs --source <ハーネスを置くフォルダー> --target <案件を作るフォルダー> --name <案件名>
+cd <案件を作るフォルダー>
+node tools/harness.mjs setup --project-name <案件名> --skip-agent-skills
+npm ci --ignore-scripts
+```
+
+`create-project` はファイルの生成だけで、setup・依存の導入・認証・GitHub作成・Databricks配備を行わない。中断・失敗の扱いは[新規案件の作成](NEW_PROJECT.md)。
+
+## Intake / 人の判断
+
+API/分析/MLなど全対象の具体例は[PLATFORM_PLAYBOOK](PLATFORM_PLAYBOOK.md)へ。対象を複数発見し、必要な質問/公式技能/検証をintakeへ渡せます。分類は承認ではありません。
+
+```text
+node tools/harness.mjs workload list
+node tools/harness.mjs workload resolve --prompt "UI不要のApps REST APIとLakebase"
+node tools/harness.mjs route --prompt "まず要件を議論したい" --intent define
+node tools/harness.mjs intake create --title "受注API" --summary "合意前の要求" --workload api --workload lakebase
+npm run scaffold -- plan --kind api --name orders-api
+npm run scaffold -- plan --kind analysis --name demand-exploration
+```
+
+`--workload`の繰返しは完全な明示選択、`--without`は除外です。`scaffold --name` はコードの出力先の名前で、英小文字・数字・`-` だけを使います（文書の名前ではありません）。API/analysis生成物はtests/fixtures内の非deploy契約で、profile不要。実装用runtime・DB・Databricks環境は承認後に別途整えます。
+
+```text
+node tools/harness.mjs intake create --title "受注更新" --summary "毎日取り込み再実行可能にする" --source docs/product/intake/受注更新の依頼メモ.md
+node tools/harness.mjs intake show --id INTAKE_ID
+node tools/harness.mjs intake answer --id INTAKE_ID --question Q-01 --answer "運用担当の照合作業を短縮する" --actor product-owner
+node tools/harness.mjs intake approve --id INTAKE_ID --actor product-owner --evidence "ユーザーの明示決定への参照"
+```
+
+日本語titleだけでも作成可能。文書の名前は `--title` から付きます（例: `受注API-要件定義.md`）。`--name` は日本語の業務名で、同じ題名とぶつかる時だけ渡します。英字のスラッグにしません（題名が日本語なのに `--name` が日本語の文字（かな・漢字）を含まなければ、文書を作らずに止まります）。名前の決まりは [DOCUMENTATION_STANDARD](DOCUMENTATION_STANDARD.md) の「文書の名前」。資料はrepo内・許可拡張子・50MB以下。material questionsに回答し、feature固有の受入条件をrequirementに定義してから承認します。`intake approve` が固定する文書（`artifactHashes` に sha256 を入れ、frontmatter を `accepted` にする）は、その機能の要件定義・機能設計と、新しい依頼ではベンチマーク（`docs/product/requirements/<機能名>-ベンチマーク.md`）です。ベンチマークの無い旧形式の依頼は要件定義・機能設計の 2 件のまま。承認の時に表の中身は検査しません（中身は審判の `benchmark run` が見ます）。資料からの回答と人の決定を区別し、エージェントが本人を名乗って承認してはいけません。
+
+```text
+node tools/harness.mjs approval create --session SESSION_ID --gate ui-mock --actor product-owner --evidence work/evidence/mock-review.md --artifact apps/sales/src/App.tsx --artifact apps/sales/src/fixtures.ts --ui-contract docs/product/ui/売上管理-画面契約.json
+node tools/harness.mjs delivery ui-approval-check --approval work/approvals/SESSION_ID/ui-mock.json --session SESSION_ID --app-root apps/sales
+```
+
+reviewにはjourney・状態・desktop/narrow/keyboard証拠・人の決定を記載。hashは変更を検出しますが本人認証ではありません。正式採用した[UI対応契約](UI_RUNTIME_FIDELITY.md)では、UI設計からApps/実部品を既定とし、契約と独立レビューも必要です。通常buildの前に現session/appと承認の一致を再検査します。旧承認は保存して再確認します。
+
+### 案件の board（board）
+
+```text
+node tools/harness.mjs board [--port 4180]   # 0 は空いている番号。127.0.0.1 だけで待ち受け、token 付きの URL を出す。止めるには Ctrl+C
+```
+
+作業記録のカード・人の判断待ち・動作状況・設計とテストの閲覧・配備の記録を 1 画面で出す。関門のボタン（作るものの決定・画面の承認・配備の承認）は、判断の文を `work/evidence/board/` に書いてから既存の `intake approve` か `approval create` を呼ぶだけで、承認のファイルを直接書かない。配備の承認は承認を記録するだけで、配備はしない。API は起動ごとの token（`X-Board-Token`）・Host・Origin を確かめる。待ち受けられない時（番号が使用中・番号の形が違う）は日本語の理由で終了 2。エージェントの起動・Mermaid の描画・却下のボタンは無い。詳しくは[案件の board の使い方](PROJECT_BOARD.md)。
+
+## Scaffold — planを確認してからapply
+
+案件の環境・操作・権限・費用・期限を持つ承認台帳は
+[SCOPED_APPROVALS](SCOPED_APPROVALS.md)を参照。`approval-scope record/check/revoke`は
+旧gateを解除せず、実行許可・実CLI/DB操作を行わない。ローカルの記録・照合・撤回までを正式採用した限定機能である。
+
+```text
+npm run scaffold -- plan --kind app --purpose mock --name sales-insights --profile sales-dev --host https://YOUR-WORKSPACE.cloud.databricks.com
+npm run scaffold -- apply --plan work/scaffolds/PLAN_ID.json --yes
+```
+
+固定versionの公式manifestからplugin・resource・MUST rulesを収集します。planのmissingを解決し、planを作り直します。rules全体の承認は `--rules-approval PATH`、before-init rulesごとの証拠は `--rule-evidence RULE_ID=PATH` を使います。JSONの形式・rule ID・manifest hashはplanで確認してください。未知keyやplatform生成値を上書きしません。initとvalidateまででdeployは行いません。完全解決済みのCLI確認を自動応答する場合だけplan時に明示 `--auto-approve` を指定します。
+
+rules承認ファイルとbefore-init証拠の最小形式は以下です。値は実際のplanと確認結果に置き換えます。appkit-rulesはエージェントの規則確認の記録であり、本人の画面・権限承認の代わりにはなりません。
+
+```json
+{"gate":"appkit-rules","decision":"approved","actor":"implementing-agent","evidence":"work/evidence/appkit-rules-review.md","manifestSha256":"64-character-hash-from-plan"}
+```
+
+```json
+{"ruleId":"rule-id-from-plan","status":"passed","summary":"実際に確認した結果","verifiedAt":"2026-09-04T00:00:00Z"}
+```
+
+mockでも公式CLIのinitにはworkspace認証が必要です。明示profile/hostの開発接続だけを検証し、live-data feature/resourceを禁止します。profile未指定ならinitへ進みません。生成Bundleはfixture-only名へ退避し、誤deployを避けます。本データ接続時は同じappを通常buildで延長し、接続/権限/Bundleを別の統合設計で確認します。integration目的の再initと別appへの承認流用は拒否します。隔離Bundle/markerを自動解除しません。Lakebase/Genieの既存再利用か新規作成かは先に人が決めます。APIはinstalled AppKit docsで確認します。
+
+applyはplanと出力先の両方をlockします。同じ出力先への並行生成は拒否。中断した場合は実行processと生成物を調べてから、そのplanと `.harness/runtime/scaffold-targets/` の該当lockだけを回復してください。部分生成物を黙って上書き・削除しません。
+
+```text
+npm run scaffold -- plan --kind data-update --name orders --source-table dev.bronze.orders --target-table dev.silver.orders --key order_id --sequence-by updated_at
+npm run scaffold -- plan --kind genie --name sales-genie --table dev.gold.sales --question "先月の地域別売上は？" --question "前年との差は？" --question "返品除外売上は？"
+npm run scaffold -- plan --kind metric-view --name sales-metrics --source-table dev.gold.sales --dimension "region=region" --measure "revenue=SUM(amount)"
+```
+
+local scaffoldもdraftです。dataは生成Python契約試験と実Delta試験、Genieは期待結果を埋めたbenchmark、Metric Viewsは意味・権限・粒度を検証します。data jobは承認後に引数へ `--execute` を追加するまでSpark書込へ進みません。Genieのresourceは `resources/drafts/`、Metric SQLはdraft名で保存されます。generatorはDDL・本番操作を実行しません。
+
+```text
+npm run scaffold -- plan --kind local-db --name sales
+npm run scaffold -- apply --plan work/scaffolds/PLAN_ID.json --yes
+```
+
+`--kind local-db` は、Lakebase を使うアプリの統合の試験をローカルの永続 DB（PostgreSQL）で回す雛形を `tests/local-db/<name>/` に出します（`db-target.mjs`・`pg-cluster.mjs`・`seed.mjs`・`playwright.live.config.mjs`・`live.spec.mjs`・`README.md` と目印 `.harness-local-db.json`。`purpose: "local-persistent"`・`deployReady: false`）。plan は実行するコマンドを持たず、雛形の sha256 を束ねます。apply は sha256 を再照合し、既存のファイルを上書きしません。App は作り直さず、`package.json` も書き換えません（scripts の足し方は生成された README）。DB の起動・seed・e2e は生成物を案件が実行する時だけ動き、scaffold は実行しません。AppKit・Lakebase の版への適合と実データ e2e の実機の確認は未確認です。
+
+## Sessions / knowledge
+
+配備停止制御の固定fixture試験は [DEPLOYMENT_SIMULATION](DEPLOYMENT_SIMULATION.md) を参照。`deployment simulate` は合成結果だけを使い、Databricksを操作しない。実アプリのbuild/testやlive稼働の証拠ではない。
+
+タスク一覧・現在地・focus付き再開は[TASK_VISIBILITY](TASK_VISIBILITY.md)を参照。通常はagentが`task create/update`を操作し、`status`の同じ記録からチャットの一覧を返す。`context --session ID`は読み取りのみ、`status --write`だけが`work/STATUS.md`を生成する。
+
+`task coverage --session ID` は読み取りだけで、要件の受入条件ごとに task の無い ID（`withoutTasks`）と cancelled の task だけの ID（`onlyCancelled`）を JSON で返す。session をまたいで同じ要件の task を数える（[タスクと現在地の運用](TASK_VISIBILITY.md)の「受入条件ごとの task の網羅」）。
+
+`task create --touches apps/sales/**,uc:main.sales.orders,screen:UI-01` は、その task が触る範囲（ファイルの glob・`uc:catalog.schema.table`・`screen:UI-NN`。触らない時は `uc:none`・`screen:none`）を宣言する。1 回で渡しても `--touches` を繰り返して渡しても、カンマはブレース `{}` の外だけで割る（`src/{a,b}/**` は 1 件）。変更は `planned` / `blocked` の間だけ（`task update --touches`）。欄の無い旧 task は `[]`（宣言なし）として読む。形の検査はしない。駆動役は 3 種類を全部宣言して交わらない task だけを同時に起こし、宣言が欠ける・判定できない形の task は 1 本だけで走らせる（書き方と判定できない形は[タスクと現在地の運用](TASK_VISIBILITY.md)）。
+
+```text
+node tools/harness.mjs session checkpoint --id SESSION_ID --summary "確認済み現状" --next "次の具体的な行動" --evidence work/evidence/test-run.md
+npm run knowledge:add -- --scope product --title "営業日境界" --body "業務日をAsia/Tokyo 05:00で区切る" --confidence high --source docs/product/decisions/ADR-0001-営業日の区切りを決める.md --applies-to "受注集計のみ" --review-after 2026-12-01
+```
+
+通常はintake createが作ったsessionを使います。既存のaccepted requirementから別sessionを開始する場合はsession:startでリンクし、人の決定を示す証拠をapproval create --gate product-intentで記録してください（intakeを持つrequirementはintake approveを使います）。checkpointはsummaryとnextが必須。pending gateを飛ばしてimplementへ移せません。1 回の checkpoint の上限は `--summary`・`--next`・`--decision`・`--blocker` が各 500 字、`--evidence` が 1000 字です（空白を詰めた後の、Unicode の文字（コードポイント）単位の数。ふつうの日本語 1 字は 1。濁点が分かれた仮名や結合する絵文字は見た目より多く数えます）。超えると作業記録を書かずに拒み、欄・字数・上限を表示します（黙って切りません）。詳しい内容は task・`work/evidence/`・実行計画に置き、作業記録には参照（task の ID・ファイルのパス）だけを書いてください。上限は 1 回分だけで、作業記録の合計は抑えません。`context` と会話の開始時の表示に「記録の大きさ」が出て、64KB を超えると短くする案内が出ます（駆動役 `drive` が自分で書く停止の記録には上限を掛けません）。knowledgeはsource/confidence/適用範囲必須、既定90日後再確認。ファイル名は題から付けた `docs/product/knowledge/<題>.md`（例: `営業日境界.md`。日時は付けず、登録時刻は `recorded_at` に残る）で、同じ名前があれば `-2`、`-3` …を付けます。`--supersedes docs/product/knowledge/<旧い知見の題>.md`で旧項目をsupersededにしINDEXにも記録します。
+
+## Bounded loop
+
+```text
+npm run loop -- init --session SESSION_ID --provider manual --max-iterations 8 --max-wall-minutes 120
+npm run loop -- show --id LOOP_ID
+npm run loop -- run --id LOOP_ID --execute
+npm run loop -- record --id LOOP_ID --outcome progress --summary "sliceを検証" --evidence work/evidence/slice.md
+npm run loop -- gate --id LOOP_ID --gate ui-mock
+npm run loop -- approve --id LOOP_ID --evidence work/approvals/SESSION_ID/ui-mock.json
+npm run loop -- stop --id LOOP_ID --outcome cancelled --reason "安全に中断"
+```
+
+manualは今のチャットで実装しchecks/stateをCLIに記録。headlessはproviderをclaude/copilotにし `--isolation-evidence work/evidence/isolation.json` を指定します。隔離記録を現在のsession/provider/branchと期限・根拠hashへ結び付け、init時のbyte hashを固定します。旧4項目だけの記録やpathのみの旧loopは実provider起動に使えません。以下は書式例で、承認や実際の期限・hashを自動で与えるものではありません。
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "loop-isolation",
+  "sessionId": "SESSION_ID",
+  "provider": "claude",
+  "branch": "codex/PRODUCT_BRANCH",
+  "status": "approved",
+  "credentialScope": "development-only",
+  "sandbox": "確認したOS隔離方式と開発用資格情報の制限",
+  "actor": "実際に判断した環境管理者",
+  "issuedAt": "2026-09-27T00:00:00Z",
+  "expiresAt": "2026-09-28T00:00:00Z",
+  "evidence": [{"path": "work/evidence/environment-review.md", "sha256": "根拠ファイルの実際のSHA-256"}]
+}
+```
+
+記録だけでsandboxは作られません。実際に隔離環境を用意します。approved/actor/hashは本人認証・現在の資格情報/OS隔離の実証ではありません。Claudeのauto permissionもOS隔離ではありません。`loop run`はdry-runが既定。実行前後と完了直前にpolicy/requirement hashを確認。隔離記録は発行から最大30日で、未発効・期限切れ・根拠変更・branch変更を次の実行境界で拒否しblockedにします。旧loopや証拠を書き換えず、環境を再確認して新loopを初期化します。policy変更は別のレビュー済みloopに分けます。未record反復の黙った再実行は拒否します。
+
+費用上限の範囲に注意してください。maxUsd/maxAiCreditsはprovider一回の起動へ渡す値です。同一checkoutのheadless runnerを固定の共有台帳で予約制御します。実起動には隔離記録に加え `work/budgets/headless-policy.json` が必要です。人が決めた費用枠と根拠をagentが記録し、loop initが版を固定します。Claudeには `--max-usd` の明示が必要、Copilotの `--max-ai-credits` 未指定時は30 credit（Copilot CLI 1.0.105が受け付ける最小値。実際に起動して確認）を予約し、同じ値をproviderへ渡します。copilotの時に30未満を渡すと、drive・loopは起動の前に拒みます（`--max-ai-credits は 30 以上で指定してください（Copilot CLI の最小値）`。claudeの時はこの値を見ない）。方針の形と予約の扱いは次の段落のとおりです。
+
+方針は `schemaVersion:1, kind:headless-budget, status:approved, actor, limits:{usdMicros,creditMicros}, evidence:[{path,sha256}]`。1 USD/creditは1,000,000単位、非負safe整数で指定します。実際の費用判断なしにapprovedを記入しません。initが `work/budgets/headless-reservations.json` を作り、実起動前に上限額を原子的に予約します。予約は実支払額ではなく、成功・失敗・中断でも保持します。新loop/sessionでも残枠は共通です。台帳消失・方針変更・上限不足は停止し、削除や新loopでリセットしません。既存loopがあり台帳未導入の場合も自動移行しません。
+
+1 起動あたりの上限（drive の `--max-usd`・`--max-ai-credits`）と台帳の大きさの決め方:
+
+- 予約の総額: 台帳の予約は 1 起動に 1 つで、額は 1 起動の上限そのもの（実費ではない）。予約の総額は「起動の数 × 1 起動の上限」になる。1 task は少なくとも 2 起動（implementer と reviewer）を使い、審判・reviewer の不合格による再試行や reviewer の起こし直しで増える。
+- 起こさずに待たせる時（`hold`）: 動いている task がある時、drive は新しい task を起こす前に起動の見込み（反復の上限の残りと台帳にあと入る起動の数の小さい方）を読む。動いている task がまだ使う起動（task ごとに implementer・reviewer のうちまだ一度も起こしていない役の数。再試行は数えない）と新しい task の 2 起動分がその見込みに入らなければ、その task を起こさず出来事 `hold`（`reason: "budget"`）を書く。見込みを読めない時（壊れた台帳など）も起こさず、`hold` に `error` を添える。
+- 最初の 1 本: 動いている task が無い時は今までどおり起こし、台帳が尽きれば予約の時に `budget-ledger` で止まる。
+- 台帳の大きさの目安: ここから導くと、同時に N 本を最後まで回すには台帳に少なくとも 2N 起動分（例: 1 起動の上限 1 USD で 2 本なら 4 USD）が要り、再試行の分はさらに要る。この目安はコードからの導出で、N=3 以上は試していない。
+- 予約と実費の比（観察）: 実際の起動での観察（2026-11-07、Windows、Claude Code 2.1.318 / GitHub Copilot CLI 1.0.106、小さな task の 1 回の観察）では、Claude は 4 起動で予約 4 USD に対して実費の計 1.814 USD（1 起動 0.27〜0.65 USD）、Copilot は 2 起動で予約 60 credits に対して実費 0.66 と 0.33 の計 0.99 premium requests だった（account が legacy 課金の表示で AI credits の値は出ず、単位が違うので換算しない）。予約は実費よりずっと早く尽き、Copilot の reviewer 2 本は台帳（60 credits）を使い切って起動しなかった。
+- 確かめていないこと: 別の大きさの task・別のモデル・別の版での比。
+
+実績精算/返却・承認済み増額の移行操作は未実装です。通常のIDE対話、直接CLI、別checkout/worktree、runner外のreview、check内の外部呼出し、Databricks compute等はこの台帳の対象外です。provider側の厳密な課金停止や、案件全体の総費用上限を保証するものではありません。厳格な総費用制限が条件なら課金側の制限と対象全経路の管理が必要です。
+
+1プロセスずつ時間制限します。実行中はrecord lockを保持するためloop stopは割り込めません。先にterminal/container側で停止し、子・孫プロセスの終了を確認します。crash後にlockが残る場合は記載PIDと副作用を調査してからそのrecordの.lockだけを解除し、outcomeを記録するかcancelしてください。孫プロセスの完全停止はOS/container側の責任です。費用はprovider側でsoft/hard上限を確認し課金側予算も設定します。hooksのcheckpoint要求は意味理解・自動要約ではありません。
+
+監査是正後は、sessionがblocked/completed/pendingなら後続のloop処理を開始できません。sessionの完了も、関連loopにpending gate、未完了iteration、実行中lockがあれば拒否します。`session close --outcome blocked` は非同期実行中にも記録できますが、既に始まったprocessを強制停止した意味ではありません。実行結果が戻った境界で後続を止めます。terminal loopの未解決記録を消して完了にせず、旧sessionをblockedで残し、承認範囲と副作用を確認して新sessionに引き継ぎます。
+
+### loop の checks の決まり方
+
+`loop init` の checks は次の順で決まり、loop の記録の `checksSource` に残る: `harness.config.json` に `loop.checks` があればそれ（`config`）。無くて `work/verdict/<S>.json` がある session では `node tools/harness.mjs verdict run --session S` の 1 本（`verdict`。案件の受入条件の検査で回す）。どちらも無ければ従来の既定（`default`）。
+
+### 駆動役（drive）の順序
+
+`node tools/harness.mjs drive --session S` は、loop と同じ上限（`harness.config.json` の `loop` の反復・壁時計・1 プロセスの時間）と、`work/budgets/headless-policy.json` がある案件では同じ予算台帳を使う。provider の 1 起動（implementer も reviewer も）が 1 反復（同時に動く task の起動も 1 つずつ数え、番号は重ならない）。1 task の流れは直列で、審判に合格した task だけを依頼の枝へ入れる。
+
+```text
+select → worktree → implementer → (commit・work/ を除く) → 凍結ファイルの検査 → verdict run --task T --cwd <worktree>（記録しない run）
+      → 回帰（done 済み task の AC を同じ worktree で、記録しない run） → merge（ff-only、だめなら squash）→ 本線で審判を回し直す（記録に書く）→ 記録を commit
+      → review-context → review worktree を切る ┄（本線の順番待ちの外）┄ reviewer（別プロセス、cwd は review worktree）
+      → （本線が進んでいれば、その task の AC を本線で記録しない run で回し直す）→ seal → task done → worktree を消す → 次の task
+```
+
+- 始める前に前提を確かめる（作業記録が active、`product-intent` が承認済み、`ui-mock` の受領証があれば承認済み、`verdict status` が承認済みで stale でない、枝が `main` / `master` でなく `work/` の外に未 commit が無い（`work/` は drive が記録として commit する）、進められる task がある、他の drive が動いておらず前回の worktree（review worktree `tmp/worktrees/<TASK>.review` を含む）が残っていない）。1 つでも欠ければ何も起こさず `prerequisite` で止まる。
+- select は `depends_on` が全部 done の `planned` / `ready` の task を ID 順に見て、動いている task の全部と同時に走らせてよいもの（touches の 3 種類（ファイル・`uc:`・`screen:`）を全部宣言し、依存（推移的）が無く、どれも交わらない）を `--max-parallel N`（1〜4、既定 2）まで起こす。前回の drive が残した `running` / `verifying` の task（再開）と、touches の宣言が欠ける・判定できない task は、動いている task が無い時に 1 本だけで起こす。動いている task があって起こせない task は、出来事 `hold`（`task`・`reason`（`undeclared`・`undecidable`・`depends`・`overlap`、同じ受入条件 ID を `done_when` に書いた task 同士の `shared-ac`）・`with`（相手）・`owner`（宣言の欠けた側）・`values`（交わった値・欠けた種類））に 1 回だけ書く（上限で待つだけの task は書かない）。出来事 `select` の `concurrent` は起こした時に動いていた task。動いている task がある時は、起動の見込み（反復の上限の残りと台帳にあと入る起動の数の小さい方）から動いている task がまだ使う分（1 本につき implementer と reviewer の 2 から使った数を引いたもの。再試行は数えない）を引いて 2 未満なら、その task も起こさず `hold`（`reason: "budget"`・`room`・`needed`・`reserved`）に書く（予約が正本で、動いている task が無ければ今までどおり起こす。`--dry-run` の `parallel`・`holds` も同じ見込み）。
+- 同時に進むのは implementer の試行（worktree → implementer → worktree の審判と回帰）と独立 reviewer。本線を触る所は本線の順番待ちで 1 本ずつ（先に審判を終えた task から。後の枝は squash で入る）で、2 回に分かれる: 1 回目は merge → 本線の審判 → 記録の commit → review-context → `verifying` → review worktree（`git worktree add --detach tmp/worktrees/<TASK>.review <その時の HEAD>`）を切るまで、2 回目は review worktree の片付け → （reviewer の間に本線の HEAD が進んでいれば、その task の AC を本線で記録しない run で回し直し、不合格なら `post-merge-verdict` で止まる。出来事 `post-merge-verdict` の `recheck: true`）→ seal → done → 片付けまで（merge 済みの再開を含む）。reviewer はその間の順番待ちの外で走るので、先の task の reviewer の間に後の task の merge と本線の審判が進む。受領証は審判の記録全体ではなく、その task の AC の検査と結果の digest を結ぶ（[審判の使い方](VERDICT.md) の「受領証が結ぶ審判」）ので、他の task が記録を書いても失効しない。同じ受入条件 ID を `done_when` に書いた task 同士と、done 済みの task と受入条件を共有する task は並行にしない（`shared-ac`）。reviewer-modified は review worktree の `git status` と HEAD と今の枝、reviewer の起動の直前と直後の repo の枝とタグの一覧（`refs/heads`・`refs/tags`。`refs/remotes` は見ない。数えない枝は上の `reviewer-modified` の説明のとおり（本線の枝と並行の lane の `drive/<TASK>` は除く。起動の時点で終わっていた task の `drive/<TASK>` は、作成では数え、移動・削除では数えない。reviewer の対象の task 自身の `drive/<TASK>` は数える）。タグは作成・移動・削除をどれも数える。直前か直後の一覧が読めなければ、新しい枝・枝の移動・削除・タグは数えない（review worktree の今の枝は見る））に加え、1 回目の順番待ちの最後と 2 回目の始めの本線の `work/` の外の状態でも見る。worktree の審判と回帰は審判の記録に書かない run（記録しない run）なので審判の順番待ちを通らず、他の task の merge から done の間も待たずに進む。記録を書く `verdict run`（merge の後の本線の審判と局面 F の全件）は 1 本ずつ。worktree の回帰は worktree を切った時に done だった task だけ、凍結の検査の差分は worktree の基点から。
+- 同時に動いている task のどれかが止まったら、新しい task を起こさず、動いている task を終わりまで進めてから、最初の停止の理由・文言で 1 回だけ止まる（checkpoint と記録の commit は 1 回。他の停止は文言に並べ、状態の `stops: [{ task, code, text }]` に全部残す）。状態の `budgets.maxParallel` は同時数の上限。`--dry-run` は次に起こす組（`parallel`）と起こせない task の理由（`holds`。上限で待つ task は `limit`）も出す。`--max-parallel 1` では並行の無い時と同じ順番・結果。
+- worktree は `git worktree add tmp/worktrees/<TASK> -b drive/<TASK> <依頼の枝>`。implementer は worktree を cwd に、reviewer は review worktree（記録の commit の後の本線の HEAD を detached で切ったもの。書いても本線に入らないが、書かない約束は同じ）を cwd に、別プロセスで起こす。reviewer の後、drive は review worktree の hook の記録を証拠へ写し、`work/` の外の変化と、review worktree の今の枝の名前（`branch`。detached なら `null`）と reviewer の間に新しくできた枝（`createdBranches`）と、既にある枝の移動（`movedBranches`。各要素は `name`・`from`・`to`）・削除（`deletedBranches`。`name`・`from`）、タグの作成（`createdTags`。`name`・`to`）・移動（`movedTags`。`name`・`from`・`to`）・削除（`deletedTags`。`name`・`from`）を `review-worktree-changes.json` に残してから worktree を消す（`from` は起動の直前の値、`to` は直後の値で、枝と軽量タグは commit、注釈つきタグはタグの object。タグと枝の移動・削除のキーは後から足したもので、今までのキーは変えない。`--force` は使わない。枝・タグは消さない・戻さない。出来事 `review-worktree`）。人が消す時も強制しない（会話の hook の command-policy も `git worktree remove` の強制（`-f`・`--force`）を止める。止める形は次の項）。
+- merge は ff-only を試し、できない時と、task の枝の履歴に `work/` に触る commit がある時は squash にする。drive は審判の前に task の枝を「worktree の基点＋ `work/` を含まない 0〜1 個の commit」に整える（implementer の commit を `reset --soft` で基点まで畳み、`work/` を基点に戻して 1 つの commit にする）ので、1 本ずつなら ff で入り、片付けの `git branch -d` で枝が消える。squash になるのは、並行の task の merge で依頼の枝が先に進んで ff できない時と、履歴に `work/` に触る commit を含む枝（0.14.0 より前の drive が残した、整える前の枝など）だけ。squash で入れた枝は git から見て未 merge なので `-d` が通らず、内容が依頼の枝に入っているその時に限って、merge の後の片付けで drive 自身が `-D` で消す（出来事 `cleanup` の `forced: true`）。人が消す時に `-D`・`--force` は使わない（会話の hook の command-policy も `git branch` の強制削除を止める。`-D`、`-d` と `-f` の組み合わせ（`-d -f`・`-f -d`・`-d x -f`、順番・位置を問わない）、旗の束（`-df`・`-fd`・`-qD`）、長い旗とその省略形（`--delete --force`・`--del --forc`・`--delete -f`）のどれも止める。`--` の後ろは枝の名前として見ない。ただし値を別の語で取る旗（`--format`・`--sort`・`-u` など）の値としての `--`（`git branch --format -- -D x`）は旗の終わりにしない）。既存の枝を上書きする操作も同じく止める: `git branch` の強制の付け替え（`-f`・`--force` とその省略形。開始点を省いた `git branch -f x` も）、強制の改名・複写（`-M`・`-C`、`-m -f`・`-c -f`・`--move --force`・`--copy --force`、旗の束 `-fM`・`-Mf`・`-qM`）、`git checkout -B`（`-fB`・`-qB`）、`git switch -C`・`--force-create`（省略形 `--force-c` も。`-qC`）、`git worktree add -B`（どれも名前を続けて書く `-Bfeature/x`・`-Cmain2` も）、作業中の変更を捨てて枝を作る `git checkout -fb`・`git switch -fc`（`-fbfeature/x` も）、`--discard-changes` とその省略形（`--di` から）。`-m`・`-c`・`checkout -b`・`switch -c`・`worktree add -b`（`-bfix/x` のように名前を続けて書く形も）は既存の名前では git が失敗するので止めない。`git branch` の値を取る旗の値（`--sort -refname`・`-uorigin/feature`）は旗として数えない。参照・タグ・reflog・到達できない commit を消す操作も同じく止める: `git update-ref`（`-d`・`--stdin`・付け替えを含め旗に関係なく全部）、`git tag -d`・`-f`・`--delete`・`--force`（省略形 `--del`・`--forc` も。値を取る `-m`・`-F`・`-u` より後ろの文字は読まない）、`git reflog drop`、`git reflog delete`（`-n`・`--dry-run` を除く。後の `--no-dry-run`（省略形 `--no-d` も）で取り消した形と、`--`・`--end-of-options` の後ろの `-n` は除かない）、`git reflog expire` の `--expire`・`--expire-unreachable`（省略形 `--expire-u` も。`=` の値と次の語の値）が `never`・`false` 以外のもの、`git gc --prune=<期限>`（`--pru=now` も。`never` を除く）、`git prune`（`-n`・`--dry-run` を除く。取り消しの読み方は `reflog delete` と同じ）、`git repack -a -d`（`-ad` も）、`--cruft`・`-A` でも `--cruft-expiration`・`--unpack-unreachable` に `never` 以外の期限を渡す `git repack`（`-a -d --cruft --cruft-expiration=now`・`--cruft -d --cruft-expiration now`・`-A -d --unpack-unreachable=now`。repack では `=false` も消すので止める。期限の旗の次の `--cruft` は値として読む）、残す旗を後の `--no-cruft`・`--no-keep-unreachable` で取り消した `git repack`、値を取る旗（`--keep-pack` など）の値や `--`・`--end-of-options` の後ろに置いた `-k`・`-A`・`--cruft`（git は残す旗として読まない）、`git filter-repo`、全体の旗 `-c gc.pruneExpire=…`・`-c gc.reflogExpire=…`・`-c gc.reflogExpireUnreachable=…` と、同じキーを環境変数 `GIT_CONFIG_PARAMETERS`・`GIT_CONFIG_KEY_n`（値は `GIT_CONFIG_VALUE_n`）で渡す形（`never`・`false` を除く）。`git gc`・`gc --prune`（値なしは 2 週間の既定）・`gc --prune=never`、`git reflog`・`reflog show`・旗の無い `reflog expire --all`・`reflog expire -n`（`--dry-run`）・`reflog delete -n`（`--dry-run`）、`git tag v1`・`tag -a -m x v1`・`tag -l`・`tag -n1`、`git prune -n`・`--dry-run`、`git repack -A -d`・`repack -d`・`repack -a`・到達できない object を残す `repack -a -d -k`（`-adk`・`--keep-unreachable`・`--keep-pack x.pack -k`）・`repack -a -d --cruft`・`repack --cruft -d`、`git worktree prune`・`git remote prune`・`git fetch --prune` は止めない。作業中の変更・未追跡のファイルごと worktree を消す `git worktree remove` の強制も同じく止める: `-f`・`--force`、長い旗の省略形（`--f`・`--fo`・`--forc`。git が値を取らない旗として拒む `--force=x` も止めすぎる側で止める）、ロック中の worktree を消す `-f -f`・`-ff`・`--force --force`、パスの後ろに置いた `-f`（`git worktree remove ../w -f`）、後の指定が勝つので取り消しの後に指定し直した形（`--no-force --force`・`-f --no-force -f`）。後の `--no-force`（省略形 `--no-f` から）で取り消した形（`--force --no-force`・`-f --no-f`）、`--`・`--end-of-options` の後ろの `-f`（git はパスとして読む）、強制なしの `git worktree remove ../w`（変更・未追跡のファイルがあれば git が拒む）、ファイルを失わない `git worktree move -f`・`git worktree add -f`、`git worktree lock`・`unlock`・`prune` は止めない。`git fetch`・`git pull` で既存のローカルの枝・タグを強制で付け替える形と、ローカルにしか無いタグを消す形も同じく止める: 行き先がローカル（`refs/remotes/` 以外。`origin/x` のような省略形は `refs/heads/` になる）の refspec に `+` が付く形（`git fetch origin +X:main`・`+X:refs/tags/v1`・`git fetch . +X:main`・`git pull origin +X:main`）、同じ refspec に強制（`-f`・`--force` と省略形 `--fo`・`--forc`）・今いる枝の更新（`-u`・`--update-head-ok`）・prune（`-p`・`--prune`）が付く形（`git fetch -f origin X:main`・`git fetch -fu origin X:main`・`git fetch --prune origin 'refs/tags/*:refs/tags/*'`）、`git fetch -f origin tag v1`、強制と `--tags` の組（`git fetch -f --tags`）、fetch の `--prune-tags`・`-P`（`git fetch --prune --prune-tags origin`・`-pP`。保存された設定の prune は読めないので prune の有無は見ない）、`--refmap` の値と全体の旗 `-c remote.<名前>.fetch=…` の refspec（`+` 付きでローカルの行き先なら、どのサブコマンドでも止める）、`-c fetch.pruneTags=…`・`-c remote.<名前>.pruneTags=…`（偽の値を除く）。`--` の後ろも refspec として読み、値を取る旗（`--depth`・`-j`・`-o` など）の値は読み飛ばす。refspec の無い `git fetch -f`・`--force`（remote-tracking だけを動かす）、`git fetch`・`git fetch origin`・`--prune`・`--all --prune`・`--tags`、行き先が `refs/remotes/` の refspec（`+refs/heads/*:refs/remotes/origin/*`）、`+` の無い `git fetch origin X:main`（早送りでなければ git が拒む）、行き先の無い `git fetch origin +x`、`--multiple` の後ろの remote の並び、`git pull`・`pull -f`・`--ff-only`・`--rebase` は止めない。`.git/config` に保存された refspec・prune の設定と `--stdin` の refspec は読めない。gh 経由でローカルの枝（行き先を書けばリモートのフォークの枝）を強制で付け替える `gh pr checkout <PR> --force`（`-f`・`-fb x`、既定の別名 `gh co`）・`gh repo sync --force`（`--force=…`、行き先 `owner/repo` も）も、`-R`・`-b`・`-s` の値を飛ばして同じ理由で止め（`sudo`・`bash -c`・`gh.exe` などで包んだ形も）、強制でない `gh pr checkout 12`・`gh repo sync` とほかの gh（`gh pr create` など）は止めない。`gh api` での参照の書き換え・`gh pr merge --admin`・利用者が定義した gh の別名は見ない。git の下位コマンドの実行ファイルを直接呼ぶ形（`git-push --force`・`git-update-ref -d refs/heads/x`・`git-filter-branch`・`git-commit --no-verify` など。パス・`.exe`・大文字の違い、`npx`・`npx dotenv --`・`bash -c`・`sudo`・`PATH=…` で包んだ形、package.json のスクリプトの中も）は、上の規則・hook の迂回・無人の deny で判定しているサブコマンドだけを `git <サブコマンド>` に読み替えて同じく止める。`git-lfs`・`git-crypt`・`git-flow` などの別の道具は読み替えない。片付けの手順は下の再開の項。
+- task の枝に `work/` は入れない（本線の記録が正本。worktree 側の hook の記録は `work/evidence/drive/` に写してから捨てる）。drive は task ごとに本線で `work/` を commit するので、依頼の枝は記録ごと PR にできる。
+- 審判 fail・回帰の fail・reviewer が pass でない時は、同じ task を 2 回まで再試行する（失敗の報告や reviewer の所見を次の prompt に入れる）。3 回目で task を `blocked` にして `retry-limit` で止まる。
+- 全 task が done / cancelled になると局面 F: 本線で `verdict run --session S`（全件）、統合契約を持つ task があればその確認。合格で `awaiting-human` にして checkpoint を書き、終了 0。人の確認は既存の `release-work` の前。
+- `--once` は task を 1 つ done にして止まる（canary 用）。`--dry-run` は前提検査と「次に起こす task」「起動引数」を出すだけで何も起こさない。
+- 止まった後の再開は同じ `drive --session S`（新しい drive の id で上限を取り直す）。task が `blocked` なら、人が原因を直して `task update --status ready` で戻してから打つ。
+- merge の前に止まった task は `tmp/worktrees/<T>` と枝 `drive/<T>` が残り、次の drive は前提検査（`prerequisite`）で止まる（merge の後に止まった時は drive が片付けるが、消せなかった時は同じく残る）。片付けの手順は作業記録の `next` と、次の drive の前提検査の文に出る（merge の前に止まった時の停止の文言には入らない。merge の後に消せなかった時は停止の文言にも出る）: `git worktree remove tmp/worktrees/<T>` → `git branch -d drive/<T>`。`-d` が拒んだら、依頼の枝に入っていない実装が枝に残っているので `git log <依頼の枝>..drive/<T>` で中身を確かめ、残すなら `git branch -m drive/<T> keep/<T>` で名前を変える（捨てるかは人が決める）。整えた枝は正味の変更が無ければ基点のままなので `-d` で消える。`git worktree remove` が拒んだ時（worktree に変更・未追跡のファイルが残る時。止まる道で枝を整えるのに失敗した時などに起こりうるという、git の仕様からの推測）の手順は確かめていない。`--force` で消す前に worktree の中身（`git -C tmp/worktrees/<T> status`）を確かめる。
+
+## Verification / completion
+
+独立verifierは実装を変えずに試験を再実行しreview JSONを作成。判定不能はnot-run、問題はfailです。
+
+```json
+{"reviewer":"independent-reviewer","provider":"manual","independent":true,"acceptance":[{"id":"AC-01","status":"pass","evidence":["work/evidence/actual-result.md"]}]}
+```
+
+```text
+npm run evidence -- seal --review work/reviews/review.json --session SESSION_ID --requirement docs/product/requirements/受注-要件定義.md --artifact src/data_products/orders/job.py
+npm run loop -- record --id LOOP_ID --outcome achieved --summary "全受入条件を独立検証" --evidence work/evidence/actual-result.md --verifier-evidence work/reviews/SESSION_ID.receipt.json
+node tools/harness.mjs session close --id SESSION_ID --outcome completed --summary "全受入条件を独立検証" --verifier-evidence work/reviews/SESSION_ID.receipt.json
+```
+
+requirementの `- AC-01:` 形式の全項目が必要。sealはsnapshot固定で、reviewerの本人認証や判断の正しさの保証ではありません。別reviewer・CI・branch protectionが必要。pending gate、変更hash、証拠なし完了を拒否します。
+
+審判（`work/verdict/SESSION_ID.json`）がある session では、順序は「人が `verdict-contract` を承認 → `verdict run --session SESSION_ID --task TASK_ID` が全 pass（終了 0）→ 独立 reviewer の review JSON と `task seal` → `task update --status done`」です。task の `done` は、承認済みの審判で（承認が無い・`revoked` なら拒否）、承認で固定したファイルが変わっておらず、対象 AC の項目が全部 `pass` で、受領証が結んだ審判の値が今の記録と一致する時だけ通ります（今の受領証は、その task の AC の検査と結果の digest `task-verdict:<sha256>` を結ぶ。以前の受領証は verdict JSON の sha256）。reviewer には `verdict status --session SESSION_ID` の結果も渡し、reviewer は合否を書き換えず「意味」（要件の漏れ・勝手な仮定）を見ます。審判が無い session は従来どおりです（[審判の使い方](VERDICT.md)）。
+
+loopを利用している場合だけ `loop record --outcome achieved` を実行します。直前に未recordの `loop run --execute` がありchecksがpassしている必要があります。progressを記録済みなら、最終checksの反復をもう一度実行してからachievedを記録します。session:close自体はloopの存在を必要としません。
+
+## Evaluate / release / update
+
+ハーネス開発元のmain公開は、開発元だけにある開発・公開の手順書に従います（案件には配りません）。新版作成・stamp・更新試験までが公開の範囲です。案件のDatabricks配備とは別です。
+
+```text
+node tools/harness-publication.mjs guard-status
+node tools/harness-publication.mjs install-hook
+node tools/harness-publication.mjs check --base OLD_MAIN_SHA
+node tools/harness-publication.mjs check --committed --base OLD_MAIN_SHA
+```
+
+`install-hook`は開発元だけに導入し、既存hook/configは上書きしません。`check`は旧cacheへ逃げず現在のsourceを検査します。`--base`は取得済みの正確なcommit SHAで比較し、`--committed`は送信対象のcommitとの一致も検査します。検査成功だけで公開・品質受入を認定するものではありません。
+
+```text
+node tools/harness.mjs eval prepare --id candidate-001 --revision COMMIT_SHA
+node tools/harness.mjs eval record --plan work/evals/candidate-001/plan.json --result work/evals/candidate-001/runs/RUN_ID/result.json
+node tools/harness.mjs eval compare --baseline work/evals/baseline/plan.json --candidate work/evals/candidate-001/plan.json
+node tools/harness.mjs release normalize --yes
+node tools/harness.mjs release create --version 0.3.2 --stamp-template
+node tools/check-release.mjs
+node tools/harness.mjs release baseline --manifest harness/base-release.json
+node tools/harness.mjs update plan --source D:/releases/0.3.2
+node tools/harness.mjs update apply --plan .harness/updates/PLAN.json --yes
+```
+
+各runは同じfixture/成功条件でproviderごと3回以上、isolated checkoutで実行。plan作成ではモデル実行・課金は起きません。未実行を記入済み成功にしないでください。release snapshotの作成は公開・品質認定ではありません。conflictの統合はPRでレビューします。
+
+`--stamp-template` はproduct.config.jsonの無いハーネス開発元専用。配布payloadを `.harness/releases/<version>/` に保存し、原本manifestを `harness/base-release.json` に出力します。このファイルは自己hash対象から除外し、reviewしたrelease commitへ含めます。初回setupがbaselineを自動登録するため、通常はbaselineコマンドを別途実行する必要はありません。旧案件で手動登録する場合も**元のrelease manifest**だけを使い、案件の現状から作ったsnapshotを基準にしてはいけません。既存baselineの上書き、版のdowngrade、同じ版の異なる内容は拒否します。
+
+hashは供給元の本人認証ではありません。信頼するupstreamのcommit/tagを確認して取得してください。package.json/package-lock.json、README、.vscodeは案件所有なので、releaseのmigration案内に沿って別途差分レビューします。
+
+raw-byte hashをOS間で保つため、管理対象textはPowerShellを含めLFへ統一します。`release normalize --yes`は対象textのCRLFのみを機械変換し、binary・案件所有ファイルを変えません。既存のbaselineを作り直す操作ではありません。改行変更をレビューし、asset同期とテスト後にstampしてください。`.gitattributes`と`.editorconfig`の案件独自変更もconflictとして保護します。
+
+## 基盤の決め事（platform）
+
+本番か開発かを配備先の名前で決めず、基盤の決め事（`platform.config.json`）の役割と規則で判断する。詳細は[PLATFORM_RULES.md](PLATFORM_RULES.md)。決め事が無い案件は配備先の名前で判断し、`-t dev` の1つだけとプロファイルの明示（`--profile 名前`）が要る。
+
+```text
+node tools/harness.mjs platform init --file 環境の一覧.json --actor 利用者名 --evidence 判断の記録
+node tools/harness.mjs platform update --file 変更.json --actor 利用者名 --evidence 判断の記録
+node tools/harness.mjs platform import --source shared/platform.json --sha256 共有元の指紋 --actor 利用者名 --evidence 判断の記録 [--targets JSON]
+node tools/harness.mjs platform show
+node tools/harness.mjs platform check --target dev --profile DEV [--var 名前=値 (repeat)] [--bundle apps/x]
+```
+
+`--bundle` は入れ子の Bundle（案件のルートの下の `databricks.yml` のあるフォルダー）を確かめる時に付ける。`databricks` の呼び出しをその場所で行い、記録と指紋にその Bundle と場所を入れる。hook は配備を起こす場所（`cd` の行き先か作業フォルダー）から上へたどって最初の `databricks.yml` を Bundle とし、入れ子ならその場所の確認で照合する（ルートの確認では通さない。場所を決められない配備は止める）。案件の外・絶対パス・存在しない場所・ファイル・`databricks.yml` の無い場所は受け付けない。
+
+`init|update|import` は利用者の判断の記録が要り、`work/evidence/platform/` に変更の記録を残す。`platform.config.json` はAIが直接編集できない。`check` は読み取りだけで、合格の記録（`.harness/runtime/platform/`、60分有効）と証拠（`work/evidence/deployments/*-check.json`）を書き、不合格は終了コード1。配備・実行のコマンドはプロファイルを明示して `databricks` を直接1行で書く。hookが確認の記録を照合し、通す時に `work/evidence/deployments/` へ許可の記録を書く（配備の結果ではない）。
+
+出す版が履歴に残っているか（未コミットの変更・未追跡の件数とうち `work/` の記録の件数、HEAD、リモート、upstream と未 push の件数）は `node tools/harness.mjs git-state [--json]` で見る。読み取りだけで止めず、状態にかかわらず終了コード0。`platform check` の実行時にも、チェックの前の状態の同じ要約を標準エラーに出す（標準出力のJSON・保存する記録・合否は変えない）。本番など人が行う反映では、どの版を出すかを利用者が決める。dev への配備では件数と HEAD を記録するだけで、止めず聞き直さない（`release-work`）。
+
+## 追加要望・task単位証拠
+
+追加の依頼の進め方は[FOLLOWUP_CONTROL.md](FOLLOWUP_CONTROL.md)、状態を変えない`task note`、`task review-context|seal|reverify`は[TASK_VISIBILITY.md](TASK_VISIBILITY.md)を参照。利用者がこれらのコマンドを覚える必要はなく、エージェントが自然言語の依頼から操作する。
+
+保存・永続読取の統合taskは作成時に`--integration-contract`・`--integration-release`・`--integration-environment`を関連付ける。`integration check --contract PATH`は読取診断でありDBを操作しない。形式と限界は[INTEGRATION_CONTRACT.md](INTEGRATION_CONTRACT.md)。
+
+## 案件全体の読取診断
+
+`project check`、`project status [--json]`、`project impact --id DATA-01`を追加。索引は既定`work/project.json`。全セッションのタスクを残し、設計ID・機能母集合・リリース所属・関連付けを照合する。構造成功は工程承認や完成認定ではなく、既存`context/status`の自動置換もまだ行わない。書式・対象外・上限・未実装は[PROJECT_INDEX.md](PROJECT_INDEX.md)を参照。
+
+版付きの記録は `project snapshot / baseline / review-record / stage-check`。大きな変更の工程レビューを記録する任意の道具で、編集の前提条件ではない（0.9.0）。記録形式、更新のexpected revision、独立review・失効・回復・本人認証の限界は[PROJECT_STAGES.md](PROJECT_STAGES.md)を参照。
+
+`project migration-status` と `project initialize --index work/CANDIDATE.json --expected-hash HASH` は[移行手順](PROJECT_MIGRATION.md)。全体の索引は任意で、無くても編集は止まらない。`project review-reuse --stage design --from-review HASH` は新旧差分に対する持越し診断であり、自己承認ではない。
+
+`session resume --id ID --expected-revision HASH --summary TEXT --owner-stopped` と完了訂正、done taskの `--verification-session ID` は[会話間継続](TASK_CONTINUATION.md)。resumeは旧pending/gate/loop/予算を保持する。

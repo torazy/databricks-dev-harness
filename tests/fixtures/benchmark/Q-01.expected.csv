@@ -1,0 +1,6 @@
+month,region,amount,note
+2026-01,east,1234.5678,
+2026-01,west,99.996,
+2026-02,east,1000,"two
+lines"
+2026-02,west,0.00012345,x

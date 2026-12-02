@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/databricks-dev-harness/verdict.schema.json",
+  "title": "Verdict (審判): 受入条件ごとの検査と、終了コードだけで決まる合否",
+  "type": "object",
+  "required": ["schemaVersion", "session", "requirement", "requirementSha256", "testSpecs", "items", "baseline", "createdAt", "updatedAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "session": { "type": "string", "minLength": 1 },
+    "requirement": { "type": "string", "minLength": 1 },
+    "requirementSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "testSpecs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "benchmarks": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "hints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["ac", "files"],
+        "properties": {
+          "ac": { "type": "string", "pattern": "^[A-Z]+(?:-[A-Z]+)*-[A-Z]*\\d+$" },
+          "files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "source": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["ac", "task", "checks", "result"],
+        "properties": {
+          "ac": { "type": "string", "pattern": "^[A-Z]+(?:-[A-Z]+)*-[A-Z]*\\d+$" },
+          "task": { "type": ["string", "null"] },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "argv", "files"],
+              "properties": {
+                "kind": { "enum": ["test", "e2e", "benchmark", "expect", "bundle-validate", "manual"] },
+                "argv": { "type": "array", "items": { "type": "string" } },
+                "files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "note": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "result": {
+            "type": ["object", "null"],
+            "required": ["status", "at", "checks"],
+            "properties": {
+              "status": { "enum": ["pass", "fail", "manual"] },
+              "at": { "type": "string", "format": "date-time" },
+              "cwd": { "type": "string", "minLength": 1 },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["index", "kind", "exitCode", "durationMs", "outputSha256", "log"],
+                  "properties": {
+                    "index": { "type": "integer", "minimum": 0 },
+                    "kind": { "enum": ["test", "e2e", "benchmark", "expect", "bundle-validate"] },
+                    "exitCode": { "type": "integer" },
+                    "durationMs": { "type": "integer", "minimum": 0 },
+                    "outputSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                    "log": { "type": "string", "pattern": "^work/evidence/verdict/.+\\.log$" },
+                    "error": { "type": ["string", "null"] }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "baseline": {
+      "type": ["object", "null"],
+      "required": ["at", "checksSha256", "allFailed"],
+      "properties": {
+        "at": { "type": "string", "format": "date-time" },
+        "checksSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "allFailed": { "const": true },
+        "items": {
+          "description": "AC ごとの全件 fail の記録（任意。旧い baseline には無い）。checksSha256 はその AC の正規化した checks の sha256、files はその AC の全検査ファイルの記録時の中身の sha256。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["ac", "checksSha256", "files", "at"],
+            "properties": {
+              "ac": { "type": "string", "pattern": "^[A-Z]+(?:-[A-Z]+)*-[A-Z]*\\d+$" },
+              "checksSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "files": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+              "at": { "type": "string", "format": "date-time" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": false
+}

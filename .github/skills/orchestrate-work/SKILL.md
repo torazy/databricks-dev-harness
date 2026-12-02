@@ -1,0 +1,55 @@
+---
+name: orchestrate-work
+description: 自然言語の依頼を、このリポジトリのDatabricks開発の進め方に振り分ける入口。機能追加・データ・画面（UI）・Genie・調査・レビュー・リリース・ハーネス改善を始める時に使う。修正の大きさ（小・中・大）で工程と確認の量を決める。
+---
+
+# 作業の入口
+
+回答・進捗・質問・レビューは日本語で書く。利用者への説明は普段使う言葉で書き、内部用語・hash・コマンドを判断材料として渡さない。サブエージェントへの依頼文も日本語で書き、報告を日本語で求める。
+
+## 1. 現状を知る
+
+1. `AGENTS.md` を読み、`node tools/harness.mjs context` で進行中の作業記録（session）を見る。依頼に合う記録を選ぶ。最新というだけで選ばない。
+2. 依頼の種類を推定する: `node tools/harness.mjs route --prompt "依頼の要約"`。対象の種類: `node tools/harness.mjs workload resolve --prompt "依頼の要約"`。推定は手がかりであり、明示された意図とリポジトリの事実を優先する。誤っていれば `--workload` / `--without` で直す。
+3. 相談・調査・状況確認だけなら、読んで答える。作業記録・task・承認は不要。拒否された複合シェルは調査の禁止ではない（読み取り専用ツールを使う）。
+
+## 2. 修正の大きさを決める
+
+依頼と既存の設計・コードを読んでから決める。迷ったら、共有部品・共通スタイル・データ・権限・外部との約束に触れるかを先に確かめ、触れるなら一段上げる。作業中に範囲が広がったら、その時点で上げて利用者に一言伝える。
+
+| 大きさ | 目安 | 進め方 | 確認 | 独立レビュー | 記録 |
+|---|---|---|---|---|---|
+| 小 | 表示・文言・スタイル・設定値などの局所的な変更。振る舞い・データ・権限・API・配備設定は変わらない（目安1〜3ファイル） | 意図が曖昧な点だけ短く確認（例:「125%」は画面全体か文字か）→ 直す → 見せる | 変えた箇所を実際に表示・実行して確認。関係する既存テストがあればそれだけ実行（テスト仕様の既存のTCから触った箇所だけ） | 不要 | 作業ログは終了時に自動（3件以下）。設計書に値が書かれていれば該当箇所だけ直す |
+| 中 | 1つの機能の中での振る舞いの変更・追加。データ構造・権限・外部との約束は変わらない | 要件・設計の該当箇所を直す → 実装 → 確認 | 変えた振る舞いのテストを追加・更新し、その機能のテスト仕様の一式と型・静的検査。画面は該当画面を操作して確認 | 完了を報告する前に1回（差分と受入条件に絞る） | 作業記録に「変えたこと・確認したこと・残り」 |
+| 大 | 新しい機能、データモデル・権限・API契約・外部連携・配備設定の変更、複数機能にまたがる変更、戻しにくい移行 | 要件・設計を更新し、人の判断が必要な点で止まる。実装前に設計を別contextで確認 | テスト仕様の層一式（受入条件ごとに1件以上）、つなぎ込みの確認、`databricks bundle validate`。データ・権限は隔離したdev環境で確認 | 設計時と完了時 | 作業記録・task・証拠。後で理由が要る判断は判断記録（ADR） |
+
+- 同じ確認を、何も変えずに繰り返さない。失敗したら原因を調べ、条件を変えてから再実行する。
+- 全体の回帰テストは「大」とリリースの時だけ。小・中は変えた箇所と関係する箇所に絞る。
+- 編集の前に届け出は要らない。終了時に記録が無ければhookが知らせる。3件以下の小さな変更は自動で作業ログに残る。3件を超える変更（シェルでの改名・移動・一括置換も数え、改名は1件）は、開いている作業記録があればその作業記録への `session checkpoint` を求め、`log` では済まない。作業記録が無ければ `log` でよい。
+- 最初に見せるのは「判断できる最小の形」。一部を見せたことと、全部を終えたことを区別して伝える。
+
+## 3. 人の判断が必要な場面（大きさに関係なく止まる）
+
+作るものの決定（product-intent）、画面の正式な承認（ui-mock）、機密データ・権限の変更、データの削除や戻せない移行、本番への反映。1つの承認を別の判断へ広げない。判断を求める時は、選択肢・業務への影響・おすすめを普段の言葉で示す。ライブラリや設定値などの技術的な選択はAIが根拠を示して決め、利用者に丸投げしない。判断の前に必要な読み取り・調査は自分で済ませる（`docs/harness/operations/DATABRICKS_DECISION_ADAPTER.md`）。
+
+## 4. 依頼の種類ごとの進め方
+
+- 新しい製品・機能のざっくりした依頼: `define-work`。`node tools/harness.mjs intake create --title "..." --summary "..."` で要件・設計・計画・作業記録のたたき台を作る。確認した対象の種類は `--workload` で渡し、APIだけなら `--without rich-app`。添付資料は `--source` で登録し、中身は自分で読む。
+- 画面: `mock-ui`。Databricks Apps と実際の部品で作る。見た目だけ似せたHTMLで承認を取らない。
+- 実装: `build-work`。調査・障害: `investigate-work`。レビュー: `review-work`。配備: `release-work`（本番は人が実行する）。
+- 続きの依頼: 既存の要件・設計・計画・作業記録を読み、今の段階から続ける。最初からやり直さない。1つの依頼に複数の項目があれば、全部を task か実行計画（`work/plans/`）に残し、未着手の項目を落とさない。作業記録の「次の作業」には参照（task の ID・計画のパス）だけを書く（作業記録は checkpoint のたびに増え、膨らむと読み込みが重くなる）。別件の質問に答えた後は、元の作業に戻る。
+- まとまった作業（中・大）: taskで進みを管理する（`docs/harness/operations/TASK_VISIBILITY.md`）。区切りでは「task・今やっていること・次・待ち」を短く伝える。記録上の `running` は実行中の証明ではない。
+- task を依存順に無人で回す（駆動役）: 要件（`product-intent`）と審判（`verdict-contract`）が承認済みで、`verdict status --session S` が stale でなく、作業ツリーが `main` / `master` 以外の依頼の枝で `work/` の外に未 commit が無く、task の `done_when` に審判の AC があれば、`node tools/harness.mjs drive --session S` で回せる。task ごとに `tmp/worktrees/<TASK>` で implementer を起こし、審判に合格した実装だけを依頼の枝へ入れ、別プロセスの独立 reviewer で done にし、全部終われば全件の審判と統合契約を確かめて人の確認待ちで止まる。利用者に頼まれた時だけ使う。まず `--dry-run` で前提と「次に起こす task」「起動引数」を見せる。`--once` は task を 1 つ done にして止まる。touches に 3 種類（ファイル・`uc:`・`screen:`。触らない種類は `uc:none`・`screen:none`）を全部書き、交わらず依存の無い task は、`--max-parallel N`（1〜4、既定 2）まで同時に実装させる（同時に進むのは実装と worktree での審判だけで、依頼の枝への merge から done までは 1 本ずつ）。1 種類でも欠けた task は 1 本ずつ走る（task の作り方は `build-work`）。1 本ずつにしたい時は `--max-parallel 1`（`--once` も 1 本ずつ）。`--dry-run` は次に同時に起こす組と、起こせない task の理由も出す。上限は `harness.config.json` の `loop`（反復・壁時計・1 プロセスの時間。同時の起動もそれぞれ 1 回の反復と数える）と `--max-usd` / `--max-ai-credits`、予算台帳があればそれも使う。`--max-usd` / `--max-ai-credits` は 1 回の起動あたりなので、並行の時は同じ時間に使う額が最大で N 倍になる（台帳の総額の上限は変わらない）。費用を抑えたい時は N を下げる。provider の起動引数は canary（Claude Code 2.1.318 / Copilot CLI 1.0.105、Windows）で実 CLI に合わせた形（残りは `docs/harness/operations/PROVIDER_COMPATIBILITY.md`）。
+- drive が止まった時（終了 1）: 作業記録の checkpoint の止まった理由（`prerequisite`・`nothing-runnable`・`retry-limit`・`provider-exit`・`hook-deny`・`frozen-changed`・`touches-outside`（枝が宣言した touches の外のファイルを変えた。宣言を広げるなら blocked の間に `task update --touches`）・`verdict-stale`・`merge-conflict`・`post-merge-verdict`・`budget-*`・`phase-f-verdict`・`phase-f-integration` など。想定外の失敗は `error` で終了 2）と「あなたの番: …」を読み、利用者に普段の言葉で伝える。原因を直し、task が `blocked` なら `task update --status ready` で戻してから、同じ `drive --session S` を打つ（続きから進む）。drive の記録（`work/drive/`）は手で直さない。残った `tmp/worktrees/<TASK>` は中身を確かめてから片付ける。全部終わって止まった時（終了 0・`awaiting-human`）は、人が統合を確かめてから `release-work` へ進む。
+- 対象の種類は、画面付きアプリ・API・Notebook/SQL・データ更新・Genie・ML/Serving・RAG/MCP・運用など。選んだ種類の公式skillと `docs/harness/operations/PLATFORM_PLAYBOOK.md` の該当部分だけを読む。アプリのホスティングは画面があることを意味しない。
+- 全体の索引（`work/project.json`）は任意。複数の機能を並行して進める時に使う（`docs/harness/operations/PROJECT_INDEX.md`）。無くても編集は止まらない。
+- ハーネス本体（`product.config.json` が無いリポジトリ）の保守は `improve-harness`（main反映・配布の手順は開発元だけにある）、既存プロジェクトのハーネス更新は `update-harness`、新しいプロジェクトの作成は `docs/harness/operations/NEW_PROJECT.md`。プロジェクトのcommit/pushだけの依頼は通常のGit操作として扱い、配備やハーネス公開と混同しない。
+
+## 5. 記録を残す
+
+- 会話は記憶ではない。区切り・引継ぎ・終了の前に、作業記録へ「確認した事実・判断・証拠の場所・止まっている理由・次の作業」を短く残す: `node tools/harness.mjs session checkpoint --id 作業記録ID --summary "..." --next "..."`。1 回の上限は要約・次・判断・停止理由が各 500 字、証拠が 1000 字で、超えると書かれずに拒まれる。詳しい内容は task・`work/evidence/`・実行計画に置き、作業記録には参照だけを書く。
+- 作業記録が無い変更は `node tools/harness.mjs log --summary "..." --file 主なファイル`（3件以下は自動で残るので説明を足したい時だけ。3件を超える時は終了前に書く）。開いている作業記録がある時の3件を超える変更は、その作業記録へ checkpoint で残す（`log` では済まない）。記録のためだけに作業記録を作らない。
+- 文書の書き方は `docs/harness/operations/DOCUMENTATION_STANDARD.md`。推測・会話の生ログ・秘密情報は残さない。再利用できる確かな知見だけを knowledge へ昇格する。
+- 長い自律実行（loop・headless）は明示的に頼まれた時だけ使い、`docs/harness/operations/CLI_REFERENCE.md` の上限と停止条件に従う。
+
+会話は運ぶだけ、記憶はファイル、完了はテストと証拠で決める。

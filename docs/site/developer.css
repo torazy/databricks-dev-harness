@@ -1,0 +1,43 @@
+/* Detailed reference page: preserve the guide's shared typography and navigation. */
+.developer-guide .sidebar { overflow-y: auto; }
+.developer-guide .edition { margin-top: 24px; }
+.developer-guide nav { gap: 2px; }
+.developer-guide .sidebar-footer { padding-top: 20px; }
+.developer-guide main { min-width: 0; }
+.developer-guide h1 { font-size: clamp(2.3rem, 4.2vw, 4rem); }
+.developer-guide h3 { margin-top: 2rem; }
+.developer-guide p, .developer-guide .split p, .developer-guide .workloads p { font-size: 1rem; }
+.developer-guide .lead { font-size: 1.12rem; }
+.developer-guide .workloads h3, .developer-guide .split h3 { margin-top: .5rem; }
+.developer-guide .note { font-size: 1rem; }
+.developer-guide .table-scroll { max-width: 100%; overflow-x: auto; margin: 1.7rem 0 2rem; border: 1px solid var(--line); background: var(--white); }
+.developer-guide .table-scroll:focus-visible { outline: 3px solid #007b8b; outline-offset: 4px; }
+.developer-guide .detail-table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: fixed; font-size: .94rem; line-height: 1.85; }
+.developer-guide .detail-table caption { padding: 15px 18px; text-align: left; font-weight: 700; background: #eef1eb; }
+.developer-guide .detail-table th, .developer-guide .detail-table td { padding: 15px 18px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.developer-guide .detail-table thead { background: #e9eeeb; }
+.developer-guide .detail-table th:first-child { width: 24%; }
+.developer-guide .detail-table tbody tr:last-child > * { border-bottom: 0; }
+.developer-guide .detail-table tbody tr:nth-child(even) { background: #fafbf8; }
+.developer-guide .detail-table code { font-size: .86rem; }
+.developer-guide .comparison-table { min-width: 960px; }
+.developer-guide .comparison-table th:first-child { width: 17%; }
+.developer-guide .narrative-list { padding-left: 1.5rem; }
+.developer-guide .narrative-list li { padding-left: .35rem; margin-bottom: 1rem; }
+.developer-guide [id^="proof-"] { scroll-margin-top: 20px; }
+@media (max-width: 720px) {
+  .developer-guide .sidebar { overflow: visible; }
+  .developer-guide .edition { display: none; }
+  .developer-guide nav { gap: 3px 14px; }
+  .developer-guide .detail-table { min-width: 700px; }
+  .developer-guide .comparison-table { min-width: 960px; }
+  .developer-guide .detail-table th, .developer-guide .detail-table td { padding: 12px 14px; }
+  .developer-guide .caption { font-size: .85rem; }
+}
+@media print {
+  .developer-guide .table-scroll { overflow: visible; border: 0; }
+  .developer-guide .detail-table, .developer-guide .comparison-table { min-width: 0; font-size: 8pt; }
+  .developer-guide .detail-table th, .developer-guide .detail-table td { padding: 7px; }
+  .developer-guide section { break-inside: auto; }
+  .developer-guide tr { break-inside: avoid; }
+}

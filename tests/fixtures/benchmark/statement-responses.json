@@ -1,0 +1,12 @@
+{
+  "_note": "Statement Execution API（/api/2.0/sql/statements）の応答の形の見本。公式文書で未確認。canary（HM-0080）で実物と照らす。試験では data_array と columns を差し替えて使う。",
+  "pending": { "statement_id": "STATEMENT_ID", "status": { "state": "PENDING" } },
+  "running": { "statement_id": "STATEMENT_ID", "status": { "state": "RUNNING" } },
+  "succeeded": {
+    "statement_id": "STATEMENT_ID",
+    "status": { "state": "SUCCEEDED" },
+    "manifest": { "format": "JSON_ARRAY", "schema": { "column_count": 2, "columns": [{ "name": "region", "type_name": "STRING", "position": 0 }, { "name": "total", "type_name": "DECIMAL", "position": 1 }] }, "total_chunk_count": 1, "total_row_count": 2, "truncated": false },
+    "result": { "chunk_index": 0, "row_offset": 0, "row_count": 2, "data_array": [["east", "10"], ["west", "20"]] }
+  },
+  "failed": { "statement_id": "STATEMENT_ID", "status": { "state": "FAILED", "error": { "error_code": "BAD_REQUEST", "message": "[TABLE_OR_VIEW_NOT_FOUND] The table or view `sales_missing` cannot be found." } } }
+}

@@ -1,0 +1,251 @@
+import { readFile, readdir } from 'node:fs/promises';
+import { posix } from 'node:path';
+import { exists, pathInside } from './shared.mjs';
+import { sessionRecords } from './session-state.mjs';
+
+// 製品に1つの文書（最初の依頼で作り、以後は既存を使う）と、機能（依頼）ごとの文書に分ける。
+const SHARED = [
+  ['architecture', 'architecture', '全体設計', 'ARC'],
+  ['data', 'data', 'データ設計', 'DATA'],
+  ['environments', 'environments', '環境設計', 'ENV'],
+  ['runbooks', 'runbooks', '運用手順', 'OPS'],
+];
+const FEATURE = [
+  ['requirements', 'requirement', '要件定義'],
+  // 正解付きの問い。要件定義の一部として同じフォルダーに置き、依頼の承認で固定する。
+  ['requirements', 'benchmark', 'ベンチマーク'],
+  ['functions', 'functions', '機能設計'],
+  ['ui', 'ui', '画面設計'],
+  ['interfaces', 'interfaces', '外部インターフェース設計'],
+  ['tests', 'tests', 'テスト仕様'],
+];
+// 外部との境界を持つ種類。これらを含む機能だけ外部インターフェース設計を作る。
+const BOUNDARY_WORKLOADS = new Set(['api', 'ingestion', 'model-serving', 'sharing', 'automation', 'agent', 'rag']);
+export const needsInterfaces = selectedIds => selectedIds.some(id => BOUNDARY_WORKLOADS.has(id));
+
+async function markdownFiles(root, directory) {
+  try { return (await readdir(pathInside(root, directory))).filter(name => /\.md$/i.test(name) && name.toLowerCase() !== 'readme.md').sort(); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+
+// 全体の索引（work/project.json）での登録。path: null は「対象外」と明示された役割。
+async function indexedDocuments(root, role) {
+  const indexPath = pathInside(root, 'work/project.json');
+  if (!await exists(indexPath)) return { paths: [], omitted: false };
+  try {
+    const entries = (JSON.parse(await readFile(indexPath, 'utf8')).documents ?? []).filter(document => document?.role === role);
+    const paths = entries.map(document => document.path).filter(path => typeof path === 'string');
+    return { paths, omitted: entries.length > 0 && paths.length === 0 };
+  } catch { return { paths: [], omitted: false }; }
+}
+
+// 機能ごとの設計として作業記録・依頼記録に結び付いている文書（旧版で依頼ごとに作った設計書など）。
+// これらは製品共通の文書として扱わない。直すと、その機能の承認や証拠が古くなるため。
+async function featureBindings(root) {
+  const bound = new Set(), legacyFeatures = [];
+  const key = path => String(path).replaceAll('\\', '/').toLowerCase();
+  for (const session of await sessionRecords(root, { filterProduct: false })) {
+    if (typeof session.architecture === 'string' && session.architecture.startsWith('docs/product/')) bound.add(key(session.architecture));
+  }
+  let entries = [];
+  try { entries = await readdir(pathInside(root, 'docs/product/intake'), { withFileTypes: true }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const entry of entries.filter(entry => entry.isDirectory())) {
+    let manifest;
+    try { manifest = JSON.parse(await readFile(pathInside(root, `docs/product/intake/${entry.name}/intake.json`), 'utf8')); } catch { continue; }
+    const design = manifest.designPath ?? manifest.artifacts?.architecturePath;
+    if (typeof design !== 'string') continue;
+    bound.add(key(design));
+    if (!manifest.designPath && typeof manifest.artifacts?.requirementPath === 'string') {
+      legacyFeatures.push({ title: String(manifest.title ?? entry.name), workloads: manifest.workloadSelection?.selectedIds ?? [], requirementPath: manifest.artifacts.requirementPath, designPath: design });
+    }
+  }
+  return { isBound: path => bound.has(key(path)), legacyFeatures };
+}
+
+// 既存の製品文書を探す: 正式な名前 → 全体の索引の登録 → フォルダー内の文書（機能に結び付いた文書を除く）。無ければ正式な名前で作る。
+// 分割したなどで複数ある時は、新しく作らずにすべてを参照する。
+async function sharedDocuments(root, role, label, bindings) {
+  const canonical = `docs/product/${role}/${label}.md`;
+  if (await exists(pathInside(root, canonical))) return { paths: [canonical], create: false };
+  const indexed = await indexedDocuments(root, role);
+  if (indexed.omitted) return { paths: [], create: false, omitted: true };
+  const present = [];
+  for (const path of indexed.paths) { try { if (await exists(pathInside(root, path))) present.push(path); } catch { /* 索引の不正なpathは使わない */ } }
+  const featureDocs = [];
+  const shared = paths => paths.filter(path => bindings.isBound(path) ? (featureDocs.push(path), false) : true);
+  const indexedShared = shared(present);
+  if (indexedShared.length) return { paths: indexedShared, create: false };
+  const files = shared((await markdownFiles(root, `docs/product/${role}`)).map(name => `docs/product/${role}/${name}`));
+  if (files.length) return { paths: files, create: false };
+  return { paths: [canonical], create: true, featureDocs: [...new Set(featureDocs)] };
+}
+
+export async function productDocumentLayout(root, name, { ui, interfaces }) {
+  const artifacts = {}, roles = {}, created = [], shared = {};
+  const bindings = await featureBindings(root);
+  for (const [role, key, label] of FEATURE) {
+    if ((role === 'ui' && !ui) || (role === 'interfaces' && !interfaces)) continue;
+    artifacts[`${key}Path`] = `docs/product/${role}/${name}-${label}.md`;
+    // 全体の索引（work/project.json）の役割に tests はまだ無いため、documentRoles には載せない（既存案件の索引の検査を止めない）。
+    // ベンチマークも載せない（役割 requirements は要件定義のまま。上書きしない）。
+    if (role !== 'tests' && key !== 'benchmark') roles[role] = artifacts[`${key}Path`];
+    created.push(key);
+  }
+  for (const [role, key, label] of SHARED) {
+    const found = await sharedDocuments(root, role, label, bindings);
+    shared[role] = found;
+    if (found.paths.length === 1) artifacts[`${key}Path`] = roles[role] = found.paths[0];
+    if (found.create) created.push(key);
+  }
+  artifacts.planPath = roles.plans = `work/plans/${name}-実行計画.md`;
+  // 複数あって1つに決められない共有文書。人が読む案内と、あとで1つにまとめるかの判断に使う。
+  const candidates = Object.fromEntries(Object.entries(shared).filter(([, found]) => found.paths.length > 1).map(([role, found]) => [role, found.paths]));
+  const omitted = Object.entries(shared).filter(([, found]) => found.omitted).map(([role]) => role);
+  // 新しく作る全体設計の「機能の一覧」に載せる、旧版の機能（その機能の設計書へリンクする）。
+  const legacyFeatures = created.includes('architecture') ? bindings.legacyFeatures : [];
+  const featureDocs = Object.fromEntries(Object.entries(shared).filter(([, found]) => found.featureDocs?.length).map(([role, found]) => [role, found.featureDocs]));
+  return { artifacts, roles, created, shared, candidates, omitted, legacyFeatures, featureDocs };
+}
+
+// IDは製品内の連番（REQ-01、AC-03、FN-02 …）。既存の文書に書かれた番号（目印の行・表・本文）をすべて読み、
+// 最大の次の番号を割り当てる。番号が飛ぶことはあっても、重なることはない。
+const ID_PREFIXES = ['REQ', 'AC', 'FN', 'TC', 'UI', 'IF', 'DATA', 'ARC', 'ENV', 'OPS', 'PLAN'];
+const ID_PATTERN = new RegExp(`\\b(${ID_PREFIXES.join('|')})-(\\d+)\\b`, 'g');
+const TREE_LIMIT = { depth: 24, files: 20000 };
+async function markdownTree(root, directory, found = [], depth = 0) {
+  // 読み飛ばすと番号が重なるおそれがあるため、上限を超えたら黙って続けずに止める。
+  if (depth > TREE_LIMIT.depth || found.length > TREE_LIMIT.files) throw new Error(`${directory} の階層または文書の数が多すぎるため、IDを安全に割り当てられません。文書の置き場所を整理してください。`);
+  let entries;
+  try { entries = await readdir(pathInside(root, directory), { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return found; throw error; }
+  for (const entry of entries) {
+    // リンク（symlink・junction）は外部を指すことがあるため読まない。
+    if (entry.isSymbolicLink()) continue;
+    const path = `${directory}/${entry.name}`;
+    if (entry.isDirectory()) { if (!(directory === 'docs/product' && entry.name === 'intake') && entry.name !== 'node_modules') await markdownTree(root, path, found, depth + 1); }
+    else if (entry.isFile() && /\.md$/i.test(entry.name)) found.push(path);
+  }
+  return found;
+}
+export async function allocateIds(root, needs) {
+  const highest = {};
+  for (const path of [...await markdownTree(root, 'docs/product'), ...await markdownTree(root, 'work/plans')]) {
+    const text = await readFile(pathInside(root, path), 'utf8');
+    for (const match of text.matchAll(ID_PATTERN)) highest[match[1]] = Math.max(highest[match[1]] ?? 0, Number(match[2]));
+  }
+  return Object.fromEntries(Object.entries(needs).map(([prefix, count]) => [prefix,
+    Array.from({ length: count }, (_, index) => `${prefix}-${String((highest[prefix] ?? 0) + index + 1).padStart(2, '0')}`)]));
+}
+
+// 人が読む説明。IDと元のカタログの手がかりは intake.json に残す。
+const NOTES = {
+  'rich-app': 'AppKitの画面とサーバーを分ける。業務データにつなぐ前に、架空のデータで動く試作を確認する。',
+  api: 'Apps HTTP / Model Serving / platform API clientを選び分ける。Appsは /api/、OAuth、CAN USEを確認する。',
+  analysis: '読み取り中心の探索分析。問い・仮説・再現条件とwarehouse/Connectを明示する。',
+  'data-pipeline': 'Lakeflow Jobs/PipelinesとDeltaの分析用処理。アプリのトランザクション更新とは分ける。',
+  ingestion: 'connector/CDC/Zerobusの取り込み。利用可能性、schema変更、再送・offset・回復を確認する。',
+  lakebase: 'LakebaseのPostgreSQLトランザクション。制約・競合・冪等性・OAuth更新・移行を検証する。',
+  genie: 'Genieによる管理された自然言語分析。代表/曖昧/拒否質問と権限を評価する。',
+  dashboard: 'AI/BI Dashboardは明示選択時だけ。独自の分析画面はAppKitで作る。指標一致と閲覧権限を確認する。',
+  'metric-view': 'Unity Catalog metric viewでSQL・Genie・Appsの指標定義を共有し、MEASUREの一致を検証する。',
+  ml: 'Classical ML（機械学習）の学習・評価・登録。GenAIの採点と分離し、データ漏洩・分割・MLflowの来歴を確認する。',
+  'model-serving': '管理された推論endpoint。Apps HTTPとは分け、入出力、失敗、権限、遅延、段階公開を検証する。',
+  rag: '検索/indexと生成を分離し、出典・検索品質・鮮度・ACL・prompt injectionへの耐性を評価する。',
+  agent: 'agentのtool権限・実行主体・MCP境界・費用上限を明示し、拒否とtraceを検証する。自動更新権限は推定しない。',
+  governance: 'まず読み取りの資産調査。grant、masking、owner変更には承認。別の実行主体で拒否を確認する。',
+  sharing: '共有/federationは外部データ境界。受取先・失効・検索範囲・費用を検証する。',
+  automation: 'workspace/account APIと実行主体を区別。明示profile/targetと最小権限で差分を確認する。',
+};
+export const documentedWorkloads = Object.keys(NOTES);
+
+async function template(name, values) {
+  // Templates ship beside this installed module; caller data is never a template path.
+  const source = await readFile(new URL('../../harness/templates/' + name + '.md', import.meta.url), 'utf8');
+  return source.replace(/\{\{([a-zA-Z0-9]+)\}\}/g, (_, key) => {
+    if (!Object.hasOwn(values, key)) throw new Error('Unknown document template key: ' + key);
+    return values[key]; // One pass: user text is data, never recursively expanded.
+  });
+}
+const link = (from, to, label) => `[${label}](${posix.relative(posix.dirname(from), to)})`;
+const stem = path => path.split('/').pop().replace(/\.md$/, '');
+const cell = text => String(text).replaceAll('|', '\\|');
+
+// 共有文書への案内。複数ある時はすべてを示し、まとめるかは設計の見直しで決めると書く。
+function sharedLinks(from, layout, role, label) {
+  const found = layout.shared[role];
+  if (!found || found.omitted) return `- ${label}: 対象外（全体の索引で対象外とされています）`;
+  const links = found.paths.map(path => link(from, path, stem(path))).join('、');
+  return `- ${label}: ${links}${found.paths.length > 1 ? '（複数あります。1つにまとめるかは設計の見直しで決めます）' : ''}`;
+}
+
+// 今回作る文書だけを返す。既存の製品文書は変更しない。
+export async function productDocuments(manifest, layout, { name, product, ids }) {
+  const tick = String.fromCharCode(96), paths = layout.artifacts, created = new Set(layout.created);
+  const [reqId] = ids.REQ, [ac1, ac2] = ids.AC, [fnId] = ids.FN, [planId] = ids.PLAN;
+  const workloads = manifest.workloadSelection.workloads.map(w => '- **' + w.id + '**: ' + (NOTES[w.id] || '未確定。対象機能と入出力の確認が必要。')).join('\n') || '- 未確定。Q-00を解決してから実装方式を選ぶ。';
+  const screenId = ids.UI?.[0] ?? 'UI-01';
+  const uiDesign = [
+    '| 画面ID | 画面名・目的 | 利用者・機能ID | 表示/入力項目ID | 操作・遷移先 | 状態・権限 |',
+    '|---|---|---|---|---|---|',
+    `| ${screenId} | 未確定 | 未確定 | 未確定 | 未確定 | 未確定 |`,
+    '',
+    '| 遷移元→遷移先 | 操作・条件 | 引き継ぐデータ | 戻る/取消・未保存・拒否 |',
+    '|---|---|---|---|',
+    '| 未確定 | 未確定 | 未確定 | 未確定 |',
+    '',
+    '画面は Databricks Apps 上で、実際の AppKit の部品・スタイル・版で作ります。各画面の状態（通常・読み込み中・空・エラー・権限なし・一部のデータのみ）と、入力の必須・検証・メッセージをこの表に書きます。',
+  ].join('\n');
+  // 画面遷移図（Mermaid）。画面一覧の表と同じ画面IDから作る（表が正本）。ノード名は ID の「-」を「_」にし、表示に画面IDを出す。
+  const fence = tick.repeat(3);
+  const uiFlow = [
+    fence + 'mermaid',
+    'flowchart LR',
+    `  start([開始]) --> ${screenId.replaceAll('-', '_')}["${screenId} 未確定"]`,
+    fence,
+  ].join('\n');
+  // 機能の文書どうしと、製品に1つの文書への案内（文書ごとに相対リンクを作る）。
+  const relatedFrom = (from, own) => [
+    ...[['要件定義', paths.requirementPath], ['ベンチマーク', paths.benchmarkPath], ['機能設計', paths.functionsPath], ['画面設計', paths.uiPath], ['外部インターフェース設計', paths.interfacesPath], ['テスト仕様', paths.testsPath]]
+      .filter(([, path]) => path && path !== own).map(([label, path]) => `- ${label}: ${link(from, path, stem(path))}`),
+    sharedLinks(from, layout, 'architecture', '全体設計'), sharedLinks(from, layout, 'data', 'データ設計'),
+    sharedLinks(from, layout, 'environments', '環境設計'), sharedLinks(from, layout, 'runbooks', '運用手順'),
+    `- 実行計画: ${link(from, paths.planPath, stem(paths.planPath))}`,
+  ].join('\n');
+  const architecture = paths.architecturePath ?? 'docs/product/architecture/全体設計.md';
+  const values = {
+    id: manifest.id, title: manifest.title, product, created: manifest.createdAt, updated: manifest.updatedAt,
+    // 変更の履歴の初版の行の日付（YYYY-MM-DD）。
+    createdDate: String(manifest.createdAt).slice(0, 10),
+    intake: 'docs/product/intake/' + manifest.id + '/intake.json', summary: manifest.summary,
+    requirement: paths.requirementPath, name, reqId, ac1, ac2, fnId, planId,
+    tcId: ids.TC?.[0] ?? '', uiId: ids.UI?.[0] ?? '', ifId: ids.IF?.[0] ?? '', arcId: ids.ARC?.[0] ?? '', dataId: ids.DATA?.[0] ?? '', envId: ids.ENV?.[0] ?? '', opsId: ids.OPS?.[0] ?? '',
+    // 資料の内容の同一性（hash）はintake.jsonに残し、人が読む文書には出さない。
+    sources: manifest.sources.map(s => '- ' + tick + s.path + tick + '（添付資料。内容は確認中）').join('\n') || '- 添付資料なし。現時点の根拠は上記の依頼のみ。',
+    workloads,
+    // 「Q-01 分類」の形は、受入条件の読み取り（acceptance.mjs）が確認事項の行として見分けるための書式。変えない。
+    questions: manifest.questions.map(q => '- [ ] **' + q.id + ' ' + q.category + '** — [' + (q.resolutionOwner === 'human-decision' ? '業務の判断' : 'AIが調査') + '] ' + q.question).join('\n'),
+    ui: manifest.capabilities.ui
+      ? '画面があります。業務データにつなぐ前に、実際の部品と架空データで動く画面を作って確認し、正式な承認（ui-mock）を得ます。'
+      : '画面は適用外（現在の選択に画面はありません）。APIや分析の入出力で確認します。画面を追加する場合は、要件と承認の範囲を見直します。',
+    uiDesign, uiFlow,
+    // データ設計の ER図の実体の名前（データIDの「-」を「_」に置き換える）。
+    dataEntity: (ids.DATA?.[0] ?? 'DATA-01').replaceAll('-', '_'),
+    verification: '機能ごとの主なリスクを洗い出し、正常・拒否・回復を確かめます。実環境での確認は、承認された開発環境で別に行います。',
+    // 参照する公式skillの一覧はエージェント向けのため、依頼記録（intake.json）にだけ残す。
+    boundaries: workloads,
+    related: relatedFrom(paths.requirementPath, paths.requirementPath),
+    designRelated: paths.functionsPath ? relatedFrom(paths.functionsPath, paths.functionsPath) : '',
+    testsRelated: paths.testsPath ? relatedFrom(paths.testsPath, paths.testsPath) : '',
+    benchmarkRelated: paths.benchmarkPath ? relatedFrom(paths.benchmarkPath, paths.benchmarkPath) : '',
+    productDocs: [sharedLinks(architecture, layout, 'data', 'データ設計'), sharedLinks(architecture, layout, 'environments', '環境設計'), sharedLinks(architecture, layout, 'runbooks', '運用手順')].join('\n'),
+    featureRow: [
+      // 旧版の機能は、その機能の設計書（変更しない）へリンクする。
+      ...(layout.legacyFeatures ?? []).map(feature => `| ${cell(feature.title)} | ${feature.workloads.join('、') || '未確定'} | ${link(architecture, feature.requirementPath, stem(feature.requirementPath))} | ${link(architecture, feature.designPath, stem(feature.designPath))}（旧版の設計書） |`),
+      `| ${cell(manifest.title)} | ${manifest.workloadSelection.selectedIds.join('、') || '未確定'} | ${link(architecture, paths.requirementPath, stem(paths.requirementPath))} | ${paths.functionsPath ? link(architecture, paths.functionsPath, stem(paths.functionsPath)) : '未作成'} |`,
+    ].join('\n'),
+  };
+  const documents = {};
+  for (const [, key] of [...FEATURE, ...SHARED]) if (created.has(key)) documents[key] = await template(`product-${key}`, values);
+  return documents;
+}

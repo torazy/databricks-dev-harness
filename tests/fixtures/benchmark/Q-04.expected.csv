@@ -1,0 +1,3 @@
+id,flag,label
+1,true,"a, ""quoted"" value"
+2,false,
