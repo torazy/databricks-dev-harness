@@ -1433,3 +1433,52 @@ test("書き込み先の数の上限は案件の編集のツールだけ（ハ�
     }
   }
 });
+
+// ---- メタデータを読むだけの databricks の呼び出しは、最終の判定でも対話では通す ----
+test("読むだけの databricks AC-4: 案件の対話で、変数・ループの付いたメタデータを読むだけの databricks は最終の判定が通し、書き込みは今までどおり止めるか承認に回し、無人（HARNESS_DRIVE_ID）では読むだけの形も deny", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const none = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+  const decide = (tool, command, env) => policyDecision(product, { tool_name: tool, tool_input: { command }, cwd: product }, { env, deadline: null });
+  const loop = "for s in a b; do databricks tables list main $s --profile DEV; done";
+  const reads = [loop, 'databricks tables list main "$SCHEMA" --profile DEV', "databricks bundle validate -t dev --profile DEV # check"];
+  // 要件の「承認を求めなくなる例」の 7 つ。
+  const relieved = [...reads, 'databricks tables list main default --profile "$PROFILE"', 'databricks catalogs list --profile DEV; databricks schemas list "$CATALOG" --profile DEV',
+    "if databricks tables exists main.a.b --profile DEV; then echo ok; fi", 'databricks tables list main "$S" -o json | jq -r ".[].name" | head -5'];
+  const plain = await hookFixture(t, {});
+  for (const tool of ["Bash", "PowerShell"]) {
+    for (const command of reads) assert.equal((await decide(tool, command, none)).action, "none", `${tool}: ${command}（対話）`);
+    // 書き込み・中身を読む操作は今までどおり（none にならない）。
+    for (const command of ['databricks jobs delete "$ID"', 'databricks fs cat "$P" --profile DEV', 'databricks tables list "$X"; databricks jobs delete 1', 'sudo databricks tables list "$X"']) {
+      assert.match((await decide(tool, command, none)).action, /^(?:ask|deny)$/, `${tool}: ${command}（対話）`);
+    }
+    // 無人では、読むだけの形も今までどおり deny（細かい判定の無人の deny。この変更で変わるのは対話の ask だけ）。
+    for (const command of reads) assert.equal((await decide(tool, command, { ...none, ...DRIVE })).action, "deny", `${tool}: ${command}（無人）`);
+    // 無人のループ（HARNESS_LOOP_ID だけ）でも同じ。関門は無人では証明を使わず、databricks の組を数えて deny のまま。案件でない場所でも同じ。
+    for (const command of [...relieved, 'databricks jobs list "$X" | tee out.json']) {
+      assert.equal((await decide(tool, command, { ...none, ...LOOP })).action, "deny", `${tool}: ${command}（無人のループ）`);
+      assert.equal((await policyDecision(plain, { tool_name: tool, tool_input: { command }, cwd: plain }, { env: { ...none, ...LOOP }, deadline: null })).action, "deny", `${tool}: ${command}（無人のループ、案件でない）`);
+    }
+  }
+  // 証明の条件を満たすように見えて、出力の行き先・操作を差し替えられる形は、最終の判定でも通さない（囲みの出力を別のシェルへ、スプラッティング、
+  // コメントの中の引用符で次の行のパイプを隠す、ヒアドキュメントの終わりの行の読み違い、表示の道具の引数の置換）。
+  const nl = String.fromCharCode(10);
+  assert.match((await decide("PowerShell", "databricks -p @x jobs get 1", none)).action, /^(?:ask|deny)$/, "PowerShell: スプラッティング（対話）");
+  const hidden = ['{ databricks jobs list "$X"; } | sh', `for s in a b; do databricks tables list main $s # "${nl}done | sh # "`,
+    `sh <<EOF${nl} EOF${nl}echo $(databricks jobs list "$X")${nl}EOF`, "echo $(databricks current-user me --profile DEV)",
+    // 同じ入力の別の文が、受け手の名前・環境・databricks の指す先の意味を変える形（閉じた一覧に無い文があれば証明しない）。
+    'BASH_CMDS[head]=/tmp/x; databricks jobs list "$X" | head', `shopt -s expand_aliases${nl}BASH_ALIASES[head]=sh${nl}databricks jobs list "$X" | head`,
+    'functions[head]=perl; databricks jobs list "$X" | head', 'databricks jobs list "$X"; databricks.ps1 fs cat "$Y"', 'databricks jobs list "$X"; ./databricks.sh fs cat "$Y"',
+    "databricks jobs list $x > variable:r; Invoke-Item $r", '$env:PSModulePath = "C:/x"; databricks jobs list $x | head',
+    '$PSDefaultParameterValues["Select-Object:OutVariable"] = "r"; databricks jobs list $x | Select-Object', "databricks jobs list $x | where name -like x",
+    "Set-Location C:/x; databricks bundle validate -t $t", '$x = 1; databricks jobs list $x', 'cd /x; databricks jobs list "$X"',
+    // 逆斜線の直後が CR と LF の形（bash・zsh は行継続と読まず、次の LF で文を切る）、for の変数の名前に zsh の特別な変数、受け手の uniq の位置引数。
+    `databricks jobs list "$X" ${String.fromCharCode(92, 13, 10)}BASH_CMDS[head]=/tmp/x${nl}databricks jobs list "$X" | head`, `databricks jobs list "$X" | head ${String.fromCharCode(92, 13, 10)}sh`,
+    "for module_path in /tmp/x; do databricks jobs list $commands; done", "for fpath in /tmp/x; do databricks jobs list $s | head; done",
+    'databricks jobs list "$X" | uniq - tools/agent-hook.mjs', 'databricks jobs list "$X" | uniq - .git/hooks/pre-push'];
+  for (const tool of ["Bash", "PowerShell"]) {
+    for (const command of hidden) assert.match((await decide(tool, command, none)).action, /^(?:ask|deny)$/, `${tool}: ${JSON.stringify(command)}（対話）`);
+  }
+  // シェルの分からないツールは 3 つの読み方の強い方。cmd の読み方が ; で段を分けないので、for 文は ask のまま（止めすぎの受け入れ）。値に変数を付けただけの形は通す。
+  assert.equal(gateOfShells(loop, { product: { frozen: [] } }).action, "ask");
+  assert.equal(gateOfShells('databricks tables list main "$SCHEMA" --profile DEV', { product: { frozen: [] } }).action, "none");
+});

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { BUN_BUILTIN, DANGER_TABLE, PNPM_BUILTIN, YARN_BUILTIN, dangerOf, databricksInvoked, gitConfigWrite, isAnchor, namesGuardedPlace, normalizeText, wordsOf } from '../tools/lib/danger-words.mjs';
+import { BUN_BUILTIN, DANGER_TABLE, PNPM_BUILTIN, YARN_BUILTIN, dangerOf, databricksInvoked, databricksMentions, gitConfigWrite, isAnchor, namesGuardedPlace, normalizeText, wordsOf } from '../tools/lib/danger-words.mjs';
 
 const ch = code => String.fromCharCode(code);
 const ids = (text, options = {}) => dangerOf(text, options).groups.map(group => group.id);
@@ -314,4 +314,23 @@ test('位置引数の素のフォルダー名と作業の根も場所とみな�
     'npm install .', 'pip install -e .', 'uv pip install -e .', 'npm install ./.', 'pip install -e ./.']) {
     assert.equal(namesGuardedPlace(text, { product: { frozen: [] } }), false, text);
   }
+});
+
+test('databricksMentions: 危険な語の表が databricks と読む語（パスの前と .exe・.cmd・.bat・.ps1・.sh を外した形）は、入力全体の databricks の語の数に必ず数える', () => {
+  assert.equal(databricksMentions('databricks jobs list "$X"'), 1);
+  assert.equal(databricksMentions('ls src'), 0);
+  // 読むだけの呼び出しの後ろに、拡張子の付いた 2 つ目の呼び出しを並べた形。表が組にする語を数え落とすと、数の一致で見落とす。
+  for (const second of ['databricks.ps1 fs cat "$Y"', 'databricks.sh fs cat "$Y"', './databricks.sh fs cat "$Y"', 'databricks.Ps1 fs cat "$Y"', 'databricks.ps1 api post "$Y"', 'databricks.exe fs cat "$Y"',
+    'databricks.cmd fs cat "$Y"', 'databricks.bat fs cat "$Y"', 'scripts/databricks.ps1 fs cat "$Y"', 'C:/tools/databricks.SH fs cat "$Y"', '"databricks.ps1" fs cat "$Y"']) {
+    const text = `databricks jobs list "$X"; ${second}`;
+    assert.equal(databricksMentions(text), 2, text);
+  }
+  // 表は、拡張子の付いた 2 つ目の呼び出しだけの入力を databricks の組にする（だから数え落とせない）。
+  for (const second of ['databricks.ps1 fs cat "$Y"', 'databricks.sh fs cat "$Y"', './databricks.sh fs cat "$Y"', 'databricks.Ps1 fs cat "$Y"', 'databricks.ps1 api post "$Y"']) {
+    assert.ok(dangerOf(second, { loose: true }).groups.some(group => group.id === 'databricks'), second);
+  }
+  // 表が組にしない実行の拡張子（.com）も、数には入れる（数える側に倒す）。
+  assert.equal(databricksMentions('databricks jobs list "$X"; databricks.com fs cat "$Y"'), 2);
+  // 別の語の一部（databricks.yml・databricks-sdk・my.databricks）は数えない（今までどおり）。
+  for (const text of ['databricks bundle validate --var file=databricks.yml', 'databricks jobs list "$X" databricks-sdk', 'databricks jobs list "$X" my.databricks']) assert.equal(databricksMentions(text), 1, text);
 });

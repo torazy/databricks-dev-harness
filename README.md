@@ -2,7 +2,7 @@
 
 自然言語の要求から、Databricksのデータ処理、Genie、分析画面、業務アプリ、API、Notebook/SQL、ML/Serving、RAG/MCPを、GitHub CopilotまたはClaude Codeで再現可能に開発するためのハーネスです。対象別の質問・設計・公式技能・検証へつなぎます。
 
-**このリポジトリはハーネスの配布版（0.18.0）です。** 案件（作りたい製品）を作る元であり、作った案件を更新する元でもあります。**ハーネスのフォルダーでは開発しません。** 案件はハーネスとは別のフォルダーに作り、そのフォルダーで開発します。
+**このリポジトリはハーネスの配布版（0.19.0）です。** 案件（作りたい製品）を作る元であり、作った案件を更新する元でもあります。**ハーネスのフォルダーでは開発しません。** 案件はハーネスとは別のフォルダーに作り、そのフォルダーで開発します。
 
 ## まず使う
 
@@ -79,7 +79,7 @@ node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --pla
 
 仕組みを詳しく知る方は、別ページの [ハーネスの構造と開発運用](docs/site/developer.html) へ。
 
-この版の変更点・互換性・移行の注意は [0.18.0リリース案内](docs/harness/releases/0.18.0.md) を、各版の変更点は [docs/harness/releases/](docs/harness/releases/) を参照してください。確かめた範囲と残る導入条件は[検証状況](docs/harness/operations/VALIDATION_STATUS.md)にあります。
+この版の変更点・互換性・移行の注意は [0.19.0リリース案内](docs/harness/releases/0.19.0.md) を、各版の変更点は [docs/harness/releases/](docs/harness/releases/) を参照してください。確かめた範囲と残る導入条件は[検証状況](docs/harness/operations/VALIDATION_STATUS.md)にあります。
 
 ## 確かめる
 

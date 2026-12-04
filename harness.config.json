@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "harnessVersion": "0.18.0",
+  "harnessVersion": "0.19.0",
   "maturityLevel": "L1",
   "defaultAgentMode": "assisted",
   "loop": {

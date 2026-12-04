@@ -372,6 +372,26 @@ function databricksTexts(scope) {
   if (scope.includes('\\x')) texts.push(scope.replace(HEX_ESCAPE, (_, hex) => String.fromCharCode(parseInt(hex, 16))).replace(ERASE, ''));
   return texts;
 }
+// 入力全体の databricks の語の数（command-gate.mjs の「メタデータを読むだけの呼び出し」の証明で、証明できた呼び出しの数と比べる）。
+// データの位置を除かず、語を拾う読み方（databricksTexts）の全部で数えて一番多い数を返す。数え方は 2 つ: databricks の語（databricksToken。パス付き・
+// 実行の拡張子付きも含む）と、前後が語の文字でない databricks（PowerShell の ${function:databricks}・Set-Item function:databricks は前の数え方では拾えない）。
+// 証明できる呼び出しの databricks はどちらの数え方でも 1 つに数わるので、隠れた databricks が 1 つでもあれば、どちらかの数が証明できた数を超える。
+// 危険な語の表（databricksCommand・語の集合）は、パスの前と programName が外す拡張子（.exe・.cmd・.bat・.ps1・.sh）を外した形が databricks の語も
+// databricks と読む（databricks.ps1 fs cat・./databricks.sh api post）。表が組にする語を数え落とすと、読むだけの呼び出しの後ろに並べた 2 つ目の呼び出しを
+// 見落とすので、どちらの数え方も、その拡張子の付いた語（databricks.ps1・databricks.sh・.com も）を数える。
+const DATABRICKS_WORD = /(?<![a-z0-9_.-])databricks(?:\.(?:exe|cmd|bat|com|ps1|sh))?(?![a-z0-9_.-])/g;
+export function databricksMentions(text) {
+  const scope = databricksScope(text);
+  if (!scope.includes('databricks') && !scope.includes('\\x')) return 0;
+  let most = 0;
+  for (const variant of databricksTexts(scope)) {
+    let tokens = 0, plain = 0;
+    for (const [token] of variant.matchAll(DATABRICKS_TOKEN)) if (databricksToken(token) || programName(tokenValue(token)) === 'databricks') tokens += 1;
+    for (const match of variant.matchAll(DATABRICKS_WORD)) if (match) plain += 1;
+    most = Math.max(most, tokens, plain);
+  }
+  return most;
+}
 // 組を作る databricks の語: 素の語・明示のパス・実行の拡張子の付いたパス・実行ファイルの置き場の相対のパス
 // （invokedToken。.venv/bin/databricks・node_modules/.bin/databricks・.venv\Scripts\databricks）はどこにあっても、
 // それ以外の相対のパス（tools/databricks）はプログラムの位置にある時（programInStatement）。
@@ -751,6 +771,8 @@ export const DANGER_TABLE = Object.freeze([
     // 最後の部分が databricks の語かパス（相対のパスを含み、スクリプトの名前を除く。bareDatabricks）があるか、databricks の語の後ろ（同じ文）に CLI の命令群がある時
     // （関門を組み込む前の hook と同じ広さ）。引数の databricks（ls databricks src）で止めすぎないよう、
     // command-gate.mjs の規則 1 はこの組を databricksInvoked の時だけ数える。
+    // 操作は問わない（ここは断片ごとに呼ばれ、字句の情報が無い）。入力の中の databricks の呼び出しが全部メタデータを読むだけと証明できた時に
+    // この組を数えないのは、command-gate.mjs の上限の内側の判定（databricksReadOnly）の仕事で、この表と oversized は変えない。
     loose: ctx => {
       if (!ctx.words.has('databricks')) return null;
       const command = databricksCommand(ctx.dbScope);

@@ -9,7 +9,7 @@
 // 今の細かい判定（command-policy.mjs・edit-records.mjs）は変えない。
 // hook（hook-policy.mjs）は、この関門と今の細かい判定の両方をかけて厳しい方を採る。上限の外でも、関門が deny でなければ細かい判定を締め切り付きで走らせる
 // （ここで「細かい判定をしない」のは、この関門の判定の中の話）。
-import { BUN_BUILTIN, DATABRICKS_COMMANDS, NPM_SCRIPT_SUBCOMMANDS, PNPM_BUILTIN, RUNNER_EXEC_SUBCOMMANDS, SCRIPT_FILE, WRITE_PROGRAMS, YARN_BUILTIN, dangerOf, databricksInvoked, gitConfigWrite, isAnchor, namesGuardedPlace, nodeRunAt } from './danger-words.mjs';
+import { BUN_BUILTIN, DATABRICKS_COMMANDS, NPM_SCRIPT_SUBCOMMANDS, PNPM_BUILTIN, RUNNER_EXEC_SUBCOMMANDS, SCRIPT_FILE, WRITE_PROGRAMS, YARN_BUILTIN, dangerOf, databricksInvoked, databricksMentions, gitConfigWrite, isAnchor, namesGuardedPlace, nodeRunAt } from './danger-words.mjs';
 import { programName } from './shell-parse.mjs';
 
 // ---- 大きさの上限 ----
@@ -962,6 +962,386 @@ function subcommandWords(segment) {
 // toplevel は databricks fs cp -r dbfs:/x/proj . の cp を外さないため。
 const GUARDED_GROUPS = new Set(['protected', 'frozen', 'delete', 'toplevel']);
 
+// ---- メタデータを読むだけの databricks の呼び出しの証明 ----
+// 入力の中の databricks の呼び出しが全部「メタデータを読むだけ」と証明できた時に限り、上限の内側の判定（judged）で databricks の組を数えない。
+// 証明できない呼び出しが 1 つでもあれば今までどおり数える。危険な語の表（danger-words.mjs）・oversized・今の細かい判定は変えない。
+// 読むだけの対（命令群ごとの操作の閉じた一覧）: Databricks CLI v1.6.0 に実在し、help の文面でメタデータだけを読むと分類できた 2 語の命令だけ
+// （どの命令群でも list・get・get-permissions・get-permission-levels のうち実在して分類できたものと、命令群を限った操作）。
+// 一覧に無い命令群・操作（CLI の新しい版で増えたものを含む）は証明しない。名前だけで足さない（global-init-scripts get はスクリプトの中身を返す）。
+// 一覧は試験（tests/command-gate.test.mjs の「読むだけの databricks AC-3」）が要件書の表の写しと数で照らす。足す時は要件書・ここ・試験の 3 か所をそろえる。
+export const DATABRICKS_READ = Object.freeze(Object.fromEntries(Object.entries({
+  'alerts': 'list get',
+  'alerts-legacy': 'list get',
+  'apps': 'list get get-permissions get-permission-levels get-deployment list-deployments get-update',
+  'artifact-allowlists': 'get',
+  'auth': 'profiles',
+  'bundle': 'validate summary schema',
+  'catalogs': 'list get',
+  'clean-room-asset-revisions': 'list get',
+  'clean-room-assets': 'list get',
+  'clean-room-auto-approval-rules': 'list get',
+  'clean-room-task-runs': 'list',
+  'clean-rooms': 'list get',
+  'cluster-policies': 'list get get-permissions get-permission-levels',
+  'clusters': 'list get get-permissions get-permission-levels spark-versions list-node-types list-zones',
+  'connections': 'list',
+  'consumer-fulfillments': 'list get',
+  'consumer-installations': 'list',
+  'consumer-listings': 'list get',
+  'consumer-personalization-requests': 'list get',
+  'consumer-providers': 'list get',
+  'current-user': 'me',
+  'dashboards': 'list get',
+  'data-sources': 'list',
+  'entity-tag-assignments': 'list get',
+  'experiments': 'get-permissions get-permission-levels',
+  'external-locations': 'list get',
+  'fs': 'ls',
+  'functions': 'list get',
+  'git-credentials': 'list get',
+  'global-init-scripts': 'list',
+  'grants': 'get get-effective',
+  'groups': 'list get',
+  'groups-v2': 'list get',
+  'instance-pools': 'list get get-permissions get-permission-levels',
+  'instance-profiles': 'list',
+  'ip-access-lists': 'list get',
+  'jobs': 'list get get-permissions get-permission-levels get-run list-runs',
+  'knowledge-assistants': 'get-permissions get-permission-levels',
+  'lakeview': 'list get',
+  'libraries': 'cluster-status all-cluster-statuses',
+  'metastores': 'list get current summary',
+  'model-registry': 'get-permissions get-permission-levels',
+  'model-versions': 'list get',
+  'notification-destinations': 'list',
+  'online-tables': 'get',
+  'permissions': 'get get-permission-levels',
+  'pipelines': 'get get-permissions get-permission-levels get-update list-updates list-pipelines',
+  'policy-families': 'list get',
+  'provider-exchange-filters': 'list',
+  'provider-exchanges': 'list get',
+  'provider-files': 'list',
+  'provider-listings': 'list get',
+  'provider-personalization-requests': 'list',
+  'provider-provider-analytics-dashboards': 'get',
+  'provider-providers': 'list get',
+  'providers': 'list get',
+  'quality-monitors': 'get',
+  'queries': 'list get',
+  'queries-legacy': 'list get',
+  'recipient-federation-policies': 'list',
+  'recipients': 'list get',
+  'registered-models': 'list get',
+  'repos': 'list get get-permissions get-permission-levels',
+  'schemas': 'list get',
+  'secrets': 'list-scopes list-secrets list-acls get-acl',
+  'service-principals': 'list get',
+  'service-principals-v2': 'list get',
+  'serving-endpoints': 'list get get-permissions get-permission-levels',
+  'shares': 'list get',
+  'storage-credentials': 'list get',
+  'supervisor-agents': 'get-permissions get-permission-levels',
+  'system-schemas': 'list',
+  'tables': 'list get exists list-summaries',
+  'users': 'list get get-permissions get-permission-levels',
+  'users-v2': 'list get get-permissions get-permission-levels',
+  'vector-search-endpoints': 'get-permissions get-permission-levels',
+  'volumes': 'list read',
+  'warehouses': 'list get get-permissions get-permission-levels get-workspace-warehouse-config',
+  'workspace': 'list get-permissions get-permission-levels get-status',
+  'workspace-bindings': 'get',
+}).map(([group, verbs]) => [group, Object.freeze(verbs.split(' '))])));
+const READ_PAIRS = new Set(Object.entries(DATABRICKS_READ).flatMap(([group, verbs]) => verbs.map(verb => `${group} ${verb}`)));
+// 操作の語までに置いてよい旗（次の語が値。--profile=値 の形も）。ほかの旗（--log-file・--debug・-e など）と -- があれば証明しない。
+const READ_FLAGS = new Set(['-p', '--profile', '-t', '--target', '-o', '--output']);
+// 文の形の閉じた一覧（readStatement）。入力の全部の文が、この一覧のどれかの形の時だけ証明する。一覧に無い文が 1 つでもあれば証明しない。
+// 同じ入力の別の文が、受け手の名前や環境の意味を変えられるため（代入・配列への代入・declare・printf -v・read・shopt・cd・リダイレクトで変数へ書く形）、
+// だめな形を挙げて塞ぐのをやめ、通す形だけを挙げる。
+// 文の先頭に置いてよい制御の語（bash と PowerShell の読み方。KEYWORDS・DATABRICKS_CONTROL は使わない。cmd の読み方では 1 つも認めない）。
+// do・then・else は、後ろに何も無い形（行を分けた書き方）と for の前にも置ける。while・until の後ろは、読むだけの databricks の呼び出しだけ。
+const READ_LEAD = new Set(['do', 'then', 'else', 'elif', 'if', '!']);
+const READ_PLAIN_LEAD = new Set(['do', 'then', 'else']);
+const READ_LOOP = new Set(['while', 'until']);
+const READ_CLOSE = new Set(['done', 'fi']);
+// for の変数の名前の閉じた一覧: 小文字 1 字（a〜z）か、下の名前だけ。大文字の名前は、子のプロセスへ渡る環境変数と重なりうる。
+// 小文字の名前にも、zsh が特別に扱う変数（module_path・fpath・cdpath・manpath・histchars・path・status・prompt・commands・functions・aliases・argv・options）が
+// あるので、形で決めず、挙げた名前だけを通す。
+const READ_LOOP_NAMES = new Set(['id', 'job', 'run', 'tbl', 'table', 'schema', 'catalog', 'name', 'item', 'target', 'profile', 'env', 'pipeline', 'cluster', 'app', 'warehouse', 'volume']);
+const loopName = raw => /^[a-z]$/.test(raw) || READ_LOOP_NAMES.has(raw);
+// 受け手の uniq に置ける引数（短い旗だけ）。位置引数（- を含む。uniq 入力 出力 の 2 つ目はファイルへ書く）があれば証明しない。
+const READ_UNIQ_FLAG = /^-[A-Za-z][A-Za-z0-9]*$/;
+// 変数だけの語（$名前・"$名前"・"${名前}"・${名前}）。for の語の並びと echo の引数に置ける。
+const READ_VARIABLE = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|"\$[A-Za-z_][A-Za-z0-9_]*"|"\$\{[A-Za-z_][A-Za-z0-9_]*\}")$/;
+// 引用の外に書いてよいリダイレクト（字のままのこの形だけ。前は空白、後ろは空白・改行・段の区切り・入力の終わり）。ほかの < と > があれば証明しない
+// （> ファイル・> variable:r・> Env:名前・> function:名前・< ファイル）。2>&1 はどの読み方でも、2>/dev/null は bash、2>$null は PowerShell の読み方だけ。
+const READ_REDIRECTS = { bash: ['2>&1', '2>/dev/null'], powershell: ['2>&1', '2>$null'], cmd: ['2>&1'] };
+// 語と語の間（段の先頭から最初の語まで、最後の語から段の終わりまでを含む）に書いてよいもの: 空白・改行と、上のリダイレクト、bash の行継続。
+// 行継続は \ と LF だけ（\ と CR と LF は、bash・zsh では CR の逃がしで、次の LF で文が切れる。字句の走査は行継続と読むので、証明の側で落とす）。
+const READ_GAP = /2>&1|2>\/dev\/null|2>\$null|\\\n/g;
+const READ_BLANK = /^[ \t\r\n]*$/;
+// 字面の語（引用・逃がし・置換・展開・glob・波括弧の無い語）と、プログラムの語から操作の語までの範囲に置いてよい文字（字面の語・= ・空白とタブだけ。
+// 行継続・リダイレクト・改行があれば証明しない: jobs get\ 改行 -run-output は bash では jobs get-run-output）。
+// @ は入れない（PowerShell のスプラッティング @x は、旗の値の位置から操作の語より前を変数の中身で差し替えられる）。
+const READ_LITERAL = /^[A-Za-z0-9_.\/:+-]+$/;
+const READ_SPAN = /^[A-Za-z0-9_.\/:+= \t-]+$/;
+// 操作の語のすぐ後ろに置いてよい文字（空白・改行・段の区切り。get$X を操作の語の続きと読まない）。
+const READ_VERB_END = /[ \t\r\n;|&]/;
+// 段の前と後ろの区切り（プログラムの位置と、段の終わり）。
+const READ_BEFORE = new Set([null, ';', '&&', '||', '|', '\n', '&']);
+// 付いてよい印（閉じた一覧）。入力に付いた読み切れない印が、これ以外を 1 つでも含めば証明しない
+// （入れ子・前置き・インタプリタへの文字列・ヒアドキュメント・設定・ランナー・場所・一覧に無い代入・単独の &・逃がし文字・cmd の書き方・文字の揺れ・
+// 閉じていない引用・遠い場所・--%・規則 2 が付いた入力は、今までどおり databricks の組を数える）。
+const READ_MARKS = new Set([MARKS.expansion, MARKS.control, MARKS.comment, MARKS.rule1]);
+// 入力のどこかにあれば証明しない書き方（生の文字列で見る。引用の中・コメントの中でも）。
+// 囲みと置換（$( ・バッククォート・<( ・>( ・@( ・@{ ・<# ）、<<（ヒアドキュメント・here-string）、$' ・$" 、${名前} でない ${ 、直後が LF でない \
+// （\ と CR と LF も含む。字句の走査は行継続と読むが、bash・zsh は CR の逃がしと読み、次の LF で文を切る: 後ろの行に一覧に無い文を隠せる）、
+// 単独の CR（字句の走査は空白と読むが、シェルは語の一部として読む: jobs get<CR>-run-output）、くせ字の引用符。
+// 理由: 字句の走査と実際のシェルで、引用・コメント・本文の境目がずれる書き方がある。ずれた所にはパイプと受け手を隠せるので、境目のずれない書き方だけを証明する。
+const READ_RAW = /\$\(|`|<\(|>\(|@\(|@\{|<#|<<|\$['"]|\$\{(?![A-Za-z0-9_]+\})|\\(?!\n)|\r(?!\n)|[\u2018-\u201F\u00AB\u00BB\uFF02\uFF07]/;
+// 引用の中に書いてよい文字（英数字・空白と _ . , : / = + - @ % [ ] * ?。二重引用の中は $名前 と ${名前} も）。区切り・囲み・引用符・\ ・# ・! ・^ ・改行は書けない。
+const READ_SINGLE = /^[A-Za-z0-9 \t_.,:\/=+\-@%\[\]*?]*$/;
+// 二重引用の中は 1 文字ずつ走査する（選択の重なる繰り返しの正規表現は、$名前 を並べた後ろに書けない字を置いた入力で指数的に後戻りした）。
+// 走査は文字数に比例する: 書いてよい字は 1 文字進み、$ は後ろの 名前 か {名前} をまとめて読む。
+const READ_QUOTED_CHAR = /[A-Za-z0-9 \t_.,:\/=+\-@%\[\]*?]/;
+const READ_NAME_START = /[A-Za-z_]/;
+const READ_NAME_CHAR = /[A-Za-z0-9_]/;
+function readDouble(text) {
+  for (let at = 0; at < text.length; at += 1) {
+    const ch = text[at];
+    if (ch !== '$') { if (!READ_QUOTED_CHAR.test(ch)) return false; continue; }
+    if (text[at + 1] === '{') {
+      let end = at + 2;
+      while (end < text.length && READ_NAME_CHAR.test(text[end])) end += 1;
+      if (end === at + 2 || text[end] !== '}') return false;
+      at = end;
+    } else {
+      if (!READ_NAME_START.test(text[at + 1] ?? '')) return false;
+      at += 1;
+      while (at + 1 < text.length && READ_NAME_CHAR.test(text[at + 1])) at += 1;
+    }
+  }
+  return true;
+}
+// コメントの中に書いてよい文字（英数字・空白と _ . , : / = + -）。引用符・区切りは書けない。
+const READ_COMMENT = /^[A-Za-z0-9 \t_.,:\/=+-]*$/;
+// 入力のどこかにあれば証明しない名前（databricks の指す先・設定の場所・接続先・読み込むライブラリを、代入の前置きでなくても変えられる:
+// export PATH=/x:/usr/bin; databricks …・$env:USERPROFILE = …; databricks …・export HTTPS_PROXY=…; databricks …）。
+// PATH・PATHEXT・HOME・USERPROFILE・APPDATA・LOCALAPPDATA・XDG_CONFIG_HOME・_PROXY で終わる名前の語と、DATABRICKS_・LD_・DYLD_・BUNDLE_・TF_ で始まる名前。
+// 大文字小文字は問わない（Windows の環境変数）。引用で割った名前（HO''ME）も見るため、引用符と逃がし文字を除いた形でも照らす。
+const READ_ENVIRONMENT = /(?<![A-Za-z0-9_.\/-])(?:(?:PATH(?:EXT)?|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_CONFIG_HOME|[A-Za-z0-9_]*_PROXY)(?![A-Za-z0-9_-])|(?:LD|DYLD|BUNDLE|TF)_)|DATABRICKS_/i;
+const READ_QUOTING = /[\\'"`^]/g;
+// パイプの受け手に置いてよい道具（読み方ごとの閉じた一覧。出力を表示・絞り込み・数えるだけの道具）。一覧に無い受け手が入力のどこかに 1 つでもあれば証明しない
+// （| sh・| xargs …・| python -u・| $SHELL・| while read l; do $l; done・| psql・| crontab -。sed・awk・xargs・インタプリタ・ForEach-Object は入れない。
+// less・more（! でコマンドを走らせられる）・rg（--pre がプログラムを走らせる）・yq も入れない）。
+const READ_TOOLS = ['head', 'tail', 'grep', 'egrep', 'fgrep', 'jq', 'wc', 'sort', 'uniq', 'cut', 'tr', 'column', 'cat', 'tee', 'nl', 'fold', 'rev', 'tac'];
+// PowerShell の where・Where-Object・?・%・ForEach-Object は受け手にしない（受けた行ごとに式やスクリプトを走らせる道具）。
+const READ_POWERSHELL_TOOLS = ['select-object', 'select-string', 'sort-object', 'measure-object', 'format-table', 'format-list', 'convertfrom-json', 'convertto-json', 'out-string',
+  'out-host', 'findstr', 'select', 'measure', 'ft', 'fl'];
+const READ_RECEIVERS = { bash: new Set(READ_TOOLS), powershell: new Set([...READ_TOOLS, ...READ_POWERSHELL_TOOLS]), cmd: new Set(['findstr', 'sort']) };
+// PowerShell の読み方で、コマンドレット・別名・関数として解決されうる受け手（cat・tee・sort と PowerShell の道具）は、引数に変数・スプラッティング・
+// スクリプトブロックがあれば証明しない（Where-Object { … }・Sort-Object $sb・Get-Content -Path { … } は、受けた行ごとにスクリプトを走らせる）。
+const READ_POWERSHELL_EXTERNAL = new Set(['head', 'tail', 'grep', 'egrep', 'fgrep', 'jq', 'wc', 'uniq', 'cut', 'tr', 'column', 'nl', 'fold', 'rev', 'tac', 'findstr']);
+// sort の引数: 字面の語だけ。-- で始まる語（--compress-program=プログラム は、受けた中身を別のプログラムへ流しうる）、o・T・S を含む - の語
+// （-o ファイル・-T 場所・-S 大きさ と、それを含む束）、cmd・PowerShell の読み方の / で始まる語（sort /o ファイル）があれば証明しない。
+const sortArgument = (word, shell) => literalWord(word) && !word.raw.startsWith('--') && !/^-.*[oTS]/.test(word.raw) && (shell === 'bash' || !word.raw.startsWith('/'));
+// PowerShell のコマンドレットの、出力を変数へ入れる旗（-OutVariable・-PipelineVariable・Tee-Object の -Variable など。略記と別名も）。
+// databricks … | tee -Variable r; & $r は、出力を変数へ入れて走らせられるので、受け手の引数にあれば証明しない。
+const READ_CAPTURE = ['outvariable', 'pipelinevariable', 'variable', 'errorvariable', 'warningvariable', 'informationvariable'];
+const READ_CAPTURE_ALIAS = new Set(['ov', 'pv', 'ev', 'wv', 'iv']);
+const capturesVariable = word => {
+  // 引用で割った旗の名前（-"OutVariable"）も、引用符を除いた形で見る。
+  const raw = word.replace(/["']/g, '');
+  if (!raw.startsWith('-')) return false;
+  const name = raw.slice(1).replace(/:.*$/s, '').toLowerCase();
+  return !name || READ_CAPTURE_ALIAS.has(name) || READ_CAPTURE.some(full => full.startsWith(name));
+};
+// 名前の付け替え（別名・関数の定義、探す先の付け替え、ファイルや文字列からの読み込み）。入力のどこかにあれば証明しない
+// （alias head=sh; databricks … | head は、受け手の名前で出力を走らせられる）。
+const READ_DEFINERS = new Set(['alias', 'unalias', 'function', 'filter', 'set-alias', 'new-alias', 'sal', 'nal', 'doskey', 'set-item', 'si', 'new-item', 'ni', 'hash', 'enable', 'source', 'eval',
+  'trap', 'import-module', 'ipmo', 'invoke-expression', 'iex']);
+// PowerShell の function:・alias: の場所への書き込みと、env: の場所をパスで指す形（Set-Content Env:/PATH …）。
+const READ_DEFINED = /(?:function|alias):|env:[\\\/]/i;
+const bareWord = word => !word.quoted && !word.escaped && word.raw === word.value;
+const literalWord = word => bareWord(word) && READ_LITERAL.test(word.raw);
+// 引用 1 つだけの語（'…'・"…"。中身の字は readOperators が入力全体で確かめてある）。
+const quotedWord = word => word.raw.length >= 2 && (word.raw[0] === "'" || word.raw[0] === '"') && word.raw.indexOf(word.raw[0], 1) === word.raw.length - 1;
+// 制御の語（文の先頭に置いてよい語・while・until）か。
+const controlWord = word => bareWord(word) && (READ_LEAD.has(word.raw) || READ_LOOP.has(word.raw));
+// 字句の走査（lex）と別に、生の入力を単純な規則だけで読み、引用とコメントの外にある段の区切りの字（| & ; 改行）を順に並べて返す。読めない入力は null（証明しない）。
+// - 引用は ' … ' と " … " だけ（逃がし・入れ子は READ_RAW で除いてある）。中身は READ_SINGLE・READ_DOUBLE の文字だけ。閉じていなければ null。
+// - コメントは、空白か行頭の後ろの # から行末まで。中身は READ_COMMENT の文字だけ。語の途中の # は null（PowerShell は引用の直後の # もコメントにする）。
+// - 囲み（( ) { }。${名前} を除く）は null。databricks の呼び出しも受け手も、囲みの中には置けない。
+// - リダイレクトは、字のままの 2>&1 と、bash の読み方の 2>/dev/null、PowerShell の読み方の 2>$null だけ（READ_REDIRECTS）。ほかの < と > は null
+//   （ファイルへの書き込み・変数や環境の場所への書き込み（> variable:r・> Env:名前）・ファイルからの読み込みは、別の文の意味を変えられる）。
+// - 行継続は \ と LF だけ（\ と CR と LF は null）。bash の読み方では空白の後ろにある時だけ（語の途中の行継続は、字句の走査が 2 語に分ける: head\ 改行 er）。
+// - 引用の外の ! は、後ろが空白・改行・= の時だけ（否定の語と !=。対話のシェルの履歴の展開 !! ・!語 は null）。
+// - cmd の読み方では # ・' ・% ・! ・^ があれば null（# はコメントにならず、' は引用にならず、% ! は展開、^ は逃がし）。; は cmd では段を分けない。
+function readOperators(source, shell) {
+  if (READ_RAW.test(source) || (shell === 'cmd' && /[#'%!^]/.test(source))) return null;
+  let operators = '';
+  for (let at = 0; at < source.length; at += 1) {
+    const ch = source[at];
+    if (ch === "'" || ch === '"') {
+      const end = source.indexOf(ch, at + 1);
+      if (end < 0 || !(ch === '"' ? readDouble(source.slice(at + 1, end)) : READ_SINGLE.test(source.slice(at + 1, end)))) return null;
+      at = end;
+    } else if (ch === '#') {
+      if (at > 0 && !/[ \t\n]/.test(source[at - 1])) return null;
+      const end = source.indexOf('\n', at) < 0 ? source.length : source.indexOf('\n', at);
+      if (!READ_COMMENT.test(source.slice(at + 1, end).replace(/\r$/, ''))) return null;
+      at = end - 1;
+    } else if (ch === '\\') {
+      if (shell !== 'bash') continue;
+      if (source[at + 1] !== '\n' || (at > 0 && !/[ \t]/.test(source[at - 1]))) return null;
+      at += 1;
+    } else if (ch === '<' || ch === '>') {
+      if (ch === '<' || source[at - 1] !== '2' || (at >= 2 && !/[ \t]/.test(source[at - 2]))) return null;
+      const form = READ_REDIRECTS[shell].find(item => source.startsWith(item, at - 1));
+      if (!form) return null;
+      const end = at - 1 + form.length;
+      if (end < source.length && !READ_VERB_END.test(source[end])) return null;
+      at = end - 1;
+    } else if (ch === '{' && source[at - 1] === '$') at = source.indexOf('}', at);
+    else if ('(){}'.includes(ch) || (ch === '&' && source[at + 1] === '>')) return null;
+    else if (ch === '!' && !/[ \t\r\n=]/.test(source[at + 1] ?? ' ')) return null;
+    else if (ch === '|' || ch === '&' || ch === '\n' || (ch === ';' && shell !== 'cmd')) operators += ch;
+  }
+  return operators;
+}
+// 入力全体の条件（1 つでも外れれば、どの呼び出しも証明しない）。文の形の一覧（readStatement）に重ねて残す二重の守り。
+function readInput(source, shell, lexed) {
+  if (READ_ENVIRONMENT.test(source) || READ_ENVIRONMENT.test(source.replace(READ_QUOTING, ''))) return false;
+  if (lexed.processSubstitution || READ_DEFINED.test(source)) return false;
+  // 字句の走査が段の区切りとして読んだ字の並びが、生の入力の引用とコメントの外にある区切りの字の並びと同じ時だけ証明する
+  // （字句の走査が引用の中と読んだ所に区切りがあれば、並びが合わない）。
+  const { all } = lexed;
+  const operators = readOperators(source, shell);
+  if (operators === null || operators !== all.map(segment => segment.sep ?? '').join('')) return false;
+  for (const segment of all) {
+    // 名前を付け替える語。「.」（source）はプログラムの位置にある時だけ（引数の . は数えない）。
+    for (const word of segment.words) if (READ_DEFINERS.has(word.value.toLowerCase())) return false;
+    if (segment.words.find(word => !controlWord(word))?.value === '.') return false;
+  }
+  return true;
+}
+// 段の中の、語でもリダイレクトでもない所（段の先頭から最初の語まで・語と語の間・最後の語から段の終わりまで）が、空白・改行・書いてよいリダイレクト・
+// bash の行継続だけか。字句の走査が語にしなかった字（リダイレクトの行き先・読み飛ばした記号）が残っていれば証明しない。
+function readCovered(source, segment, shell) {
+  if (segment.heredocs.length) return false;
+  const target = shell === 'bash' ? '/dev/null' : shell === 'powershell' ? '$null' : null;
+  if (!segment.redirects.every(item => item.raw === target)) return false;
+  const blank = (from, to) => to <= from || READ_BLANK.test(source.slice(from, to).replace(READ_GAP, ''));
+  let from = segment.start;
+  for (const word of segment.words) {
+    if (!blank(from, word.start)) return false;
+    from = word.end;
+  }
+  return blank(from, segment.end);
+}
+// パイプの受け手の文（閉じた道具の一覧。先頭の語が道具の字面の名前で、制御の語・代入・変数・引用・パス付きの形は受け手にしない）。
+function readReceiver(words, shell) {
+  if (!words.length || !literalWord(words[0])) return false;
+  const name = shell === 'bash' ? words[0].raw : words[0].raw.toLowerCase();
+  if (!READ_RECEIVERS[shell].has(name)) return false;
+  if (name === 'sort' && !words.slice(1).every(word => sortArgument(word, shell))) return false;
+  if (name === 'uniq' && !words.slice(1).every(word => bareWord(word) && READ_UNIQ_FLAG.test(word.raw))) return false;
+  if (shell === 'powershell' && !READ_POWERSHELL_EXTERNAL.has(name) && words.slice(1).some(word => /[$@{}]/.test(word.raw) || capturesVariable(word.raw))) return false;
+  return true;
+}
+// for 名前 in 語 … の文。名前は閉じた一覧（loopName）、語は字面の語か変数だけの語。
+function readLoop(words, at) {
+  const name = words[at + 1], keyword = words[at + 2];
+  if (!name || !keyword || !bareWord(name) || !loopName(name.raw) || !bareWord(keyword) || keyword.raw !== 'in') return false;
+  for (let index = at + 3; index < words.length; index += 1) if (!literalWord(words[index]) && !READ_VARIABLE.test(words[index].raw)) return false;
+  return true;
+}
+// echo の文。引数は、字面の語・変数だけの語・引用 1 つだけの語。PowerShell の読み方では - で始まる引数を置けない（echo は Write-Output の別名で、
+// -OutVariable のような旗が出力を変数へ入れる）。
+function readEcho(words, at, shell) {
+  for (let index = at + 1; index < words.length; index += 1) {
+    const word = words[index];
+    if (shell === 'powershell' && word.raw.startsWith('-')) return false;
+    if (!literalWord(word) && !READ_VARIABLE.test(word.raw) && !quotedWord(word)) return false;
+  }
+  return true;
+}
+// words の at の位置から始まる語の並びが、メタデータを読むだけの databricks の呼び出しだと証明できるか。操作の語より後ろの引数は見ない。
+// 囲みは入力のどこにも無い（readOperators）ので、段はどれも深さ 0。代入の前置き（X=1 databricks …）は付けられない（先頭の語が databricks でなくなる）。
+function readOnlyCall(source, segment, words, at, shell) {
+  const head = words[at];
+  if (!head || head.raw !== 'databricks' || !bareWord(head)) return false;
+  const positionals = [];
+  let last = head;
+  for (at += 1; at < words.length && positionals.length < 2; at += 1) {
+    const word = words[at];
+    if (!bareWord(word)) return false;
+    last = word;
+    if (!word.raw.startsWith('-')) { if (!READ_LITERAL.test(word.raw)) return false; positionals.push(word.raw); continue; }
+    const equals = word.raw.indexOf('=');
+    if (!READ_FLAGS.has(equals < 0 ? word.raw : word.raw.slice(0, equals))) return false;
+    if (equals >= 0) { const value = word.raw.slice(equals + 1); if (!READ_LITERAL.test(value) || value.startsWith('-')) return false; continue; }
+    const value = words[at + 1];
+    if (!value || !literalWord(value) || value.raw.startsWith('-')) return false;
+    at += 1;
+    last = value;
+  }
+  if (positionals.length < 2 || !READ_PAIRS.has(`${positionals[0]} ${positionals[1]}`)) return false;
+  if (!READ_SPAN.test(source.slice(head.start, last.end))) return false;
+  if (last.end < source.length && !READ_VERB_END.test(source[last.end])) return false;
+  // cmd の展開（%X%・!X!）は、操作より後ろに書いてもコマンドを差し込めるので、段にあれば証明しない。
+  if (shell === 'cmd' && /[%!]/.test(source.slice(segment.start, segment.end))) return false;
+  return READ_BEFORE.has(segment.sep) && READ_BEFORE.has(segment.previous);
+}
+// 1 つの文（段）が、閉じた一覧のどの形か。一覧に無ければ null。piped: パイプの直後の文（受け手の位置）。
+// 1. 読むだけの databricks の呼び出し（'call'）。前に制御の語（READ_LEAD と、while・until）を置ける。
+// 2. パイプの直後の決まった受け手。制御の語は置けない。受け手の位置の文は、この形だけ。
+// 3. 制御の語だけの形: for 名前 in 語 …、done・fi だけの文、do・then・else だけの文。
+// 4. echo と、決まった形の引数だけの文。
+// 5. コメントだけの文と、文の後ろのコメント（# の語から段の終わりまでを除いて読む。中身の字は readOperators が確かめてある）。
+// cmd の読み方では 1 と 2 だけ（制御の語・echo・コメントは 1 つも認めない）。
+function readStatement(source, segment, shell, piped) {
+  if (!readCovered(source, segment, shell)) return null;
+  const comment = shell === 'cmd' ? -1 : segment.words.findIndex(word => word.raw.startsWith('#'));
+  const words = comment < 0 ? segment.words : segment.words.slice(0, comment);
+  if (piped) return readReceiver(words, shell) ? 'tool' : null;
+  if (!words.length) return segment.redirects.length ? null : 'comment';
+  if (shell === 'cmd') return readOnlyCall(source, segment, words, 0, shell) ? 'call' : null;
+  if (words.length === 1 && bareWord(words[0]) && READ_CLOSE.has(words[0].raw)) return 'control';
+  let at = 0, plain = true, loop = false;
+  while (at < words.length && bareWord(words[at]) && READ_LEAD.has(words[at].raw)) { if (!READ_PLAIN_LEAD.has(words[at].raw)) plain = false; at += 1; }
+  if (at < words.length && bareWord(words[at]) && READ_LOOP.has(words[at].raw)) {
+    loop = true;
+    at += 1;
+    if (at < words.length && bareWord(words[at]) && words[at].raw === '!') at += 1;
+  }
+  if (at >= words.length) return plain && !loop ? 'control' : null;
+  if (readOnlyCall(source, segment, words, at, shell)) return 'call';
+  const head = words[at];
+  if (loop || !bareWord(head)) return null;
+  if (head.raw === 'for') return plain && readLoop(words, at) ? 'control' : null;
+  if (head.raw === 'echo') return readEcho(words, at, shell) ? 'echo' : null;
+  return null;
+}
+// 入力の中の databricks の呼び出しが、全部メタデータを読むだけと証明できたか（形の証明。付いてよい印は judged が確かめる）。
+// 入力の全部の文が、閉じた一覧（readStatement）のどれかの形の時だけ証明する。一覧に無い文が 1 つでもあれば証明しない。
+// 数の一致: 証明できた呼び出しの数が、入力全体の databricks の語の数（引用の中・コメントの中・データの位置も含む）と等しい時だけ。
+function databricksReadOnly(source, shell, lexed) {
+  if (!lexed || !source.includes('databricks') || !readInput(source, shell, lexed)) return false;
+  let proven = 0, piped = false;
+  for (const segment of lexed.all) {
+    // 空の段（| の後ろの改行など）。| の後ろは改行だけを挟める。空の段の後ろが | の形は証明しない。
+    if (!segment.words.length && !segment.redirects.length && !segment.heredocs.length) {
+      if (segment.sep === '|' || (piped && segment.sep !== '\n')) return false;
+      continue;
+    }
+    const kind = readStatement(source, segment, shell, piped);
+    if (!kind) return false;
+    if (kind === 'call') proven += 1;
+    piped = segment.sep === '|';
+  }
+  return !piped && proven > 0 && databricksMentions(source) === proven;
+}
+
 // ---- 判定 ----
 const groupText =groups => groups.map(group => `${group.id}: ${group.words.join(' ')}`).join('、');
 // shell: 'bash' | 'powershell' | 'cmd'。product: null（案件でない）| { frozen: [承認済みの審判の凍結のパス] }。unattended: 無人（HARNESS_LOOP_ID・HARNESS_DRIVE_ID）。
@@ -1005,8 +1385,13 @@ function judged(source, { shell, product, unattended, size, lexed }) {
   // 規則 1: 段ごとに、危険な語の組が出てくる段の先頭が、その組の起点のプログラムでない。
   // databricks の組は、databricks が CLI として呼ばれうる時（後ろに命令群の語がある、前置き・制御の語・代入・置換・別名の中か後ろにある。databricksInvoked）
   // だけ数える（ls databricks src・cp -r databricks backup の引数の databricks は数えない）。
-  let invoked;
-  const counts = group => group.id !== 'databricks' || (invoked ??= databricksInvoked(source, { exclude: dataSpans }));
+  // 入力の中の databricks の呼び出しが全部メタデータを読むだけと証明できた時（databricksReadOnly）は、databricks の組を規則 1 にも最後の組の一覧にも数えない。
+  // 形の証明は入力全体で 1 回だけ（databricks の組が出てきた時に初めて求める）。ほかの組の数え方は変えない。
+  let invoked, readOnly;
+  // 証明は、付いた印が全部「付いてよい印」（READ_MARKS）の時だけ使う（印は規則 1・2 で増えるので、使うたびに確かめる）。
+  // 無人（unattended）では証明を使わない。今までどおり databricks の組を数えて deny（この証明で変わるのは対話の ask だけ）。
+  const proven = () => !unattended && (readOnly ??= databricksReadOnly(source, shell, lexed)) && [...marks].every(mark => READ_MARKS.has(mark));
+  const counts = group => group.id !== 'databricks' || (!proven() && (invoked ??= databricksInvoked(source, { exclude: dataSpans })));
   for (const segment of segments) {
     if (!segment.words.length) continue;
     const local = dataSpans.filter(([from, to]) => from >= segment.start && to <= segment.end).map(([from, to]) => [from - segment.start, to - segment.start]);
@@ -1038,7 +1423,8 @@ function judged(source, { shell, product, unattended, size, lexed }) {
     }
   }
   const loose = marks.has(MARKS.rule1) || marks.has(MARKS.rule2) ? 'name' : marks.has(MARKS.place) || marks.has(MARKS.runner);
-  const { groups } = dangerOf(source, { shell, exclude: dataSpans, loose, hiddenFlags: marks.has(MARKS.expansion), product });
+  const found = dangerOf(source, { shell, exclude: dataSpans, loose, hiddenFlags: marks.has(MARKS.expansion), product }).groups;
+  const groups = found.some(group => group.id === 'databricks') && proven() ? found.filter(group => group.id !== 'databricks') : found;
   const markList = [...marks];
   const certain = groups.some(group => group.certain);
   if (!groups.length || !markList.length) return { action: 'none', kind: 'none', oversize: false, limit: null, size, certain, groups, marks: markList, reason: null, shell };
