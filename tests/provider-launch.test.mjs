@@ -356,6 +356,7 @@ test("資格情報を落とす規則は databricks.mjs の profileEnvironment() 
     DATABRICKS_TOKEN: "x", DATABRICKS_HOST: "x", DATABRICKS_CLIENT_SECRET: "x", DATABRICKS_PASSWORD: "x", DATABRICKS_CONFIG_FILE: "x",
     DATABRICKS_CONFIG_PROFILE: "x", ARM_CLIENT_SECRET: "x", AZURE_FEDERATED_TOKEN_FILE: "x", GOOGLE_CREDENTIALS: "x",
     AWS_ACCESS_KEY_ID: "x", SYSTEM_ACCESSTOKEN: "x", CI_JOB_JWT_V2: "x", PROVIDER_LAUNCH_PROBE_KEEP: "x",
+    DATABRICKS_AITOOLS_AUTO_INSTALL: "false", DATABRICKS_CLI_DISABLE_AGENT_FEATURES: "1", DATABRICKS_NOT_AN_AGENT: "1",
   };
   const saved = Object.fromEntries(Object.keys(sample).map((name) => [name, process.env[name]]));
   t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
@@ -364,4 +365,12 @@ test("資格情報を落とす規則は databricks.mjs の profileEnvironment() 
   const child = childEnvironment(sample, ids);
   for (const name of Object.keys(sample)) assert.equal(name in child, name in profile, name);
   assert.ok("PROVIDER_LAUNCH_PROBE_KEEP" in child && !("DATABRICKS_TOKEN" in child));
+  // 自動導入を止める変数は資格情報ではないので、両方で残る。資格情報は両方で落ちたまま。
+  for (const name of ["DATABRICKS_AITOOLS_AUTO_INSTALL", "DATABRICKS_CLI_DISABLE_AGENT_FEATURES", "DATABRICKS_NOT_AN_AGENT"]) {
+    assert.equal(child[name], sample[name], `child: ${name} は残る`);
+    assert.equal(profile[name], sample[name], `profile: ${name} は残る`);
+  }
+  for (const name of ["DATABRICKS_TOKEN", "DATABRICKS_HOST", "DATABRICKS_CLIENT_SECRET", "DATABRICKS_PASSWORD", "DATABRICKS_CONFIG_PROFILE"]) {
+    assert.ok(!(name in child) && !(name in profile), `${name} は落ちる`);
+  }
 });

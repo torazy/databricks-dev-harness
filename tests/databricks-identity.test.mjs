@@ -50,9 +50,10 @@ function runner(overrides = {}) {
   return { run, calls };
 }
 
+// global の公式 skill の検査が利用者の本物の HOME と CLAUDE_CONFIG_DIR を読まないよう、一時フォルダーの下の home と空の env を渡す。
 async function doctor(root, options, fake) {
   const previous = process.exitCode;
-  try { return await doctorDatabricks(root, options, fake); }
+  try { return await doctorDatabricks(root, options, { ...fake, home: join(root, "fixture-home"), env: {} }); }
   finally { process.exitCode = previous; }
 }
 

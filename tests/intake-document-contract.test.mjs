@@ -4,7 +4,8 @@ import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile 
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createIntake, answerIntake, approveIntake, intakeWork } from '../tools/lib/intake.mjs';
+import { createIntake, intakeWork } from '../tools/lib/intake.mjs';
+import { answerAsHuman, approveAsHuman } from './helpers/intake-human.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
 import { inspectProject, documentItems, PROJECT_ROLES } from '../tools/lib/project-index.mjs';
 import { createTask } from '../tools/lib/tasks.mjs';
@@ -195,8 +196,8 @@ test('テスト仕様書は機能ごとに作り、TC は表に足した番号�
   assert.match(overview, /^\| [^|]*テスト[^|]* \| `docs\/product\/tests\/<機能名>-テスト仕様\.md` \|$/m);
   assert.match(overview, /^\| 機能 \| 対象の種類 \| 要件定義 \| 機能設計 \|$/m);
   // 承認（product-intent）の対象は要件定義・機能設計・ベンチマーク（要件定義の一部）。テスト仕様は含めず、足しても古くならない。
-  for (const q of second.questions) await answerIntake(root, { id: second.id, question: q.id, answer: '合成の回答', actor: 'fixture' });
-  const approved = await approveIntake(root, { id: second.id, actor: 'fixture', evidence: '合成の判断' });
+  for (const q of second.questions) await answerAsHuman(root, { id: second.id, question: q.id, answer: '合成の回答', actor: 'fixture' });
+  const approved = await approveAsHuman(root, { id: second.id, actor: 'fixture', evidence: '合成の判断' });
   assert.deepEqual(Object.keys(approved.approval.artifactHashes).sort(), [second.artifacts.functionsPath, second.artifacts.requirementPath, second.artifacts.benchmarkPath].sort());
   assert.ok(!Object.hasOwn(approved.approval.artifactHashes, second.artifacts.testsPath));
 });
@@ -210,8 +211,8 @@ test('共有文書を分割・改名しても、ほかの依頼の回答・承�
   await writeFile(join(data, '売上データ.md'), text); await writeFile(join(data, '在庫データ.md'), text.replace('DATA-01', 'DATA-02'));
   await rm(join(data, 'データ設計.md'));
   await rename(join(root, first.artifacts.architecturePath), join(root, 'docs/product/architecture/売上オペレーション-全体設計.md'));
-  for (const q of second.questions) await answerIntake(root, { id: second.id, question: q.id, answer: '合成の回答', actor: 'fixture' });
-  const approved = await approveIntake(root, { id: second.id, actor: 'fixture', evidence: '合成の判断' });
+  for (const q of second.questions) await answerAsHuman(root, { id: second.id, question: q.id, answer: '合成の回答', actor: 'fixture' });
+  const approved = await approveAsHuman(root, { id: second.id, actor: 'fixture', evidence: '合成の判断' });
   // 承認はこの機能の要件・機能設計・ベンチマークに結び付き、製品に1つの全体設計は含めない。
   assert.deepEqual(Object.keys(approved.approval.artifactHashes).sort(), [second.artifacts.functionsPath, second.artifacts.requirementPath, second.artifacts.benchmarkPath].sort());
   const third = await create(root, '発注', { workload: ['api', 'lakebase'] });
@@ -370,15 +371,15 @@ test('an old four-artifact manifest stays in place through answer, approval and 
   const manifest = { schemaVersion: 1, id, sessionId, artifacts, capabilities: { ui: false }, questions: [{ id: 'Q-01', category: 'scope', material: true, status: 'open', question: '合成の範囲' }] };
   await writeFile(join(root, 'docs/product/intake/legacy/intake.json'), JSON.stringify(manifest));
   const design = await readFile(join(root, artifacts.architecturePath));
-  await answerIntake(root, { id, question: 'Q-01', answer: '合成のみ', actor: 'fixture' });
-  const approved = await approveIntake(root, { id, actor: 'fixture', evidence: '合成の判断' });
+  await answerAsHuman(root, { id, question: 'Q-01', answer: '合成のみ', actor: 'fixture' });
+  const approved = await approveAsHuman(root, { id, actor: 'fixture', evidence: '合成の判断' });
   assert.deepEqual(approved.artifacts, artifacts);
   // benchmarkPath の無い旧形式は、承認の固定が要件と設計書の 2 件のまま。
   assert.deepEqual(Object.keys(approved.approval.artifactHashes).sort(), [artifacts.architecturePath, artifacts.requirementPath].sort());
   assert.deepEqual(Object.keys((await readJson(join(root, 'work/approvals', sessionId, 'product-intent.json'))).artifactHashes).sort(), [artifacts.architecturePath, artifacts.requirementPath].sort());
   assert.deepEqual(await readFile(join(root, artifacts.architecturePath)), design);
   assert.deepEqual(acceptanceIds(await readFile(join(root, artifacts.requirementPath), 'utf8')), ['AC-01']);
-  const changed = await answerIntake(root, { id, question: 'Q-01', answer: '変更', actor: 'fixture' });
+  const changed = await answerAsHuman(root, { id, question: 'Q-01', answer: '変更', actor: 'fixture' });
   assert.equal(changed.approval, undefined);
   assert.deepEqual(await readdir(join(root, 'docs/product/requirements')), ['product-oldhash.md']);
 });
@@ -491,7 +492,7 @@ test('installed CLI creates readable semantic documents, not just imported helpe
 // ---- 正解付きの問い（ベンチマーク）を要件の承認で固定する ----
 
 const answerAll = async (root, m, skip = []) => {
-  for (const q of m.questions) if (!skip.includes(q.id)) await answerIntake(root, { id: m.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: 'fixture' });
+  for (const q of m.questions) if (!skip.includes(q.id)) await answerAsHuman(root, { id: m.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: 'fixture' });
 };
 
 test('新しい依頼はベンチマーク文書を要件定義と同じフォルダーに作り、表の形と BM-01 の未記入の行を持ち、索引の requirements の役割は要件定義のまま', async t => {
@@ -530,13 +531,13 @@ test('質問 Q-07（正解が未確定な部分）は人が判断する material
   assert.ok(intakeWork(m).humanDecisionTopics.some(q => q.id === 'Q-07'));
   assert.match(await readFile(join(root, m.artifacts.requirementPath), 'utf8'), /^- \[ \] \*\*Q-07 ground-truth\*\* — \[業務の判断\] 正解が未確定な部分/m);
   await answerAll(root, m, ['Q-07']);
-  await assert.rejects(approveIntake(root, { id: m.id, actor: 'fixture', evidence: '合成の判断' }), /questions are open: Q-07$/);
+  await assert.rejects(approveAsHuman(root, { id: m.id, actor: 'fixture', evidence: '合成の判断' }), /questions are open: Q-07$/);
   const answer = '月次の粗利の定義が未確定。手動プロトタイプで決める。';
-  await answerIntake(root, { id: m.id, question: 'Q-07', answer, actor: 'owner' });
+  await answerAsHuman(root, { id: m.id, question: 'Q-07', answer, actor: 'owner' });
   const requirement = await readFile(join(root, m.artifacts.requirementPath), 'utf8');
   assert.ok(requirement.includes(`### Q-07 ground-truth\n\n質問: ${q07.question}\n\n回答: ${answer}\n`));
   assert.match(requirement, /^- \[x\] \*\*Q-07 ground-truth\*\*/m);
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
 });
 
 test('承認は要件定義・機能設計・ベンチマークの 3 件を依頼記録と承認の記録に固定し、ベンチマークを accepted にし、取り消しで draft に戻す', async t => {
@@ -544,7 +545,7 @@ test('承認は要件定義・機能設計・ベンチマークの 3 件を依�
   const m = await create(root, '売上分析', { workload: ['analysis'] });
   const benchmark = m.artifacts.benchmarkPath;
   await answerAll(root, m);
-  const approved = await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' });
+  const approved = await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' });
   const expected = [m.artifacts.requirementPath, m.designPath, benchmark].sort();
   assert.deepEqual(Object.keys(approved.approval.artifactHashes).sort(), expected);
   const receipt = await readJson(join(root, 'work/approvals', m.sessionId, 'product-intent.json'));
@@ -558,13 +559,13 @@ test('承認は要件定義・機能設計・ベンチマークの 3 件を依�
   // 承認では表の中身を検査しない（未記入の行のままでも承認できる）。
   assert.match(await readFile(join(root, benchmark), 'utf8'), /^\| BM-01 \| 未確定 \|/m);
   // 回答を変えると承認が取り消され、ベンチマークは draft に戻る。
-  const changed = await answerIntake(root, { id: m.id, question: 'Q-07', answer: '正解は決まっている', actor: 'owner' });
+  const changed = await answerAsHuman(root, { id: m.id, question: 'Q-07', answer: '正解は決まっている', actor: 'owner' });
   assert.equal(changed.approval, undefined);
   assert.equal((await readJson(join(root, 'work/approvals', m.sessionId, 'product-intent.json'))).decision, 'revoked');
   assert.equal(parseFrontmatter(await readFile(join(root, benchmark), 'utf8')).status, 'draft');
   // 依頼記録にあるベンチマークが無くなったら、回答・承認は黙って続けずに止める。
   await rm(join(root, benchmark));
-  await assert.rejects(approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' }), /依頼の文書が見つかりません: docs\/product\/requirements\/売上分析-ベンチマーク\.md/);
+  await assert.rejects(approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' }), /依頼の文書が見つかりません: docs\/product\/requirements\/売上分析-ベンチマーク\.md/);
 });
 
 test('承認後にベンチマークを書き換えると、loop の承認の鮮度の確認が「Approval is stale」で止め、戻すと通る', async t => {
@@ -575,7 +576,7 @@ test('承認後にベンチマークを書き換えると、loop の承認の鮮
   await writeFile(join(root, 'harness.config.json'), JSON.stringify({ loop: { maxIterations: 4, maxWallMinutes: 10, maxProcessMinutes: 1, checks: [['fixture-check']] } }));
   const m = await create(root, '売上分析', { workload: ['analysis'] });
   await answerAll(root, m);
-  await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' });
+  await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' });
   const success = stdout => ({ ok: true, status: 0, stdout, stderr: '' });
   const fakeGit = (_command, args) => success({ 'rev-parse --is-inside-work-tree': 'true', 'rev-parse --verify HEAD': 'a'.repeat(40), 'branch --show-current': 'fixture', 'status --porcelain': '' }[args.join(' ')]);
   const state = await initLoop(root, { session: m.sessionId, provider: 'claude', verifier_provider: 'copilot' }, { run: fakeGit });
@@ -602,10 +603,10 @@ test('Q-04 に「AC-01: …」と答えても intake approve は通り、受入�
   const ids = acceptanceIds(await readFile(join(root, rp), 'utf8'));
   await answerAll(root, m, ['Q-04']);
   const answer = 'AC-01: 在庫の引当は 1 秒以内に結果を返す';
-  await answerIntake(root, { id: m.id, question: 'Q-04', answer, actor: 'owner' });
+  await answerAsHuman(root, { id: m.id, question: 'Q-04', answer, actor: 'owner' });
   const draft = await readFile(join(root, rp), 'utf8');
   assert.deepEqual(acceptanceIds(draft), ids, '答えた直後の要件定義も解析でき、回答は受入条件にならない');
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   const requirement = await readFile(join(root, rp), 'utf8');
   assert.deepEqual(acceptanceIds(requirement), ids);
   const q04 = m.questions.find(q => q.id === 'Q-04');
@@ -620,8 +621,8 @@ test('見出し・一覧・受入条件の節名・HTML・コードの囲み・�
   const ids = acceptanceIds(await readFile(join(root, rp), 'utf8'));
   const tricky = ['- AC-02: 一覧の形の受入条件', '## 受入条件', '```sql', '<b>重要</b> HTML の形', '1. 番号付きの一覧', 'UV-01: コロン付きの ID', '置換の記号 $& と $1 と $$ はそのまま'];
   const answers = new Map(m.questions.map((q, index) => [q.id, tricky[index % tricky.length]]));
-  for (const [question, answer] of answers) await answerIntake(root, { id: m.id, question, answer, actor: 'owner' });
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  for (const [question, answer] of answers) await answerAsHuman(root, { id: m.id, question, answer, actor: 'owner' });
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   const requirement = await readFile(join(root, rp), 'utf8');
   assert.deepEqual(acceptanceIds(requirement), ids);
   const ledger = ledgerOf(requirement);
@@ -634,12 +635,12 @@ test('0.13.0 までの形の台帳に「AC-01: …」の回答があって止ま
   const rp = m.artifacts.requirementPath;
   const ids = acceptanceIds(await readFile(join(root, rp), 'utf8'));
   await answerAll(root, m, ['Q-04']);
-  await answerIntake(root, { id: m.id, question: 'Q-04', answer: 'AC-01: 在庫の引当は 1 秒以内に結果を返す', actor: 'owner' });
+  await answerAsHuman(root, { id: m.id, question: 'Q-04', answer: 'AC-01: 在庫の引当は 1 秒以内に結果を返す', actor: 'owner' });
   const stuck = legacyLedger(await readFile(join(root, rp), 'utf8'));
   await writeFile(join(root, rp), stuck);
   // 修正前の不具合の状態: 素の行の回答が受入条件の節の外の定義と見なされる。
   assert.throws(() => acceptanceIds(stuck), /Invalid acceptance location/);
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   const requirement = await readFile(join(root, rp), 'utf8');
   assert.deepEqual(acceptanceIds(requirement), ids);
   assert.match(ledgerOf(requirement), /^回答: AC-01: 在庫の引当は 1 秒以内に結果を返す$/m);
@@ -658,19 +659,19 @@ test('全質問に台帳の終わりの印を含む回答で答えても印は 1
   const m = await create(root, '在庫API');
   const rp = m.artifacts.requirementPath;
   const ids = acceptanceIds(await readFile(join(root, rp), 'utf8'));
-  for (const q of m.questions) await answerIntake(root, { id: m.id, question: q.id, answer: markerAnswer(q.id), actor: 'owner' });
+  for (const q of m.questions) await answerAsHuman(root, { id: m.id, question: q.id, answer: markerAnswer(q.id), actor: 'owner' });
   const once = await readFile(join(root, rp), 'utf8');
   assert.equal(countOf(once, END_MARK), 1, once);
   assert.equal(countOf(once, START_MARK), 1);
   // 同じ質問にもう一度答えても、台帳は 1 つのままで、updated の値の違いを除いて文書は変わらない。
   const first = m.questions[0];
-  await answerIntake(root, { id: m.id, question: first.id, answer: markerAnswer(first.id), actor: 'owner' });
+  await answerAsHuman(root, { id: m.id, question: first.id, answer: markerAnswer(first.id), actor: 'owner' });
   const twice = await readFile(join(root, rp), 'utf8');
   assert.equal(countOf(twice, END_MARK), 1, twice);
   assert.equal(countOf(twice, START_MARK), 1);
   assert.equal(withoutUpdated(twice).length, withoutUpdated(once).length);
   assert.equal(withoutUpdated(twice), withoutUpdated(once));
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   const requirement = await readFile(join(root, rp), 'utf8');
   assert.equal(countOf(requirement, END_MARK), 1);
   assert.deepEqual(acceptanceIds(requirement), ids);
@@ -688,9 +689,9 @@ test('回答に隠れた受入条件のコメント・閉じない <!--・--> �
   const ids = acceptanceIds(await readFile(join(root, rp), 'utf8'));
   const tricky = { 'Q-01': '<!-- AC-99: 隠れた条件 -->', 'Q-02': '<!-- 閉じない', 'Q-03': '--> だけ' };
   await answerAll(root, m, Object.keys(tricky));
-  for (const [question, answer] of Object.entries(tricky)) await answerIntake(root, { id: m.id, question, answer, actor: 'owner' });
+  for (const [question, answer] of Object.entries(tricky)) await answerAsHuman(root, { id: m.id, question, answer, actor: 'owner' });
   assert.deepEqual(acceptanceIds(await readFile(join(root, rp), 'utf8')), ids, '答えた直後の要件定義も解析でき、隠れた AC-99 は出ない');
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   const requirement = await readFile(join(root, rp), 'utf8');
   assert.deepEqual(acceptanceIds(requirement), ids);
   assert.ok(!acceptanceIds(requirement).includes('AC-99'));
@@ -704,7 +705,7 @@ test('0.13.0 までの道具で終わりの印が重なった要件定義も、�
   const m = await create(root, '在庫API');
   const rp = m.artifacts.requirementPath;
   const ids = acceptanceIds(await readFile(join(root, rp), 'utf8'));
-  for (const q of m.questions) await answerIntake(root, { id: m.id, question: q.id, answer: markerAnswer(q.id), actor: 'owner' });
+  for (const q of m.questions) await answerAsHuman(root, { id: m.id, question: q.id, answer: markerAnswer(q.id), actor: 'owner' });
   const current = await readFile(join(root, rp), 'utf8');
   // 修正前の台帳（回答を退避せず素で写したもの）を、修正前の最短一致の置換で 3 回描き直した結果を合成する。
   const rawBlock = ledgerOf(current).replaceAll('&lt;!--', '<!--').replaceAll('--&gt;', '-->');
@@ -717,7 +718,7 @@ test('0.13.0 までの道具で終わりの印が重なった要件定義も、�
   const frontmatterOf = text => withoutUpdated(text.slice(0, text.indexOf('\n---\n', 4) + 5));
   // 描き直しの 1 回目（回答）で台帳が 1 つに戻る。
   const first = m.questions[0];
-  await answerIntake(root, { id: m.id, question: first.id, answer: markerAnswer(first.id), actor: 'owner' });
+  await answerAsHuman(root, { id: m.id, question: first.id, answer: markerAnswer(first.id), actor: 'owner' });
   const repaired = await readFile(join(root, rp), 'utf8');
   assert.equal(countOf(repaired, END_MARK), 1, repaired);
   assert.equal(countOf(repaired, START_MARK), 1);
@@ -725,7 +726,7 @@ test('0.13.0 までの道具で終わりの印が重なった要件定義も、�
   assert.equal(frontmatterOf(repaired), frontmatterOf(stacked));
   assert.ok(repaired.trimEnd().endsWith(END_MARK));
   assert.equal(withoutUpdated(repaired), withoutUpdated(current));
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   assert.deepEqual(acceptanceIds(await readFile(join(root, rp), 'utf8')), ids);
 });
 
@@ -739,7 +740,7 @@ test('台帳の後ろに残骸と終わりの印が重なった文書は、intak
   assert.equal(countOf(stacked, END_MARK), 3);
   await writeFile(join(root, rp), stacked);
   const body = text => text.slice(text.indexOf('\n---\n', 4) + 5, text.indexOf(START_MARK));
-  assert.equal((await approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
+  assert.equal((await approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' })).status, 'accepted');
   const requirement = await readFile(join(root, rp), 'utf8');
   assert.equal(countOf(requirement, END_MARK), 1, requirement);
   assert.equal(countOf(requirement, START_MARK), 1);

@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import {
@@ -32,8 +33,16 @@ const CLOUD_CREDENTIAL_ENV = new Set([
   "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "SYSTEM_ACCESSTOKEN", "CI_JOB_JWT", "CI_JOB_JWT_V2",
 ]);
 
-function credentialOverride(name) {
-  const key = name.toUpperCase();
+// 公式 skill の自動導入・エージェント向け機能を止める変数。資格情報ではないので、
+// 利用者が設定していれば子プロセスの databricks へそのまま届ける。
+const AGENT_OPT_OUT_ENV = new Set([
+  "DATABRICKS_AITOOLS_AUTO_INSTALL", "DATABRICKS_CLI_DISABLE_AGENT_FEATURES", "DATABRICKS_NOT_AN_AGENT",
+]);
+
+// 子プロセスへ渡さない資格情報の変数か。provider-launch.mjs の childEnvironment() もこの判定を使う（規則は 1 か所）。
+export function credentialOverride(name) {
+  const key = String(name).toUpperCase();
+  if (AGENT_OPT_OUT_ENV.has(key)) return false;
   return (/^DATABRICKS_/.test(key) && key !== "DATABRICKS_CONFIG_FILE") || CLOUD_CREDENTIAL_ENV.has(key);
 }
 
@@ -221,6 +230,113 @@ function environmentConflicts() {
   return Object.keys(process.env).filter((name) => credentialOverride(name) && process.env[name]);
 }
 
+// global の公式 skill の検査。CLI は呼ばず（aitools list の表示を信じない）、ファイルだけを読む。
+async function readOptionalJson(path) {
+  if (!(await exists(path))) return { state: "missing", value: null };
+  try {
+    return { state: "ok", value: JSON.parse((await readFile(path, "utf8")).replace(/^﻿/, "")) };
+  } catch {
+    return { state: "unreadable", value: null };
+  }
+}
+
+function consentSummary(record) {
+  if (record.state === "missing") return "no record";
+  if (record.state !== "ok" || !record.value || typeof record.value !== "object") return "unreadable auto-install.json";
+  if (record.value.opted_out) return "opted out";
+  if (record.value.consented) return "consented";
+  return "not consented";
+}
+
+function unquoteVersion(value) {
+  const text = String(value ?? "").trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+  return text ? text.replace(/^v(?=\d)/, "") : null;
+}
+
+// SKILL.md の frontmatter の metadata.version を行で読む（YAML の入れ子 1 段だけ）。
+function skillMetadataVersion(text) {
+  const normalized = String(text ?? "").replace(/^﻿/, "").replaceAll("\r\n", "\n");
+  if (!normalized.startsWith("---\n")) return null;
+  const end = normalized.indexOf("\n---", 3);
+  if (end < 0) return null;
+  let inMetadata = false;
+  for (const line of normalized.slice(4, end).split("\n")) {
+    if (/^metadata:\s*$/.test(line)) { inMetadata = true; continue; }
+    if (!inMetadata || !line.trim()) continue;
+    if (!/^\s/.test(line)) { inMetadata = false; continue; }
+    const match = line.match(/^\s+version:\s*(.*)$/);
+    if (match) return unquoteVersion(match[1]);
+  }
+  return null;
+}
+
+async function databricksSkillNames(dir) {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+    throw error;
+  }
+  return entries
+    .filter((entry) => entry.name.startsWith("databricks-") && (entry.isDirectory() || entry.isSymbolicLink()))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+function stateVersion(value) {
+  return unquoteVersion(value && typeof value === "object" ? value.version : value);
+}
+
+async function globalOfficialSkillsCheck(checks, root, dependencies) {
+  const id = "databricks-official-skills-global";
+  try {
+    const home = dependencies.home ?? homedir();
+    const env = dependencies.env ?? process.env;
+    const configDir = cleanInline(env.CLAUDE_CONFIG_DIR);
+    const globalDir = configDir ? join(configDir, "skills") : join(home, ".claude", "skills");
+    const globalLabel = configDir ? "CLAUDE_CONFIG_DIR/skills" : "~/.claude/skills";
+    const aitools = join(home, ".databricks", "aitools");
+    const consent = consentSummary(await readOptionalJson(join(aitools, "auto-install.json")));
+    const stateRecord = await readOptionalJson(join(aitools, "skills", ".state.json"));
+    const state = stateRecord.state === "ok" && stateRecord.value && typeof stateRecord.value === "object" ? stateRecord.value : {};
+    const release = stateRecord.state === "unreadable"
+      ? "unknown (unreadable .state.json)"
+      : cleanInline(state.release) || "unknown";
+    const stateSkills = state.skills && typeof state.skills === "object" ? state.skills : {};
+
+    const globalNames = await databricksSkillNames(globalDir);
+    const mismatches = [];
+    for (const name of globalNames) {
+      const recorded = stateVersion(stateSkills[name]);
+      if (!recorded) continue;
+      let actual = null;
+      try { actual = skillMetadataVersion(await readFile(join(globalDir, name, "SKILL.md"), "utf8")); } catch { actual = null; }
+      if (actual && actual !== recorded) mismatches.push(`${name} (.state.json ${recorded}, SKILL.md ${actual})`);
+    }
+    const projectNames = new Set(await databricksSkillNames(join(root, ".claude", "skills")));
+    const shadowed = globalNames.filter((name) => projectNames.has(name));
+
+    const seen = `${globalLabel}: ${globalNames.length} databricks-* skill(s); global release ${release}; auto-install consent: ${consent}`;
+    const drift = mismatches.length ? `; version mismatch with .state.json: ${mismatches.join(", ")}` : "";
+    if (shadowed.length) {
+      addCheck(
+        checks,
+        id,
+        "warn",
+        `${shadowed.length} global official Databricks skill(s) have the same name as the project's .claude/skills (${seen})${drift}.`,
+        "Claude Code loads the global official skills ahead of the project's bundled copies (upstream 0.2.10 plus the harness corrections), so the bundled corrections do not apply to these names. "
+          + "To use the official global skills, follow the override rules in docs/harness/operations/DATABRICKS_DECISION_ADAPTER.md. "
+          + "To use the bundled skills, remove the same-named global skills and set DATABRICKS_AITOOLS_AUTO_INSTALL=false.",
+      );
+    } else {
+      addCheck(checks, id, "pass", `No global official Databricks skill shadows the project's .claude/skills (${seen})${drift}.`);
+    }
+  } catch (error) {
+    addCheck(checks, id, "warn", `Global official Databricks skills could not be inspected (${error.code ?? "error"}).`);
+  }
+}
+
 export async function doctorDatabricks(root, options = {}, dependencies = {}) {
   const runner = dependencies.run ?? defaultRun;
   const run = (command, args, execution = {}) => runner(command, args, { ...execution, env: profileEnvironment() });
@@ -251,6 +367,7 @@ export async function doctorDatabricks(root, options = {}, dependencies = {}) {
     (await exists(vendorLock)) ? "pass" : "fail",
     (await exists(vendorLock)) ? "Official skills lock is present." : "Official skills lock is missing.",
   );
+  await globalOfficialSkillsCheck(checks, root, dependencies);
 
   const conflicts = environmentConflicts();
   addCheck(

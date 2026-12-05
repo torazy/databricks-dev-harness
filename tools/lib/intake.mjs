@@ -1,8 +1,10 @@
-import { copyFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, stat, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { basename, dirname, extname, join, posix } from "node:path";
 import { resolveWorkloads } from "./workloads.mjs";
+import { verifyHumanQuote, reverifyHumanQuote } from "./human-route.mjs";
 import { acceptanceIds } from "./acceptance.mjs";
-import { productDocuments, productDocumentLayout, allocateIds, needsInterfaces } from "./product-documents.mjs";
+import { productDocuments, productDocumentLayout, allocateIds, needsInterfaces, requirementsSetDocuments } from "./product-documents.mjs";
 import { localizeNewSession } from "./session-state.mjs";
 import { approvedVerdictContract } from "./verdict.mjs";
 import {
@@ -28,6 +30,24 @@ const ALLOWED_SOURCE_EXTENSIONS = new Set([
   ".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".pdf", ".docx", ".xlsx", ".png", ".jpg", ".jpeg",
 ]);
 const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
+
+// 答えと承認の経路（だれの言葉か）。actor の名は表示で、本人確認ではない。
+// chat: 人が会話で言った言葉（原文を今の会話の記録の人の発言と照らす）。agent: AI が資料・調査・推測で埋めた案。
+// board: board のボタンの押下（承認だけ。board が書く使い捨ての受領と組みで通る）。screen は後の変更のための予約。
+export const HUMAN_ANSWER_RULE = "人の判断の問いは、人が言った言葉か、人に見せて了承された案だけを人の答えにする。資料・推測で埋めた物は `--via agent` の案として記録し、承認の前にまとめて人に見せる。AI の案は 1 行ずつ「Q-20 の案: 答えの文」の形（問いの ID を添える。太字・表でもよいが、問いの ID と案は同じ行に書く）で見せる。包括の了承で記録できるのは問いの ID の行で示した案だけで、問いの文そのもの（全体か、句読点で区切った 1 区切りの全体）は答えにならない。人の答えが箇条書きなら、その行全体か文 1 つを引く。";
+const ANSWER_VIAS = ["chat", "agent"];
+const APPROVE_VIAS = ["chat", "board"];
+const RESERVED_VIAS = ["board", "screen"];
+const DEFAULT_HUMAN_LABEL = "user";
+// transcriptSha256 は答えを照合した会話の記録のパスの sha256（パスそのものは書かない）。承認の時の照らし直しで、その記録を選ぶ。
+const ROUTE_FIELDS = ["answeredVia", "quote", "humanEntryId", "humanEntryAt", "quoteSha256", "transcriptSha256", "answerSource", "verifiedAt"];
+// board の使い捨ての受領（board のサーバーが人のボタンの押下ごとに書き、intake approve --via board が確かめて消す）。
+export const BOARD_DECISIONS_DIRECTORY = ".harness/runtime/board-decisions";
+const BOARD_DECISION_MAX_AGE_MS = 10 * 60 * 1000;
+const BOARD_DECISION_SKEW_MS = 60 * 1000;
+const BOARD_DECISION_ID = /^[a-f0-9]{32}$/;
+const ANSWER_USAGE = '使い方: intake answer --id ID --question Q-01 --answer "答え" --via chat --quote "人の言葉そのまま" [--actor 表示の名]（人が会話で答えた時）、または --via agent（AI が資料・推測で埋めた案）。';
+const APPROVE_USAGE = '使い方: intake approve --id ID --via chat --quote "人の承認の言葉そのまま" [--actor 表示の名] [--evidence 補足]。--via board は board のボタンだけが使います。';
 
 function inferCapabilities(selection) {
   const has = (id) => selection.selectedIds.includes(id);
@@ -77,20 +97,95 @@ function questionsFor(capabilities, selection) {
     }
   }
   if (selection.unknown) questions.push(["Q-00", "対象のDatabricks機能と入出力・実行環境を特定してください。未知の対象でも、承認と検証なしには実行しません。", true, "unknown-workload"]);
-  const business = new Set(['Q-01','Q-02','Q-03','Q-04','Q-05','Q-07','Q-11','Q-20','Q-21','Q-31']);
   return questions.map(([id, question, material, category]) => ({ id, question, material, category,
-    resolutionOwner: business.has(id) ? 'human-decision' : 'agent-investigation',
+    resolutionOwner: HUMAN_DECISION_IDS.has(id) ? 'human-decision' : 'agent-investigation',
     status: "open", answer: null }));
+}
+
+// 人の判断の問いの番号（作成時の分類の規則）。
+const HUMAN_DECISION_IDS = new Set(['Q-01','Q-02','Q-03','Q-04','Q-05','Q-07','Q-11','Q-20','Q-21','Q-31']);
+
+// 問いの分類を、台帳に保存された欄ではなく作成時と同じ規則から決め直す（台帳は hook の保護の外なので書き換えられる）。
+// 保存された欄と食い違う時は強い側（人の判断・重要）を採る。作成時の規則は、番号の固定の集合で人の判断かを決め、
+// 作った問いをすべて重要にする（questionsFor）。返す関数は問いごとに { humanDecision, material } を返す。
+function questionRules(manifest) {
+  const created = new Set();
+  try {
+    const selection = manifest?.workloadSelection ?? {};
+    const workloads = (Array.isArray(selection.workloads) ? selection.workloads : [])
+      .map((workload) => ({ questions: (Array.isArray(workload?.questions) ? workload.questions : []).filter((item) => typeof item?.id === "string") }));
+    // 能力も保存された値だけに頼らない（書き換えれば問いが減る）。作業の種類の選択がある時は、作成時と同じ規則
+    // （inferCapabilities）で決め直し、保存された値と能力ごとに強い側（どちらかが true なら true）を採る。
+    const stored = manifest?.capabilities && typeof manifest.capabilities === "object" ? manifest.capabilities : {};
+    const inferred = Array.isArray(selection.selectedIds)
+      ? inferCapabilities({ selectedIds: selection.selectedIds.filter((id) => typeof id === "string") })
+      : {};
+    const capabilities = Object.fromEntries([...new Set([...Object.keys(stored), ...Object.keys(inferred)])]
+      .map((key) => [key, stored[key] === true || inferred[key] === true]));
+    for (const q of questionsFor(capabilities, { workloads, unknown: selection.unknown })) {
+      if (q.material) created.add(String(q.id).toUpperCase());
+    }
+  } catch { /* 分類の材料が読めなくても、番号の集合と保存された欄の強い側は残る */ }
+  const rule = (question) => {
+    const id = String(question?.id ?? "").toUpperCase();
+    const humanDecision = question?.resolutionOwner === "human-decision" || HUMAN_DECISION_IDS.has(id);
+    return { humanDecision, material: question?.material === true || humanDecision || created.has(id) };
+  };
+  // 作成時の規則で必ず作られる人の判断の問いの番号（能力に左右されない物は必ず含む）。台帳から消えていないかを承認で確かめる。
+  // 問いの分類（resolutionOwner）も作業の種類の選択（workloadSelection）も持たない古い台帳は、今の規則より前に作られ、
+  // 問いの組が違う（Q-01 だけの物がある）ので、どの版でも作られる Q-01 だけを求める。
+  const questions = Array.isArray(manifest?.questions) ? manifest.questions : [];
+  const current = manifest?.workloadSelection !== undefined || questions.some((item) => item && typeof item === "object" && "resolutionOwner" in item);
+  // Q-07（正解が未確定な部分）はベンチマークの文書と同じ変更で入ったので、その前に作られた台帳には無い。
+  // ベンチマークの文書（artifacts.benchmarkPath）があるか、台帳に Q-07 がある時だけ求める。
+  const groundTruth = Boolean(manifest?.artifacts?.benchmarkPath) || questions.some((item) => item?.id === "Q-07");
+  rule.requiredHumanIds = current
+    ? [...new Set([...ALWAYS_HUMAN_DECISION_IDS, ...[...created].filter((id) => HUMAN_DECISION_IDS.has(id))])]
+      .filter((id) => id !== "Q-07" || groundTruth).sort()
+    : ["Q-01"];
+  return rule;
+}
+
+// 能力・作業の種類に左右されず、作成時に必ず作られる人の判断の問いの番号（questionsFor の先頭の固定の問いのうち人の判断の物）。
+const ALWAYS_HUMAN_DECISION_IDS = ['Q-01','Q-02','Q-03','Q-04','Q-05','Q-07'];
+// 台帳の問いの番号の正規の形（questionsFor と作業の種類の目録の問いの番号の形）。
+const QUESTION_ID_PATTERN = /^Q-\d+$/;
+
+// 台帳の問いの番号が正規の形か、作成時の規則で必ず作られる人の判断の問いが台帳に全部あるかを確かめる。
+// 問いを消す・番号を変えて格下げすると、未回答のままでも承認の止めを抜けられるので断る。
+function assertQuestionLedger(manifest, rule) {
+  const show = (value) => cleanInline(String(value ?? "")).slice(0, 40) || "(空)";
+  const bad = manifest.questions.filter((item) => typeof item?.id !== "string" || !QUESTION_ID_PATTERN.test(item.id));
+  if (bad.length) {
+    throw new Error([
+      `正しくない問いの番号: ${bad.map((item) => show(item?.id)).join(", ")}`,
+      "次の手: 台帳（intake.json）の問いの番号を作成時の形（Q-数字）に戻し、その問いを人に聞いて記録し直してください。",
+      "理由: 問いの番号は作成時の規則で決まります（Q- と数字）。番号を変えると、人の判断の問いかを決め直せません。",
+    ].join("\n"));
+  }
+  const present = new Set(manifest.questions.map((item) => item.id));
+  const missing = rule.requiredHumanIds.filter((id) => !present.has(id));
+  if (missing.length) {
+    throw new Error([
+      `人に聞く問い: ${missing.join(", ")}`,
+      "次の手: 台帳から消えた問いを人に聞いて記録し直してください（台帳（intake.json）に作成時の問いを戻し、AI の案をまとめて人に見せ、人の言葉をもらってから intake answer --via chat --quote \"人の言葉そのまま\" で記録します）。",
+      `理由: これらは作成時の規則で必ず作られる人の判断の問いですが、台帳にありません（消された・番号が変えられた）。${HUMAN_ANSWER_RULE}`,
+    ].join("\n"));
+  }
 }
 
 // A material item must be resolved, but it is not automatically a question for a human.
 // Old manifests remain conservative: agent triages their mixed technical/business wording first.
 export function intakeWork(manifest) {
-  const open=manifest.questions.filter(q=>q.material && q.status!=='answered');
+  const rule=questionRules(manifest);
+  const open=manifest.questions.filter(q=>rule(q).material && q.status!=='answered');
+  // 分ける基準も保存された欄ではなく作成時の規則から決め直す（resolutionOwner の無い古い台帳でも人の判断の問いを人に見せる）。
   return {
-    agentInvestigations:open.filter(q=>q.resolutionOwner!=='human-decision'),
-    humanDecisionTopics:open.filter(q=>q.resolutionOwner==='human-decision'),
-    instruction:'agentが資料・既存の回答・許可された読取で先に解決する。humanDecisionTopicsも未回答と断定せず原要求を照合する。残る業務/権限/費用の判断だけ、推奨案と影響を日本語で質問する。CLI・hash・JSON記入を人へ要求しない。',
+    agentInvestigations:open.filter(q=>!rule(q).humanDecision),
+    humanDecisionTopics:open.filter(q=>rule(q).humanDecision),
+    // 人の判断の問いなのに、人の経路（chat）で答えていない物（AI の案・経路の無い答え）。承認の前に人に見せて答え直す。
+    humanRouteReanswers:manifest.questions.filter(q=>q.status==='answered' && rule(q).humanDecision && rule(q).material && q.answeredVia!=='chat'),
+    instruction:`agentが資料・既存の回答・許可された読取で先に解決する。humanDecisionTopicsも未回答と断定せず原要求を照合する。残る業務/権限/費用の判断だけ、推奨案と影響を日本語で質問する。CLI・hash・JSON記入を人へ要求しない。${HUMAN_ANSWER_RULE}人が会話で答えた言葉は intake answer --via chat --quote "人の言葉そのまま" で記録する。`,
     executionAuthorized:false,
   };
 }
@@ -278,9 +373,19 @@ export async function createIntake(root, options) {
   // 旧版（0.8.x）が同じ依頼に付けたファイル名。題名から一意に決まるものだけを照合する。
   // 「売上API」「在庫API」のように英数字だけを残すと同じ名前になる場合は、依頼記録の題名で照合する。
   const legacyNames = /^[A-Za-z0-9-]+$/.test(name) ? [name] : !/[a-z0-9]/i.test(options.name ?? title) ? [`product-${sha256(options.name ?? title).slice(0, 10)}`] : [];
+  const tier = intakeTier(options.tier);
   // 番号の割り当てと文書の作成を製品単位で直列にする。同時の依頼は短く待ち、重ならない。
   return withWaitingLock(join(root, "docs/product/intake/.create"),
-    () => createIntakeLocked(root, options, { title, summary, name, legacyNames }), { label: '依頼の作成' });
+    () => createIntakeLocked(root, options, { title, summary, name, legacyNames, tier }), { label: '依頼の作成' });
+}
+
+// 依頼の段（--tier）。指定が無ければ null（今のまま形 2 の要件定義を作る）。2・3 は形 3 の要件の正本の組を使う。
+// 値なし・それ以外の値・重複は、何も作らずに止める。
+function intakeTier(value) {
+  if (value === undefined) return null;
+  if (Array.isArray(value)) throw new Error("intake create の --tier は 1 回だけ指定してください（2 か 3）。");
+  if (value === 2 || value === 3 || value === "2" || value === "3") return Number(value);
+  throw new Error(`intake create の --tier は 2 か 3 を指定してください（指定が無ければ今の形の要件定義を作ります）: ${value === true ? "値なし" : String(value)}`);
 }
 
 // 同じ題名の依頼が既にあるか（大文字小文字・全角半角を区別しない）。--name で別の機能と明示した場合は照合しない。
@@ -318,7 +423,7 @@ async function productName(root, fallback) {
   catch { return fallback; }
 }
 
-async function createIntakeLocked(root, options, { title, summary, name, legacyNames }) {
+async function createIntakeLocked(root, options, { title, summary, name, legacyNames, tier = null }) {
   if (options.name === undefined) {
     const previous = await sameTitleIntake(root, title);
     if (previous) throw new Error(`同じ題名の依頼が既にあります（${previous.id}）。続きの依頼なら、その作業記録（${previous.sessionId}）から再開してください。別の機能として作る場合は --name で区別できる名前を指定してください。`);
@@ -343,9 +448,12 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
     createdAt,
     updatedAt: createdAt,
   };
+  // 段 2・3 の依頼は、要件をまとまりの文書（形 3）にし、製品に 1 組の要件の正本を使う。
+  const format = tier ? 3 : 2;
+  if (tier) manifest.tier = tier;
 
   // 製品に1つの文書（全体設計・データ設計・環境設計・運用手順）は、既にあれば使い、変更しない。
-  const layout = await productDocumentLayout(root, name, { ui: capabilities.ui, interfaces: needsInterfaces(workloadSelection.selectedIds) });
+  const layout = await productDocumentLayout(root, name, { ui: capabilities.ui, interfaces: needsInterfaces(workloadSelection.selectedIds), format });
   const paths = layout.artifacts;
   const sessionPath = `work/sessions/${sessionId}.md`;
   const legacyPaths = legacyNames.flatMap(alias => ['docs/product/requirements', 'docs/product/architecture', 'work/plans'].map(dir => `${dir}/${alias}.md`));
@@ -356,18 +464,23 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
   // この機能の作業記録・承認・taskは、機能ごとの機能設計を設計の参照にする（全体設計の変更がほかの機能の承認を古くしない）。
   manifest.designPath = paths.functionsPath;
   const created = new Set(layout.created);
+  // 形 3 では採番の記録（番号の記録.json）を作り、以後の採番は記録の最大も見る。まとまりの文書の受入条件は 1 行で始める。
   const ids = await allocateIds(root, {
-    REQ: 1, AC: 2, FN: 1, TC: 1, PLAN: 1, UI: paths.uiPath ? 1 : 0, IF: paths.interfacesPath ? 1 : 0,
+    REQ: 1, AC: format === 3 ? 1 : 2, FN: 1, TC: 1, PLAN: 1, UI: paths.uiPath ? 1 : 0, IF: paths.interfacesPath ? 1 : 0,
     ARC: created.has('architecture') ? 1 : 0, DATA: created.has('data') ? 1 : 0, ENV: created.has('environments') ? 1 : 0, OPS: created.has('runbooks') ? 1 : 0,
-  });
+  }, { createRecord: format === 3 });
   manifest.documentIds = Object.fromEntries(Object.entries(ids).filter(([, values]) => values.length));
   manifest.artifacts = { ...paths, sessionPath };
   manifest.documentRoles = layout.roles;
-  manifest.createdDocuments = createdPaths;
+  const setPaths = (layout.requirementsSet ?? []).map(entry => entry.path);
+  manifest.createdDocuments = [...createdPaths, ...setPaths];
   if (Object.keys(layout.candidates).length) manifest.sharedCandidates = layout.candidates;
   manifest.sources = await collectSources(root, id, optionList(options.source));
-  const documents = await productDocuments(manifest, layout, { name, product: await productName(root, title), ids });
+  const product = await productName(root, title);
+  const documents = await productDocuments(manifest, layout, { name, product, ids });
   acceptanceIds(documents.requirement);
+  // 共有の正本は無い物だけを作る（既にある正本は上書きしない）。
+  for (const [path, content] of Object.entries(await requirementsSetDocuments(manifest, layout, { product }))) await atomicWrite(join(root, path), content);
   for (const [key, content] of Object.entries(documents)) await atomicWrite(join(root, paths[`${key}Path`]), content);
   await atomicWrite(join(root, paths.planPath), executionPlan(manifest, layout, name, ids.PLAN[0]));
   await atomicWrite(join(root, sessionPath), localizeNewSession(sessionDocument(manifest, paths.requirementPath, manifest.designPath, paths.planPath)));
@@ -381,20 +494,64 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
     ...Object.entries(layout.featureDocs).map(([role, docs]) => `旧版の機能ごとの設計書（${docs.join('、')}）はその機能の設計として変更せずに残し、製品全体の${SHARED_LABELS[role]}を新しく作りました。`),
     ...layout.omitted.map(role => `${SHARED_LABELS[role]}は全体の索引で対象外のため作りませんでした。`),
   ];
-  console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, ...manifest.artifacts, design: manifest.designPath, created: createdPaths, ...(notes.length ? { notes } : {}) }, null, 2));
+  console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, ...manifest.artifacts, design: manifest.designPath, created: manifest.createdDocuments, ...(notes.length ? { notes } : {}) }, null, 2));
   return manifest;
+}
+
+// 引数の値を 1 つの文字列で取る。無い・値の無い旗は空、同じ旗の繰り返しは断る。
+function singleOption(options, key, flag) {
+  const value = options?.[key];
+  if (value === undefined || value === null || value === true || value === false) return "";
+  if (Array.isArray(value)) throw new Error(`${flag} は 1 つだけ指定してください。`);
+  return String(value);
+}
+
+function routeError(prefix, result) {
+  return new Error(`${prefix}: ${result.reason}\n次の手: ${result.next}`);
+}
+
+// intake answer の引数を確かめる。台帳を読む前に断るので、どの失敗でも台帳は変わらない。
+function answerInput(options) {
+  const questionId = cleanInline(singleOption(options, "question", "--question")).toUpperCase();
+  const answer = cleanInline(singleOption(options, "answer", "--answer"));
+  const via = cleanInline(singleOption(options, "via", "--via")).toLowerCase();
+  const actor = cleanInline(singleOption(options, "actor", "--actor"));
+  const quote = singleOption(options, "quote", "--quote").trim();
+  if (!questionId || !answer) throw new Error(`intake answer には --question と --answer が要ります。${ANSWER_USAGE}`);
+  if (!via) throw new Error(`intake answer には経路 --via（chat か agent）が要ります。${ANSWER_USAGE}${HUMAN_ANSWER_RULE}`);
+  if (RESERVED_VIAS.includes(via)) throw new Error(`--via ${via} は予約で、今は使えません。${ANSWER_USAGE}`);
+  if (!ANSWER_VIAS.includes(via)) throw new Error(`--via は chat か agent です（指定: ${via.slice(0, 40)}）。${ANSWER_USAGE}`);
+  if (via === "agent") {
+    if (actor && actor !== "agent") {
+      throw new Error(`--via agent の答えは actor を agent として記録します。人の名（${actor.slice(0, 40)}）は付けられません。人が会話で言った言葉なら、--via chat --quote "人の言葉そのまま" で記録してください。${HUMAN_ANSWER_RULE}`);
+    }
+    return { questionId, answer, via, actor: "agent" };
+  }
+  if (!quote) throw new Error(`--via chat には、人が会話で言った言葉そのままの --quote が要ります。人がまだ答えていなければ、答えの案を人に見せ、人の言葉をもらってから記録してください。${ANSWER_USAGE}`);
+  return { questionId, answer, via, actor: actor || DEFAULT_HUMAN_LABEL, quote };
 }
 
 export async function answerIntake(root, options) {
   assertNoSecrets(JSON.stringify(options));
-  return withLockedIntake(root, options.id, (record) => answerIntakeLocked(root, options, record));
+  const input = answerInput(options);
+  // 人の言葉の照合は台帳の lock の外で行う（会話の記録を読む間、ほかの答えを待たせない）。
+  let verified = null;
+  if (input.via === "chat") {
+    // AI の案の行の照合に、問いの ID と問いの文を使う（lock の外で台帳を読む）。台帳に無い問いは照合の前に断る（lock の中でも確かめ直す）。
+    const { manifest } = await resolveIntake(root, options.id);
+    const asked = (manifest.questions ?? []).find((item) => String(item.id).toUpperCase() === input.questionId);
+    if (!asked) throw new Error(`Question not found: ${input.questionId}`);
+    verified = await verifyHumanQuote(root, {
+      quote: input.quote, answer: input.answer, questionId: asked.id,
+      questionText: typeof asked?.question === "string" ? asked.question : undefined, env: process.env,
+    });
+    if (!verified.ok) throw routeError("intake answer --via chat を記録できません", verified);
+  }
+  return withLockedIntake(root, options.id, (record) => answerIntakeLocked(root, input, verified, record));
 }
 
-async function answerIntakeLocked(root, options, { path, manifest }) {
-  const questionId = cleanInline(options.question).toUpperCase();
-  const answer = cleanInline(options.answer);
-  const actor = cleanInline(options.actor);
-  if (!questionId || !answer || !actor) throw new Error("intake answer requires --question, --answer, and --actor.");
+async function answerIntakeLocked(root, input, verified, { path, manifest }) {
+  const { questionId, answer, actor } = input;
   const question = manifest.questions.find((item) => item.id.toUpperCase() === questionId);
   if (!question) throw new Error(`Question not found: ${questionId}`);
   // 審判（verdict-contract）が承認済みなら、回答の変更は審判が凍結した要件を変える。何も書かずに止める。
@@ -406,8 +563,18 @@ async function answerIntakeLocked(root, options, { path, manifest }) {
   question.answer = answer;
   question.answeredBy = actor;
   question.answeredAt = timestamp();
+  // 経路の欄は答えごとに書き直す（前の答えの照合の記録を残さない）。会話の記録のパスは書かない（依頼記録は commit される）。
+  for (const field of ROUTE_FIELDS) delete question[field];
+  question.answeredVia = input.via;
+  if (input.via === "chat") {
+    Object.assign(question, {
+      quote: input.quote, humanEntryId: verified.entryId, humanEntryAt: verified.entryAt ?? null,
+      quoteSha256: verified.quoteSha256, transcriptSha256: verified.transcriptSha256, answerSource: verified.answerSource, verifiedAt: timestamp(),
+    });
+  }
   manifest.updatedAt = timestamp();
-  manifest.status = manifest.questions.some((item) => item.material && item.status !== "answered")
+  const rule = questionRules(manifest);
+  manifest.status = manifest.questions.some((item) => rule(item).material && item.status !== "answered")
     ? "needs-answers"
     : "ready-for-approval";
   if (manifest.approval) {
@@ -419,28 +586,149 @@ async function answerIntakeLocked(root, options, { path, manifest }) {
   }
   await updateArtifacts(root, manifest, false);
   await writeJson(path, manifest);
-  console.log(JSON.stringify({ id: manifest.id, status: manifest.status, answered: questionId }, null, 2));
+  console.log(JSON.stringify({ id: manifest.id, status: manifest.status, answered: questionId, via: input.via }, null, 2));
   return manifest;
+}
+
+// intake approve の引数を確かめる。台帳を読む前に断る。
+function approveInput(options) {
+  const via = cleanInline(singleOption(options, "via", "--via")).toLowerCase();
+  const actor = cleanInline(singleOption(options, "actor", "--actor"));
+  const evidence = cleanInline(singleOption(options, "evidence", "--evidence"));
+  const quote = singleOption(options, "quote", "--quote").trim();
+  const receipt = cleanInline(singleOption(options, "board_receipt", "--board-receipt") || singleOption(options, "boardReceipt", "--board-receipt"));
+  if (!via) throw new Error(`intake approve には経路 --via（chat か board）が要ります。${APPROVE_USAGE}`);
+  if (via === "screen") throw new Error(`--via screen は予約で、今は使えません。${APPROVE_USAGE}`);
+  if (!APPROVE_VIAS.includes(via)) throw new Error(`intake approve の --via は chat か board です（指定: ${via.slice(0, 40)}）。${APPROVE_USAGE}`);
+  if (via === "chat" && !quote) throw new Error(`--via chat には、人が会話で言った承認の言葉そのままの --quote が要ります。人がまだ承認していなければ、要件を人に見せて承認の言葉をもらってください。${APPROVE_USAGE}`);
+  if (via === "board" && !receipt) throw new Error(`--via board は board のボタンの押下だけが使う経路で、board の受領（--board-receipt）がありません。人が会話で承認した時は --via chat --quote "人の承認の言葉そのまま" で記録してください。`);
+  if (via === "board" && !BOARD_DECISION_ID.test(receipt)) throw new Error("board の受領（--board-receipt）の形が正しくありません。board のボタンからやり直してください。");
+  return { via, actor: actor || DEFAULT_HUMAN_LABEL, evidence, quote, receipt };
+}
+
+// board のサーバーが人のボタンの押下ごとに書く使い捨ての受領。推測できない id のファイル名で、10 分で失効し、使ったら消す。
+export async function writeBoardDecision(root, { intakeId, session, now = new Date() }) {
+  const id = randomBytes(16).toString("hex");
+  await writeJson(pathInside(root, `${BOARD_DECISIONS_DIRECTORY}/${id}.json`, "board decision"),
+    { schemaVersion: 1, gate: "product-intent", intakeId, session, createdAt: now.toISOString() });
+  return id;
+}
+
+// 受領を確かめて消す。在る・形が合う・gate と依頼と作業記録が合う・10 分以内の時だけ通る。消せなければ（先に使われた）失敗。
+async function consumeBoardDecision(root, id, manifest, now = new Date()) {
+  const file = pathInside(root, `${BOARD_DECISIONS_DIRECTORY}/${id}.json`, "board decision");
+  const fail = (reason) => new Error(`board の受領を使えません: ${reason}次の手: board の画面でボタンを押し直してください（--via board は board のボタンの押下だけが使います）。`);
+  let value;
+  try { value = JSON.parse(await readFile(file, "utf8")); } catch { throw fail("受領が見つからないか読めません（使い済み・期限切れで消えた物を含む）。"); }
+  const createdAt = Date.parse(value?.createdAt);
+  if (value?.schemaVersion !== 1 || value.gate !== "product-intent" || value.intakeId !== manifest.id || (value.session !== undefined && value.session !== manifest.sessionId)) {
+    throw fail("受領がこの依頼の作るものの決定の物ではありません。");
+  }
+  if (!Number.isFinite(createdAt) || createdAt > now.getTime() + BOARD_DECISION_SKEW_MS || now.getTime() - createdAt > BOARD_DECISION_MAX_AGE_MS) {
+    await unlink(file).catch(() => {});
+    throw fail("受領の期限（10 分）が切れています。");
+  }
+  try { await unlink(file); } catch { throw fail("受領は既に使われました。"); }
+  return { createdAt: value.createdAt };
+}
+
+function humanQuestionsError(questions) {
+  const ids = questions.map((item) => item.id).join(", ");
+  return new Error([
+    `人に聞く問い: ${ids}`,
+    `次の手: AI の案をまとめて人に見せ、人の言葉をもらってから、その原文で intake answer --id ID --question 問い --answer "答え" --via chat --quote "人の言葉そのまま" で 1 問ずつ記録してください（案を 1 行ずつ「Q-20 の案: 答えの文」の形で見せれば、人の 1 回の了承で、見せた案のそれぞれを記録できます）。人に聞かずに AI が埋めないでください。`,
+    `理由: これらは人の判断の問い（resolutionOwner: human-decision）で、答えが人の経路（--via chat）で記録されていません（AI の案（--via agent）か、経路の無い答え）。${HUMAN_ANSWER_RULE}`,
+  ].join("\n"));
+}
+
+function reaskError(failures) {
+  const ids = [...new Set(failures.map(({ question }) => question.id))].join(", ");
+  const first = failures[0].result;
+  const detail = first.code === "autonomous" ? first.reason : `${first.reason}${first.causeReason ? `（${first.causeReason}）` : ""}`;
+  const next = first.code === "autonomous" ? first.next
+    : "前の答えをまとめて案として人に見せ、人の 1 回の了承をもらって、その原文で intake answer --via chat --quote \"人の言葉そのまま\" で記録し直してください（案は 1 行ずつ「Q-20 の案: 答えの文」の形で、問いの ID を添えて見せます）。";
+  return new Error([`人に聞き直す問い: ${ids}`, `次の手: ${next}`, `理由: ${detail}`].join("\n"));
+}
+
+// 承認の言葉は、記録した chat の答えのうち最も新しい発言より後（同じ発言は可）に人が言った言葉でなければ断る
+// （最初の依頼文など、答えより前の発言を承認の言葉として引かない）。時刻の無い答えは比べない。
+// 比べる答えがあるのに承認の言葉の時刻が読めない時は、後の発言かを確かめられないので断る。
+function assertApprovalAfterAnswers(verified, answers) {
+  let latest = null;
+  for (const item of answers) {
+    const at = Date.parse(item.entryAt);
+    if (Number.isFinite(at) && (!latest || at > latest.at)) latest = { at, entryId: item.entryId };
+  }
+  if (!latest || verified.entryId === latest.entryId) return;
+  const at = Date.parse(verified.entryAt);
+  if (!Number.isFinite(at)) {
+    throw new Error([
+      "intake approve --via chat の承認の言葉を記録できません: 承認の言葉の時刻を会話の記録から読めません（記録した答えの後の発言かを確かめられません）。",
+      "次の手: 答えの記録の後に、人に承認の言葉をもう一度言ってもらい、その言葉を引いてください。",
+    ].join("\n"));
+  }
+  if (at >= latest.at) return;
+  throw new Error([
+    "intake approve --via chat の承認の言葉を記録できません: 引いた言葉は、記録した答えより前の人の発言です。",
+    "次の手: 承認の言葉は、答えの記録の後に人が言った言葉を引いてください。",
+  ].join("\n"));
 }
 
 export async function approveIntake(root, options) {
   assertNoSecrets(JSON.stringify(options));
-  return withLockedIntake(root, options.id, (record) => approveIntakeLocked(root, options, record));
+  const input = approveInput(options);
+  return withLockedIntake(root, options.id, (record) => approveIntakeLocked(root, input, record));
 }
 
-async function approveIntakeLocked(root, options, { path, manifest }) {
-  const actor = cleanInline(options.actor);
-  const evidence = cleanInline(options.evidence);
-  if (!actor || !evidence) throw new Error("intake approve requires --actor and --evidence.");
-  const open = manifest.questions.filter((item) => item.material && item.status !== "answered");
+async function approveIntakeLocked(root, input, { path, manifest }) {
+  const { actor } = input;
+  // 人の判断の問いか・重要かは、保存された欄ではなく作成時と同じ規則から決め直す（台帳の格下げで止めを抜けない）。
+  const rule = questionRules(manifest);
+  // 問いを台帳から消す・番号を変えると決め直しの外に出るので、番号の形と、必ず作られる人の判断の問いが揃っているかを先に確かめる。
+  assertQuestionLedger(manifest, rule);
+  const open = manifest.questions.filter((item) => rule(item).material && item.status !== "answered");
   if (open.length) throw new Error(`Cannot approve while material questions are open: ${open.map((item) => item.id).join(", ")}`);
+  // 人の判断の問いは、人の経路（chat）の答えでなければ承認しない。AI の案（agent）と経路の無い答え（0.19.0 まで）は人に聞く。
+  const unrouted = manifest.questions.filter((item) => rule(item).material && rule(item).humanDecision && item.answeredVia !== "chat");
+  if (unrouted.length) throw humanQuestionsError(unrouted);
+  // 記録済みの chat の答えを、台帳の識別子と原文で、答えを記録した会話の記録と照らし直す（台帳の書き換えだけでは通らない）。照らし直せなければ断る。
+  // 照らす記録は答えの時に残した会話の記録の識別（transcriptSha256）で選ぶので、場所の新しさは問わない（board のボタンは hook を経ない）。
+  const failures = [], checked = new Map();
+  for (const question of manifest.questions.filter((item) => item.answeredVia === "chat")) {
+    const result = await reverifyHumanQuote(root, {
+      entryId: question.humanEntryId, quote: question.quote, answer: question.answer, questionId: question.id,
+      questionText: typeof question.question === "string" ? question.question : undefined, transcriptSha256: question.transcriptSha256, env: process.env,
+    });
+    if (result.ok) checked.set(question.id, { ...result, verifiedAt: timestamp() });
+    else failures.push({ question, result });
+  }
+  if (failures.length) throw reaskError(failures);
+  // 承認そのものの経路。
+  let route;
+  if (input.via === "chat") {
+    const verified = await verifyHumanQuote(root, { quote: input.quote, env: process.env });
+    if (!verified.ok) throw routeError("intake approve --via chat の承認の言葉を照合できません", verified);
+    assertApprovalAfterAnswers(verified, [...checked.values()]);
+    route = { via: "chat", quote: input.quote, entryId: verified.entryId, entryAt: verified.entryAt ?? null, quoteSha256: verified.quoteSha256, verifiedAt: timestamp() };
+  } else {
+    const consumed = await consumeBoardDecision(root, input.receipt, manifest);
+    route = { via: "board", boardReceipt: input.receipt, boardReceiptCreatedAt: consumed.createdAt };
+  }
+  const humanDecisions = manifest.questions.filter((item) => rule(item).humanDecision && item.status === "answered").map((item) => {
+    const check = checked.get(item.id);
+    // answerSource: human は人が言った言葉、assistant は AI が見せた案への人の了承。
+    return check ? { question: item.id, via: "chat", entryId: check.entryId, quoteSha256: check.quoteSha256, ...(typeof check.answerSource === "string" ? { answerSource: check.answerSource } : {}), verifiedAt: check.verifiedAt }
+      : { question: item.id, via: item.answeredVia ?? "none" };
+  });
+  // 受領証の evidence は空にしない。--evidence が無ければ、chat は人の承認の言葉、board は受領の id を書く。
+  const evidence = input.evidence || (input.via === "chat" ? `会話の人の言葉: ${cleanInline(input.quote)}` : `board のボタンの受領: ${input.receipt}`);
   // 台帳は道具が依頼記録から描き直す部分なので、描き直した台帳で検査する。本文は書かれたとおりに検査する。
   acceptanceIds(withAnswerLedger(await readFile(pathInside(root, manifest.artifacts.requirementPath), "utf8"), manifest.questions));
   // 審判（verdict-contract）が承認済みなら、session の gate を保ち、審判が凍結した要件・ベンチマークを変える approve は拒否する。
   const verdictReceipt = await approvedVerdictContract(root, manifest.sessionId);
   manifest.status = "accepted";
   manifest.updatedAt = timestamp();
-  manifest.approval = { actor, evidence, decidedAt: manifest.updatedAt };
+  manifest.approval = { actor, evidence, decidedAt: manifest.updatedAt, via: route.via };
   const pending = await renderArtifacts(root, manifest, true, { keepGate: Boolean(verdictReceipt) });
   if (verdictReceipt) {
     // 検査は書き込みの前に全部済ませる。拒否する時は文書・依頼記録・product-intent の受領証のどれも書かない。
@@ -467,6 +755,9 @@ async function approveIntakeLocked(root, options, { path, manifest }) {
     decidedAt: manifest.updatedAt,
     artifactHashes,
     provenance: "human-decision-record; local actor labels are not authentication",
+    // 承認の経路と原文、人の判断の問いごとの経路と照合の結果。本人確認ではない（会話の記録・board の受領との照合の記録）。
+    route,
+    humanDecisions,
   });
   await writeJson(path, manifest);
   console.log(repoRelative(root, approvalPath));

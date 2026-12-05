@@ -17,7 +17,38 @@
     "verdictPath": { "type": "string", "pattern": "^work/verdict/.+\\.json$" },
     "provenance": { "type": "string" },
     "revokedAt": { "type": "string", "format": "date-time" },
-    "reason": { "type": "string" }
+    "reason": { "type": "string" },
+    "route": {
+      "type": "object",
+      "required": ["via"],
+      "properties": {
+        "via": { "enum": ["chat", "board", "screen"] },
+        "quote": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "entryAt": { "type": ["string", "null"] },
+        "quoteSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "boardReceipt": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+        "boardReceiptCreatedAt": { "type": "string", "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    "humanDecisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["question", "via"],
+        "properties": {
+          "question": { "type": "string", "minLength": 1 },
+          "via": { "enum": ["chat", "board", "screen", "agent", "none"] },
+          "entryId": { "type": "string", "minLength": 1 },
+          "quoteSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "answerSource": { "enum": ["human", "assistant"] },
+          "verifiedAt": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": false
+      }
+    }
   },
   "additionalProperties": false
 }

@@ -67,6 +67,16 @@
 - 戻せない移行: 影響、バックアップと復旧、実行の時期。
 - 本番リリース: 正確な版、リソースと権限の差分、時期。
 
+関門はリスクの段（高・中・低）で置く。段を下げる仕組みは無い。
+
+| 段 | 人の関わり | 関門（承認の記録の種類の値、または止める仕組み） |
+|---|---|---|
+| 高 | 人が実行するか、人が答えるまで進めない。機械が止めるのは、承認の記録が要る工程と、直接書いたコマンドだけ（スクリプトファイルの中身は判定しない） | `production-deploy`（本番への反映）、`destructive-migration`（戻せない移行）、`sensitive-data-or-permission-change`（機密・権限の変更）、Databricks の破壊（destroy・削除。command policy が止める）、外の skill・plugin の取り込みと公式 skill の導入・更新・削除（`databricks aitools install` など。人が自分で実行する。command policy で拒否する止めは今後の版で足す。それまでは人が行う決まり） |
+| 中 | 要約と証拠を見て答える（command の関門はコマンド 1 件ごとの確認） | `product-intent`（作るものの決定）、`ui-mock`（画面の承認）、`verdict-contract`（審判）、command の関門（読み切れない形のコマンド。対話では確認、無人では拒否） |
+| 低 | 機械だけ（人に聞かない） | 決め事の範囲の dev への配備、読むだけの操作、戻せる編集 |
+
+command の関門の確認（ask）の届き方は経路で違う。Claude Code の対話と auto mode、Copilot CLI の対話（信頼したフォルダーで、autopilot を除く）では人に届く。`claude -p`（人に聞けない起動）と Copilot CLI の `-p` では拒否になる。VS Code の Copilot では、Manual と Assisted では人に届くが、Allow all では人に届かずに自動で許可される（Copilot CLI の autopilot では拒否になる）。hook はどの方式かを見分けられないので、VS Code の Allow all では command の関門は人の確認にならない。読み切れる形で書いた高の段の操作（本番への配備・Databricks の破壊など）と一般の危険の規則は拒否（deny）で止まるが、変数・別名・関数などで隠れた形は command の関門（ask）になるので、VS Code の Allow all では止まらない。本番の資格がある環境では、VS Code の Allow all と Autopilot を使わない。drive・loop の中では hook 自身が拒否に変える。command policy は誤りを決定的に防ぎ、関門へ振り分ける仕組みで、安全の境界ではない。境界は、開発用の profile、本番の資格を手元に置かないこと、deny の規則、使える OS での sandbox に置く。auto mode の分類器は、人が頼んだ破壊的な操作を通すことがある。そのため、一般の危険の規則（git の破壊・フォルダーごとの削除・データベースの削除など）は auto mode でも hook で止める。
+
 ## 完了
 
 「実装した」は完了ではない。完了には、各受入条件の観測できる証拠、必要な確認の合格、利用者が使う面での動作確認、残るリスクの明示、飛ばした判断が無いことが要る。中・大の変更では、別contextの独立レビューで阻害する指摘が無いことも要る。確認の量は修正の大きさに合わせ、小さな変更に大きな変更の証拠一式を求めない。

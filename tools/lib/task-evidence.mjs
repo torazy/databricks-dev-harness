@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { pathInside, repoRelative, parseFrontmatter, sha256, optionList, readJson, writeJson, assertNoSecrets, exists, withFileLock } from './shared.mjs';
 import { fileHash } from './evidence.mjs';
-import { acceptanceDefinitions, mentionedAcceptanceIds } from './acceptance.mjs';
+import { acceptanceDefinitions, taskAcceptanceIds } from './acceptance.mjs';
 import { policyHash } from './policy.mjs';
 import { readVerdict, verdictFile, verdictAcStatus, verdictOutsideMainline, approvedVerdictContract, approvalFile, contractDrift, taskVerdictDigest } from './verdict.mjs';
 
@@ -11,16 +11,24 @@ const REVIEW_SCHEMA_VERSION = 2;
 const ACCEPTED_SCHEMA_VERSIONS = [1, 2];
 const TASK_VERDICT_PREFIX = 'task-verdict:';
 
-// done_when に書かれた受入条件 ID の抽出は acceptance.mjs の mentionedAcceptanceIds（verdict.mjs の AC_PATTERN と同じ形）。
+// done_when に書かれた受入条件 ID の抽出は acceptance.mjs の taskAcceptanceIds。形 3 でない要件では mentionedAcceptanceIds
+// （verdict.mjs の AC_PATTERN と同じ形）と同じで、形 3 の要件では `AC-` で始まる語だけ。
+
+// この task の done_when の受入 ID。要件を読めない時は形 3 と分からないので mentionedAcceptanceIds と同じ（読めないことは他の検査が断る）。
+async function doneWhenAcceptanceIds(root, task) {
+  let text = null;
+  try { text = await readFile(pathInside(root, task.requirement), 'utf8'); } catch { text = null; }
+  return taskAcceptanceIds(task.done_when, text);
+}
 
 // 審判の記録から、この task の結合の値（`task-verdict:<digest>`）を作る。記録が無ければ null（v2 の受領証は失効する）。
-function taskVerdictBinding(task, verdict) {
-  return verdict ? TASK_VERDICT_PREFIX + taskVerdictDigest(verdict, mentionedAcceptanceIds(task.done_when)) : null;
+async function taskVerdictBinding(root, task, verdict) {
+  return verdict ? TASK_VERDICT_PREFIX + taskVerdictDigest(verdict, await doneWhenAcceptanceIds(root, task)) : null;
 }
 
 // 受領証が path に結んだ値と比べる、今の値。v2 の審判の記録のキーだけ task 単位の digest、それ以外（v1・他のキー）はファイル全体の sha256。
 async function currentBinding(root, task, review, path) {
-  if (review.schemaVersion === 2 && path === verdictFile(task.session)) return taskVerdictBinding(task, await readVerdict(root, task.session));
+  if (review.schemaVersion === 2 && path === verdictFile(task.session)) return taskVerdictBinding(root, task, await readVerdict(root, task.session));
   return fileHash(root, path);
 }
 
@@ -44,7 +52,7 @@ async function scope(root, task, headings, recordedBodies) {
   const requirement = await readFile(pathInside(root, task.requirement), 'utf8');
   if (parseFrontmatter(requirement).status !== 'accepted') throw new Error('Task proof requires accepted requirements.');
   const definitions = acceptanceDefinitions(requirement);
-  const mentioned = mentionedAcceptanceIds(task.done_when);
+  const mentioned = taskAcceptanceIds(task.done_when, requirement);
   if (!mentioned.length || mentioned.some(id => !definitions.some(d => d.id === id))) throw new Error('done_when must name the exact existing acceptance IDs for this task.');
   if (!Array.isArray(headings) || !headings.length || headings.length > 20 || new Set(headings).size !== headings.length) throw new Error('Exact distinct design headings required.');
   if (recordedBodies !== undefined && (!Array.isArray(recordedBodies) || recordedBodies.length !== headings.length || headings.some(h => typeof h !== 'string' || !h.trim()) || recordedBodies.some(b => typeof b !== 'string' || !b.trim()))) throw new Error('Task proof requires exact recorded design sections.');
@@ -68,7 +76,7 @@ export async function taskReviewContext(root, task, options) {
   const artifacts = [...new Set([...optionList(options.artifact), ...(task.integration_contract && task.integration_contract !== 'none' ? [task.integration_contract] : []), ...verdictBound])];
   if (!artifacts.length || artifacts.length > 100 || new Set(artifacts).size !== artifacts.length) throw new Error('Task implementation/test evidence artifacts required.');
   const artifactHashes = {};
-  for (const path of artifacts) artifactHashes[path] = verdict && path === verdictPath ? taskVerdictBinding(task, verdict) : await fileHash(root, path);
+  for (const path of artifacts) artifactHashes[path] = verdict && path === verdictPath ? await taskVerdictBinding(root, task, verdict) : await fileHash(root, path);
   return { kind: 'task-review', schemaVersion: REVIEW_SCHEMA_VERSION, scope: snapshot, scopeHash: sha256(JSON.stringify(snapshot)),
     artifactHashes, policyHash: await policyHash(root), status: 'not-run', independent: false,
     reviewer: '', provider: '', reviewerContext: '', implementationContext: task.session,
@@ -128,7 +136,7 @@ export async function validateTaskVerdict(root, task, receipt) {
   const verdict = await verdictJudgement(root, task);
   if (!verdict) return null;
   const path = verdictFile(task.session);
-  const expected = receipt.kind === 'task-receipt' && receipt.schemaVersion === 2 ? taskVerdictBinding(task, verdict) : await fileHash(root, path);
+  const expected = receipt.kind === 'task-receipt' && receipt.schemaVersion === 2 ? await taskVerdictBinding(root, task, verdict) : await fileHash(root, path);
   if (!receipt.artifactHashes?.[path] || receipt.artifactHashes[path] !== expected) throw new Error('Independent receipt must bind the current verdict: ' + path);
   return verdict;
 }
@@ -141,7 +149,7 @@ async function verdictJudgement(root, task) {
   if (verdict.requirementSha256 !== await fileHash(root, task.requirement)) throw new Error('Verdict is stale: requirement changed after verdict init. Rerun verdict init --reset after verdict revise: ' + path);
   const drift = await contractDrift(root, task.session);
   if (drift.length) throw new Error('Verdict contract drift: approved files changed after approval (' + drift.join(', ') + '). Rerun verdict revise: ' + approvalFile(task.session));
-  const ids = mentionedAcceptanceIds(task.done_when);
+  const ids = await doneWhenAcceptanceIds(root, task);
   if (!ids.length) throw new Error('done_when must name acceptance IDs so the verdict can judge this task: ' + task.id);
   const status = verdictAcStatus(verdict, ids);
   // 本線の外（verdict run --cwd）で出た pass は数えない。理由文で見分けられるようにする。

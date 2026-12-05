@@ -1,0 +1,401 @@
+{
+  "schemaVersion": 1,
+  "generatedBy": "node tools/harness.mjs official-skills ledger",
+  "checkedAt": "2026-12-05",
+  "skillsRelease": "v0.2.61",
+  "sources": {
+    "manifest": "https://github.com/databricks/databricks-agent-skills/blob/v0.2.61/manifest.json",
+    "cliCompat": "https://github.com/databricks/cli/blob/v1.30.0/internal/build/cli-compat.json"
+  },
+  "cliCompat": [
+    {
+      "cli": "1.30.0",
+      "appkit": "0.84.0",
+      "skills": "0.2.47",
+      "use_latest": true,
+      "auto_install": true
+    },
+    {
+      "cli": "1.23.0",
+      "appkit": "0.84.0",
+      "skills": "0.2.47",
+      "use_latest": true
+    },
+    {
+      "cli": "1.22.0",
+      "appkit": "0.84.0",
+      "skills": "0.2.32"
+    },
+    {
+      "cli": "1.20.0",
+      "appkit": "0.84.0",
+      "skills": "0.2.30"
+    },
+    {
+      "cli": "1.0.0",
+      "appkit": "0.76.1",
+      "skills": "0.2.10"
+    },
+    {
+      "cli": "0.299.2",
+      "appkit": "0.24.0",
+      "skills": "0.1.5"
+    }
+  ],
+  "skills": [
+    {
+      "name": "databricks-ai-functions",
+      "channel": "stable",
+      "version": "0.3.0",
+      "bundled": true,
+      "workloads": [
+        "agent"
+      ]
+    },
+    {
+      "name": "databricks-ai-runtime",
+      "channel": "stable",
+      "version": "0.3.1",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-aibi-dashboards",
+      "channel": "stable",
+      "version": "0.2.3",
+      "bundled": true,
+      "workloads": [
+        "dashboard"
+      ]
+    },
+    {
+      "name": "databricks-app-design",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": [
+        "rich-app"
+      ]
+    },
+    {
+      "name": "databricks-apps",
+      "channel": "stable",
+      "version": "0.1.6",
+      "bundled": true,
+      "workloads": [
+        "rich-app",
+        "api"
+      ]
+    },
+    {
+      "name": "databricks-apps-python",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": []
+    },
+    {
+      "name": "databricks-core",
+      "channel": "stable",
+      "version": "0.2.2",
+      "bundled": true,
+      "workloads": []
+    },
+    {
+      "name": "databricks-dabs",
+      "channel": "stable",
+      "version": "0.0.1",
+      "bundled": true,
+      "workloads": [
+        "automation"
+      ]
+    },
+    {
+      "name": "databricks-data-discovery",
+      "channel": "stable",
+      "version": "0.1.1",
+      "bundled": true,
+      "workloads": [
+        "analysis"
+      ]
+    },
+    {
+      "name": "databricks-dbsql",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": [
+        "analysis",
+        "genie"
+      ]
+    },
+    {
+      "name": "databricks-docs",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": []
+    },
+    {
+      "name": "databricks-execution-compute",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": [
+        "analysis"
+      ]
+    },
+    {
+      "name": "databricks-genie-agents",
+      "channel": "stable",
+      "version": "0.2.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-iceberg",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": [
+        "sharing"
+      ]
+    },
+    {
+      "name": "databricks-jobs",
+      "channel": "stable",
+      "version": "0.3.0",
+      "bundled": true,
+      "workloads": [
+        "data-pipeline",
+        "automation"
+      ]
+    },
+    {
+      "name": "databricks-lakebase",
+      "channel": "stable",
+      "version": "0.2.0",
+      "bundled": true,
+      "workloads": [
+        "lakebase"
+      ]
+    },
+    {
+      "name": "databricks-lakeflow-connect",
+      "channel": "stable",
+      "version": "0.3.0",
+      "bundled": true,
+      "workloads": [
+        "ingestion"
+      ]
+    },
+    {
+      "name": "databricks-lakeflow-connect-saas",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-lakehouse-mcp",
+      "channel": "experimental",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-metric-views",
+      "channel": "stable",
+      "version": "0.1.1",
+      "bundled": true,
+      "workloads": [
+        "metric-view"
+      ]
+    },
+    {
+      "name": "databricks-ml-training",
+      "channel": "stable",
+      "version": "0.2.0",
+      "bundled": true,
+      "workloads": [
+        "ml"
+      ]
+    },
+    {
+      "name": "databricks-mlflow-evaluation",
+      "channel": "stable",
+      "version": "0.2.0",
+      "bundled": true,
+      "workloads": [
+        "rag",
+        "agent"
+      ]
+    },
+    {
+      "name": "databricks-mlflow-tracing",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-model-serving",
+      "channel": "stable",
+      "version": "0.4.0",
+      "bundled": true,
+      "workloads": [
+        "model-serving"
+      ]
+    },
+    {
+      "name": "databricks-pipelines",
+      "channel": "stable",
+      "version": "0.4.0",
+      "bundled": true,
+      "workloads": [
+        "data-pipeline"
+      ]
+    },
+    {
+      "name": "databricks-python-sdk",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": [
+        "api",
+        "automation"
+      ]
+    },
+    {
+      "name": "databricks-sandbox",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-serverless",
+      "channel": "stable",
+      "version": "0.3.2",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-serverless-migration",
+      "channel": "stable",
+      "version": "0.1.1",
+      "bundled": true,
+      "workloads": []
+    },
+    {
+      "name": "databricks-serverless-migration-api",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-setup-local",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-spark-structured-streaming",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": [
+        "data-pipeline"
+      ]
+    },
+    {
+      "name": "databricks-synthetic-data-gen",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": []
+    },
+    {
+      "name": "databricks-unity-catalog",
+      "channel": "stable",
+      "version": "0.4.2",
+      "bundled": true,
+      "workloads": [
+        "governance",
+        "sharing"
+      ]
+    },
+    {
+      "name": "databricks-unity-gateway",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "databricks-unstructured-pdf-generation",
+      "channel": "stable",
+      "version": "0.1.0",
+      "bundled": true,
+      "workloads": []
+    },
+    {
+      "name": "databricks-vector-search",
+      "channel": "stable",
+      "version": "0.2.0",
+      "bundled": true,
+      "workloads": [
+        "rag"
+      ]
+    },
+    {
+      "name": "databricks-zerobus-ingest",
+      "channel": "stable",
+      "version": "0.2.2",
+      "bundled": true,
+      "workloads": [
+        "ingestion"
+      ]
+    },
+    {
+      "name": "lakeflow-unstructured",
+      "channel": "experimental",
+      "version": "0.0.1",
+      "bundled": false,
+      "workloads": []
+    },
+    {
+      "name": "spark-python-data-source",
+      "channel": "experimental",
+      "version": "0.1.0",
+      "bundled": false,
+      "workloads": []
+    }
+  ],
+  "bundledNotUpstream": [
+    "databricks-agent-bricks"
+  ],
+  "upstreamNotBundled": [
+    "databricks-ai-runtime",
+    "databricks-genie-agents",
+    "databricks-lakeflow-connect-saas",
+    "databricks-lakehouse-mcp",
+    "databricks-mlflow-tracing",
+    "databricks-sandbox",
+    "databricks-serverless",
+    "databricks-serverless-migration-api",
+    "databricks-setup-local",
+    "databricks-unity-gateway",
+    "lakeflow-unstructured",
+    "spark-python-data-source"
+  ],
+  "notes": [
+    {
+      "text": "cli-compat の use_latest を読むのは CLI 1.29.0 以上（1.23.0〜1.28.0 は 0.2.47 に固定）。自動導入（auto_install）は 1.30.0 以上で、2026-12-03 から",
+      "source": "https://github.com/databricks/cli/pull/8203 と https://github.com/databricks/cli/pull/8290 の本文",
+      "checkedAt": "2026-12-05"
+    }
+  ]
+}

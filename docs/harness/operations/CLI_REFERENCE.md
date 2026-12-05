@@ -75,14 +75,23 @@ npm run scaffold -- plan --kind analysis --name demand-exploration
 ```text
 node tools/harness.mjs intake create --title "受注更新" --summary "毎日取り込み再実行可能にする" --source docs/product/intake/受注更新の依頼メモ.md
 node tools/harness.mjs intake show --id INTAKE_ID
-node tools/harness.mjs intake answer --id INTAKE_ID --question Q-01 --answer "運用担当の照合作業を短縮する" --actor product-owner
-node tools/harness.mjs intake approve --id INTAKE_ID --actor product-owner --evidence "ユーザーの明示決定への参照"
+node tools/harness.mjs intake answer --id INTAKE_ID --question Q-01 --answer "運用担当の照合作業を短縮する" --via chat --quote "運用担当の照合作業を短縮する、でお願いします。"
+node tools/harness.mjs intake answer --id INTAKE_ID --question Q-06 --answer "資料・調査から AI が埋めた案" --via agent
+node tools/harness.mjs intake approve --id INTAKE_ID --via chat --quote "この内容で承認します。"
 ```
+
+答えと承認には、だれの言葉かを示す経路 `--via` を付けます。
+
+- `--via chat`: 人が会話で言った言葉。`--quote` には今の会話の人の発言 1 件の全文か、その中の 1 行（箇条の 1 項目）全体か、文 1 つ全体をそのまま渡します（言い換え・要約・文の一部・行をまたぐ引用は断られます）。人の答えが箇条書きなら、その行全体か文 1 つを引きます（行頭の `1.`・`-`・`・`・`①` などの印は付けても外してもかまいません）。`--answer` は、その人の発言に含まれるか、人が答える直前に AI がその問いの ID を添えて案として示した文の全体（ID の直後から次の問いの ID の手前までの案の本文の全体か、その中の文の全体）でなければ断られます（文の一部は通りません）。AI の案は 1 行ずつ「Q-20 の案: 答えの文」の形で人に見せます（太字・表でもかまいませんが、問いの ID と案は同じ行に書き、ID と「の案」の間に語を挟みません。要約は「Q-20（端末）の案:」のように括弧で書きます）。包括の了承（「承認します。」など）で記録できるのは、問いの ID の行で示した案だけで、問いの文そのもの（全体か、句読点で区切った 1 区切りの全体）や問いの形の文は答えになりません。`--actor` は任意の表示の名で、本人確認ではありません。人への問いは会話の文で行います。質問の道具（選択肢の画面など）の答えは道具の結果として記録されるので、`--via chat` で引けません。
+- `--via agent`: 依頼・資料・調査・推測から AI が埋めた案。記録の actor は `agent` になります。AI が調べる問い（`intake show` の agentInvestigations）はこれで答えてよく、人の判断の問い（humanDecisionTopics）は、これだけでは承認が通りません。
+- `--via board`: board のボタンだけが使います。人も AI も手では打ちません。
+
+人の判断の問いは、人が言った言葉か、人に見せて了承された案だけを人の答えにします。資料・推測で埋めた物は `--via agent` の案として記録し、承認の前にまとめて人に見せ、人の 1 回の了承の原文（`--via chat --quote`）でそれぞれを記録し直します。`intake approve` は、人の判断の問いが人の経路で答えられていない間は断り、人に聞く問いの ID を出します。承認の時には記録済みの `chat` の答えを、答えを記録した会話の記録と照らし直すので、その記録が消えた時・provider を替えた後・別の PC では断られます。その時は前の答えをまとめて案として見せ、人の 1 回の了承で記録し直します。承認の `--via chat --quote` は、答えを記録した後に人が言った言葉を引きます。駆動役やループの無人の実行では `--via chat` は使えません。`--evidence` は任意の補足として受け付けます。
 
 日本語titleだけでも作成可能。文書の名前は `--title` から付きます（例: `受注API-要件定義.md`）。`--name` は日本語の業務名で、同じ題名とぶつかる時だけ渡します。英字のスラッグにしません（題名が日本語なのに `--name` が日本語の文字（かな・漢字）を含まなければ、文書を作らずに止まります）。名前の決まりは [DOCUMENTATION_STANDARD](DOCUMENTATION_STANDARD.md) の「文書の名前」。資料はrepo内・許可拡張子・50MB以下。material questionsに回答し、feature固有の受入条件をrequirementに定義してから承認します。`intake approve` が固定する文書（`artifactHashes` に sha256 を入れ、frontmatter を `accepted` にする）は、その機能の要件定義・機能設計と、新しい依頼ではベンチマーク（`docs/product/requirements/<機能名>-ベンチマーク.md`）です。ベンチマークの無い旧形式の依頼は要件定義・機能設計の 2 件のまま。承認の時に表の中身は検査しません（中身は審判の `benchmark run` が見ます）。資料からの回答と人の決定を区別し、エージェントが本人を名乗って承認してはいけません。
 
 ```text
-node tools/harness.mjs approval create --session SESSION_ID --gate ui-mock --actor product-owner --evidence work/evidence/mock-review.md --artifact apps/sales/src/App.tsx --artifact apps/sales/src/fixtures.ts --ui-contract docs/product/ui/売上管理-画面契約.json
+node tools/harness.mjs approval create --session SESSION_ID --gate ui-mock --actor 利用者名 --evidence work/evidence/mock-review.md --artifact apps/sales/src/App.tsx --artifact apps/sales/src/fixtures.ts --ui-contract docs/product/ui/売上管理-画面契約.json
 node tools/harness.mjs delivery ui-approval-check --approval work/approvals/SESSION_ID/ui-mock.json --session SESSION_ID --app-root apps/sales
 ```
 
@@ -94,7 +103,7 @@ reviewにはjourney・状態・desktop/narrow/keyboard証拠・人の決定を�
 node tools/harness.mjs board [--port 4180]   # 0 は空いている番号。127.0.0.1 だけで待ち受け、token 付きの URL を出す。止めるには Ctrl+C
 ```
 
-作業記録のカード・人の判断待ち・動作状況・設計とテストの閲覧・配備の記録を 1 画面で出す。関門のボタン（作るものの決定・画面の承認・配備の承認）は、判断の文を `work/evidence/board/` に書いてから既存の `intake approve` か `approval create` を呼ぶだけで、承認のファイルを直接書かない。配備の承認は承認を記録するだけで、配備はしない。API は起動ごとの token（`X-Board-Token`）・Host・Origin を確かめる。待ち受けられない時（番号が使用中・番号の形が違う）は日本語の理由で終了 2。エージェントの起動・Mermaid の描画・却下のボタンは無い。詳しくは[案件の board の使い方](PROJECT_BOARD.md)。
+作業記録のカード・人の判断待ち・動作状況・設計とテストの閲覧・配備の記録を 1 画面で出す。関門のボタン（作るものの決定・画面の承認・配備の承認）は、判断の文を `work/evidence/board/` に書いてから既存の `intake approve --via board` か `approval create` を呼ぶだけで、承認のファイルを直接書かない。配備の承認は承認を記録するだけで、配備はしない。API は起動ごとの token（`X-Board-Token`）・Host・Origin を確かめる。待ち受けられない時（番号が使用中・番号の形が違う）は日本語の理由で終了 2。エージェントの起動・Mermaid の描画・却下のボタンは無い。詳しくは[案件の board の使い方](PROJECT_BOARD.md)。
 
 ## Scaffold — planを確認してからapply
 
@@ -305,6 +314,16 @@ node tools/harness.mjs platform check --target dev --profile DEV [--var 名前=�
 `init|update|import` は利用者の判断の記録が要り、`work/evidence/platform/` に変更の記録を残す。`platform.config.json` はAIが直接編集できない。`check` は読み取りだけで、合格の記録（`.harness/runtime/platform/`、60分有効）と証拠（`work/evidence/deployments/*-check.json`）を書き、不合格は終了コード1。配備・実行のコマンドはプロファイルを明示して `databricks` を直接1行で書く。hookが確認の記録を照合し、通す時に `work/evidence/deployments/` へ許可の記録を書く（配備の結果ではない）。
 
 出す版が履歴に残っているか（未コミットの変更・未追跡の件数とうち `work/` の記録の件数、HEAD、リモート、upstream と未 push の件数）は `node tools/harness.mjs git-state [--json]` で見る。読み取りだけで止めず、状態にかかわらず終了コード0。`platform check` の実行時にも、チェックの前の状態の同じ要約を標準エラーに出す（標準出力のJSON・保存する記録・合否は変えない）。本番など人が行う反映では、どの版を出すかを利用者が決める。dev への配備では件数と HEAD を記録するだけで、止めず聞き直さない（`release-work`）。
+
+## Databricks の公式 skill（official-skills）
+
+```text
+node tools/harness.mjs official-skills ledger --manifest manifest.json --cli-compat cli-compat.json --release v0.2.61 --cli-release v1.30.0 [--checked-at YYYY-MM-DD] [--write]
+node tools/harness.mjs official-skills ledger --check
+node tools/harness.mjs official-skills recheck [--skills-dir DIR] [--json]
+```
+
+`ledger` は上流のタグの `manifest.json` と CLI の `internal/build/cli-compat.json` から、公式 skill の名前と状態の台帳 `harness/databricks-official-skills.json` を作る（`--write` が無ければ標準出力。手で持つ `notes` は作り直しても残る）。`ledger --check` は台帳を確かめ、workloads が experimental の skill を引いている時と台帳が読めない時だけ終了 1。古さ（確認日から 45 日）と、同梱にあって上流に無い skill は警告だけ。`harness check` も同じ誤りだけを失敗にする。`recheck` は公式の誤りへの上書き（`harness/vendor-patches.json`）の目印が、公式の skill のフォルダー（既定は `~/.databricks/aitools/skills`）にまだあるかを示す（まだ要る・直っている（外す候補）・ファイルが無い）。結果にかかわらず終了 0。上書きの規則は [公式スキルの確認事項の翻訳](DATABRICKS_DECISION_ADAPTER.md)、更新の手順は [provider の互換性](PROVIDER_COMPATIBILITY.md)。global の公式 skill と案件の同梱の重なりは `harness:doctor` の `databricks-official-skills-global` が示す。この検査は警告（warn）なので、`harness:doctor --strict` では、global に案件と同名の公式 skill がある時（と global のフォルダーが読めない時）に終了 1 になる。
 
 ## 追加要望・task単位証拠
 

@@ -6,7 +6,9 @@ import { fileHash, validateReceipt } from "./evidence.mjs";
 import { validateTaskReceipt, validateTaskVerdict, taskReviewContext, sealTaskEvidence, sessionHasVerdict, validateDependencyReceipt } from './task-evidence.mjs';
 import { checkIntegration } from './integration-contract.mjs';
 import { taskProjectMembership } from './task-project-membership.mjs';
-import { acceptanceDefinitions, mentionedAcceptanceIds } from './acceptance.mjs';
+import { acceptanceDefinitions, mentionedAcceptanceIds, taskAcceptanceIds } from './acceptance.mjs';
+import { documentFormat } from './document-format.mjs';
+import { format3TableIds } from './document-shape.mjs';
 
 const transitions = {
   planned: ["ready", "cancelled"], ready: ["running", "blocked", "cancelled"],
@@ -206,15 +208,23 @@ export async function validateDependencyFreshness(root, dependency) {
 
 // task 作成時の受入 ID の検査。done_when に受入 ID の形の語が無ければ何もしない（要件に受入条件が無くても作れる）。
 // 語があれば、その全部が要件の受入条件に定義されていることを求める。要件の状態（draft / accepted）は見ない。
+// 形 3 の要件では、受入 ID として突き合わせる語は `AC-` で始まる語だけ（taskAcceptanceIds）。要求 REQ などだけなら ID の無い done_when と同じ扱い。
+// ただし `REQ-` で始まる語は、要件の文書の表の行（受入条件の節の外）にあるかを確かめ、無ければ断る（BR・FN などは共有の正本にあるので見ない）。
 async function assertDoneWhenAcceptance(root, task) {
-  const mentioned = mentionedAcceptanceIds(task.done_when);
+  if (!mentionedAcceptanceIds(task.done_when).length) return;
+  const unreadable = error => new Error("要件の受入条件を読めません（" + task.requirement + "）: " + (error?.message ?? String(error)) + "。done_when に受入 ID を書く時は、要件に受入条件を書いてから作り直してください。");
+  let text;
+  try { text = await readFile(pathInside(root, task.requirement), "utf8"); } catch (error) { throw unreadable(error); }
+  if (documentFormat(text) === 3) {
+    const requirementIds = mentionedAcceptanceIds(task.done_when).filter(id => id.startsWith("REQ-"));
+    const present = requirementIds.length ? format3TableIds(text) : new Set();
+    const absent = requirementIds.filter(id => !present.has(id));
+    if (absent.length) throw new Error("done_when の要求 ID が要件 " + task.requirement + " にありません: " + absent.join(", ") + "。要求 ID は要件の表（受入条件の節の外）にある番号を書くか、要件に要求を足してから作り直してください。");
+  }
+  const mentioned = taskAcceptanceIds(task.done_when, text);
   if (!mentioned.length) return;
   let definitions;
-  try {
-    definitions = acceptanceDefinitions(await readFile(pathInside(root, task.requirement), "utf8"));
-  } catch (error) {
-    throw new Error("要件の受入条件を読めません（" + task.requirement + "）: " + (error?.message ?? String(error)) + "。done_when に受入 ID を書く時は、要件に受入条件を書いてから作り直してください。");
-  }
+  try { definitions = acceptanceDefinitions(text); } catch (error) { throw unreadable(error); }
   const defined = new Set(definitions.map(d => d.id));
   const missing = mentioned.filter(id => !defined.has(id));
   if (missing.length) throw new Error("done_when の受入 ID が要件 " + task.requirement + " にありません: " + missing.join(", ") + "。受入 ID でない語（UTF-8 など）は言い換えるか、要件に受入条件を足してから作り直してください。");

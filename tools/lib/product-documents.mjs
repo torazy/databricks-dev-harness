@@ -1,7 +1,8 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { exists, pathInside } from './shared.mjs';
+import { atomicWrite, exists, pathInside, withWaitingLock } from './shared.mjs';
 import { sessionRecords } from './session-state.mjs';
+import { FORMAT3_VIEW_DIRECTORY } from './document-shape.mjs';
 
 // 製品に1つの文書（最初の依頼で作り、以後は既存を使う）と、機能（依頼）ごとの文書に分ける。
 const SHARED = [
@@ -81,12 +82,32 @@ async function sharedDocuments(root, role, label, bindings) {
   return { paths: [canonical], create: true, featureDocs: [...new Set(featureDocs)] };
 }
 
-export async function productDocumentLayout(root, name, { ui, interfaces }) {
+// 形 3（段 2・3 の依頼）の要件の正本の組。docs/product/requirements/ の直下に製品に 1 組だけ置く。
+// 共有の正本は無ければ雛形（harness/templates/requirements-v3/）から作り、あれば上書きしない。依頼ごとに作るのは、まとまりの文書（10-<機能名>.md）だけ。
+// 変更の記録（変更/NNNN-題.md）と表示（表示/）は作成時には作らない。
+export const REQUIREMENTS_DIRECTORY = 'docs/product/requirements';
+export const ID_RECORD_PATH = `${REQUIREMENTS_DIRECTORY}/番号の記録.json`;
+const REQUIREMENTS_SET = Object.freeze([
+  ['00-製品.md', 'product'],
+  ['01-回答の記録.md', 'answers'],
+  ['02-全体に関わること.md', 'overall'],
+  ['20-業務フロー.md', 'business-flow'],
+  ['21-機能と画面.md', 'functions-screens'],
+  ['22-データ.md', 'data'],
+  ['23-用語.md', 'glossary'],
+  ['24-確かめる例.md', 'examples'],
+  ['30-未決.md', 'open-issues'],
+]);
+export const REQUIREMENTS_SET_FILES = Object.freeze(REQUIREMENTS_SET.map(([file]) => `${REQUIREMENTS_DIRECTORY}/${file}`));
+export const unitDocumentPath = name => `${REQUIREMENTS_DIRECTORY}/10-${name}.md`;
+
+export async function productDocumentLayout(root, name, { ui, interfaces, format = 2 }) {
   const artifacts = {}, roles = {}, created = [], shared = {};
   const bindings = await featureBindings(root);
   for (const [role, key, label] of FEATURE) {
     if ((role === 'ui' && !ui) || (role === 'interfaces' && !interfaces)) continue;
-    artifacts[`${key}Path`] = `docs/product/${role}/${name}-${label}.md`;
+    // 形 3 では要件の文書だけを、まとまりの文書に置き換える（ほかの依頼ごとの設計書は形 2 のまま作る）。
+    artifacts[`${key}Path`] = format === 3 && key === 'requirement' ? unitDocumentPath(name) : `docs/product/${role}/${name}-${label}.md`;
     // 全体の索引（work/project.json）の役割に tests はまだ無いため、documentRoles には載せない（既存案件の索引の検査を止めない）。
     // ベンチマークも載せない（役割 requirements は要件定義のまま。上書きしない）。
     if (role !== 'tests' && key !== 'benchmark') roles[role] = artifacts[`${key}Path`];
@@ -105,13 +126,49 @@ export async function productDocumentLayout(root, name, { ui, interfaces }) {
   // 新しく作る全体設計の「機能の一覧」に載せる、旧版の機能（その機能の設計書へリンクする）。
   const legacyFeatures = created.includes('architecture') ? bindings.legacyFeatures : [];
   const featureDocs = Object.fromEntries(Object.entries(shared).filter(([, found]) => found.featureDocs?.length).map(([role, found]) => [role, found.featureDocs]));
-  return { artifacts, roles, created, shared, candidates, omitted, legacyFeatures, featureDocs };
+  const layout = { artifacts, roles, created, shared, candidates, omitted, legacyFeatures, featureDocs };
+  if (format === 3) {
+    layout.format = 3;
+    layout.requirementsSet = [];
+    for (const [file, template] of REQUIREMENTS_SET) {
+      const path = `${REQUIREMENTS_DIRECTORY}/${file}`;
+      if (!await exists(pathInside(root, path))) layout.requirementsSet.push({ path, template });
+    }
+  }
+  return layout;
 }
 
 // IDは製品内の連番（REQ-01、AC-03、FN-02 …）。既存の文書に書かれた番号（目印の行・表・本文）をすべて読み、
 // 最大の次の番号を割り当てる。番号が飛ぶことはあっても、重なることはない。
-const ID_PREFIXES = ['REQ', 'AC', 'FN', 'TC', 'UI', 'IF', 'DATA', 'ARC', 'ENV', 'OPS', 'PLAN'];
+// 形 3 の種類（目標 G・業務の決まり BR・非機能 NF・例 EX・未決 ISS・問い Q）も同じ規則で数える。
+const ID_PREFIXES = ['REQ', 'AC', 'FN', 'TC', 'UI', 'IF', 'DATA', 'ARC', 'ENV', 'OPS', 'PLAN', 'G', 'BR', 'NF', 'EX', 'ISS', 'Q'];
 const ID_PATTERN = new RegExp(`\\b(${ID_PREFIXES.join('|')})-(\\d+)\\b`, 'g');
+// 問い Q は、依頼の記録の固定の質問（Q-00〜）や種類ごとの質問（harness/workloads.json。今は Q-160 まで）と同じ名前の空間。
+// 正本の問いとして配る番号は、この下限より大きい番号だけにする（Q-501 から）。固定の質問はこの下限より小さい番号に置く。
+export const QUESTION_ID_FLOOR = 500;
+// AI が正本に行を足す時に `requirements id` で採番できる種類。
+export const REQUIREMENT_ID_KINDS = Object.freeze(['G', 'REQ', 'BR', 'NF', 'FN', 'UI', 'DATA', 'EX', 'ISS', 'Q', 'AC']);
+const ID_RECORD_LIMIT = 1_000_000;
+
+// 採番の記録（種類ごとの配った最大の番号）。消した最大の番号を採り直さないために、正本の組がある時だけ持つ。
+// 読めない・形の違う記録は、番号が重なるおそれがあるため黙って無視せずに止める。
+async function readIdRecord(root) {
+  const path = pathInside(root, ID_RECORD_PATH);
+  if (!await exists(path)) return null;
+  let record;
+  try { record = JSON.parse(await readFile(path, 'utf8')); }
+  catch (error) { throw new Error(`${ID_RECORD_PATH} を読めないため、ID を安全に割り当てられません（${error.message}）。記録を直してください。`); }
+  const highest = record?.highest;
+  if (record?.schemaVersion !== 1 || !highest || typeof highest !== 'object' || Array.isArray(highest)
+    || Object.entries(highest).some(([prefix, value]) => !/^[A-Z]+$/.test(prefix) || !Number.isSafeInteger(value) || value < 0 || value > ID_RECORD_LIMIT)) {
+    throw new Error(`${ID_RECORD_PATH} の形が違うため、ID を安全に割り当てられません（schemaVersion: 1 と、種類ごとの最大の番号 highest が要る）。`);
+  }
+  return { ...highest };
+}
+async function writeIdRecord(root, highest) {
+  const sorted = Object.fromEntries(Object.keys(highest).sort().map(prefix => [prefix, highest[prefix]]));
+  await atomicWrite(pathInside(root, ID_RECORD_PATH), `${JSON.stringify({ schemaVersion: 1, highest: sorted }, null, 2)}\n`);
+}
 const TREE_LIMIT = { depth: 24, files: 20000 };
 async function markdownTree(root, directory, found = [], depth = 0) {
   // 読み飛ばすと番号が重なるおそれがあるため、上限を超えたら黙って続けずに止める。
@@ -123,19 +180,49 @@ async function markdownTree(root, directory, found = [], depth = 0) {
     // リンク（symlink・junction）は外部を指すことがあるため読まない。
     if (entry.isSymbolicLink()) continue;
     const path = `${directory}/${entry.name}`;
-    if (entry.isDirectory()) { if (!(directory === 'docs/product' && entry.name === 'intake') && entry.name !== 'node_modules') await markdownTree(root, path, found, depth + 1); }
+    // 形 3 の表示（道具が正本から作る物）は数えない。表示に出る語で番号が繰り上がらないため。
+    if (entry.isDirectory()) { if (!(directory === 'docs/product' && entry.name === 'intake') && entry.name !== 'node_modules' && path !== FORMAT3_VIEW_DIRECTORY) await markdownTree(root, path, found, depth + 1); }
     else if (entry.isFile() && /\.md$/i.test(entry.name)) found.push(path);
   }
   return found;
 }
-export async function allocateIds(root, needs) {
+// 次の番号は「今の文書の走査の最大」と「採番の記録の種類ごとの最大」の大きい方 + 1。
+// 記録を書くのは、記録が既にある時か createRecord（正本の組を今作る時）だけ（形 2 だけの案件にはファイルを増やさない）。
+// 呼ぶ側が直列化する（依頼の作成と requirements id は同じロックの中で呼ぶ）。
+export async function allocateIds(root, needs, { createRecord = false } = {}) {
   const highest = {};
   for (const path of [...await markdownTree(root, 'docs/product'), ...await markdownTree(root, 'work/plans')]) {
     const text = await readFile(pathInside(root, path), 'utf8');
     for (const match of text.matchAll(ID_PATTERN)) highest[match[1]] = Math.max(highest[match[1]] ?? 0, Number(match[2]));
   }
-  return Object.fromEntries(Object.entries(needs).map(([prefix, count]) => [prefix,
-    Array.from({ length: count }, (_, index) => `${prefix}-${String((highest[prefix] ?? 0) + index + 1).padStart(2, '0')}`)]));
+  const recorded = await readIdRecord(root);
+  for (const [prefix, value] of Object.entries(recorded ?? {})) highest[prefix] = Math.max(highest[prefix] ?? 0, value);
+  const base = prefix => prefix === 'Q' ? Math.max(highest.Q ?? 0, QUESTION_ID_FLOOR) : (highest[prefix] ?? 0);
+  const ids = Object.fromEntries(Object.entries(needs).map(([prefix, count]) => [prefix,
+    Array.from({ length: count }, (_, index) => `${prefix}-${String(base(prefix) + index + 1).padStart(2, '0')}`)]));
+  if (recorded || createRecord) {
+    const next = { ...highest };
+    for (const [prefix, count] of Object.entries(needs)) if (count > 0) next[prefix] = base(prefix) + count;
+    await writeIdRecord(root, next);
+  }
+  return ids;
+}
+
+// AI が正本に行を足す時の採番（`requirements id --kind 種類 [--count N]`）。依頼の作成と同じロックで直列にし、配った番号を記録に書く。
+// 正本の組（採番の記録）が無い案件では断る（形 2 の案件の ID は依頼の作成が配る）。
+export async function allocateRequirementIds(root, { kind, count = 1 } = {}) {
+  if (typeof kind !== 'string' || !REQUIREMENT_ID_KINDS.includes(kind)) throw new Error(`requirements id の --kind は ${REQUIREMENT_ID_KINDS.join('・')} のどれか 1 つを指定してください。`);
+  const number = typeof count === 'number' ? count : /^\d+$/.test(String(count)) ? Number(count) : NaN;
+  if (!Number.isSafeInteger(number) || number < 1 || number > 50) throw new Error('requirements id の --count は 1〜50 の整数にしてください。');
+  const missing = async () => {
+    if (!await exists(pathInside(root, ID_RECORD_PATH))) throw new Error(`要件の正本の組（${ID_RECORD_PATH}）がありません。requirements id は形 3 の正本の組がある案件だけで使えます（作るには intake create に --tier 2 か --tier 3 を付けます）。`);
+  };
+  await missing(); // ロックの前にも確かめる（正本の組の無い案件にロックのフォルダーを作らない）。
+  return withWaitingLock(pathInside(root, 'docs/product/intake/.create'), async () => {
+    await missing();
+    const ids = await allocateIds(root, { [kind]: number });
+    return { kind, ids: ids[kind], record: ID_RECORD_PATH };
+  }, { label: '依頼の作成' });
 }
 
 // 人が読む説明。IDと元のカタログの手がかりは intake.json に残す。
@@ -246,6 +333,15 @@ export async function productDocuments(manifest, layout, { name, product, ids })
     ].join('\n'),
   };
   const documents = {};
-  for (const [, key] of [...FEATURE, ...SHARED]) if (created.has(key)) documents[key] = await template(`product-${key}`, values);
+  // 形 3 の要件はまとまりの文書の雛形から作る（受入条件の 1 行に要求の ID を書く）。
+  for (const [, key] of [...FEATURE, ...SHARED]) if (created.has(key)) documents[key] = await template(layout.format === 3 && key === 'requirement' ? 'requirements-v3/unit' : `product-${key}`, values);
+  return documents;
+}
+
+// 形 3 の共有の正本のうち、まだ無い物の中身（path → 文）。既にある正本は返さない（上書きしない）。
+export async function requirementsSetDocuments(manifest, layout, { product }) {
+  const values = { product, created: manifest.createdAt, updated: manifest.updatedAt };
+  const documents = {};
+  for (const { path, template: name } of layout.requirementsSet ?? []) documents[path] = await template(`requirements-v3/${name}`, values);
   return documents;
 }

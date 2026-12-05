@@ -138,6 +138,29 @@ test("合否は検査の終了コードだけ。全部 0 で pass、1 つでも�
   assert.equal((await readVerdict(root, "S-1")).items[3].result.checks[0].exitCode, -1);
 });
 
+test("形 3 の要件: done_when の REQ を受入 ID として扱わず、審判の項目は AC だけ。--task は done_when の AC だけを走らせる", async (t) => {
+  const root = await fixture(t);
+  await put(root, "docs/product/requirements/demo.md", [
+    "---", "doc_format: 3", "part: まとまり", "status: accepted", "---", "# 売上", "",
+    "## 要求", "", "| 名前 | ID | 状態 |", "|---|---|---|", "| 商品を保存できる | REQ-05 | 合意 |", "| 日別に集計できる | REQ-06 | 合意 |", "",
+    "## 受入条件", "", "- AC-01: 商品を保存する（要求: REQ-05）", "- AC-02: 日別集計する（要求: REQ-06）", "",
+  ].join("\n"));
+  await createTask(root, { id: "APP-02", title: "保存と集計", session: "S-1", done_when: "REQ-05 と REQ-06 を満たし、AC-02 を検証する" });
+  await createTask(root, { id: "APP-03", title: "要求だけ", session: "S-1", done_when: "REQ-05 を満たす" });
+  assert.equal((await verdict(root, "init", "--session", "S-1")).exitCode, 0);
+  const json = await readVerdict(root, "S-1");
+  assert.deepEqual(json.items.map((item) => item.ac), ["AC-01", "AC-02"], "REQ は審判の項目にならない");
+  await add(root, "AC-01", "test", fail);
+  await add(root, "AC-02", "test", pass);
+  // REQ-05・REQ-06 は絞り込みに数えず、AC-02 だけを走らせる（AC-01 の fail は数えない）。
+  const byTask = await verdict(root, "run", "--session", "S-1", "--task", "APP-02");
+  assert.equal(byTask.exitCode, 0, byTask.text);
+  assert.deepEqual(byTask.report.items.map((item) => item.ac), ["AC-02"]);
+  assert.equal((await readVerdict(root, "S-1")).items[0].result, null, "AC-01 は走らせない");
+  // REQ だけの task は審判の受入条件を持たない。
+  await assert.rejects(verdict(root, "run", "--session", "S-1", "--task", "APP-03"), /task APP-03 の done_when に審判の受入条件がありません/);
+});
+
 test("verdict run --cwd は検査を指定のフォルダーで起こし、result とログは root に書く。root の外・無い・ファイル・--expect-fail との併用は拒否する", async (t) => {
   const root = await fixture(t);
   const worktree = "tmp/worktrees/APP-01";

@@ -3,11 +3,12 @@
 // （intake approve か approval create）を子のプロセスで呼んで、CLI に受領証を作らせる。受領証の形は CLI で作ったものと同じ。
 // actor は本人確認しない（受領証の provenance と同じ）。シェルは使わず、引数は配列で渡す。
 import { execFile } from "node:child_process";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import process from "node:process";
 import { assertNoSecrets, atomicWrite, cleanInline, exists, parseFrontmatter, pathInside, readJson, redact, SESSION_ID } from "./shared.mjs";
 import { validateUiContract } from "./ui-contract.mjs";
+import { BOARD_DECISIONS_DIRECTORY, writeBoardDecision } from "./intake.mjs";
 
 // ボタンを出す関門。ほかの関門は CLI の行だけを出す。
 export const BUTTON_GATES = Object.freeze(["product-intent", "ui-mock", "production-deploy"]);
@@ -27,6 +28,7 @@ const CLI_TIMEOUT = 120_000;
 const INTAKE_REF = /^docs\/product\/intake\/([^/]+)\/intake\.json$/;
 const ACTOR_PLACEHOLDER = '"<名前>"';
 const EVIDENCE_PLACEHOLDER = "<判断を書いた証拠のファイル>";
+const QUOTE_PLACEHOLDER = '"<人の承認の言葉そのまま>"';
 
 const label = (gate) => GATE_LABELS[gate] ?? gate;
 const gateRelative = (session, gate) => `work/approvals/${session}/${gate}.json`;
@@ -105,7 +107,8 @@ function approvalArgs({ session, gate, actor, evidence, artifacts = [], uiContra
 
 // 写して打てる形の行（人が読む表示用。board はこの文字列を実行しない）。
 function commandLine({ session, gate, intakeId, artifacts, uiContract }) {
-  if (gate === "product-intent" && intakeId) return `node tools/harness.mjs intake approve --id ${intakeId} --actor ${ACTOR_PLACEHOLDER} --evidence ${EVIDENCE_PLACEHOLDER}`;
+  // 依頼の承認は、ボタンでない時は人が会話で言った承認の言葉で記録する（--via board はボタンの押下だけが使う）。
+  if (gate === "product-intent" && intakeId) return `node tools/harness.mjs intake approve --id ${intakeId} --via chat --quote ${QUOTE_PLACEHOLDER}`;
   const parts = ["node tools/harness.mjs approval create", `--session ${session}`, `--gate ${gate}`, `--actor ${ACTOR_PLACEHOLDER}`, `--evidence ${EVIDENCE_PLACEHOLDER}`];
   if (gate === "ui-mock") {
     parts.push(...(artifacts?.length ? artifacts.map((path) => `--artifact ${path}`) : ["--artifact <画面の試作のファイル>"]));
@@ -208,6 +211,9 @@ const KNOWN_REASONS = [
   [/Use intake approve/i, "この要件は依頼（intake）から作られているので、intake approve で承認します。"],
   [/Resolve the existing gate first/i, "別の関門が判断待ちです。先にその関門を解いてください。"],
   [/material questions are open/i, "依頼の重要な質問に未回答のものがあります。"],
+  [/人に聞く問い:/, "人の判断の問いに、人が会話で答えた記録がありません。問いを人に見せ、人の言葉で記録してから押してください。"],
+  [/人に聞き直す問い:/, "記録した人の答えを、答えを記録した会話の記録で照らし直せません（会話の記録が消えた・別の PC など）。前の答えを人に見せ、人の了承で記録し直してから押してください。"],
+  [/board の受領を使えません/, "ボタンの押下の受領を使えません。もう一度押してください。"],
   [/Intake not found/i, "依頼の記録が見つかりません。"],
   [/Unknown human gate/i, "この案件の設定（harness.config.json）に無い関門です。"],
   [/UI contract/i, "画面契約が検査を通りません。"],
@@ -232,7 +238,7 @@ export async function answerGate(root, { session, gate, actor, statement, now } 
     ({ fields } = await readSession(root, session));
   } catch (error) { return { ok: false, error: error.message }; }
   if (fields.status !== "active") return { ok: false, error: inactiveReason(fields) };
-  let args, command;
+  let args, command, boardIntake = null;
   if (gate === "ui-mock") {
     const ui = await uiMockTarget(root, session);
     if (ui.reason) return { ok: false, error: `画面の承認のボタンは使えません。${ui.reason}` };
@@ -242,8 +248,10 @@ export async function answerGate(root, { session, gate, actor, statement, now } 
     const route = await productIntentRoute(root, fields);
     if (route.kind === "intake") {
       if (!route.id) return { ok: false, error: route.reason };
-      command = commandLine({ session, gate, intakeId: route.id });
-      args = (evidence) => ["intake", "approve", `--id=${route.id}`, `--actor=${input.actor}`, `--evidence=${evidence}`];
+      // 証拠に残す CLI の行は、board が実際に打つ経路（--via board）で書く。
+      command = `node tools/harness.mjs intake approve --id ${route.id} --via board --board-receipt <ボタンの押下の受領> --actor ${ACTOR_PLACEHOLDER} --evidence ${EVIDENCE_PLACEHOLDER}`;
+      boardIntake = route.id;
+      args = (evidence, receipt) => ["intake", "approve", `--id=${route.id}`, "--via=board", `--board-receipt=${receipt}`, `--actor=${input.actor}`, `--evidence=${evidence}`];
     } else {
       // 要件が accepted でない等の拒否は CLI に任せる（正本の検査は CLI にある）。
       command = commandLine({ session, gate });
@@ -258,7 +266,16 @@ export async function answerGate(root, { session, gate, actor, statement, now } 
     evidencePath = await writeEvidence(root, { session, gate, at: input.at,
       content: evidenceText({ session, gate, actor: input.actor, statement: input.statement, decidedAt: input.at.toISOString(), command }) });
   } catch (error) { return { ok: false, error: `証拠のファイルを書けません: ${redact(error.message)}` }; }
-  const result = await runCli(root, args(evidencePath));
+  // 依頼の承認は、人の押下ごとに使い捨ての受領を書き、CLI（intake approve --via board）がそれを確かめて消す。
+  // この関数は board のサーバーが token・Host・Origin の検査を通った POST の時だけ呼ぶ。
+  let decision = null;
+  if (boardIntake) {
+    try { decision = await writeBoardDecision(root, { intakeId: boardIntake, session }); }
+    catch (error) { return { ok: false, error: `ボタンの押下の受領を書けません: ${redact(error.message)}`, evidencePath }; }
+  }
+  const result = await runCli(root, args(evidencePath, decision));
+  // CLI が使わずに断った時は、残った受領を消す（使った時は CLI が消している）。
+  if (decision) await rm(pathInside(root, `${BOARD_DECISIONS_DIRECTORY}/${decision}.json`, "board decision"), { force: true }).catch(() => {});
   if (result.code !== 0) return { ok: false, error: rejection(result), evidencePath };
   const receiptPath = gateRelative(session, gate);
   let receipt;

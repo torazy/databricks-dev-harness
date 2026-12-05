@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { installWorkloadCatalog } from "./helpers/workloads.mjs";
+import { createHash } from "node:crypto";
+import { verifyHumanQuote } from "../tools/lib/human-route.mjs";
+import { claudeAssistant, claudeHuman, writeTranscript } from "./helpers/human-route-fixture.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -1043,4 +1046,56 @@ test("hook は PowerShell の @( … ) の中の安全装置の削除と強制 p
     }
   }
   for (const [provider, payload] of payloads("git status @args")) assertAllowed(invoke(root, provider, "policy", { ...payload, cwd: root }), `${provider}: git status @args`);
+});
+
+// AC-13: 依頼の時（route）と道具の前（policy）の hook は、会話の記録の場所と時刻だけを .harness/runtime/conversation/ に残し、発言の本文を残さない。
+// 道具の前は判定より先に残す（deny の時も残る）。
+test("hook は依頼の時と道具の前に会話の記録の場所と時刻だけを残し、本文を残さない（Claude Code・Copilot の形、deny の時も）", async t => {
+  const root = await fixture(t);
+  const hash = (value) => createHash("sha256").update(value).digest("hex");
+  const directory = join(root, ".harness/runtime/conversation");
+  const secret = "人の秘密の依頼文: 売上の表を作って";
+  const shapes = {
+    claude: (session, transcript, extra) => ({ session_id: session, transcript_path: transcript, cwd: root, ...extra }),
+    copilot: (session, transcript, extra) => ({ sessionId: session, transcriptPath: transcript, cwd: root, timestamp: Date.now(), ...extra }),
+  };
+  for (const provider of ["claude", "copilot"]) {
+    for (const [action, extra, expectDeny] of [
+      ["route", { prompt: secret, hook_event_name: "UserPromptSubmit" }, false],
+      ["policy", commandPayload(provider, `git status # ${secret}`), false],
+      ["policy", commandPayload(provider, `git push --force origin main # ${secret}`), true],
+    ]) {
+      const session = `${provider}-${action}-${expectDeny ? "deny" : "pass"}`;
+      const transcript = join(root, "transcripts", `${session}.jsonl`);
+      const before = Date.now();
+      const result = invoke(root, provider, action, shapes[provider](session, transcript, extra));
+      assert.equal(result.status, 0, result.stderr);
+      if (expectDeny) assertDenied(result, `${provider} ${action}`);
+      const file = join(directory, `${hash(session)}.json`);
+      const text = await readFile(file, "utf8");
+      const pointer = JSON.parse(text);
+      assert.deepEqual(Object.keys(pointer).sort(), ["provider", "recordedAt", "schemaVersion", "transcriptPath"], `${provider} ${action}`);
+      assert.equal(pointer.schemaVersion, 1);
+      assert.equal(pointer.provider, provider);
+      assert.equal(pointer.transcriptPath, transcript);
+      assert.ok(Date.parse(pointer.recordedAt) >= before - 1000, `${provider} ${action}: 時刻`);
+      assert.ok(!text.includes(secret) && !text.includes("売上"), `${provider} ${action}: 本文を残さない`);
+    }
+  }
+  for (const name of await readdir(directory)) assert.ok(!(await readFile(join(directory, name), "utf8")).includes("売上"), name);
+  // 会話の記録の場所が無い入力では何も残さない（今の hook の振る舞いのまま）。
+  const empty = await fixture(t);
+  assert.equal(invoke(empty, "claude", "route", { prompt: secret }).status, 0);
+  assertDenied(invoke(empty, "claude", "policy", commandPayload("claude", "git push --force origin main")));
+  await assert.rejects(readdir(join(empty, ".harness/runtime/conversation")), /ENOENT/);
+});
+
+test("hook が残した場所で、照合のモジュールが今の会話の人の発言を照らせる", async t => {
+  const root = await fixture(t);
+  const human = claudeHuman("はい、その案で進めてください。");
+  const transcript = await writeTranscript(root, [claudeAssistant("Q-01 の案: 目的は売上の確認。"), human]);
+  invoke(root, "claude", "policy", { ...commandPayload("claude", "git status"), session_id: "s-1", transcript_path: transcript, cwd: root });
+  const result = await verifyHumanQuote(root, { quote: "はい、その案で進めてください。", answer: "目的は売上の確認", questionId: "Q-01", env: {} });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.entryId, human.uuid);
 });

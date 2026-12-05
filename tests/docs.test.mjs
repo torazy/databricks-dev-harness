@@ -893,6 +893,9 @@ test("task の手引きから task 単位の確認の「候補」が消え、作
   assert.match(tasks, /^### 作成時の受入 ID の検査$/m);
   assert.match(tasks, /done_when に受入 ID を書くと、作成時に要件の受入条件にあるかを確かめる（無い ID は拒否。ID の無い done_when は通す。要件の状態は見ない）/);
   assert.match(tasks, /`UTF-8` のような受入 ID でない語も拾う/);
+  // 形 3 の要件では AC- で始まる語だけを受入 ID として拾う。
+  assert.match(tasks, /要件が形 3 の文書（front matter に `doc_format: 3`）なら、受入 ID として拾うのは `AC-` で始まる語だけ/);
+  assert.match(tasks, /`REQ-` で始まる語は、要件のまとまりの文書の表の行（受入条件の節の外）にあるかを確かめ、無ければ拒否する/);
   // task coverage: コマンド、返す欄、索引が無くても使える、cancelled だけの ID の扱い、読めない要件。
   assert.match(tasks, /^### 受入条件ごとの task の網羅（task coverage）$/m);
   assert.match(tasks, /^node tools\/harness\.mjs task coverage --session SESSION_ID$/m);

@@ -244,14 +244,27 @@ async function readHead(path) {
   } finally { await handle.close(); }
 }
 
-// front matter（先頭の --- から次の --- まで）に doc_format: 2 があれば新しい形。BOM と CRLF は受け付ける。
+// front matter（先頭の --- から次の --- まで）に doc_format: 2 か 3 があれば今の形（3 は製品に 1 組の要件の正本）。BOM と CRLF は受け付ける。
+// 形 2 の判定は形 3 を足す前のまま。形 3 は document-format.mjs の documentFormat(text) === 3 の写し（この検証の import の一覧は固定しているため、写して持つ）。
 function isCurrentFormat(text) {
+  return isFormat2(text) || isFormat3(text);
+}
+function isFormat2(text) {
   const normalized = text.replace(/^﻿/, "").replaceAll("\r\n", "\n");
   if (!normalized.startsWith("---\n")) return false;
   const end = normalized.indexOf("\n---", 3);
   if (end < 0) return false;
   return /^doc_format:\s*["']?2["']?\s*$/m.test(normalized.slice(4, end + 1));
 }
+function isFormat3(text) {
+  const normalized = text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  if (!normalized.startsWith("---\n")) return false;
+  const end = normalized.indexOf("\n---", 3);
+  if (end < 0) return false;
+  return normalized.slice(4, end + 1).match(/^doc_format:[ \t]*(["']?)([23])\1[ \t]*$/m)?.[2] === "3";
+}
+// 形 3 の表示の置き場。道具が正本から作る物なので、設計書に数えない（ちょうどこのフォルダーだけ）。
+const FORMAT3_VIEW_DIRECTORY = "docs/product/requirements/表示";
 
 // 役割のフォルダーの .md を集める。リンク（symlink・junction）は外を指すことがあるため辿らず、件数と階層に上限を置く。
 async function roleDocuments(target) {
@@ -264,7 +277,7 @@ async function roleDocuments(target) {
     for (const entry of entries) {
       const path = `${directory}/${entry.name}`;
       if (entry.isSymbolicLink()) { skipped.push(path); continue; }
-      if (entry.isDirectory()) await walk(path, depth + 1);
+      if (entry.isDirectory()) { if (path !== FORMAT3_VIEW_DIRECTORY) await walk(path, depth + 1); }
       else if (entry.isFile() && /\.md$/i.test(entry.name) && entry.name.toLowerCase() !== "readme.md") {
         if (files.length >= DOCUMENT_TREE_LIMIT.files) throw new Error(`設計書の数が多すぎる（上限 ${DOCUMENT_TREE_LIMIT.files} 件）。`);
         files.push(path);

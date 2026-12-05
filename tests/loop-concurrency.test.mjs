@@ -6,7 +6,8 @@ import test from "node:test";
 import { installWorkloadCatalog } from "./helpers/workloads.mjs";
 import { approveLoopGate, initLoop, policyHash, recordLoop, runLoopIteration, setLoopGate, stopLoop } from "../tools/lib/loop.mjs";
 import { policyHash as sharedPolicyHash } from "../tools/lib/policy.mjs";
-import { answerIntake, approveIntake, createIntake } from "../tools/lib/intake.mjs";
+import { answerIntake, createIntake } from "../tools/lib/intake.mjs";
+import { answerAsHuman, approveAsHuman, humanAnswerOptions } from "./helpers/intake-human.mjs";
 import { exists, parseFrontmatter, readJson, sha256, withFileLock, writeJson } from "../tools/lib/shared.mjs";
 
 const requirement = "docs/product/requirements/concurrency.md";
@@ -193,10 +194,12 @@ async function intakeFixture(t) {
 
 test("concurrent intake answers cannot lose an answer; a rejected writer can retry against fresh state", async (t) => {
   const context = await intakeFixture(t);
-  const answers = [
+  // 前提: 人が会話で答えた（会話の記録は並行の answer の前に書いておく）。
+  const answers = [];
+  for (const options of [
     { id: context.intake.id, question: "Q-01", answer: "Reduce review time", actor: "owner" },
     { id: context.intake.id, question: "Q-02", answer: "One department only", actor: "owner" },
-  ];
+  ]) answers.push(await humanAnswerOptions(context.root, options));
   const results = await Promise.allSettled(answers.map((options) => answerIntake(context.root, options)));
   assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
   for (const [index, result] of results.entries()) {
@@ -217,26 +220,26 @@ test("intake cannot overwrite a concurrently checkpointed session or partially u
   const before = Object.fromEntries(await Promise.all(Object.values(context.intake.artifacts).map(async (path) => [path, await readFile(join(context.root, path), "utf8")])));
   const sessionPath = join(context.root, context.intake.artifacts.sessionPath);
   await withFileLock(sessionPath, async () => {
-    await assert.rejects(answerIntake(context.root, { id: context.intake.id, question: "Q-01", answer: "New outcome", actor: "owner" }), /locked/);
+    await assert.rejects(answerAsHuman(context.root, { id: context.intake.id, question: "Q-01", answer: "New outcome", actor: "owner" }), /locked/);
   });
   for (const [path, content] of Object.entries(before)) assert.equal(await readFile(join(context.root, path), "utf8"), content);
   assert.equal((await readJson(context.path)).questions[0].status, "open");
   assert.equal(await exists(`${context.path}.lock`), false);
-  await answerIntake(context.root, { id: context.intake.id, question: "Q-01", answer: "New outcome", actor: "owner" });
+  await answerAsHuman(context.root, { id: context.intake.id, question: "Q-01", answer: "New outcome", actor: "owner" });
   assert.match(await readFile(join(context.root, context.intake.artifacts.requirementPath), "utf8"), /New outcome/);
 });
 
 test("intake approval and answers obey the same manifest lock", async (t) => {
   const context = await intakeFixture(t);
-  for (const question of context.intake.questions) await answerIntake(context.root, { id: context.intake.id, question: question.id, answer: `Accepted answer for ${question.id}`, actor: "owner" });
+  for (const question of context.intake.questions) await answerAsHuman(context.root, { id: context.intake.id, question: question.id, answer: `Accepted answer for ${question.id}`, actor: "owner" });
   const before = await readFile(context.path, "utf8");
   await withFileLock(context.path, async () => {
-    await assert.rejects(approveIntake(context.root, { id: context.intake.id, actor: "owner", evidence: "Review recorded" }), /locked/);
-    await assert.rejects(answerIntake(context.root, { id: context.intake.id, question: "Q-01", answer: "Racing update", actor: "owner" }), /locked/);
+    await assert.rejects(approveAsHuman(context.root, { id: context.intake.id, actor: "owner", evidence: "Review recorded" }), /locked/);
+    await assert.rejects(answerAsHuman(context.root, { id: context.intake.id, question: "Q-01", answer: "Racing update", actor: "owner" }), /locked/);
   });
   assert.equal(await readFile(context.path, "utf8"), before);
-  await approveIntake(context.root, { id: context.intake.id, actor: "owner", evidence: "Review recorded" });
-  await answerIntake(context.root, { id: context.intake.id, question: "Q-01", answer: "Changed outcome invalidates approval", actor: "owner" });
+  await approveAsHuman(context.root, { id: context.intake.id, actor: "owner", evidence: "Review recorded" });
+  await answerAsHuman(context.root, { id: context.intake.id, question: "Q-01", answer: "Changed outcome invalidates approval", actor: "owner" });
   assert.equal((await readJson(context.path)).approval, undefined);
   assert.equal(parseFrontmatter(await readFile(join(context.root, context.intake.artifacts.sessionPath), "utf8")).gate_status, "pending");
 });

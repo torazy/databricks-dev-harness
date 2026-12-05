@@ -24,6 +24,8 @@ import { checkIntegration } from "./integration-contract.mjs";
 import { validateUiApproval } from "./ui-contract.mjs";
 import { HISTORY_HEADING, QUESTION_LEDGER_HEADING } from "./document-shape.mjs";
 import { PARALLEL_REASONS, outsideTouches, parallelReady, parallelVerdict } from "./touches.mjs";
+import { isFormat3AcceptanceId } from "./acceptance.mjs";
+import { documentFormat } from "./document-format.mjs";
 
 export const DRIVE_USAGE = "drive --session ID [--provider claude|copilot|vscode] [--max-usd N] [--max-ai-credits N] [--max-iterations N] [--max-wall-minutes N] [--max-parallel N] [--once] [--dry-run]";
 export const REASON_CODES = Object.freeze([
@@ -206,7 +208,7 @@ async function driveLanes(ctx) {
     if (!halted() && !alone && lanes.size < opts.maxParallel) {
       try {
         const records = await taskRecords(root);
-        const picked = selectTasks(records, opts.session, { running: [...lanes.keys()], limit: opts.maxParallel });
+        const picked = selectTasks(records, opts.session, { running: [...lanes.keys()], limit: opts.maxParallel, format3: ctx.format3 });
         for (const hold of picked.holds.filter((item) => HOLD_REASONS.includes(item.reason))) {
           const key = JSON.stringify([hold.task, hold.reason, hold.with, hold.owner ?? null, hold.values]);
           if (holds.has(key)) continue;
@@ -355,9 +357,11 @@ async function prerequisites(ctx, { dryRun }) {
   const mine = records.filter((record) => record.session === S);
   if (!mine.length) return failed(`この作業記録の task がありません（task create --session ${S}）。`);
   const verdict = await readVerdict(root, S);
+  // 審判の要件が形 3 なら、done_when の受入 ID は `AC-` で始まる語だけ（要求 REQ などは拾わない）。読めない要件は形 3 と数えない。
+  ctx.format3 = await requirementIsFormat3(root, verdict?.requirement);
   const items = new Set((verdict?.items ?? []).map((item) => item.ac));
   for (const task of mine.filter((record) => !TERMINAL_TASK.has(record.status))) {
-    const ids = acIds(task);
+    const ids = acIds(task, ctx.format3);
     if (!ids.length || ids.some((id) => !items.has(id))) return failed(`task ${task.id} の done_when に審判の受入条件がありません（または審判に無い AC）: ${task.done_when}`);
   }
   // 設計書の見出し。merge の後に分かると merge 済みで止まるので、終わっていない全 task を起動の前に見る（人が 1 回で全部直せる）。
@@ -365,7 +369,7 @@ async function prerequisites(ctx, { dryRun }) {
   for (const task of mine.filter((record) => !TERMINAL_TASK.has(record.status))) {
     let text = null;
     try { text = await readFile(pathInside(root, task.architecture), "utf8"); } catch { text = null; }
-    const ids = acIds(task);
+    const ids = acIds(task, ctx.format3);
     if (text === null) missing.push(`${task.id}（${ids.join(", ")}。設計書 ${task.architecture} を読めません）`);
     else if (!designHeadings(text, [task.id, ...ids]).length) missing.push(`${task.id}（${ids.join(", ")}。設計書 ${task.architecture}）`);
   }
@@ -412,8 +416,9 @@ export function selectTask(records, session) {
  * 戻り値 { start: [task], holds: [{ task, reason, with?, owner?, values? }], alone }。
  * holds の reason は parallelVerdict の理由（undeclared・undecidable・depends・overlap）か、shared-ac（同じ AC を done_when に書いた task）、
  * resume（再開の task は 1 本だけ）・alone（1 本だけで走る task を選んだ）・limit（上限）。
+ * format3（審判の要件が形 3）の時、shared-ac で比べる受入 ID は `AC-` で始まる語だけ（同じ要求 REQ を書いた task 同士は止めない）。
  */
-export function selectTasks(records, session, { running = [], limit = 1 } = {}) {
+export function selectTasks(records, session, { running = [], limit = 1, format3 = false } = {}) {
   const mine = records.filter((record) => record.session === session).sort((a, b) => a.id.localeCompare(b.id));
   const runningIds = new Set(running);
   const byId = new Map(records.map((record) => [record.id, record]));
@@ -430,7 +435,7 @@ export function selectTasks(records, session, { running = [], limit = 1 } = {}) 
   // done 済みの task と AC を共有する task は 1 本だけで走る。その task の本線の審判は done 済みの task の AC も記録付きで回すので、
   // 他の task の受領証が結ぶ digest を変えうる（逆に他の task の本線の審判がその AC を回すと、この task の digest が変わる）。
   const done = mine.filter((record) => record.status === "done");
-  const sharedWithDone = (task) => done.map((other) => sharedAcVerdict(task, other)).find((verdict) => !verdict.ok) ?? null;
+  const sharedWithDone = (task) => done.map((other) => sharedAcVerdict(task, other, format3)).find((verdict) => !verdict.ok) ?? null;
   for (const task of candidates) {
     const group = [...active, ...start];
     const shared = sharedWithDone(task);
@@ -448,7 +453,7 @@ export function selectTasks(records, session, { running = [], limit = 1 } = {}) 
     if (group.length >= limit) { holds.push({ task: task.id, reason: "limit" }); continue; }
     const blocked = group.map((other) => {
       const verdict = parallelVerdict(task, other, records);
-      return verdict.ok ? sharedAcVerdict(task, other) : verdict;
+      return verdict.ok ? sharedAcVerdict(task, other, format3) : verdict;
     }).find((verdict) => !verdict.ok);
     if (blocked) {
       const { ok, ...reason } = blocked;
@@ -464,13 +469,21 @@ export function selectTasks(records, session, { running = [], limit = 1 } = {}) 
  * 同じ AC ID を done_when に書いた task 同士は並行にしない。後の task の本線の審判がその AC の result を書くと、
  * 先の task の受領証が結ぶ task 単位の digest が変わり、seal が通らないため。戻り値 { ok } か { ok: false, reason: "shared-ac", with, values }。
  */
-function sharedAcVerdict(task, other) {
-  const mine = new Set(acIds(task));
-  const shared = acIds(other).filter((id) => mine.has(id)).sort();
+function sharedAcVerdict(task, other, format3 = false) {
+  const mine = new Set(acIds(task, format3));
+  const shared = acIds(other, format3).filter((id) => mine.has(id)).sort();
   return shared.length ? { ok: false, reason: "shared-ac", with: other.id, values: shared } : { ok: true };
 }
 
-function acIds(task) { return [...new Set(String(task.done_when ?? "").match(AC_PATTERN) || [])]; }
+// done_when の受入 ID。format3（審判の要件が形 3）の時は `AC-` で始まる語だけ（acceptance.mjs の taskAcceptanceIds と同じ判定）。
+function acIds(task, format3 = false) {
+  const ids = [...new Set(String(task.done_when ?? "").match(AC_PATTERN) || [])];
+  return format3 ? ids.filter(isFormat3AcceptanceId) : ids;
+}
+async function requirementIsFormat3(root, requirement) {
+  if (typeof requirement !== "string" || !requirement) return false;
+  try { return documentFormat(await readFile(pathInside(root, requirement), "utf8")) === 3; } catch { return false; }
+}
 function worktreeOf(id) { return `tmp/worktrees/${id}`; }
 function reviewWorktreeOf(id) { return `${worktreeOf(id)}.review`; } // reviewer の作業場所
 function reviewCleanupSteps(id) { return `片付け: git worktree remove ${reviewWorktreeOf(id)}。reviewer が書いた変更で拒まれたら、git -C ${reviewWorktreeOf(id)} status で中身を確かめてから消す`; }
@@ -1013,8 +1026,8 @@ async function reviewContext(ctx, task, entry) {
   const artifacts = (entry.artifacts ?? []).filter((path) => !path.startsWith("work/") && inHead(root, path));
   const bound = (await exists(pathInside(root, verdictFile(task.session)))) ? 1 : 0;
   if (artifacts.length + bound > MAX_ARTIFACTS) return { code: "too-many-artifacts", text: `task ${task.id} の変更ファイルが多すぎます（${artifacts.length} 件。上限 ${MAX_ARTIFACTS - bound}）。task を分けてください。` };
-  const headings = designHeadings(await readFile(pathInside(root, task.architecture), "utf8"), [task.id, ...acIds(task)]);
-  if (!headings.length) return { code: "design-heading-missing", text: `設計書 ${task.architecture} に task ${task.id} か ${acIds(task).join(", ")} を本文に含む見出しがありません。設計書の節に task ID か AC を書いてください。` };
+  const headings = designHeadings(await readFile(pathInside(root, task.architecture), "utf8"), [task.id, ...acIds(task, ctx.format3)]);
+  if (!headings.length) return { code: "design-heading-missing", text: `設計書 ${task.architecture} に task ${task.id} か ${acIds(task, ctx.format3).join(", ")} を本文に含む見出しがありません。設計書の節に task ID か AC を書いてください。` };
   const evidence = artifacts.length ? artifacts : [verdictFile(task.session)];
   let template;
   try { template = await ctx.serial.task(() => taskProofCommand(root, "review-context", { id: task.id, design_heading: headings, artifact: artifacts })); }
@@ -1892,7 +1905,7 @@ function shellRules(place) {
 async function implementerPrompt(ctx, task, attempt, feedback) {
   const S = ctx.opts.session;
   const verdict = await readVerdict(ctx.root, S);
-  const checks = (verdict?.items ?? []).filter((item) => acIds(task).includes(item.ac))
+  const checks = (verdict?.items ?? []).filter((item) => acIds(task, ctx.format3).includes(item.ac))
     .flatMap((item) => item.checks.map((check) => `- ${item.ac}（${check.kind}）: ${check.kind === "manual" ? `人が確かめる: ${check.note ?? ""}` : `\`${check.argv.join(" ")}\``}`));
   const lines = [
     `# 駆動役（drive）の実装役への指示 — task ${task.id}（試行 ${attempt}）`,
@@ -1999,7 +2012,7 @@ async function dryRun(ctx) {
   const pre = await prerequisites(ctx, { dryRun: true });
   if (!pre.ok) return { exitCode: 1, report: { status: "dry-run", session: opts.session, ok: false, reason: { code: pre.code, text: pre.text } } };
   // 次に起こす task の組（上限まで）と、起こせない task の理由。next は組の最初の task（起動引数はその task のもの）。
-  const selected = selectTasks(pre.records, opts.session, { limit: opts.maxParallel });
+  const selected = selectTasks(pre.records, opts.session, { limit: opts.maxParallel, format3: ctx.format3 });
   const picked = await dryRunRoom(ctx, selected);
   const task = picked.start[0] ?? null;
   // Windows の path の長さ（前提検査の 1 つ）。本番と同じ判定で、選ばれた task の worktree が作れなければ prerequisite で止まる（provider を問わない。vscode も worktree を作る）。

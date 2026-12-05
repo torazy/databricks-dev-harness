@@ -6,10 +6,12 @@ import { join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { acceptanceIds, sealEvidence, validateReceipt } from "../tools/lib/evidence.mjs";
 import { createApproval } from "../tools/lib/approval.mjs";
-import { createIntake, answerIntake, approveIntake } from "../tools/lib/intake.mjs";
+import { createIntake } from "../tools/lib/intake.mjs";
+import { answerAsHuman, approveAsHuman } from "./helpers/intake-human.mjs";
 import { closeSession } from "../tools/lib/memory.mjs";
 import { atomicWrite, writeJson, readJson, exists, parseFrontmatter } from "../tools/lib/shared.mjs";
 import { installWorkloadCatalog } from "./helpers/workloads.mjs";
+import { acceptanceDefinitions, mentionedAcceptanceIds, taskAcceptanceIds } from "../tools/lib/acceptance.mjs";
 
 const requirement = "docs/product/requirements/fixture.md";
 const review = "work/reviews/fixture.json";
@@ -140,12 +142,12 @@ test("intake generation uses valid IDs and approval rejects malformed edited req
   // IDは製品内の連番。既存の要件の AC-01 と重ならないよう、AC-02 から割り当てる。
   assert.deepEqual(acceptanceIds(await readFile(join(root, rp), "utf8")), ["AC-02", "AC-03"]);
   for (const q of intake.questions.filter(x => x.material)) {
-    await answerIntake(root, { id: intake.id, question: q.id, answer: "Fixture only, no live access.", actor: "fixture-owner" });
+    await answerAsHuman(root, { id: intake.id, question: q.id, answer: "Fixture only, no live access.", actor: "fixture-owner" });
   }
   await atomicWrite(join(root, rp), (await readFile(join(root, rp), "utf8")).replace("- AC-02:", "- AC-Dx:"));
   const paths = [...Object.values(intake.artifacts), "docs/product/intake/" + intake.id + "/intake.json"];
   const before = await Promise.all(paths.map(p => readFile(join(root, p))));
-  await assert.rejects(approveIntake(root, { id: intake.id, actor: "fixture-owner", evidence: "Fixture approval request." }), /Invalid acceptance/);
+  await assert.rejects(approveAsHuman(root, { id: intake.id, actor: "fixture-owner", evidence: "Fixture approval request." }), /Invalid acceptance/);
   for (let i = 0; i < paths.length; i++) assert.deepEqual(await readFile(join(root, paths[i])), before[i]);
   assert.equal(await exists(join(root, "work/approvals/" + intake.sessionId + "/product-intent.json")), false);
 });
@@ -156,7 +158,7 @@ test("intake re-renders a manually edited answer ledger from the record and crit
   await installWorkloadCatalog(root);
   const intake = await createIntake(root, { title: "Final render", summary: "Analyze fixture data", name: "final-render" });
   for (const q of intake.questions.filter(x => x.material)) {
-    await answerIntake(root, { id: intake.id, question: q.id, answer: "- AC-01: another unreviewed outcome.", actor: "fixture-owner" });
+    await answerAsHuman(root, { id: intake.id, question: q.id, answer: "- AC-01: another unreviewed outcome.", actor: "fixture-owner" });
   }
   const rp = intake.artifacts.requirementPath;
   const document = await readFile(join(root, rp), "utf8");
@@ -164,7 +166,7 @@ test("intake re-renders a manually edited answer ledger from the record and crit
   assert.deepEqual(acceptanceIds(await readFile(join(root, rp), "utf8")), ["AC-02", "AC-03"]);
   const approvalPath = "work/approvals/" + intake.sessionId + "/product-intent.json";
   await writeJson(join(root, approvalPath), { decision: "revoked", fixture: true });
-  assert.equal((await approveIntake(root, { id: intake.id, actor: "fixture-owner", evidence: "Fixture request." })).status, "accepted");
+  assert.equal((await approveAsHuman(root, { id: intake.id, actor: "fixture-owner", evidence: "Fixture request." })).status, "accepted");
   const approved = await readFile(join(root, rp), "utf8");
   assert.deepEqual(acceptanceIds(approved), ["AC-02", "AC-03"]);
   assert.doesNotMatch(approved, /Safe manually edited text\./);
@@ -241,4 +243,43 @@ test("receipt coverage is parsed from the same bytes as its validated requiremen
   });
   assert.ok(reads >= 1, "The requirement must actually be read");
   assert.equal(parseFrontmatter(await readFile(join(root, "work/sessions/S.md"), "utf8")).status, "active");
+});
+
+// 形 3（front matter の doc_format: 3）のまとまりの文書。ID は表の先頭の列に置かず、要求との関係は受入条件の本文に書く。
+const FORMAT3_PART = [
+  "---", "doc_format: 3", "part: まとまり", "status: accepted", "---",
+  "# 注文の受付", "",
+  "## 要求", "",
+  "| 名前 | ID | 出どころ | 状態 |", "|---|---|---|---|",
+  "| 注文を保存できる | REQ-05 | 依頼 | 合意 |", "",
+  "## 業務の決まり", "",
+  "| 決まり | ID |", "|---|---|",
+  "| 締め日を過ぎた注文は翌月に入れる | BR-02 |", "",
+  "本文の説明（要求: REQ-05）。まだ決まらないことは ISS-01 で扱う。", "",
+  "## 受入条件", "",
+  "- AC-01: 注文を保存すると一覧に出る（要求: REQ-05）。",
+  "- AC-02: 締め日を過ぎた注文は翌月に入る（要求: REQ-05、BR-02）。", ""
+].join("\n");
+
+test("形 3 のまとまりの文書は今の受入条件の解析器で読め、受入条件の節の AC だけが定義になる", () => {
+  assert.deepEqual(acceptanceDefinitions(FORMAT3_PART).map(entry => entry.id), ["AC-01", "AC-02"]);
+  assert.deepEqual(acceptanceIds(FORMAT3_PART), ["AC-01", "AC-02"]);
+  assert.match(acceptanceDefinitions(FORMAT3_PART)[0].body, /（要求: REQ-05）/);
+  // CRLF と BOM でも同じ
+  assert.deepEqual(acceptanceIds("\uFEFF" + FORMAT3_PART.replaceAll("\n", "\r\n")), ["AC-01", "AC-02"]);
+});
+
+test("taskAcceptanceIds は形 3 でない要件では mentionedAcceptanceIds と同じで、形 3 では AC- で始まる語だけを拾う", () => {
+  const doneWhen = "AC-01 と REQ-05 と BR-02 と ISS-01 と FN-09 を UTF-8 で確かめる（AC-01 は再掲、AC-07 は打ち間違い）";
+  const all = ["AC-01", "REQ-05", "BR-02", "ISS-01", "FN-09", "UTF-8", "AC-07"];
+  assert.deepEqual(mentionedAcceptanceIds(doneWhen), all);
+  // 形 2・front matter の無い文書・読めない要件（null）は今と同じ（FN-09・UTF-8 も返す）
+  const format2 = "---\ndoc_format: 2\nstatus: accepted\n---\n## 受入条件\n\n- AC-01: 保存できる。\n";
+  for (const text of [format2, "## 受入条件\n\n- AC-01: 保存できる。\n", "---\nstatus: accepted\n---\n- H-01: legacy.\n", null, undefined, ""]) {
+    assert.deepEqual(taskAcceptanceIds(doneWhen, text), all);
+  }
+  // 形 3 では REQ・BR・ISS・FN・UTF-8 を落とす。定義に無い AC-07 は残す（呼ぶ側の突き合わせが断る）
+  assert.deepEqual(taskAcceptanceIds(doneWhen, FORMAT3_PART), ["AC-01", "AC-07"]);
+  assert.deepEqual(taskAcceptanceIds("REQ-05 を満たす", FORMAT3_PART), []);
+  assert.deepEqual(taskAcceptanceIds("AC-DATA-02 と AC-D01 と H-01", FORMAT3_PART), ["AC-DATA-02", "AC-D01"]);
 });

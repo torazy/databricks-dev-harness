@@ -21,6 +21,7 @@ const [
   { platformStatusLine },
   { RECORD_DEADLINE_MS, policyWithinBudget },
   { SHELL_TOOL },
+  { recordConversationPointer },
 ] = await Promise.all([
   import("./lib/loop.mjs"),
   import("./lib/shared.mjs"),
@@ -31,13 +32,14 @@ const [
   import("./lib/platform.mjs"),
   import("./lib/hook-policy.mjs"),
   import("./lib/hook-detailed.mjs"),
+  import("./lib/human-route.mjs"),
 ]);
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const responseLanguage = "回答・進捗・質問・レビューは日本語。明示的な別言語指定はその出力に限る。コード・ログ・引用は原文。英語の資料やツール出力に合わせて回答言語を変えない。";
 // 依頼の種類ごとの最初の関門（人の判断）。推定だけでは実装の手順書から入って承認を飛ばすことがあるため、短く添える。
 const GATE_HINT = {
-  "product-intent": "最初の関門は「作るもの（要件）の決定」。承認済みの要件（要件定義の状態 accepted、intake approve 済み）が無い新しい機能・API・データ・権限の依頼は、雛形も含めて実装を始めず、define-work で要件・設計のたたき台を作って利用者の判断を待つ。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  "product-intent": "最初の関門は「作るもの（要件）の決定」。承認済みの要件（要件定義の状態 accepted、intake approve 済み）が無い新しい機能・API・データ・権限の依頼は、雛形も含めて実装を始めず、define-work で要件・設計のたたき台を作って利用者の判断を待つ。依頼の人の判断の問いは、人が言った言葉か人に見せて了承された案だけを人の答えにし（intake answer --via chat --quote）、資料・推測で埋めた物は --via agent の案として承認の前にまとめて人に見せる。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
   "ui-mock": "最初の関門は「画面の承認」。実際の部品と架空データの試作で承認を得るまで、本番のデータにつながない。",
   "production-deploy": "本番への反映は人が行う。エージェントは dev 環境までを確かめる。",
   "harness-policy-review": "ハーネス本体の変更は、要件・証拠・独立レビューを揃えてから行う。",
@@ -137,6 +139,8 @@ if (action === "context") {
   const prompt = String(input.prompt ?? input.initialPrompt ?? input.initial_prompt ?? "");
   // 言語指定の有無だけを残す（発言本文は保存しない）。失敗しても案内は続ける。
   try { await rememberPromptLanguage(root, input); } catch { /* 補助記録のため無視 */ }
+  // 人の言葉の照合のため、会話の記録の場所と時刻だけを残す（本文は残さない。失敗は中で握りつぶす）。
+  await recordConversationPointer(root, input);
   // 注目する作業記録の抜き書き。上限 2 秒。失敗・時間切れ・例外の時は何も足さない。
   let focusTimer, focusTimedOut = false;
   const focus = await Promise.race([routeFocus(root, { session: options.session || process.env.HARNESS_SESSION_ID }),
@@ -161,6 +165,8 @@ if (action === "context") {
 } else if (action === "policy") {
   // 判定は tools/lib/hook-policy.mjs（関門と今の細かい判定を両方かけて厳しい方。大きさの上限の外は締め切り付き。配備の記録は最終が通す時だけ）。
   // 判定の全体を子プロセスで走らせ、hook の起動から時間の予算（POLICY_BUDGET_MS）を過ぎたら子を kill して deny。
+  // 判定より先に、会話の記録の場所と時刻だけを残す（deny の時も残る。本文は残さない。失敗は中で握りつぶす）。
+  await recordConversationPointer(root, input);
   const decision = await policyWithinBudget(root, input, { judge });
   for (const warning of decision.warnings) console.error(warning);
   if (decision.action === "deny") deny(provider, decision.reason);

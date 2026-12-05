@@ -10,6 +10,15 @@
     {
       "path": "databricks-lakebase/SKILL.md",
       "sourceSha256": "155eaa65499902aac25a5ffb7cd5b5293329c373b52dec744558f0d252bdee8f",
+      "checkedAt": "2026-12-05",
+      "checkedUpstreamVersion": "0.2.61",
+      "upstreamIssue": null,
+      "upstreamIssueNote": "公式に報告なし（2026-12-05 時点で公式の skill は既存 Apps の database resource を保つ注意を持たない）",
+      "signatures": [
+        "For context when reading older configs or docs, here is how the retired Provisioned tier maps to Autoscaling:",
+        "The legacy `database` key",
+        "Treat the legacy `database` resource key in app configs as retired"
+      ],
       "edits": [
         {
           "before": "> **Provisioned Lakebase no longer exists — never create it.** The old Provisioned tier (static, non-scalable Postgres; `databricks database` CLI / `w.database` SDK) is being migrated to Autoscaling over summer 2026, with no customer action required. Lakebase today is Autoscaling-only (`databricks postgres` / `w.postgres`). Do not attempt to create Provisioned instances; if a user asks for one, tell them Provisioned instances don't exist anymore and point them to Autoscaling. Treat the legacy `database` resource key in app configs as retired — migrate to the `postgres` resource key. For the legacy DAB `synced_database_tables` resource, use the `databricks postgres create-synced-table` CLI flow instead (see the Common Issues row and `references/synced-tables.md`).",

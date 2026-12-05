@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createIntake, answerIntake, approveIntake, intakeWork } from '../tools/lib/intake.mjs';
+import { createIntake, answerIntake, intakeWork } from '../tools/lib/intake.mjs';
+import { answerAsHuman, approveAsHuman } from './helpers/intake-human.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
 import { installWorkloadCatalog } from './helpers/workloads.mjs';
 import { documentedWorkloads } from '../tools/lib/product-documents.mjs';
@@ -73,10 +74,11 @@ test('intake distinguishes business decisions from agent investigation without w
   assert.ok(work.humanDecisionTopics.some(q=>q.id==='Q-03'));
   assert.ok(work.humanDecisionTopics.some(q=>q.id==='Q-05'));
   assert.equal(work.executionAuthorized,false);
-  await assert.rejects(approveIntake(root,{id:m.id,actor:'owner',evidence:'fixture decision'}),/questions are open/);
+  await assert.rejects(approveAsHuman(root,{id:m.id,actor:'owner',evidence:'fixture decision'}),/questions are open/);
   // Resolve technical investigations, but never infer permission/budget decisions from them.
-  for (const q of work.agentInvestigations) await answerIntake(root,{id:m.id,question:q.id,answer:'合成試験: ローカル資料で方式を調査。人の権限・予算の承認を含まない。',actor:'test-agent'});
-  await assert.rejects(approveIntake(root,{id:m.id,actor:'owner',evidence:'fixture decision'}),/Q-03.*Q-05/);
+  // AI が調べる問いは AI の案（経路 agent）で答える。
+  for (const q of work.agentInvestigations) await answerIntake(root,{id:m.id,question:q.id,answer:'合成試験: ローカル資料で方式を調査。人の権限・予算の承認を含まない。',via:'agent'});
+  await assert.rejects(approveAsHuman(root,{id:m.id,actor:'owner',evidence:'fixture decision'}),/Q-03.*Q-05/);
   const old={questions:[{id:'Q-40',material:true,status:'open',question:'mixed technical and authority'}]};
   assert.equal(intakeWork(old).humanDecisionTopics.length,0);
   assert.equal(intakeWork(old).agentInvestigations.length,1);
@@ -114,7 +116,7 @@ test('new Japanese UI intake exposes business, data and interaction definitions 
   assert.match(plan, /同じapp/);
   assert.equal(m.status, 'needs-answers');
   assert.equal(m.approval, undefined);
-  await assert.rejects(approveIntake(root, { id:m.id, actor:'human', evidence:'synthetic' }), /questions are open/);
+  await assert.rejects(approveAsHuman(root, { id:m.id, actor:'human', evidence:'synthetic' }), /questions are open/);
   await assert.rejects(createIntake(root, { name:'売上', title:'別物', summary:'上書き', workload:['api'] }), /上書き/);
   assert.equal(await readFile(join(root,m.artifacts.requirementPath),'utf8'), req);
 });
@@ -163,16 +165,16 @@ test('API-only Japanese intake skips UI design and keeps interface, test and ope
 test('Japanese intake answers remain parseable and approval retains exact artifact hashes', async t => {
   const root = await fixture(t);
   const m = await createIntake(root, { name:'分析', title:'分析', summary:'売上の探索分析', workload:['analysis'] });
-  for (const q of m.questions) await answerIntake(root, {id:m.id,question:q.id,answer:'合成fixtureでの確認用回答',actor:'test-user'});
+  for (const q of m.questions) await answerAsHuman(root, {id:m.id,question:q.id,answer:'合成fixtureでの確認用回答',actor:'test-user'});
   const req = await readFile(join(root,m.artifacts.requirementPath),'utf8');
   assert.match(req, /確認済みの回答/);
   assert.deepEqual(acceptanceIds(req), ['AC-01','AC-02']);
-  const approved = await approveIntake(root,{id:m.id,actor:'test-user',evidence:'合成試験内の承認記録'});
+  const approved = await approveAsHuman(root,{id:m.id,actor:'test-user',evidence:'合成試験内の承認記録'});
   assert.equal(approved.status,'accepted');
   // 要件定義・機能設計・ベンチマーク（要件定義の一部）の 3 件。
   assert.equal(Object.keys(approved.approval.artifactHashes).length,3);
   assert.deepEqual(Object.keys(approved.approval.artifactHashes).sort(), [m.artifacts.benchmarkPath, m.designPath, m.artifacts.requirementPath].sort());
-  const changed = await answerIntake(root,{id:m.id,question:'Q-01',answer:'目的を変更',actor:'test-user'});
+  const changed = await answerAsHuman(root,{id:m.id,question:'Q-01',answer:'目的を変更',actor:'test-user'});
   assert.equal(changed.approval,undefined);
 });
 
@@ -189,7 +191,7 @@ test('要件定義の変更の履歴に AC を含む行を足しても、受入�
   await writeFile(path, edited);
   assert.deepEqual(acceptanceIds(edited), ['AC-01', 'AC-02']);
   // 回答の記録は、質問台帳を末尾（履歴の後ろ）に足し、履歴の行と front matter の doc_format は残す。
-  for (const q of m.questions) await answerIntake(root, { id: m.id, question: q.id, answer: '合成fixtureでの確認用回答', actor: 'test-user' });
+  for (const q of m.questions) await answerAsHuman(root, { id: m.id, question: q.id, answer: '合成fixtureでの確認用回答', actor: 'test-user' });
   const answered = await readFile(path, 'utf8');
   assert.match(answered, /^doc_format: 2$/m);
   const history = answered.indexOf('## 変更の履歴'), ledger = answered.indexOf('<!-- intake-answers:start -->');
@@ -200,7 +202,7 @@ test('要件定義の変更の履歴に AC を含む行を足しても、受入�
   // 履歴の後ろの「##」は質問台帳だけ。
   assert.deepEqual(answered.slice(history).match(/^## .+$/gm), ['## 変更の履歴', '## 確認済みの回答 — 正本の質問台帳']);
   assert.deepEqual(acceptanceIds(answered), ['AC-01', 'AC-02']);
-  const approved = await approveIntake(root, { id: m.id, actor: 'test-user', evidence: '合成試験内の承認記録' });
+  const approved = await approveAsHuman(root, { id: m.id, actor: 'test-user', evidence: '合成試験内の承認記録' });
   assert.equal(approved.status, 'accepted');
   assert.deepEqual(acceptanceIds(await readFile(path, 'utf8')), ['AC-01', 'AC-02']);
   // 次の依頼の ID は、履歴の行の ID と重ならず今までどおり続く。

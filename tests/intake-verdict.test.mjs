@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import process from 'node:process';
 import { createIntake, answerIntake, approveIntake } from '../tools/lib/intake.mjs';
+import { answerAsHuman, approveAsHuman, appendHumanTurn } from './helpers/intake-human.mjs';
 import { runVerdictCommand } from '../tools/lib/verdict.mjs';
 import { createApproval } from '../tools/lib/approval.mjs';
 import { parseFrontmatter, readJson, sha256 } from '../tools/lib/shared.mjs';
@@ -35,9 +36,9 @@ async function fixture(t) {
 
 const create = root => createIntake(root, { title: '在庫API', summary: '合成受付。実資源へのアクセスはしない。', workload: ['api'] });
 const answerAll = async (root, m) => {
-  for (const q of m.questions) await answerIntake(root, { id: m.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: 'fixture' });
+  for (const q of m.questions) await answerAsHuman(root, { id: m.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: 'fixture' });
 };
-const approve = (root, m) => approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断' });
+const approve = (root, m) => approveAsHuman(root, { id: m.id, actor: 'owner', evidence: '合成の判断' });
 const verdict = (root, sub, ...rest) => runVerdictCommand(root, sub, rest);
 
 // intake create → 全問 answer → approve → verdict init・check add・run --expect-fail・approval create --gate verdict-contract
@@ -119,22 +120,30 @@ test('審判の承認後に機能設計だけを変えて approve すると通�
 
 test('審判の承認後の intake answer と、要件の本文が変わる approve は「verdict revise」の案内で拒否し、どのファイルも書かない', async t => {
   const { root, m, session } = await approvedWithVerdict(t);
+  // 前提: 人は会話で答えている（会話の記録への書き足しは、拒否で何も書かないことを確かめる前に済ませる）。
+  const changeQuote = 'はい、承認の後に変えた回答でお願いします。';
+  await appendHumanTurn(root, { shown: 'Q-01 の答えの案: 承認の後に変えた回答', quote: changeQuote });
   const before = await snapshot(root);
-  await assert.rejects(answerIntake(root, { id: m.id, question: 'Q-01', answer: '承認の後に変えた回答', actor: 'owner' }), /verdict revise/);
+  await assert.rejects(answerIntake(root, { id: m.id, question: 'Q-01', answer: '承認の後に変えた回答', actor: 'owner', via: 'chat', quote: changeQuote }), /verdict revise/);
   assert.deepEqual(await snapshot(root), before);
   // 依頼記録（intake.json）の回答を直接書き換えた状況: approve は回答の欄を要件定義に描き直すので要件の本文が変わる。
+  // 前提: 書き換えた回答も人が会話で了承している（照合の記録をその発言に合わせる。合わない時は照らし直しで断られる）。
+  const editQuote = 'はい、依頼記録を直接書き換えた回答で。';
+  const edit = await appendHumanTurn(root, { shown: 'Q-01 の答えの案: 依頼記録を直接書き換えた回答', quote: editQuote });
   const manifestPath = join(root, 'docs/product/intake', m.id, 'intake.json');
   const manifest = await readJson(manifestPath);
-  manifest.questions.find(q => q.id === 'Q-01').answer = '依頼記録を直接書き換えた回答';
+  Object.assign(manifest.questions.find(q => q.id === 'Q-01'), { answer: '依頼記録を直接書き換えた回答', quote: editQuote, humanEntryId: edit.entryId });
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+  const approveQuote = 'この内容で承認し直します。';
+  await appendHumanTurn(root, { quote: approveQuote });
   const edited = await snapshot(root);
   await sleep(PAUSE);
-  await assert.rejects(approve(root, m), /verdict revise/);
+  await assert.rejects(approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断', via: 'chat', quote: approveQuote }), /verdict revise/);
   assert.deepEqual(await snapshot(root), edited);
   await assertVerdictFresh(root, session);
   // 案内のとおり審判の承認を取り消せば、回答できる（審判の無い session と同じ動き）。
   await verdict(root, 'revise', '--session', session, '--reason', '要件を変えるため');
-  const answered = await answerIntake(root, { id: m.id, question: 'Q-01', answer: '取り消しの後に変えた回答', actor: 'owner' });
+  const answered = await answerAsHuman(root, { id: m.id, question: 'Q-01', answer: '取り消しの後に変えた回答', actor: 'owner' });
   assert.equal(answered.approval, undefined);
   assert.equal(parseFrontmatter(await readFile(join(root, m.artifacts.requirementPath), 'utf8')).status, 'draft');
 });
@@ -208,12 +217,17 @@ test('0.13.0 までの形の台帳で審判まで承認した session は、回�
 
 test('旧い形の台帳を残すのは今の回答とちょうど一致する時だけ。依頼記録の回答が変わっていれば、審判の承認後の approve は今までどおり「verdict revise」で拒否し、何も書かない', async t => {
   const { root, m } = await approvedLegacyWithVerdict(t);
+  // 前提: 書き換えた回答も人が会話で了承している（照合の記録をその発言に合わせる）。承認の言葉も先に会話の記録へ書く。
+  const editQuote = 'はい、依頼記録を直接書き換えた回答で。';
+  const edit = await appendHumanTurn(root, { shown: 'Q-01 の答えの案: 依頼記録を直接書き換えた回答', quote: editQuote });
   const manifestPath = join(root, 'docs/product/intake', m.id, 'intake.json');
   const manifest = await readJson(manifestPath);
-  manifest.questions.find(q => q.id === 'Q-01').answer = '依頼記録を直接書き換えた回答';
+  Object.assign(manifest.questions.find(q => q.id === 'Q-01'), { answer: '依頼記録を直接書き換えた回答', quote: editQuote, humanEntryId: edit.entryId });
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+  const approveQuote = 'この内容で承認し直します。';
+  await appendHumanTurn(root, { quote: approveQuote });
   const edited = await snapshot(root);
   await sleep(PAUSE);
-  await assert.rejects(approve(root, m), /verdict revise/);
+  await assert.rejects(approveIntake(root, { id: m.id, actor: 'owner', evidence: '合成の判断', via: 'chat', quote: approveQuote }), /verdict revise/);
   assert.deepEqual(await snapshot(root), edited);
 });

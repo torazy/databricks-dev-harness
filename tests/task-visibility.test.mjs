@@ -1095,3 +1095,43 @@ test("assertTaskSessionScope は絶対パス（win32・posix の形）と外を�
   // win32 では外を回る .. を \ で書いても拒む。
   assert.throws(() => assertTaskSessionScope(root, { requirement: "..\\" + name + "\\" + REQUIREMENT.replaceAll("/", "\\"), architecture: DESIGN }, session, "win32"), /must match its session/);
 });
+
+// 形 3（doc_format: 3）のまとまりの文書を要件にした時の task 作成。受入 ID として突き合わせるのは AC- で始まる語だけ。
+const FORMAT3_REQUIREMENT = [
+  "---", "doc_format: 3", "part: まとまり", "status: draft", "---", "# 注文の受付", "",
+  "## 要求", "", "| 名前 | ID | 状態 |", "|---|---|---|", "| 注文を保存できる | REQ-05 | 合意 |", "",
+  "## 受入条件", "", "- AC-01: 注文を保存すると一覧に出る（要求: REQ-05）。", ""
+].join("\n");
+
+test("形 3 の要件では done_when に要求の ID（REQ-05）を書いても task を作れ、定義に無い AC は今と同じく拒否する", async t => {
+  const root = await fixture(t);
+  await put(root, REQUIREMENT, FORMAT3_REQUIREMENT);
+  const { createTask } = await api();
+  const both = await createTask(root, { ...taskOptions, id: "TV-01", done_when: "REQ-05 と AC-01 を確かめる" });
+  assert.equal(both.done_when, "REQ-05 と AC-01 を確かめる");
+  const only = await createTask(root, { ...taskOptions, id: "TV-02", done_when: "REQ-05 を満たす（BR-02・ISS-01 も見る）" });
+  assert.equal(only.status, "planned");
+  await assert.rejects(createTask(root, { ...taskOptions, id: "TV-03", done_when: "REQ-05 と AC-01 と AC-07 を確かめる" }),
+    /done_when の受入 ID が要件 docs\/harness\/requirements\/work\.md にありません: AC-07。/);
+  assert.equal(await taskFileExists(root, "TV-03"), false);
+  // 同じ done_when でも、形 2 の要件（doc_format の無い文書）では REQ-05 を今と同じく拒否する
+  await put(root, REQUIREMENT, "---\nstatus: draft\n---\n# 要件\n\n## 受入条件\n\n- AC-01: 保存できる。\n");
+  await assert.rejects(createTask(root, { ...taskOptions, id: "TV-04", done_when: "REQ-05 と AC-01 を確かめる" }), /にありません: REQ-05。/);
+  assert.equal(await taskFileExists(root, "TV-04"), false);
+});
+
+test("形 3 の要件では done_when の REQ- を要件の表の行（受入条件の節の外）と突き合わせ、無い REQ-99 は断る。BR などは見ない", async t => {
+  const root = await fixture(t);
+  // REQ-07 は受入条件の行と地の文にだけあり、表の行には無い。
+  await put(root, REQUIREMENT, FORMAT3_REQUIREMENT.replace("## 受入条件", "要求 REQ-07 は次の版で足す。\n\n## 受入条件") + "- AC-02: 取り消せる（要求: REQ-07）。\n");
+  const { createTask } = await api();
+  const present = await createTask(root, { ...taskOptions, id: "TV-11", done_when: "REQ-05 を満たす" });
+  assert.equal(present.status, "planned");
+  for (const [id, doneWhen, missing] of [["TV-12", "REQ-99 を満たす", "REQ-99"], ["TV-13", "REQ-05 と REQ-99 と AC-01 を確かめる", "REQ-99"], ["TV-14", "REQ-07 と AC-02 を確かめる", "REQ-07"]]) {
+    await assert.rejects(createTask(root, { ...taskOptions, id, done_when: doneWhen }),
+      new RegExp("done_when の要求 ID が要件 docs/harness/requirements/work\\.md にありません: " + missing + "。"), doneWhen);
+    assert.equal(await taskFileExists(root, id), false, id);
+  }
+  // 業務の決まり・未決などの ID は共有の正本にあるので、ここでは突き合わせない。
+  assert.equal((await createTask(root, { ...taskOptions, id: "TV-15", done_when: "REQ-05 を満たす（BR-99・ISS-99 も見る）" })).status, "planned");
+});

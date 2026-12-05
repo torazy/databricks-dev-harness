@@ -6,6 +6,7 @@ import { statSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import process from "node:process";
 import { claudeDisallowedTool, copilotDenyTool, launchAgents, readAgentDefinitions } from "./agent-definitions.mjs";
+import { credentialOverride } from "./databricks.mjs";
 import { DEFAULT_COPILOT_AI_CREDITS, assertCopilotAiCredits } from "./loop-budget.mjs";
 
 export const PROVIDERS = Object.freeze(["claude", "copilot", "vscode"]);
@@ -101,20 +102,8 @@ export const LAUNCH_TABLE = Object.freeze({
   ]) }),
 });
 
-// Databricks とクラウドの資格情報。tools/lib/databricks.mjs の profileEnvironment() と同じ規則
-// （DATABRICKS_* は DATABRICKS_CONFIG_FILE を除いて落とす。下の一覧も落とす）。その関数は process.env しか読まないので規則を写す。
-const CLOUD_CREDENTIAL_ENV = new Set([
-  "ARM_CLIENT_ID", "ARM_CLIENT_SECRET", "ARM_TENANT_ID", "ARM_USE_MSI",
-  "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID", "AZURE_FEDERATED_TOKEN_FILE",
-  "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CREDENTIALS", "GOOGLE_OAUTH_ACCESS_TOKEN",
-  "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN",
-  "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "SYSTEM_ACCESSTOKEN", "CI_JOB_JWT", "CI_JOB_JWT_V2",
-]);
-
-function credentialOverride(name) {
-  const key = name.toUpperCase();
-  return (/^DATABRICKS_/.test(key) && key !== "DATABRICKS_CONFIG_FILE") || CLOUD_CREDENTIAL_ENV.has(key);
-}
+// Databricks とクラウドの資格情報を落とす判定は tools/lib/databricks.mjs の credentialOverride()（profileEnvironment() と同じ規則）を使う。
+// DATABRICKS_* は DATABRICKS_CONFIG_FILE と自動導入を止める変数を除いて落とす。
 
 // cmd.exe が引用符の中でも解釈する文字と、引数を壊す文字。prompt 本体は argv に入れないので、通常は path と数値だけが通る。
 const CMD_UNSAFE = /["%!^&|<>\r\n\0]/;

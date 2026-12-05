@@ -18,6 +18,7 @@ import process from "node:process";
 import { connectDatabricks, doctorDatabricks } from "./lib/databricks.mjs";
 import { assertSetupEntry } from './lib/project-creation.mjs';
 import { createIntake, answerIntake, approveIntake, showIntake } from "./lib/intake.mjs";
+import { allocateRequirementIds } from "./lib/product-documents.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
 import * as memory from "./lib/memory.mjs";
@@ -39,6 +40,7 @@ import { writeJson as atomicWriteJson, redact, renameWithRetry } from "./lib/sha
 import { platformInit, platformUpdate, platformImport, platformShow, platformCheck, platformStatusLine } from "./lib/platform.mjs";
 import { stageVendorLegal, verifyVendorLegal } from "./lib/vendor-legal.mjs";
 import { vendorPatches } from './lib/vendor-patches.mjs';
+import { ledgerProblems, officialSkillsCommand } from './lib/official-skills.mjs';
 import { syncSkillsSafely } from './lib/skill-sync.mjs';
 import { loadWorkloads, resolveWorkloads, resolveRoute } from "./lib/workloads.mjs";
 import { deploymentCommand } from "./lib/deployment-simulation.mjs";
@@ -463,6 +465,8 @@ async function check({ exitOnFailure = false } = {}) {
   const problems = [];
   try { await taskRecords(root); } catch (error) { problems.push(error.message); }
   try { await loadWorkloads(root); } catch (error) { problems.push(error.message); }
+  // 公式 skill の台帳。読めない・workloads が experimental の skill を引く時だけ失敗にする（古さなどの警告は official-skills ledger --check）。
+  problems.push(...await ledgerProblems(root));
   problems.push(...await instructionAssets(root));
   try { problems.push(...await agentAssets(root)); } catch (error) { problems.push(error.message); }
   problems.push(...await validateDurableArtifacts(root));
@@ -573,8 +577,17 @@ Commands:
   task update --id TV-01 --status STATE --expected-revision SHA256 --summary TEXT
   route --prompt "sanitized task summary"
   workload list|resolve [--prompt TEXT] [--workload ID (repeat)] [--without ID (repeat)]
-  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)]
-  intake show|answer|approve --id ID [--question Q-01 --answer TEXT --actor PERSON]
+  official-skills ledger --manifest PATH --cli-compat PATH --release vX.Y.Z --cli-release vX.Y.Z [--checked-at YYYY-MM-DD] [--write]
+        (公式 skill の台帳 harness/databricks-official-skills.json を上流の manifest と CLI の cli-compat から作る。--write が無ければ標準出力。手で持つ notes は残す)
+  official-skills ledger --check   (台帳の報告。古さ・同梱にあって上流に無い skill は警告だけ。読めない・workloads が experimental を引くと終了 1)
+  official-skills recheck [--skills-dir DIR] [--json]   (公式の誤りへの上書きごとに、公式の skill に目印が残るかを示す。既定は ~/.databricks/aitools/skills。読むだけで終了 0)
+  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3（段 2・3 の依頼は要件を形 3 の正本の組に作る。省くと今の形）]
+  requirements id --kind G|REQ|BR|NF|FN|UI|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
+  intake show --id ID
+  intake answer --id ID --question Q-01 --answer TEXT --via chat --quote "人の言葉そのまま" [--actor 表示の名]   (人が会話で答えた時。原文を今の会話の記録の人の発言と照らす)
+  intake answer --id ID --question Q-01 --answer TEXT --via agent   (AI が資料・調査・推測で埋めた案。actor は agent)
+  intake approve --id ID --via chat --quote "人の承認の言葉そのまま" [--actor 表示の名] [--evidence 補足]   (--via board は board のボタンだけが使う)
+        (人の判断の問いは、人が言った言葉か、人に見せて了承された案だけを人の答えにする。資料・推測で埋めた物は --via agent の案として記録し、承認の前にまとめて人に見せる。AI の案は 1 行ずつ「Q-20 の案: 答えの文」の形で見せ、包括の了承で記録できるのは問いの ID の行で示した案だけ（問いの文そのものは答えにならない）。人の答えが箇条書きなら、その行全体か文 1 つを引く。駆動役・ループの中では --via chat は使えない)
   scaffold plan --kind app|api|analysis|data-update|genie|metric-view|local-db --name NAME [--feature FEATURE] [--set KEY=VALUE]
   scaffold apply --plan work/scaffolds/ID.json --yes
   loop init --session ID --provider manual|claude|copilot [--max-iterations 8]
@@ -704,6 +717,12 @@ try {
     if (!options.prompt && !options.workload) throw new Error("workload resolve requires --prompt or --workload.");
     console.log(JSON.stringify(await resolveWorkloads(root, options.prompt ?? "", options), null, 2));
   }
+  // 公式 skill の台帳と上書きの再検査。台帳の --check は誤りで 1、recheck は報告だけで 0。
+  else if (command === "official-skills") {
+    const result = await officialSkillsCommand(root, subcommand, options);
+    if (result.stdout) console.log(result.stdout);
+    process.exitCode = result.exitCode;
+  }
   else if (command === "session" && subcommand === "start") await memory.startSession(root, options);
   else if (command === "session" && subcommand === "checkpoint") {
     // 1 回分の欄の長さを入口で検査し、超えたら作業記録を書かずに拒む（駆動役の直接の呼び出しには掛けない）。
@@ -718,6 +737,10 @@ try {
   else if (command === "intake" && subcommand === "answer") await answerIntake(root, options);
   else if (command === "intake" && subcommand === "approve") await approveIntake(root, options);
   else if (command === "intake" && subcommand === "show") await showIntake(root, options);
+  else if (command === "requirements" && subcommand === "id") {
+    if (options._.length || Object.keys(options).some((key) => !["_", "kind", "count"].includes(key))) throw new Error("requirements id で指定できるのは --kind と --count だけです。");
+    console.log(JSON.stringify(await allocateRequirementIds(root, { kind: options.kind, count: options.count ?? 1 }), null, 2));
+  }
   else if (command === "delivery") {
     try {
       const report = await deliveryCommand(root, subcommand, rest);

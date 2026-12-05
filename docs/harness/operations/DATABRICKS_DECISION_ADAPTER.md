@@ -25,6 +25,27 @@
 
 `vendor/databricks-skills/databricks-apps/SKILL.md` の State Storage Guidance と Data Access Decision Gate（pinはtoolchain lock参照）を読み、適用条件を確認する。grepの抜粋だけで「すべて必須質問」と結論しない。別の公式skillにも同じ責務の区別を適用するが、個々のMUSTの適用条件は本文で確認する。
 
+利用者のglobal（`~/.claude/skills/` や plugin）に同じ名前の公式skillがある時は、Claude Codeではそちらが読まれる（globalが案件の同梱より優先される。Claude Codeの文書による。手元の実機では確かめていない）。どちらが読まれても、この文書の翻訳の規則と次の節の上書きの規則を当てる。公式skillのうちexperimental（上流の `experimental/` にあるもの）は既定で使わない。
+
+## 公式skillの誤りへの上書き（規則）
+
+確かめた公式skillの誤りは、どの写しが読まれても効くようにここへ規則として書く。写しは、ハーネスに同梱した物、Databricks CLIが利用者のglobalに入れた公式skill、pluginのどれでもよい。同梱の物には同じ趣旨の訂正を書き込んであるが、globalやpluginの写しには届かないので、この規則を正とする。
+
+### Lakebaseの既存Appsの `database` resourceを保つ
+
+- 新規のAppsは、Lakebase Autoscalingの `postgres` resourceを使う。
+- 既存のAppsが `database` resourceを使っている時は、その型・接続・roleを保つ。移行という理由だけで `postgres` へ変えない。型を変えると別のPostgres roleになり、既存データに届かなくなる。既存のresourceを消して足し直すこともしない。
+- 既存のDatabase instance APIの自動化を、一律に廃止扱いしない。公式の例が別のCLIのグループ（`databricks postgres`）を使っていることは、書き換える理由にならない。
+- まず現状を読み取り、新規か既存かと目的を分けてから進める。
+
+| 項目 | 内容 |
+|---|---|
+| 根拠 | [Databricks Appsの既存Lakebase resourceの注意](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/lakebase#notes) |
+| 確かめた日 | 2026-12-05 |
+| 確かめた公式の版 | 公式skill v0.2.61 の `databricks-lakebase`。公式はまだ直しておらず、既存Appsの `database` resourceを保つ注意が無い |
+| 元のissue | 公式に報告なし |
+| 再検査 | 公式skillの版が上がるたびに `node tools/harness.mjs official-skills recheck` を回す。誤りの目印が無くなっていれば（公式が直していれば）、この上書きを外す |
+
 ## 検証
 
 受入時は、上表の調査だけ・純CRUD・UC読取・既存許可・権限未決を別ケースにする。実modelの回答で、技術方式だけの丸投げと意味ある資源利用の判断を区別してレビューする。「質問がゼロ」や決まった禁止語がないだけでは合格しない。未確認の情報・利用権限を埋めた回答も不合格。

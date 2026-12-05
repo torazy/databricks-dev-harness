@@ -5,6 +5,7 @@ import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { acceptanceDefinitions } from './acceptance.mjs';
 import { DOCUMENT_ROLES, HISTORY_HEADING, QUESTION_LEDGER_HEADING, REFORMAT_GUIDE, isCurrentDocumentFormat, markdownLines, markdownTableCells, normalizeText, documentShapeRole, productDocumentFiles, productDocumentShape } from './document-shape.mjs';
+import { isFormat3Document } from './document-format.mjs';
 import { sessionRecords } from './session-state.mjs';
 import { pathInside, sha256 } from './shared.mjs';
 
@@ -193,6 +194,7 @@ export async function planReformat(root, { out, docs = [], now = new Date() } = 
       if (!roles.has(path)) throw new Error(`--doc ${value} は役割のフォルダー（docs/product/ の ${DOCUMENT_ROLES.join('・')}）の設計書ではありません。README.md・standards/・intake/・decisions/ は対象外です。`);
       if (targets.includes(path)) continue;
       const text = await readFile(join(root, path), 'utf8');
+      if (isFormat3Document(text)) throw new Error(`--doc ${path} は形 3（doc_format: 3。製品に 1 組の要件の正本）です。作り直しの対象は旧形式の設計書だけで、形 3 の文書は作り直しません。`);
       if (isCurrentDocumentFormat(text)) throw new Error(`--doc ${path} は既に新しい形（doc_format: 2）です。作り直しの対象は旧形式の設計書だけです。`);
       targets.push(path);
     }
@@ -379,7 +381,7 @@ export async function checkReformat(root, { plan } = {}) {
     const rewritten = await readTarget(document.path);
     if (rewritten === null) problems.push(`${document.path}: 作り直した文書が無い（元の path に新しい形で書く）`);
     else {
-      for (const item of productDocumentShape(rewritten, documentShapeRole(document.path, document.role))) {
+      for (const item of productDocumentShape(rewritten, documentShapeRole(document.path, document.role), document.path)) {
         if (item.code === 'legacy') problems.push(`${document.path}: 旧形式のまま（front matter に doc_format: 2 が無い）`);
         else if (item.level === 'error') problems.push(`${document.path}: ${item.message}`);
       }

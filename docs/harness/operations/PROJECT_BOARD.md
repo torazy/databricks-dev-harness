@@ -50,7 +50,7 @@ node tools/harness.mjs board --port 4190  # 番号を選ぶ
 2. 画面の中に入力欄が開く。「判断の文」（何を確かめて了承したか）と名前を書いて「確認へ進む」を押す。
 3. 「承認を記録します。…よいですか。」の確認が出る。内容を見て「記録する」を押す（直す時は「戻って直す」）。ブラウザーの確認窓は使わない。
 4. board が判断の文・名前・時刻・「board 経由」を証拠のファイル `work/evidence/board/<時刻>-<作業記録>-<関門>.md` に書く。
-5. board が既存の CLI（依頼から作った要件なら `intake approve`、それ以外は `approval create`）を子のプロセスで呼び、そのファイルを `--evidence` に渡す。受領証（`work/approvals/<作業記録>/<関門>.json`）は CLI が作る。board は承認のファイルを直接書かない。
+5. board が既存の CLI（依頼から作った要件なら `intake approve --via board`、それ以外は `approval create`）を子のプロセスで呼び、そのファイルを `--evidence` に渡す。`--via board` は、board がボタンの押下ごとに残す使い捨ての受領と組みで通る経路で、人も AI も手では打たない。受領証（`work/approvals/<作業記録>/<関門>.json`）は CLI が作る。board は承認のファイルを直接書かない。
 6. 結果（記録した受領証と証拠のファイル、または CLI が拒んだ日本語の理由）を画面に出す。CLI が拒んだ時、受領証はできない（証拠のファイルは残る）。
 
 - 画面の承認のボタンは、作業記録の画面契約（`docs/product/ui/<機能名>-画面契約.json`）から `--ui-contract` と `--artifact` を決められる時だけ押せる。決められない時は CLI の行を出す。
@@ -73,4 +73,4 @@ node tools/harness.mjs board --port 4190  # 番号を選ぶ
 - 却下・差し戻しのボタン（受け口の CLI が無い）。差し戻す時は、エージェントとの会話で伝える。
 - 配備そのもの。
 - GitHub Copilot のセッション記録からの動作状況。
-- 依頼の質問への回答（会話か `intake answer` で行う）。
+- 依頼の質問への回答（会話で行う。人が会話で言った言葉を、エージェントが `intake answer --via chat --quote "人の言葉そのまま"` で記録する。資料・推測で埋めた案は `--via agent` で記録し、承認の前にまとめて人に見せる）。

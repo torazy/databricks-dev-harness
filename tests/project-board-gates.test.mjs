@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import process from "node:process";
 import { atomicWrite, exists, parseFrontmatter, readJson, sha256 } from "../tools/lib/shared.mjs";
-import { createIntake, answerIntake } from "../tools/lib/intake.mjs";
+import { createIntake } from "../tools/lib/intake.mjs";
+import { answerAsHuman, appendHumanTurn } from "./helpers/intake-human.mjs";
 import { gateActions, answerGate, BUTTON_GATES } from "../tools/lib/project-board-gates.mjs";
 import { repository, installWorkloadCatalog } from "./helpers/workloads.mjs";
 import { uiFixture } from "./helpers/ui-fidelity.mjs";
@@ -75,7 +76,8 @@ test("作るものの決定（intake approve の経路）: 要件に intake が�
   await installWorkloadCatalog(root);
   await cp(join(repository, "harness/schemas"), join(root, "harness/schemas"), { recursive: true });
   await cp(join(repository, "harness/templates"), join(root, "harness/templates"), { recursive: true });
-  const answerAll = async (m) => { for (const q of m.questions) await answerIntake(root, { id: m.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: "fixture" }); };
+  // 前提: 問いの答えは人が会話で了承した案（経路 chat）。
+  const answerAll = async (m) => { for (const q of m.questions) await answerAsHuman(root, { id: m.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: "fixture" }); };
   const viaBoardIntake = await createIntake(root, { title: "在庫API", summary: "合成の依頼。実資源には接続しない。", workload: ["api"] });
   const viaCliIntake = await createIntake(root, { title: "売上API", summary: "合成の依頼。実資源には接続しない。", workload: ["api"] });
   await answerAll(viaBoardIntake); await answerAll(viaCliIntake);
@@ -89,10 +91,16 @@ test("作るものの決定（intake approve の経路）: 要件に intake が�
   const result = await answer(root, viaBoardIntake.sessionId, "product-intent");
   assert.equal(result.ok, true, result.error);
   await atomicWrite(join(root, "work/evidence/direct.md"), "人が直接 CLI で承認した記録。\n");
-  const direct = cli(root, "intake", "approve", "--id", viaCliIntake.id, "--actor", "山田", "--evidence", "work/evidence/direct.md");
+  // 前提: CLI の道は、人が会話で言った承認の言葉（経路 chat）で記録する。
+  const approveQuote = "この要件で作ってください。承認します。";
+  await appendHumanTurn(root, { quote: approveQuote });
+  const direct = cli(root, "intake", "approve", "--id", viaCliIntake.id, "--via", "chat", "--quote", approveQuote, "--actor", "山田", "--evidence", "work/evidence/direct.md");
   assert.equal(direct.status, 0, direct.stderr);
   const viaBoard = await receiptOf(root, viaBoardIntake.sessionId, "product-intent"), viaCli = await receiptOf(root, viaCliIntake.sessionId, "product-intent");
   assert.deepEqual(Object.keys(viaBoard).sort(), Object.keys(viaCli).sort());
+  assert.equal(viaBoard.route.via, "board");
+  assert.equal(viaCli.route.via, "chat");
+  assert.deepEqual(viaBoard.humanDecisions.map((item) => item.question), viaCli.humanDecisions.map((item) => item.question));
   assert.equal(viaBoard.schemaVersion, 1);
   assert.equal(viaBoard.gate, "product-intent");
   assert.equal(viaBoard.decision, "approved");

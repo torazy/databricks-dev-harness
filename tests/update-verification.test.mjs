@@ -279,6 +279,18 @@ test("(b) 設計書の形: 役割のフォルダーの設計書がすべて doc_
   assert.deepEqual(check(v, "product-documents").details.legacy, ["docs/product/tests/受注-テスト仕様.md"]);
 });
 
+test("(b) 設計書の形: 形 2 の端の形（引用符の食い違い・次の行の値）は今までどおり新しい形に数え、同じ形の 3 は旧形式に数える", async (t) => {
+  const target = await root(t);
+  await put(target, "docs/product/tests/a.md", "---\nid: TC-01\ndoc_format: \"2'\n---\n# a\n");
+  await put(target, "docs/product/tests/b.md", "---\nid: TC-02\ndoc_format:\n2\n---\n# b\n");
+  await put(target, "docs/product/tests/c.md", "---\nid: TC-03\ndoc_format: \"3'\n---\n# c\n");
+  await put(target, "docs/product/tests/d.md", "---\nid: TC-04\ndoc_format:\n3\n---\n# d\n");
+  const v = await verifyUpdate(target, { plan: plan(), result: applied });
+  assert.equal(check(v, "product-documents").status, "not-run");
+  assert.equal(check(v, "product-documents").details.current, 2);
+  assert.deepEqual(check(v, "product-documents").details.legacy, ["docs/product/tests/c.md", "docs/product/tests/d.md"]);
+});
+
 test("(c) 設計書の形: 役割の文書が 1 つも無ければ pass（該当なし）", async (t) => {
   const target = await root(t);
   let v = await verifyUpdate(target, { plan: plan(), result: applied });

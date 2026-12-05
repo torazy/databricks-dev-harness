@@ -1,4 +1,5 @@
 // Small, strict Markdown contract; unsupported criterion-like syntax fails closed.
+import { documentFormat } from "./document-format.mjs";
 const ID = /^[A-Z]+(?:-[A-Z]+)*-[A-Z]*\d+$/;
 const sectionTitle = /^(?:acceptance criteria|受入条件|受け入れ条件)$/i;
 function failure(kind, detail, line) {
@@ -119,6 +120,16 @@ export function acceptanceIds(content) { return acceptanceDefinitions(content).m
 export function mentionedAcceptanceIds(text) {
   return [...new Set(String(text ?? "").match(/\b[A-Z]+(?:-[A-Z]+)*-[A-Z]*\d+\b/g) || [])];
 }
+// task の done_when のうち、要件の受入 ID として突き合わせる語。requirementText は task の要件の本文（読めなければ null）。
+// 形 3（front matter の doc_format: 3）でない時は mentionedAcceptanceIds と同じ（順番・重複の扱いも同じ）。
+// 形 3 の時は、その中の `AC-` で始まる語だけ（要求 REQ・業務の決まり BR・未決 ISS・機能 FN などは拾わない）。
+// 定義に無い AC-NN は残すので、呼ぶ側の突き合わせが今と同じく断る。
+export function taskAcceptanceIds(doneWhen, requirementText) {
+  const ids = mentionedAcceptanceIds(doneWhen);
+  return documentFormat(requirementText) === 3 ? ids.filter(isFormat3AcceptanceId) : ids;
+}
+// 形 3 の要件で受入 ID として拾う語の形（`AC-` で始まる）。drive の選択のように要件の本文を持たない所も同じ判定を使う。
+export function isFormat3AcceptanceId(id) { return String(id).startsWith("AC-"); }
 export function assertAcceptanceCoverage(ids, entries) {
   if (!Array.isArray(entries) || !entries.length) failure("No acceptance criteria in review", "provide criterion results");
   const seen = new Set();

@@ -1,6 +1,6 @@
 // 案件の board の待ち受けと画面。
 // 読むのは部分 A（readProjectBoardState・readProductDocument）と部分 C（readActivity）、関門の応答は部分 B（gateActions・answerGate）。
-// この部品はファイルを書かない。書くのは answerGate（証拠のファイルと、既存の CLI が作る受領証）だけで、守りをすべて通った POST の時だけ呼ぶ。
+// この部品はファイルを書かない。書くのは answerGate（証拠のファイル、依頼の承認の時の人の押下ごとの使い捨ての受領、既存の CLI が作る受領証）だけで、守りをすべて通った POST の時だけ呼ぶ。
 // 待ち受けは 127.0.0.1 だけ。/api/* は起動ごとの token（X-Board-Token）・Host・Origin を確かめる。画面は外部の資源を読まず、
 // インラインの script・style・on 属性を使わない（CSP が default-src 'self'）。import は node: と相対パスだけ。
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -406,7 +406,7 @@ function boardClient() {
       ]);
       if (item.kind === 'intake' && Array.isArray(item.questions)) {
         box.append(el('ul', null, item.questions.map(q => el('li', { text: q.id + ': ' + q.question + (q.material ? '（重要）' : '') }))));
-        box.append(el('p', { className: 'muted', text: '質問への回答は、エージェントとの会話か intake answer で記録します。' }));
+        box.append(el('p', { className: 'muted', text: '質問への回答は、エージェントとの会話で答えてください。人が言った言葉を、エージェントが intake answer --via chat で記録します。資料・推測で埋めた案（--via agent）は人の答えにならず、承認の前にまとめて見せます。' }));
       }
       if (item.kind === 'gate') box.append(gatePanel(item.session, (data.gates || {})[item.session]));
       nodes.push(box);

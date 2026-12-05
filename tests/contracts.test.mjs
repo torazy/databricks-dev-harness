@@ -8,7 +8,8 @@ import { installWorkloadCatalog } from "./helpers/workloads.mjs";
 
 import { connectDatabricks, doctorDatabricks } from "../tools/lib/databricks.mjs";
 import { acceptanceIds, sealEvidence, validateReceipt } from "../tools/lib/evidence.mjs";
-import { answerIntake, approveIntake, createIntake } from "../tools/lib/intake.mjs";
+import { createIntake } from "../tools/lib/intake.mjs";
+import { answerAsHuman, approveAsHuman } from "./helpers/intake-human.mjs";
 import { initLoop, recordLoop, runLoopIteration, setLoopGate, stopLoop } from "../tools/lib/loop.mjs";
 import { applyScaffold, planScaffold } from "../tools/lib/scaffold.mjs";
 import { exists, parseFrontmatter, parseOptions, pathInside, readJson, sha256, writeJson } from "../tools/lib/shared.mjs";
@@ -74,10 +75,11 @@ function databricksRunner(overrides = {}) {
   return { run, calls };
 }
 
+// global の公式 skill の検査が利用者の本物の HOME と CLAUDE_CONFIG_DIR を読まないよう、一時フォルダーの下の home と空の env を渡す。
 async function doctorWithoutProcessExit(root, options, dependencies) {
   const originalExitCode = process.exitCode;
   try {
-    return await doctorDatabricks(root, options, dependencies);
+    return await doctorDatabricks(root, options, { ...dependencies, home: join(root, "fixture-home"), env: {} });
   } finally {
     process.exitCode = originalExitCode;
   }
@@ -464,7 +466,7 @@ async function intakeFixture(t, overrides = {}) {
 async function answerEveryMaterialQuestion(root, manifest) {
   let updated = manifest;
   for (const question of manifest.questions.filter((item) => item.material)) {
-    updated = await answerIntake(root, { id: manifest.id, question: question.id, answer: `Approved business answer for ${question.id}.`, actor: "product-owner" });
+    updated = await answerAsHuman(root, { id: manifest.id, question: question.id, answer: `Approved business answer for ${question.id}.`, actor: "product-owner" });
   }
   return updated;
 }
@@ -482,8 +484,8 @@ test("Intake copies repository sources with hashes and an explicit untrusted-inp
 
 test("Intake refuses product approval while any material question is unanswered", async (t) => {
   const { root, manifest } = await intakeFixture(t);
-  await answerIntake(root, { id: manifest.id, question: "Q-01", answer: "Sales owners correct orders.", actor: "product-owner" });
-  await assert.rejects(approveIntake(root, { id: manifest.id, actor: "product-owner", evidence: "Approved in review" }), /material questions are open/);
+  await answerAsHuman(root, { id: manifest.id, question: "Q-01", answer: "Sales owners correct orders.", actor: "product-owner" });
+  await assert.rejects(approveAsHuman(root, { id: manifest.id, actor: "product-owner", evidence: "Approved in review" }), /material questions are open/);
   const persisted = await readJson(join(root, "docs/product/intake", manifest.id, "intake.json"));
   assert.equal(persisted.status, "needs-answers");
   assert.equal(persisted.approval, undefined);
@@ -494,7 +496,7 @@ test("Intake approval succeeds only after all material answers and records actor
   const { root, manifest } = await intakeFixture(t);
   const answered = await answerEveryMaterialQuestion(root, manifest);
   assert.equal(answered.status, "ready-for-approval");
-  const accepted = await approveIntake(root, { id: manifest.id, actor: "product-owner", evidence: "Reviewed requirement revision 1" });
+  const accepted = await approveAsHuman(root, { id: manifest.id, actor: "product-owner", evidence: "Reviewed requirement revision 1" });
   assert.equal(accepted.status, "accepted");
   const approval = await readJson(join(root, "work/approvals", manifest.sessionId, "product-intent.json"));
   assert.equal(approval.decision, "approved");
@@ -506,7 +508,7 @@ test("Intake approval succeeds only after all material answers and records actor
 test("Intake approval updates the canonical requirement and durable session gate consistently", async (t) => {
   const { root, manifest } = await intakeFixture(t);
   await answerEveryMaterialQuestion(root, manifest);
-  await approveIntake(root, { id: manifest.id, actor: "product-owner", evidence: "Reviewed requirement revision 1" });
+  await approveAsHuman(root, { id: manifest.id, actor: "product-owner", evidence: "Reviewed requirement revision 1" });
   const requirement = parseFrontmatter(await readFile(join(root, manifest.artifacts.requirementPath), "utf8"));
   const session = parseFrontmatter(await readFile(join(root, manifest.artifacts.sessionPath), "utf8"));
   assert.equal(requirement.status, "accepted");
@@ -516,8 +518,8 @@ test("Intake approval updates the canonical requirement and durable session gate
 test("Changing an accepted material answer invalidates the previous product approval", async (t) => {
   const { root, manifest } = await intakeFixture(t);
   await answerEveryMaterialQuestion(root, manifest);
-  await approveIntake(root, { id: manifest.id, actor: "product-owner", evidence: "Reviewed revision 1" });
-  const changed = await answerIntake(root, { id: manifest.id, question: "Q-03", answer: "The product now includes restricted personal data.", actor: "product-owner" });
+  await approveAsHuman(root, { id: manifest.id, actor: "product-owner", evidence: "Reviewed revision 1" });
+  const changed = await answerAsHuman(root, { id: manifest.id, question: "Q-03", answer: "The product now includes restricted personal data.", actor: "product-owner" });
   assert.notEqual(changed.status, "accepted");
   assert.ok(!changed.approval || changed.approval.supersededAt, "old approval must be removed or explicitly superseded");
   const approvalPath = join(root, "work/approvals", manifest.sessionId, "product-intent.json");

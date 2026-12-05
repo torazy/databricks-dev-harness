@@ -34,6 +34,8 @@ const IDS = ["APP-01", "APP-02", "APP-03"];
 // 受入条件は task の数だけ（局面 F の全件の審判に、task の無い AC を残さない）。
 const CONDITIONS = ["- AC-01: 商品を保存する", "- AC-02: 日別集計する", "- AC-03: 帳票を出す"];
 const requirement = (count) => `---\nstatus: accepted\n---\n# 売上\n\n## 受入条件\n\n${CONDITIONS.slice(0, count).join("\n")}\n`;
+// 形 3（doc_format: 3）のまとまりの文書。要求 REQ-05 を表に置き（ID は先頭の列にしない）、受入条件の本文から指す。
+const requirement3 = (count) => `---\ndoc_format: 3\npart: まとまり\nstatus: accepted\n---\n# 売上\n\n## 要求\n\n| 名前 | ID | 状態 |\n|---|---|---|\n| 売上を扱う | REQ-05 | 合意 |\n\n## 受入条件\n\n${CONDITIONS.slice(0, count).map((line) => `${line}（要求: REQ-05）`).join("\n")}\n`;
 const ARCHITECTURE = "# 設計\n\n全体の説明。\n\n## 保存（APP-01）\n\nAC-01 の保存。\n\n## 集計（APP-02）\n\nAC-02 の日別集計。\n\n## 帳票（APP-03）\n\nAC-03 の帳票。\n";
 const SESSION = `---\nid: S-1\ntitle: demo\nstatus: active\nintent: build\nprovider: claude\nphase: implement\ngate: product-intent\ngate_status: approved\nrequirement: docs/product/requirements/demo.md\narchitecture: docs/product/architecture/demo.md\ncheckpoint_format: 2\n---\n\n# 作業セッション: demo\n\n## Objective\n\n- 売上\n\n## Verified current state\n\n- 未確認\n\n## Next actions\n\n- 未定\n\n## Blockers and human gates\n\n- none\n`;
 // 検査: 案件の cwd に実装ファイルがあれば 0。argv に `/` を含めない（案件内のファイルと見なされない）。
@@ -57,7 +59,7 @@ function git(cwd, args, { allowFail = false } = {}) {
  * 依存の無い task を count 個（APP-01〜）。touches は task ID → 配列（無い task は宣言なし）。
  * usdMicros を渡すと、その上限の予算の方針（work/budgets/headless-policy.json）を最初の commit の前に置く。
  */
-async function fixture(t, { count = 2, touches = {}, usdMicros = null } = {}) {
+async function fixture(t, { count = 2, touches = {}, usdMicros = null, format3 = false } = {}) {
   const scratch = await mkdtemp(join(temporaryBase, "harness-drive-parallel-"));
   t.after(async () => { assert.ok(scratch.startsWith(`${temporaryBase}${sep}`)); assert.match(scratch.slice(temporaryBase.length + 1), /^harness-drive-parallel-/); await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const root = join(scratch, "project");
@@ -65,14 +67,14 @@ async function fixture(t, { count = 2, touches = {}, usdMicros = null } = {}) {
   await cp(join(repository, "harness/schemas"), join(root, "harness/schemas"), { recursive: true });
   for (const path of ["harness/router.json", "harness/workloads.json", "AGENTS.md", "harness.config.json"]) await put(root, path, await readFile(join(repository, path), "utf8"));
   await put(root, ".gitignore", "tmp/\n.harness/runtime/\n");
-  await put(root, "docs/product/requirements/demo.md", requirement(count));
+  await put(root, "docs/product/requirements/demo.md", format3 ? requirement3(count) : requirement(count));
   await put(root, "docs/product/architecture/demo.md", ARCHITECTURE);
   for (const name of ["ac-01", "ac-02", "ac-03"]) await put(root, `tests/${name}.test.mjs`, `// 案件のテスト ${name}\n`);
   await put(root, "work/evidence/human.md", "人が決めた記録。\n");
   await put(root, "work/sessions/S-1.md", SESSION);
   await createApproval(root, { session: "S-1", gate: "product-intent", actor: "owner", evidence: "work/evidence/human.md" });
   for (const [index, id] of IDS.slice(0, count).entries()) {
-    await createTask(root, { id, title: `実装 ${id}`, session: "S-1", done_when: `AC-0${index + 1} を確かめる`, ...(touches[id] ? { touches: touches[id] } : {}) });
+    await createTask(root, { id, title: `実装 ${id}`, session: "S-1", done_when: `${format3 ? "REQ-05 と " : ""}AC-0${index + 1} を確かめる`, ...(touches[id] ? { touches: touches[id] } : {}) });
   }
   const verdict = (...rest) => runVerdictCommand(root, rest[0], rest.slice(1));
   assert.equal((await verdict("init", "--session", "S-1")).exitCode, 0);
@@ -664,6 +666,24 @@ test("同じ AC を done_when に書いた 2 つの task は、touches が交わ
   assert.equal(dry.exitCode, 0, dry.text);
   assert.deepEqual(dry.report.parallel, ["APP-01"]);
   assert.deepEqual(dry.report.holds, [{ task: "APP-02", reason: "shared-ac", with: "APP-01", values: ["AC-01"] }]);
+});
+
+test("形 3 の要件では done_when の要求の ID（REQ-05）を受入 ID と数えず、試運転の前提検査を通り、同じ REQ を書いた task 同士を shared-ac で止めない", async (t) => {
+  const record = (id, done_when, status = "planned") => ({ id, status, touches: declared(id), depends_on: [], session: "S-1", done_when });
+  const records = [record("APP-01", "REQ-05 と AC-01 を確かめる"), record("APP-02", "REQ-05 と AC-02 を確かめる")];
+  // 形 2（format3 の指定なし）は今と同じく、ID の形の語を全部比べる
+  assert.deepEqual(selectTasks(records, "S-1", { limit: 2 }).holds, [{ task: "APP-02", reason: "shared-ac", with: "APP-01", values: ["REQ-05"] }]);
+  const picked = selectTasks(records, "S-1", { limit: 2, format3: true });
+  assert.deepEqual([picked.start.map((task) => task.id), picked.holds], [["APP-01", "APP-02"], []]);
+  // 形 3 でも同じ AC を書いた task 同士は止める
+  const sharedAc = selectTasks([record("APP-01", "REQ-05 と AC-01 を確かめる"), record("APP-02", "REQ-06 と AC-01 を確かめる")], "S-1", { limit: 2, format3: true });
+  assert.deepEqual(sharedAc.holds, [{ task: "APP-02", reason: "shared-ac", with: "APP-01", values: ["AC-01"] }]);
+  // 試運転（--dry-run）: 要件が形 3 のまとまりの文書で、両方の task の done_when に REQ-05 がある
+  const root = await fixture(t, { count: 2, format3: true, touches: { "APP-01": declared("APP-01"), "APP-02": declared("APP-02") } });
+  const dry = await runDriveCommand(root, ["--session", "S-1", "--max-usd", "1", "--max-parallel", "2", "--dry-run"], { detect });
+  assert.equal(dry.exitCode, 0, dry.text);
+  assert.deepEqual(dry.report.parallel, ["APP-01", "APP-02"]);
+  assert.deepEqual(dry.report.holds, []);
 });
 
 // done 済みの task と AC を共有する task は、自分の本線の審判（confirmOnMainline は done 済みの task の AC も記録付きで回す）が

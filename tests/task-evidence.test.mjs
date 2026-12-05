@@ -29,19 +29,20 @@ function integratedContract() {
   c.reviews = [{ actor: 'verifier', context: 'second', independent: true, status: 'pass', reviewedSha256: digest(JSON.stringify(basis)), features: ['FN-01'], evidence }];
   return c;
 }
-async function fixture(t, { integration = false, integrated = false } = {}) {
+const DEMO_REQUIREMENT = '---\nstatus: accepted\n---\n## 受入条件\n- AC-01: 商品を保存する\n  再取得して一致する\n- AC-02: 日別集計する\n';
+async function fixture(t, { integration = false, integrated = false, requirement = DEMO_REQUIREMENT, doneWhen = 'AC-01 の保存と再取得を検証する' } = {}) {
   const parent = await realpath(tmpdir()), root = await mkdtemp(join(parent, 'harness-task-proof-'));
   t.after(async () => { assert.ok(root.startsWith(parent + sep)); assert.match(root.slice(parent.length + 1), /^harness-task-proof-/); await rm(root, { recursive: true, force: true }); });
   await cp(join(repository, 'tools'), join(root, 'tools'), { recursive: true });
   for (const p of ['AGENTS.md', 'harness.config.json']) await put(root, p, await readFile(join(repository, p), 'utf8'));
-  await put(root, 'docs/product/requirements/demo.md', '---\nstatus: accepted\n---\n## 受入条件\n- AC-01: 商品を保存する\n  再取得して一致する\n- AC-02: 日別集計する\n');
+  await put(root, 'docs/product/requirements/demo.md', requirement);
   await put(root, 'docs/product/architecture/demo.md', '# 設計\n## FN-01 保存\nINSERTと再取得\n## FN-02 集計\nSUMする\n');
   await put(root, 'work/evidence/save.md', '試験用の実行結果\n');
   await put(root, 'apps/save.ts', 'fixture source\n');
   await put(root, 'work/sessions/S-1.md', '---\nid: S-1\ntitle: demo\nstatus: active\nintent: build\nprovider: codex\nphase: verify\ngate_status: approved\nrequirement: docs/product/requirements/demo.md\narchitecture: docs/product/architecture/demo.md\n---\n');
   const integrationPath = INTEGRATION_PATH;
   if (integration) await put(root, integrationPath, integrated ? integratedContract() : await readFile(join(repository, 'harness/templates/integration-contract.json'), 'utf8'));
-  let task = await createTask(root, { id: 'APP-01', title: '保存を実装', session: 'S-1', done_when: 'AC-01 の保存と再取得を検証する', ...(integration ? { integration_contract: integrationPath } : {}) });
+  let task = await createTask(root, { id: 'APP-01', title: '保存を実装', session: 'S-1', done_when: doneWhen, ...(integration ? { integration_contract: integrationPath } : {}) });
   for (const status of ['ready', 'running', 'verifying']) task = await updateTask(root, { id: task.id, status, expected_revision: task.revision, summary: status });
   return { root, task };
 }
@@ -193,6 +194,28 @@ test('審判が全 pass なら review-context が verdict JSON を自動で結�
   const done = await updateTask(root, { id: task.id, status: 'done', expected_revision: task.revision, summary: '審判 pass の後に独立確認', evidence: 'work/evidence/save.md', verifier_evidence: result.path });
   assert.equal(done.status, 'done');
   await validateTaskCompletion(root, done);
+});
+// 形 3（doc_format: 3）のまとまりの文書。ID は表の先頭の列に置かず、要求との関係は受入条件の本文に書く。
+const FORMAT3_REQUIREMENT = ['---', 'doc_format: 3', 'part: まとまり', 'status: accepted', '---', '# 商品', '',
+  '## 要求', '', '| 名前 | ID | 状態 |', '|---|---|---|', '| 商品を保存できる | REQ-05 | 合意 |', '',
+  '## 受入条件', '', '- AC-01: 商品を保存する（要求: REQ-05）', '  再取得して一致する', '- AC-02: 日別集計する（要求: REQ-05）', ''].join('\n');
+test('形 3 の要件では done_when の REQ・BR を受入 ID と数えず、review-context・seal・done が通り審判の digest は AC-01 だけを結ぶ', async t => {
+  const { root, task } = await fixture(t, { requirement: FORMAT3_REQUIREMENT, doneWhen: 'REQ-05 と BR-02 を満たし、AC-01 の保存と再取得を検証する' });
+  const recorded = await putVerdict(root);
+  const review = await passingReview(root);
+  assert.deepEqual(review.scope.acceptance.map(ac => ac.id), ['AC-01']);
+  assert.deepEqual(review.results.map(r => r.id), ['AC-01']);
+  assert.equal(review.artifactHashes[VERDICT_PATH], 'task-verdict:' + verdictLib.taskVerdictDigest(recorded, ['AC-01']), '審判の digest に入る ids は AC-01 だけ');
+  assert.notEqual(review.artifactHashes[VERDICT_PATH], 'task-verdict:' + verdictLib.taskVerdictDigest(recorded, ['AC-01', 'BR-02', 'REQ-05']));
+  const result = await seal(root, review);
+  const done = await updateTask(root, { id: task.id, status: 'done', expected_revision: task.revision, summary: '審判 pass の後に独立確認', evidence: 'work/evidence/save.md', verifier_evidence: result.path });
+  assert.equal(done.status, 'done');
+  await validateTaskCompletion(root, done);
+});
+test('形 3 の要件でも、done_when が要求の ID だけ（AC が無い）なら review-context を今と同じく拒否する', async t => {
+  const { root } = await fixture(t, { requirement: FORMAT3_REQUIREMENT, doneWhen: 'REQ-05 を満たす' });
+  await putVerdict(root);
+  await assert.rejects(taskProofCommand(root, 'review-context', { id: 'APP-01', design_heading: 'FN-01 保存', artifact: ['apps/save.ts'] }), /done_when must name the exact existing acceptance IDs/);
 });
 test('verdict-contract の承認が無い・revoked なら、審判が全 pass でも done を拒否する', async t => {
   for (const decision of [null, 'revoked']) {

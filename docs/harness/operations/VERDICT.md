@@ -72,7 +72,7 @@ AC ごとの記録が「有効」なのは、今のその AC の `checks` の sh
 
 1. `verdict revise --session S --reason "…"` で承認を取り消す（`revoked`。作業記録の `gate_status` が `pending` に戻る。`baseline` の AC ごとの記録は残る）。
 2. 要件・ベンチマーク（・テスト仕様・検査ファイル）を直す。凍結は承認と一緒に外れる。
-3. 作るものの承認（product-intent）を取り直すなら、ここで `intake approve` を行う。`init --reset` より前に行う（`reset` の後に `intake approve` で要件ファイルが変わると、`requirementSha256` が合わなくなり stale になる）。
+3. 作るものの承認（product-intent）を取り直すなら、ここで `intake approve` を行う。`init --reset` より前に行う（`reset` の後に `intake approve` で要件ファイルが変わると、`requirementSha256` が合わなくなり stale になる）。承認は人の承認の言葉を `intake approve --id INTAKE_ID --via chat --quote "人の言葉そのまま"` で記録するか、board のボタンで行う。前の答えを、答えを記録した会話の記録と照らし直せない時（その記録が消えた・provider を替えた・別の PC）は断られるので、前の答えをまとめて案として人に見せ（1 行ずつ「Q-20 の案: 答えの文」の形）、人の 1 回の了承で記録し直してから承認する。
 4. `verdict init --session S --reset` で今の AC 一覧に作り直す。既存の AC の `checks` と、`baseline` の AC ごとの記録は引き継がれる（無くなった AC の記録は捨てる）。
 5. 検査を見直す（`check add` / `check remove`、検査ファイルの書き換え）。文言（意味）を変えた AC は必ず検査を見直す。検査も検査ファイルも変えなければ、その AC は 6 で引き継がれ、旧い意味の検査のまま再承認に出る。
 6. `verdict run --session S --expect-fail` で全件 fail を確かめる。走るのは有効な記録の無い AC（新しい AC、検査を足した・外した AC、検査ファイルの中身を変えた AC）だけで、検査も検査ファイルも変わっていない AC は前回の確認を引き継ぐ（報告の `ran` / `carried`）。done の task の AC は既に pass するが、変えていなければ走らないので rejected にならない。
@@ -81,7 +81,7 @@ AC ごとの記録が「有効」なのは、今のその AC の `checks` の sh
 
 承認の無い段階（承認前・`revoked` の後）で要件が変わった時は 2 から始める。
 
-- 審判が承認済みの間は、`intake answer` と、要件定義・ベンチマークの本文が変わる `intake approve` は拒否される（先に `verdict revise`）。機能設計だけを変えた `intake approve` は通り、審判は stale にならない（凍結は要件定義・テスト仕様・ベンチマーク・検査ファイルだけで、機能設計は対象外）。
+- 審判が承認済みの間は、`intake answer` と、要件定義・ベンチマークの本文が変わる `intake approve` は拒否される（先に `verdict revise`）。機能設計だけを変えた `intake approve` は通り、審判は stale にならない（凍結は要件定義・テスト仕様・ベンチマーク・検査ファイルだけで、機能設計は対象外）。どちらも経路（`--via chat --quote` か board のボタン）が要る。
 - 残る限界: 変えた AC の新しい検査が、既にある実装で pass するなら、今までどおり rejected になる（何かを確かめている検査であることを示せないため）。その AC の実装を一度退けてから fail を確かめるか、検査が確かめる内容を見直す。
 - 残る限界: AC ごとの記録の無い旧い形の `baseline`（この仕組みが入る前の承認）からは引き継がない。全 AC が走るので、done の task の AC が pass して rejected になる。その時は一度だけ実装を退けて全件 fail を確かめる（以後は AC ごとの記録が残る）。
 

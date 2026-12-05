@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DIAGRAM_SECTIONS, DOCUMENT_ROLES, HISTORY_COLUMNS, documentShapeRole, isCurrentDocumentFormat, productDocumentShape, productDocumentFiles, inspectProductDocuments, renderDocumentWarnings } from '../tools/lib/document-shape.mjs';
-import { createIntake, answerIntake } from '../tools/lib/intake.mjs';
+import { createIntake } from '../tools/lib/intake.mjs';
+import { answerAsHuman } from './helpers/intake-human.mjs';
 import { draftTestSpec } from '../tools/lib/test-spec.mjs';
 import { harnessManagedPath } from '../tools/lib/distribution.mjs';
 import { installWorkloadCatalog } from './helpers/workloads.mjs';
@@ -73,6 +74,19 @@ test('旧形式（doc_format: 2 が無い）は legacy の warning を 1 件だ�
   // 本文中の doc_format: 2 は front matter ではないので旧形式。
   assert.deepEqual(codes(productDocumentShape('# 題名\n\ndoc_format: 2\n', 'tests')), ['legacy']);
   assert.deepEqual(productDocumentShape(documentFor('tests', { frontMatter: 'id: x\ndoc_format: "2"' }), 'tests'), []);
+});
+
+test('形 2 の端の形（引用符の食い違い・次の行の値）は今までどおり形 2 と読み、同じ形の 3 は形 3 と読まない', () => {
+  for (const frontMatter of ['id: x\ndoc_format: "2\'', 'id: x\ndoc_format: \'2"', 'id: x\ndoc_format:\n2']) {
+    const text = documentFor('tests', { frontMatter });
+    assert.equal(isCurrentDocumentFormat(text), true, frontMatter);
+    assert.deepEqual(productDocumentShape(text, 'tests'), [], frontMatter);
+  }
+  for (const frontMatter of ['id: x\ndoc_format: "3\'', 'id: x\ndoc_format:\n3']) {
+    const text = documentFor('tests', { frontMatter });
+    assert.equal(isCurrentDocumentFormat(text), false, frontMatter);
+    assert.deepEqual(codes(productDocumentShape(text, 'tests')), ['legacy'], frontMatter);
+  }
 });
 
 test('missing-history・history-header・history-date: 履歴の節・見出し・日付の誤りは error', () => {
@@ -198,7 +212,7 @@ test('intake create（画面・外部IF あり）で作った全種の文書と 
   assert.equal(documentShapeRole('docs/product/requirements/売上-要件定義.md', 'requirements'), 'requirements');
   assert.ok(isCurrentDocumentFormat(await readFile(join(root, benchmark.path), 'utf8')), 'ベンチマークは doc_format: 2');
   // 回答を記録した後（質問台帳が履歴の後ろに付く）も指摘 0。
-  for (const q of m.questions) await answerIntake(root, { id: m.id, question: q.id, answer: '合成fixtureでの確認用回答', actor: 'test-user' });
+  for (const q of m.questions) await answerAsHuman(root, { id: m.id, question: q.id, answer: '合成fixtureでの確認用回答', actor: 'test-user' });
   assert.deepEqual(productDocumentShape(await readFile(join(root, m.artifacts.requirementPath), 'utf8'), 'requirements'), []);
   await put(root, 'tests/stock.test.mjs', "test('在庫を読める', () => {});\n");
   const draft = await draftTestSpec(root, { feature: '在庫', requirement: m.artifacts.requirementPath, fromTests: ['tests'] });

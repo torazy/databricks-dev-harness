@@ -1,0 +1,23 @@
+{
+  "skills": {
+    "databricks-beta": {
+      "description": "試験用の stable の skill（同梱に無い）",
+      "files": ["SKILL.md"],
+      "repo_dir": "skills",
+      "version": "0.2.0"
+    },
+    "databricks-alpha": {
+      "description": "試験用の stable の skill（同梱にある）",
+      "files": ["SKILL.md"],
+      "repo_dir": "skills",
+      "version": "0.1.0"
+    },
+    "databricks-gamma": {
+      "description": "試験用の experimental の skill",
+      "files": ["SKILL.md"],
+      "repo_dir": "experimental",
+      "version": "0.0.1"
+    }
+  },
+  "version": "2"
+}
