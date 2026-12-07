@@ -99,6 +99,8 @@ const REQUIREMENTS_SET = Object.freeze([
   ['30-未決.md', 'open-issues'],
 ]);
 export const REQUIREMENTS_SET_FILES = Object.freeze(REQUIREMENTS_SET.map(([file]) => `${REQUIREMENTS_DIRECTORY}/${file}`));
+// 共有の正本と雛形の名前の組（requirementsSetDocuments の layout.requirementsSet と同じ形）。
+export const REQUIREMENTS_SET_TEMPLATES = Object.freeze(REQUIREMENTS_SET.map(([file, template]) => Object.freeze({ path: `${REQUIREMENTS_DIRECTORY}/${file}`, template })));
 export const unitDocumentPath = name => `${REQUIREMENTS_DIRECTORY}/10-${name}.md`;
 
 export async function productDocumentLayout(root, name, { ui, interfaces, format = 2 }) {
@@ -148,7 +150,7 @@ const ID_PATTERN = new RegExp(`\\b(${ID_PREFIXES.join('|')})-(\\d+)\\b`, 'g');
 export const QUESTION_ID_FLOOR = 500;
 // AI が正本に行を足す時に `requirements id` で採番できる種類。
 export const REQUIREMENT_ID_KINDS = Object.freeze(['G', 'REQ', 'BR', 'NF', 'FN', 'UI', 'DATA', 'EX', 'ISS', 'Q', 'AC']);
-const ID_RECORD_LIMIT = 1_000_000;
+export const ID_RECORD_LIMIT = 1_000_000;
 
 // 採番の記録（種類ごとの配った最大の番号）。消した最大の番号を採り直さないために、正本の組がある時だけ持つ。
 // 読めない・形の違う記録は、番号が重なるおそれがあるため黙って無視せずに止める。

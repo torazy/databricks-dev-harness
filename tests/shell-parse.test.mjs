@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { posix } from 'node:path';
-import { cdArguments, cdTarget, cygdrivePath, locationValue, parseCommands, pathShell, shellPath, shellPaths, stripLongPath } from '../tools/lib/shell-parse.mjs';
+import { cdArguments, cdTarget, cygdrivePath, locationValue, parseCommands, pathShell, pipeWriteUnreadable, pipelineWriteTargets, shellPath, shellPaths, stripLongPath } from '../tools/lib/shell-parse.mjs';
 
 test('PowerShell・cmd のパスの語は \\ を / にし、先頭の \\\\?\\ を外す', () => {
   for (const shell of ['powershell', 'cmd']) {
@@ -641,6 +641,70 @@ test('パイプの入力を受ける Set-Location の cdArguments は前の段�
   assert.deepEqual(piped('echo apps\\x | cd', 'cmd'),{ args: [], stay: false, verb: 'cd' });
   // パイプの無い引数の無い Set-Location も今までどおり。
   assert.deepEqual(cdArguments(parseCommands('Set-Location', { shell: 'powershell' })[0], 'powershell'), { args: [], stay: false, verb: 'set-location' });
+});
+
+// PowerShell の受け手 6 つ（Remove-Item・Move-Item・Rename-Item・Clear-Content・Set-Content・Add-Content と別名）は、引数に対象が無い時、
+// パイプの値を -Path・-LiteralPath に束縛して書き込む・消す。pipelineWriteTargets は前の段から対象を読み、読めない時は読めない印を返す。
+test('pipelineWriteTargets は読める前の段の対象の一覧を返し、読めない前の段は読めない印を返す', () => {
+  const receiverOf = (text, shell = 'powershell') => parseCommands(text, { shell }).filter(each => each.pipedFrom).at(-1);
+  const read = (text, shell) => pipelineWriteTargets(receiverOf(text, shell));
+  const list = (folder, { recurse = false, filter = null, include = [], outside = false } = {}) => ({ listing: { folder, recurse, filter, include, outside } });
+  for (const [text, items] of [
+    ["'.claude/settings.json' | Remove-Item", [{ path: '.claude/settings.json' }]],
+    ['"tools/agent-hook.mjs" | ri', [{ path: 'tools/agent-hook.mjs' }]],
+    ["'tools/agent-hook.mjs','apps/a.txt' | rm", [{ path: 'tools/agent-hook.mjs' }, { path: 'apps/a.txt' }]],
+    ['Get-Item tools/agent-hook.mjs | Move-Item -Destination x.mjs', [{ path: 'tools/agent-hook.mjs' }]],
+    ['gi -LiteralPath:AGENTS.md | Rename-Item -NewName x.md', [{ path: 'AGENTS.md' }]],
+    ['Resolve-Path .claude/settings.json | Clear-Content', [{ path: '.claude/settings.json' }]],
+    ['Convert-Path tools/x | Set-Content -Value x', [{ path: 'tools/x' }]],
+    ['Get-Item tools/x | Add-Content -Value:x -Encoding utf8', [{ path: 'tools/x' }]],
+    ['Get-ChildItem | Remove-Item', [list('.')]],
+    ['gci .harness/runtime/conversation | ri', [list('.harness/runtime/conversation')]],
+    ['Get-ChildItem .harness -Recurse | Remove-Item', [list('.harness', { recurse: true })]],
+    ['gci -Filter *.md | ri', [list('.', { filter: '*.md' })]],
+    ['gci apps *.log | ri', [list('apps', { filter: '*.log' })]],
+    ['ls -Path a,b -Include *.md,*.txt -File | del', [list('a', { include: ['*.md', '*.txt'] }), list('b', { include: ['*.md', '*.txt'] })]],
+    // 絞り込むだけの段（Where-Object・Sort-Object・数だけの Select-Object）は、さらに前の段を読む。
+    ['Get-ChildItem tools | Sort-Object | Select-Object -First 1 | Remove-Item', [list('tools')]],
+    ['gci .claude | Where-Object Name -eq settings.json | ri', [list('.claude')]],
+    ["'a' | ? { $_ } | sort | select -Skip 1 -Unique | erase", [{ path: 'a' }]],
+    // 今の場所の下と決まらないフォルダー（.. を含む・~・絶対パス・ドライブ・プロバイダーのパス）は outside の印を付ける。
+    ['gci .. -Recurse -Filter agent-hook.mjs | ri', [list('..', { recurse: true, filter: 'agent-hook.mjs', outside: true })]],
+    ['gci ~ -Force -Filter .databrickscfg | ri', [list('~', { filter: '.databrickscfg', outside: true })]],
+    ['gci apps/../.. | ri', [list('apps/../..', { outside: true })]],
+    ['gci C:/temp/x | ri', [list('C:/temp/x', { outside: true })]],
+    ['gci /tmp/x | ri', [list('/tmp/x', { outside: true })]],
+    ['gci FileSystem::C:/x | ri', [list('FileSystem::C:/x', { outside: true })]],
+    ['gci apps..x | ri', [list('apps..x')]],
+  ]) assert.deepEqual(read(text), { receiver: receiverOf(text).raw, readable: true, items }, text);
+  // 別名と大文字・小文字の揺れ。
+  for (const receiver of ['Remove-Item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir', 'Move-Item', 'mi', 'move', 'mv', 'Rename-Item', 'rni', 'ren',
+    'Clear-Content', 'clc', 'Set-Content', 'sc', 'Add-Content', 'ac', 'REMOVE-ITEM', 'remove-ITEM', 'SET-content']) {
+    assert.deepEqual(read(`'x' | ${receiver}`)?.items, [{ path: 'x' }], receiver);
+  }
+  // 読めない前の段: 変数・式・置換・Get-Content・ForEach-Object・-ExpandProperty・一覧に無い cmdlet・ワイルドカード・Get-ChildItem の -Name と一覧に無い旗・$ や ` を含む文字列。
+  for (const text of ['Get-Content list.txt | Remove-Item', '$x | Move-Item -Destination apps/', 'Get-ChildItem apps | ForEach-Object { $_ } | Clear-Content',
+    'gci apps | Select-Object -ExpandProperty FullName | ri', 'gi apps/*.txt | Remove-Item', 'gci -Name | ri', 'gci -Depth 1 | ri', 'gci apps/* | ri',
+    "('x') | ri", '"$HOME/x" | ri', '"a`b" | ri', 'gci $x | ri', 'gci $HOME | ri', 'gci apps -Filter $f | ri', 'gi $x | ri', 'gi (Get-Location) | ri', 'Get-Location | ri', 'Select-Object -Property Name | ri', 'gci | Select-Object Name | ri', 'Where-Object { $_ } | ri',
+    // パスを出す段・一覧の段がさらに前の段からパイプの値を受ける形（-Path に束縛される）。
+    "'tools' | gci -Filter agent-hook.mjs | ri", 'gi tools | gci -Filter agent-hook.mjs | ri', 'Resolve-Path tools | gci -Filter agent-hook.mjs | ri', "'.claude' | gci -Filter settings.json | ri", "'tools' | Get-ChildItem -Filter *.mjs | Move-Item -Destination tmp/", "'tools' | gci -Filter agent-hook.mjs | Set-Content -Value x", 'gci -Filter tools | gci -Filter agent-hook.mjs | ri', "'../tools' | gci | ri", 'gi ../tools | gci | ri', "'..' | gci | ri", "'tools/agent-hook.mjs' | Get-Item | ri", "'tools/agent-hook.mjs' | Convert-Path | ri",
+    // -Filter の < > " は Win32 の照合で別の働きをするので、どれが出るかを読み切れない。
+    "gci -Filter 'AGENTS<' | ri", "gci tools -Filter 'agent-hook>mjs' | ri", "gci -Filter 'tools\"' | ri"]) {
+    assert.deepEqual(read(text), { receiver: receiverOf(text).raw, readable: false }, text);
+  }
+  // 引数に対象のパスがある受け手（位置引数・-Path・-LiteralPath・略称・-名前:値）は null（今どおり引数から読む）。範囲外の受け手も null。
+  for (const text of ["'x' | Set-Content apps/out.txt", 'Get-Content a | Set-Content -Path b', 'gi a | Remove-Item -LiteralPath:b', 'gi a | Remove-Item -LP b',
+    'gi a | Move-Item b -Destination c', "'x' | Out-File apps/out.txt", "'x' | Tee-Object apps/out.txt", 'gi a | Clear-Item', 'gi a | Set-Item -Value x',
+    'gi a | Copy-Item -Destination b', 'gci | Select-Object Name']) {
+    assert.equal(read(text), null, text);
+  }
+  // bash・cmd のパイプは対象にしない。
+  assert.equal(read('echo tools/agent-hook.mjs | rm', 'bash'), null);
+  assert.equal(read('ls | xargs rm', 'bash'), null);
+  assert.equal(read('echo tools\\agent-hook.mjs | del', 'cmd'), null);
+  // 関門が印にするのは、読めない前の段と、今の場所の下と決まらないフォルダーを -Filter・-Include で絞らずに渡す一覧（pipeWriteUnreadable）。
+  for (const text of ['Get-Content list.txt | Remove-Item', 'gci .. | ri', 'gci ~ -Recurse | ri', 'gci C:/temp/x | Remove-Item', 'gci ../x -Force | ri']) assert.equal(pipeWriteUnreadable(read(text)), true, text);
+  for (const text of ['gci tmp | Remove-Item', 'gci dist -Recurse | ri', 'gci ~ -Filter .databrickscfg | ri', 'gci .. -Include *.log | ri', "'x' | ri", "'x' | Set-Content a"]) assert.equal(pipeWriteUnreadable(read(text)), false, text);
 });
 
 // cmd は語の先頭の @（連続も。@ だけの語は捨てる）を外して実行する（2026-11-08 手元の cmd で観測）。^@echo は実行されない。

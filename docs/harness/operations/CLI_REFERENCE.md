@@ -21,6 +21,14 @@ node tools/harness.mjs docs reformat-check --plan <フォルダー> [--json]    
 
 照合の要点: 見出しの移した先は `path#節` だけ（節の文字を変えたら「理由・備考」が必須）。表のキーは移した先にキーの文字列が、受入条件は旧と同じ本文（空白の違いは無視）が要る。`path` だけの移した先は「変更の履歴」と質問台帳の節の外を探し、質問台帳の節を指せるのは質問 `Q-xx` だけ。同じ文字の見出しが複数ある節は指せない。両方のコマンドは、承認待ち（`gate_status: pending`）の作業記録があると警告に一覧を出す（終了コードは変えない）。照合するのは inventory の項目だけで、箇条書き・説明文などは独立レビューが確かめる。
 
+要件定義の形 3 への移行: 旧形式・形 2 の要件定義を形 3（`doc_format: 3`）の正本の組へ移す時に使う。利用者が了承した時だけ、ハーネスの更新の中では使わず、更新の後に別の作業として行う。凍結中・進行中・依頼の記録の無い要件定義は移さない。手順・了承・書き直しの決まり・確定の後の承認のやり直しは[要件定義を形 3 の正本の組へ移す](REQUIREMENTS_MIGRATION.md)。
+
+```text
+node tools/harness.mjs docs migrate-plan [--out <フォルダー>] [--doc <path>…] [--design <path>…]   # before/・inventory.json・対応表.md・ID の対応.md・了承の一覧.md（形 3 の組が無ければ組の下書きと番号の記録も）を work/evidence/ の直下の新しいフォルダー（既定 work/evidence/<YYYY-MM-DD>-要件の形3への移行/）に書く。docs/product/ は変えない。番号の重なり・定義の無くなる ID・上限を超える番号・読めない審判の記録で止まる
+node tools/harness.mjs docs migrate-check --plan <フォルダー> [--tier 2|3] [--json]   # 写しの hash・対応表・移した先・受入条件の本文・出どころ・front matter・形 3 の点検を照合（書かない）。すべて満たす時だけ終了 0、満たさなければ一覧を出して終了 1
+node tools/harness.mjs docs migrate-apply --plan <フォルダー> [--tier 2|3] [--json]   # 照合が通った時だけ確定（依頼の記録の段・作るものの承認の受領証の取り消し・承認待ちへ戻す・移行の作業記録と計画への結び直し）。照合が失敗すれば何も書かない
+```
+
 `node tools/harness.mjs check` は役割のフォルダーの設計書の形も確かめる。新しい形（`doc_format: 2`）の文書の誤り（変更の履歴の節・見出し・日付・位置、役割の図と表の節、図の種類、閉じていない囲み、ディシジョンテーブルの列、理由の無い `該当なし`）は指摘になり失敗する。旧形式の件数と、本文の経緯らしき記述（日付付きの箇条書き・「から変更」など）は stdout の警告だけで、終了コードは変えない。
 
 審判: `node tools/harness.mjs verdict init|check add|check remove|run|status|revise --session ID` は、accepted 要件の受入条件ごとに検査コマンド（argv）を登録し、合否を検査の終了コードだけで `work/verdict/ID.json` に記録する。検査ファイルは `check add` の前に置く（`argv` 中の案件内の path の形のファイルが無ければ拒否）。`verdict run [--task ID] [--ac AC-01]` は fail ありで終了 1、拒否・stale・drift（承認で固定したファイルが変わった）で 2。`verdict run --expect-fail` は全件 fail を確かめて `baseline` を書く（AC ごとの記録を持ち、検査と検査ファイルが変わっていない AC は走らせずに前回の確認を引き継ぐ。報告の `ran` / `carried`）。要件が変わった後は `verdict init --reset`（承認済みなら先に `revise`）。人の関門は `approval create --gate verdict-contract`（承認後は要件・テスト仕様・ベンチマーク・検査ファイルを hook が凍結し、`check add / remove` を拒否。変えるなら `verdict revise --reason`）。検査の種類として `benchmark run --spec PATH --profile P --warehouse W [--min-pass 0.8] [--fixture DIR]`（正解 SQL と対象 SQL の結果集合の比較。合格率未満で 1、失敗で 2）と `expect run --pipeline 名前またはID --profile P --warehouse W [--max-failed 0]`（Lakeflow expectations の `failed_records` 合計。上限超えで 1、update 無しで 2。読むだけ）がある。形式・凍結・task の done との順序・未確認の事項は[審判の使い方](VERDICT.md)。`verdict run --cwd DIR` は検査の argv を DIR で起こす（verdict JSON・承認・drift・`result`・ログは本線のまま。DIR は案件の中の既存フォルダーだけで、外・存在しない path・ファイルは拒否。`--expect-fail` とは併用できない）。DIR が root 以外の時に記録した result は `cwd` 付きになり、task の done と依存の確認では pass と数えない（本線で `--cwd` なしで回し直す）。drive の worktree の審判は同じ検査を記録しない run で回す。
@@ -89,6 +97,28 @@ node tools/harness.mjs intake approve --id INTAKE_ID --via chat --quote "この�
 人の判断の問いは、人が言った言葉か、人に見せて了承された案だけを人の答えにします。資料・推測で埋めた物は `--via agent` の案として記録し、承認の前にまとめて人に見せ、人の 1 回の了承の原文（`--via chat --quote`）でそれぞれを記録し直します。`intake approve` は、人の判断の問いが人の経路で答えられていない間は断り、人に聞く問いの ID を出します。承認の時には記録済みの `chat` の答えを、答えを記録した会話の記録と照らし直すので、その記録が消えた時・provider を替えた後・別の PC では断られます。その時は前の答えをまとめて案として見せ、人の 1 回の了承で記録し直します。承認の `--via chat --quote` は、答えを記録した後に人が言った言葉を引きます。駆動役やループの無人の実行では `--via chat` は使えません。`--evidence` は任意の補足として受け付けます。
 
 日本語titleだけでも作成可能。文書の名前は `--title` から付きます（例: `受注API-要件定義.md`）。`--name` は日本語の業務名で、同じ題名とぶつかる時だけ渡します。英字のスラッグにしません（題名が日本語なのに `--name` が日本語の文字（かな・漢字）を含まなければ、文書を作らずに止まります）。名前の決まりは [DOCUMENTATION_STANDARD](DOCUMENTATION_STANDARD.md) の「文書の名前」。資料はrepo内・許可拡張子・50MB以下。material questionsに回答し、feature固有の受入条件をrequirementに定義してから承認します。`intake approve` が固定する文書（`artifactHashes` に sha256 を入れ、frontmatter を `accepted` にする）は、その機能の要件定義・機能設計と、新しい依頼ではベンチマーク（`docs/product/requirements/<機能名>-ベンチマーク.md`）です。ベンチマークの無い旧形式の依頼は要件定義・機能設計の 2 件のまま。承認の時に表の中身は検査しません（中身は審判の `benchmark run` が見ます）。資料からの回答と人の決定を区別し、エージェントが本人を名乗って承認してはいけません。
+
+### 形 3 の要件（段 2・3 の依頼）
+
+段 2・3 の依頼は `--tier` を付けて作り、要件を形 3（`doc_format: 3`）の正本の組（`docs/product/requirements/`。製品に 1 組）にします。`--tier` を省くと形 2 の要件定義を作ります。進め方は `define-work` の「形 3 の要件定義」。
+
+```text
+node tools/harness.mjs intake create --title "受注管理" --summary "受注の登録と出荷の連携" --tier 2
+node tools/harness.mjs requirements id --kind REQ --count 3
+node tools/harness.mjs requirements views --tier 2 --write
+node tools/harness.mjs requirements check --tier 2
+node tools/harness.mjs requirements import --tier 2 --file 書き出し.json
+node tools/harness.mjs intake question add --id INTAKE_ID --question "取消は誰が行うか" --owner human --issue ISS-03
+node tools/harness.mjs intake approve --id INTAKE_ID --via chat --quote "この内容で承認します。"
+```
+
+- `requirements id --kind G|REQ|BR|NF|FN|UI|DATA|EX|ISS|Q|AC [--count N]`: 正本に行を足す時の採番。配った番号を `docs/product/requirements/番号の記録.json` に残し、消した番号を採り直さない。正本の組がある案件だけ。
+- `requirements views --tier 2|3 [--write]`: 正本から表示（`docs/product/requirements/表示/` の回答用紙・回答の画面・承認の 1 枚・要求一覧・追跡表・前提の台帳・点検の結果・取り出し・絵）を作る。`--write` が無ければ違いだけを出し、違えば終了コード 1。
+- `requirements check --tier 2|3`: 正本の組の点検（表示との一致、回答の記録の取り込みの照合、承認した取り出しが承認の後に変わった要確認 `approval-scope-changed` を含む）。失敗が 1 件でもあれば終了コード 1。
+- `requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]`: 回答の画面の書き出しを回答の記録に足す。版が違えば断り、同じ書き出しは 2 回足さない。board の回答の頁は `--board-receipt` 付きでこれを呼ぶ（[PROJECT_BOARD](PROJECT_BOARD.md) の「要件の回答の頁」）。
+- `requirements prototype set --screen UI-NN --url URL | clear | show`: 手元で動かしている試作の画面の URL を、画面ごとに `.harness/runtime/prototype-links.json`（Git の外）に記録する。board の回答の頁の「試作の画面を開く」に出る。許すのは http か https で、host が `localhost`・`127.0.0.1`・`[::1]` の URL だけ（利用者名とパスワード・`?`・`#`・2,048 字を超える物は断る）。host は書いた文字のまま `localhost`・`127.0.0.1`・`[::1]`（大文字と小文字は問わない）。`127.1` などの別の書き方、空白・制御文字・`\` は断る。画面 ID は正本の「機能と画面」にある物だけ。正本と表示は変えない。形 3 の正本の組がある案件だけ。
+- `intake question add --id ID --question TEXT [--owner human|agent] [--issue ISS-NN] [--category 小文字]`: 質問台帳に問いを後から足す（`--issue` は形 3 だけ）。答えは `intake answer` で記録する。
+- `intake approve` は、形 3 では承認を止める未決・作る前に決める重い問いへの画面からの答えの無さ・印の無い重い前提のどれかが残れば断ります（`表示/承認の1枚-<まとまり>.md` で数を見ます）。
 
 ```text
 node tools/harness.mjs approval create --session SESSION_ID --gate ui-mock --actor 利用者名 --evidence work/evidence/mock-review.md --artifact apps/sales/src/App.tsx --artifact apps/sales/src/fixtures.ts --ui-contract docs/product/ui/売上管理-画面契約.json

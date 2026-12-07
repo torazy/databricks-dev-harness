@@ -1016,3 +1016,182 @@ test("版の案内と検証状況に、公開の読者に要らない内部の�
   }
   assert.deepEqual(found, [], "版の案内・検証状況から内部の事情を外す");
 });
+
+test("案件の board の使い方に「要件の回答の頁」の節があり、見立ては最初の答えの後・受領の置き場・取り込みは CLI・守りと限界・控えの道との違いを書く", async () => {
+  const text = await readFile(join(root, "docs/harness/operations/PROJECT_BOARD.md"), "utf8");
+  assert.match(text, /^## 要件の回答の頁$/m);
+  const section = text.split(/^## 要件の回答の頁$/m)[1].split(/^## /m)[0];
+  for (const phrase of ["AI の見立ては最初の答えの後", "work/evidence/board/requirements/", "取り込みは CLI が書く", "--board-receipt", "Content-Security-Policy", "限界", "控えの道（file）との違い"]) {
+    assert.ok(section.includes(phrase), phrase);
+  }
+});
+
+// 形 3 の要件定義の手順: define-work に工程 1〜8（要件で言う段 1〜8）と画面で答える節があり、承認済みの決定と食い違う依頼では止まって人に聞く。
+// 工程は番号付きの行にしない（手順 1〜8 の番号付きの行を固定する試験があるため）。生成物は正本と同じ節を持つ（統合の後に agent-assets:sync で作る）。
+test("define-work に形 3 の要件定義の節があり、工程 1〜8・画面で答える節・食い違いで止まる決まりを書き、生成物も同じ節を持つ", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  const sectionOf = text => {
+    const start = text.indexOf("\n## 形 3 の要件定義（段 2・3 の依頼）\n");
+    if (start < 0) return "";
+    const rest = text.slice(start + 1);
+    const end = rest.slice(3).search(/^## /m);
+    return end < 0 ? rest : rest.slice(0, end + 3);
+  };
+  const define = await read("harness/skills/define-work/SKILL.md");
+  const section = sectionOf(define);
+  assert.ok(section, "define-work: 形 3 の要件定義の節がある");
+  assert.match(section, /^### 工程（要件で言う段 1〜8。依頼の大きさの段とは別）$/m);
+  assert.match(section, /^### 人が画面で答える$/m);
+  // 工程 1〜8 は「- 工程 N 名前:」の箇条で、要件の段の名前の順に並ぶ。
+  const names = ["依頼", "候補の全体", "聞き取り", "書くたびの検査", "批評", "試作と文書の分け", "承認", "承認の後の変更"];
+  assert.deepEqual(section.split("\n").filter(line => /^- 工程 \d /.test(line)).map(line => line.match(/^- 工程 (\d) ([^:]+):/)?.slice(1).join(" ")), names.map((name, index) => `${index + 1} ${name}`));
+  // 段 1 は形 3 を使わず、段 2・3 は --tier で作る。
+  assert.match(section, /段 1 は小さな修正[^\n]*形 3 を使わない/);
+  assert.match(section, /`--tier 2` か `--tier 3`[^\n]*`doc_format: 3`/);
+  // 実在するコマンドで書く。
+  for (const phrase of ["requirements id --kind", "requirements views --tier 2|3 --write", "requirements check --tier 2|3", "requirements import --tier 2|3 --file", "intake question add --id ID", "intake approve --id ID --via chat --quote", "node tools/harness.mjs board", "approval-scope-changed", "answer-not-reflected"]) {
+    assert.ok(section.includes(phrase), `define-work の形 3 の節: ${phrase}`);
+  }
+  // 批評は別の文脈の読み手が出し、人には人にしか答えられない物だけを持って行く。
+  assert.match(section, /^- 工程 5 批評: [^\n]*別の文脈の読み手[^\n]*これだけで作れるか[^\n]*この画面だけで答えられるか[^\n]*人にしか答えられない[^\n]*3 つ目だけ/m);
+  // 聞き方: 1 回の画面は 10 問・30 分まで。答えの無い問いは「確かめていない」。
+  assert.match(section, /10 問・30 分まで/);
+  assert.match(section, /「確かめていない」と数え/);
+  // 承認の後の変更: 変更の記録の置き場と節、取り出しで読む範囲、食い違いでは止まって人に聞く。
+  const change = section.split("\n").find(line => line.startsWith("- 工程 8 承認の後の変更:")) ?? "";
+  assert.match(change, /`docs\/product\/requirements\/変更\/NNNN-<題>\.md`[^\n]*`part: 変更`[^\n]*`## 依頼の原文`・`## 何を変えるか`・`## 触れる ID`/);
+  assert.match(change, /`表示\/取り出し-<まとまり>\.md`/);
+  assert.match(change, /承認済みの決定と新しい依頼が食い違ったら、依頼を古い決定に黙って合わせず、止まって、どちらを変えるか人に聞く/);
+  // 画面で答える節: 画面の作り方・渡し方（主の道と控えの道）・取り込んだ後の反映と点検。会話で重い問いに答えさせない。
+  const screen = section.split(/^### 人が画面で答える$/m)[1] ?? "";
+  for (const heading of ["- 画面の作り方:", "- 渡し方（主の道）:", "- 渡し方（控えの道）:", "- 取り込んだ後の反映と点検:"]) assert.ok(screen.includes(heading), `画面で答える節: ${heading}`);
+  assert.match(screen, /会話で重い問いに答えさせない/);
+  assert.match(screen, /書き出しや受領を AI が作らない/);
+  // 形 2 の手で写す指示は残し、形 3 では取り込みの CLI が回答の記録へ足すと続ける。
+  assert.match(define, /`intake answer` は回答を[^\n]*質問台帳[^\n]*本文の該当箇所[^\n]*書き換えて反映[^\n]*形 3 の要件では、人の答えは取り込みの CLI（`requirements import`）が回答の記録へ足し/);
+  // --tier の案内は define-work だけが持つ。orchestrate-work は段 1 の依頼でも読むので、形 3 の話を足さない（段 1 の手順の案内の字数を増やさない）。
+  const orchestrate = await read("harness/skills/orchestrate-work/SKILL.md");
+  assert.match(orchestrate, /intake create --title "\.\.\." --summary "\.\.\."` で要件・設計・計画・作業記録のたたき台を作る。確認した/);
+  assert.doesNotMatch(orchestrate, /--tier|形 3|doc_format/);
+  // 生成物（Claude Code・Copilot 用の写し）も同じ節を持つ。
+  for (const path of [".claude/skills/define-work/SKILL.md", ".github/skills/define-work/SKILL.md"]) {
+    assert.equal(sectionOf(await read(path)), section, `${path}: 形 3 の要件定義の節が正本と同じ`);
+  }
+});
+
+// 運用の文書の形 3 の節: 案件の索引との関係、更新での扱い、board の回答の頁の守り、コマンド一覧。
+test("運用の文書に形 3 の要件の節があり、索引との関係・更新での扱い・回答の頁の守り・コマンドを書く", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  const sectionOf = (text, heading) => text.split(new RegExp(`^${heading}$`, "m"))[1]?.split(/^## /m)[0] ?? "";
+  // 案件の索引: 関係は正本の下流の行に 1 回だけ書き、索引の relations に写さない。表示と点検は requirements の道具。
+  const index = await read("docs/harness/operations/PROJECT_INDEX.md");
+  assert.match(index, /^## 形 3 の要件との関係$[\s\S]*^## 費用・互換性・未実装$/m);
+  const relation = sectionOf(index, "## 形 3 の要件との関係");
+  for (const phrase of ["`doc_format: 3`", "下流の側の行に 1 回だけ", "`relations` に写しません", "requirements views --tier 2|3 --write", "docs/product/requirements/表示/", "requirements check --tier 2|3", "任意のまま", "harness:item", "形 3 の正本の表は読みません", "approval-scope-changed"]) {
+    assert.ok(relation.includes(phrase), `PROJECT_INDEX の形 3 の節: ${phrase}`);
+  }
+  // 安全な更新: 更新は形を移さない。新しい雛形は新しい依頼にだけ効く。設計書の形は 2 と 3 を今の形と数え、表示を数えない。作り直しの対象外。
+  const safe = await read("docs/harness/operations/SAFE_LOCAL_UPDATE.md");
+  assert.match(safe, /^## 更新後の検査とレポート$[\s\S]*^## 形 3 の要件の扱い$[\s\S]*^## 更新のcommit$/m);
+  const handling = sectionOf(safe, "## 形 3 の要件の扱い");
+  for (const phrase of ["更新は形を移しません", "`docs/product/` に触れない", "intake create --tier 2|3", "新しい依頼にだけ効きます", "`doc_format: 2` と `doc_format: 3`", "docs/product/requirements/表示/", "設計書に数えません", "requirements check --tier 2|3", "docs reformat-plan", "対象になりません"]) {
+    assert.ok(handling.includes(phrase), `SAFE_LOCAL_UPDATE の形 3 の節: ${phrase}`);
+  }
+  assert.match(safe, /^- 設計書の形: [^\n]*`doc_format: 2` か `doc_format: 3`/m);
+  // board の回答の頁の守りは、待ち受けが 127.0.0.1 だけであることを含む。
+  const board = await read("docs/harness/operations/PROJECT_BOARD.md");
+  const answer = sectionOf(board, "## 要件の回答の頁");
+  assert.match(answer, /^- 守り: [^\n]*127\.0\.0\.1 だけ/m);
+  // コマンド一覧: 形 3 の節に requirements の 4 つと --tier・問いの追加がある。
+  const cli = await read("docs/harness/operations/CLI_REFERENCE.md");
+  assert.match(cli, /^### 形 3 の要件（段 2・3 の依頼）$/m);
+  for (const line of [/^node tools\/harness\.mjs intake create [^\n]*--tier 2$/m, /^node tools\/harness\.mjs requirements id --kind /m, /^node tools\/harness\.mjs requirements views --tier 2 --write$/m, /^node tools\/harness\.mjs requirements check --tier 2$/m, /^node tools\/harness\.mjs requirements import --tier 2 --file /m, /^node tools\/harness\.mjs intake question add --id /m]) {
+    assert.match(cli, line);
+  }
+  // 文書のコマンドは help に実在する。
+  const harness = await read("tools/harness.mjs");
+  for (const line of [/^  intake create [^\n]*\[--tier 2\|3/m, /^  requirements id --kind /m, /^  requirements views --tier 2\|3 \[--write\]/m, /^  requirements check --tier 2\|3/m, /^  requirements import --tier 2\|3 --file /m, /^  intake question add --id ID --question TEXT/m]) {
+    assert.match(harness, line);
+  }
+});
+
+test("要件定義を形 3 へ移す手順書に節があり、作り直しの手順書・更新の手順書・コマンド一覧・文書標準と skill から指される", async () => {
+  const read = (path) => readFile(join(root, path), "utf8");
+  const guide = await read("docs/harness/operations/REQUIREMENTS_MIGRATION.md");
+  for (const heading of ["いつ使うか", "移さない物", "前提と順番", "1. 計画を作る", "2. 利用者の了承を得る", "3. 書き直す", "4. 照合する", "5. 照合の後に独立レビューを受ける", "6. 確定する", "7. 確定の後", "限界"]) {
+    assert.match(guide, new RegExp(`^## ${heading.replace(/\./g, "\\.")}$`, "m"), heading);
+  }
+  // 手順の要点: 3 つの入口、下書きを写してから書く、移した先は path#節、出どころの形、合意待ち、穴は AI が埋めない、照合の後の独立レビューで種類を比べる、表示の作り直し、会話での記録し直し。
+  for (const expected of [/node tools\/harness\.mjs docs migrate-plan/, /node tools\/harness\.mjs docs migrate-check --plan/, /node tools\/harness\.mjs docs migrate-apply --plan/, /`--design`/,
+    /下書きの組[^\n]*`docs\/product\/requirements\/` へ写してから書き直す/, /`path#節`/, /「移行（第 N 回の M 行目）」/, /「合意待ち」/, /AI が中身を埋めずに[^\n]*「穴」/,
+    /「種類」と移した先の節を旧と比べる/, /requirements views --tier 2\|3 --write/, /前提の台帳の分類/, /主に読むまとまり/, /案件の会話で利用者の 1 回の了承/, /AI が代わりに記録を作らない/,
+    /設計書を形 3 の正本の組に取り込むことは、次の版で行う/, /\[設計書の作り直し\]\(DOCUMENT_REFORMAT\.md\)/, /上限 1,000,000/]) assert.match(guide, expected);
+  // 移さない物の表に、道具が外す場合（ベンチマーク・依頼の記録が 2 件以上）がある。--tier の例は段を決め打ちせず、省いた時の段を書く。
+  assert.match(guide, /^\| 依頼の記録が 2 件以上ある要件定義 \| どの承認に結ぶか決まらない/m);
+  assert.match(guide, /^\| ベンチマーク（`<機能名>-ベンチマーク\.md`） \| [^\n]*形 3 にせず形 2 のまま置く/m);
+  assert.match(guide, /docs migrate-check --plan [^\n]* --tier 2\|3$/m);
+  assert.match(guide, /docs migrate-apply --plan [^\n]* --tier 2\|3$/m);
+  assert.match(guide, /`--tier`（2 か 3）は、省くと[^\n]*段のある依頼の記録のうち作った時刻が最も新しい物の段を使い[^\n]*段のある依頼の記録が無い時だけ[^\n]*渡す必要がある/);
+  assert.doesNotMatch(guide, /--tier 2(?!\|)/, "--tier の例を段 2 に決め打ちしない");
+  // 配る文書に開発元だけの文書のパスと項目の ID を書かない。
+  assert.doesNotMatch(guide, /docs\/development\/|HM-\d{4}/);
+  const link = /\]\(REQUIREMENTS_MIGRATION\.md\)/;
+  for (const path of ["DOCUMENT_REFORMAT.md", "SAFE_LOCAL_UPDATE.md", "CLI_REFERENCE.md", "DOCUMENTATION_STANDARD.md"]) assert.match(await read(`docs/harness/operations/${path}`), link, path);
+  const cli = await read("docs/harness/operations/CLI_REFERENCE.md");
+  for (const command of ["migrate-plan", "migrate-check --plan", "migrate-apply --plan"]) assert.match(cli, new RegExp(`node tools/harness\\.mjs docs ${command}`), command);
+  const skillLink = /\]\(\.\.\/\.\.\/\.\.\/docs\/harness\/operations\/REQUIREMENTS_MIGRATION\.md\)/;
+  const update = await read("harness/skills/update-harness/SKILL.md");
+  assert.match(update, skillLink);
+  assert.match(update, /形 3 の正本の組へ移す道もある[^\n]*更新の中では移さず、別の作業として利用者に提案する/);
+  const define = await read("harness/skills/define-work/SKILL.md");
+  assert.match(define, /^- 工程 1 依頼: [^\n]*既存の機能の要件定義が旧形式か形 2 なら[^\n]*形 3 へ移すこと[^\n]*REQUIREMENTS_MIGRATION\.md[^\n]*別の作業として利用者に提案する/m);
+  assert.match(define, skillLink);
+});
+
+// 試作の画面の渡し方: 会話では Markdown のリンク、形 3 では回答の頁の「試作の画面を開く」。HTML と会話の使い分け、画面設計の経路。
+test("試作の画面の渡し方: mock-ui・define-work・文書標準・画面設計の雛形・board の使い方に、会話のリンクと回答の頁の試作のリンクと HTML と会話の使い分けがある", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  // mock-ui: 配置の相談の手順 4（見せる所）の字下げの段落に、リンクの形・コード表記で囲まない・確かめてほしいこと・形 3 の記録・起動のコマンド。
+  const mock = await read("harness/skills/mock-ui/SKILL.md");
+  assert.deepEqual(mock.split("\n").filter(line => /^## /.test(line)), ["## 既存画面の小さな見た目の変更（修正の大きさ「小」）", "## 配置・動きを段階的に相談する", "## 指標・切り口の手動プロトタイプ", "## 操作の確認と正式な承認", "## アプリの初期化が必要な時だけ"], "mock-ui の節は足さない");
+  const consult = mock.split("## 配置・動きを段階的に相談する")[1].split("\n## ")[0];
+  const step4 = consult.split(/^4\. /m)[1].split(/^5\. /m)[0];
+  const show = step4.split("\n").find(line => /^ {3}\S/.test(line) && line.includes("Markdown のリンク")) ?? "";
+  for (const phrase of ["`[画面の名前（画面 ID）](http://localhost:ポート/経路)`", "URL をコード表記（バッククォート）で囲まない", "どの画面をどの順に見るか", "何を確かめてほしいか", "形 3 の要件がある時は `node tools/harness.mjs requirements prototype set --screen UI-NN --url http://localhost:ポート/経路`", "「board の回答の頁からも開けます」", "起動のコマンド"]) assert.ok(show.includes(phrase), `mock-ui の手順 4: ${phrase}`);
+  // define-work: 画面で答える節に、HTML と会話の使い分けと、試作を見て決める問いのリンク。
+  const define = await read("harness/skills/define-work/SKILL.md");
+  const screen = define.split(/^### 人が画面で答える$/m)[1] ?? "";
+  const choose = screen.split("\n").find(line => line.startsWith("- HTML と会話の使い分け:")) ?? "";
+  for (const phrase of ["人と認知を合わせること", "1 件だけの単純な問いで文字で足りる物は、会話で聞いてよい", "重い問いは除く", "形 3 では、会話で聞いた答えも正本に入れる前に画面で本人に確かめる（下の守ること）", "取り違えやすい物", "入力の手間", "見比べる物は HTML で聞く", "業務の流れ・画面の移り変わりの図", "比べる絵"]) assert.ok(choose.includes(phrase), `define-work の使い分け: ${phrase}`);
+  const prototype = screen.split("\n").find(line => line.startsWith("- 試作を見て決める問い:")) ?? "";
+  for (const phrase of ["回答の頁から試作を開けるようにする", "`node tools/harness.mjs requirements prototype set --screen UI-NN --url http://localhost:ポート/経路`", "「試作の画面を開く」", "Markdown のリンク"]) assert.ok(prototype.includes(phrase), `define-work の試作のリンク: ${phrase}`);
+  // 文書標準: 言葉に使い分け、画面設計の行に画面ごとの経路。
+  const standard = await read("docs/harness/operations/DOCUMENTATION_STANDARD.md");
+  const words = standard.split(/^## 言葉$/m)[1].split(/^## /m)[0];
+  assert.match(words, /^- HTML と会話の使い分け: 人に HTML で確かめる目的は、人と認知を合わせること。1 件だけの単純な問いで文字で足りる物は、会話で聞いてよい（重い問いは除く）。[^\n]*取り違えやすい物[^\n]*HTML で聞き[^\n]*図と比べる絵を使う。$/m);
+  const uiRow = standard.split("\n").find(line => line.startsWith("| 機能ごと | `docs/product/ui/<機能名>-画面設計.md` |")) ?? "";
+  assert.ok(uiRow.includes("画面ごとの経路（開き方）"), "文書標準の画面設計の行に経路");
+  // 画面設計の雛形: 列名と開き方の 1 行。
+  const template = await read("harness/templates/product-ui.md");
+  assert.match(template, /^\| 画面・状態 \| 確認に使う画面・部品・経路 \| 合意した配置・動き \| 未決・次に確認すること \| 正式な承認 \|$/m);
+  assert.match(template, /^開き方: アプリの起動のコマンドと、画面ごとの経路（例 `\/orders`）を書く。ホストとポートは PC ごとに違うので、押せるリンクは会話と board の回答の頁で渡す。$/m);
+  // board の使い方: 要件の回答の頁に、試作のリンクの欄・許す宛先・守り・CLI と、緩める物・緩めない物・失う物・見直す条件。
+  const board = await read("docs/harness/operations/PROJECT_BOARD.md");
+  const answer = board.split(/^## 要件の回答の頁$/m)[1].split(/^## /m)[0];
+  for (const phrase of ["- 試作の画面を開く:", "requirements prototype set --screen <画面 ID> --url <URL>", "requirements prototype clear", "requirements prototype show", "`target=\"_blank\"`・`rel=\"noopener noreferrer\"`", "URL の全文", "記録が無ければ欄を出さない", ".harness/runtime/prototype-links.json",
+    "  - 許す宛先: http か https で、host が `localhost`・`127.0.0.1`・`[::1]` の物だけ", "利用者名とパスワード・クエリ（`?`）・`#`・2,048 字を超える物", "`javascript:`・`data:`・`file:`",
+    "  - 守り: CLI が記録する時と、board が頁へ返す時（`/api/requirements/prototypes`", "外した数と理由を頁に出す", "頁の JS も scheme と host を確かめてから href を付ける",
+    "  - 緩める物と緩めない物:", "`Content-Security-Policy` の値", "`Referrer-Policy: no-referrer`", "file の控え", "JS のコードに URL の文字を書かない",
+    "  - 失う物:", "GET で状態を変えるなら", "POST と合言葉で守られている", "  - 見直す条件: 手元のサービスへの GET で意図しない変更が起きた例が 1 件でも出た時。"]) assert.ok(answer.includes(phrase), `PROJECT_BOARD の要件の回答の頁: ${phrase}`);
+  // 実装が書いた形で host を確かめることを、board の使い方の許す宛先とコマンド一覧の行に書く。
+  const writtenHost = "host は書いた文字のまま `localhost`・`127.0.0.1`・`[::1]`（大文字と小文字は問わない）。`127.1` などの別の書き方、空白・制御文字・`\\` は断る。";
+  assert.ok((answer.split("\n").find(line => line.startsWith("  - 許す宛先:")) ?? "").includes(writtenHost), "PROJECT_BOARD の許す宛先: 書いた形の host");
+  const cliLine = (await read("docs/harness/operations/CLI_REFERENCE.md")).split("\n").find(line => line.startsWith("- `requirements prototype set --screen UI-NN --url URL | clear | show`:")) ?? "";
+  assert.ok(cliLine.includes(writtenHost), "CLI_REFERENCE の requirements prototype の行: 書いた形の host");
+  // 生成物（Claude Code・Copilot 用の写し）も正本と同じ段落を持つ（agent-assets:sync で作る）。
+  for (const provider of [".claude", ".github"]) {
+    assert.ok((await read(`${provider}/skills/mock-ui/SKILL.md`)).includes(show), `${provider}: mock-ui の手順 4 の段落`);
+    const copy = await read(`${provider}/skills/define-work/SKILL.md`);
+    for (const line of [choose, prototype]) assert.ok(copy.includes(line), `${provider}: define-work の ${line.slice(0, 20)}`);
+  }
+});

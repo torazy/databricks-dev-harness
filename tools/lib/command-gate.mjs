@@ -10,7 +10,7 @@
 // hook（hook-policy.mjs）は、この関門と今の細かい判定の両方をかけて厳しい方を採る。上限の外でも、関門が deny でなければ細かい判定を締め切り付きで走らせる
 // （ここで「細かい判定をしない」のは、この関門の判定の中の話）。
 import { BUN_BUILTIN, DATABRICKS_COMMANDS, NPM_SCRIPT_SUBCOMMANDS, PNPM_BUILTIN, RUNNER_EXEC_SUBCOMMANDS, SCRIPT_FILE, WRITE_PROGRAMS, YARN_BUILTIN, dangerOf, databricksInvoked, databricksMentions, gitConfigWrite, isAnchor, namesGuardedPlace, nodeRunAt } from './danger-words.mjs';
-import { programName } from './shell-parse.mjs';
+import { parseCommands, pipeWriteUnreadable, pipelineWriteTargets, programName } from './shell-parse.mjs';
 
 // ---- 大きさの上限 ----
 // 値の根拠（試験 tests/command-gate.test.mjs に数値で書く）:
@@ -32,7 +32,7 @@ export const MARKS = Object.freeze({
   expansion: '置換・展開', nesting: '入れ子・ブロック', control: '制御の構文', wrapper: '前置き・別のシェルへの受け渡し', inline: 'インタプリタへの文字列',
   heredoc: 'ヒアドキュメント', config: '実行を設定する書き方', runner: 'ランナーの実行', place: '場所の変化が確定しない', assignment: '一覧に無い代入の前置き',
   background: '単独の &', escape: '逃がし文字', cmd: 'cmd の特別な書き方', drift: '文字の揺れ', quote: "閉じていない引用・$'…'", remote: '遠い場所を指すパス',
-  comment: 'コメント', verbatim: 'PowerShell の --%（行末まで生の文字列）',
+  comment: 'コメント', verbatim: 'PowerShell の --%（行末まで生の文字列）', pipe: 'パイプの入力を受ける書き込み（対象を読み切れない）',
   rule1: '危険な語が段の先頭のプログラムの外にある（規則 1）', rule2: 'データでない引用の中に危険な語がある（規則 2）',
 });
 
@@ -1378,10 +1378,31 @@ export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], pro
   return strongest(measured.map(item => judged(source, { shell: item.shell, product, unattended, size: item.size, lexed: item.lexed })));
 }
 
+// PowerShell のパイプの入力を対象にして書き込む・消す受け手（Remove-Item・Move-Item・Rename-Item・Clear-Content・Set-Content・Add-Content と別名）のうち、
+// 引数に対象が無く、前の段から対象を読めないものの名前（細かい判定と同じ読み方。shell-parse の pipelineWriteTargets・pipeWriteUnreadable。
+// 今の場所の下と決まらないフォルダー（..・~・絶対パス）を絞らずに渡す一覧も、根を知らないここでは読めないものに数える）。
+// 削除の語（受け手の段）と保護したパスの語（前の段）が別の段に分かれ、規則 1 の組にもならないので、印と組の両方にする。
+function unreadablePipeWrites(source, shell) {
+  if (!source.includes('|')) return [];
+  let commands;
+  // 読み分けに失敗した入力は細かい判定が同じ読み方で扱う（ここでは印を足さない）。
+  try { commands = parseCommands(source, { shell }); } catch { return []; }
+  const receivers = [];
+  for (const command of commands) {
+    const piped = pipelineWriteTargets(command);
+    if (pipeWriteUnreadable(piped) && !receivers.includes(piped.receiver)) receivers.push(piped.receiver);
+  }
+  return receivers;
+}
+const PIPE_REWRITE = 'パイプの入力を受ける書き込みは、対象のパスを引数に書くか、`Get-Item パス | …` の形で書き直せば自動で判定できます。';
+
 // 大きさの上限の内側の判定（読み切れない印と危険な語の組）。
 function judged(source, { shell, product, unattended, size, lexed }) {
   const scan = scanCommand(source, { shell }, lexed);
   const { segments, marks, dataSpans } = scan;
+  // パイプの入力を受ける書き込みで、対象を読み切れない形。受け手の名前そのものを危険な語の組（pipe-write）にも数える。
+  const pipeReceivers = unreadablePipeWrites(source, shell);
+  if (pipeReceivers.length) marks.add(MARKS.pipe);
   // 規則 1: 段ごとに、危険な語の組が出てくる段の先頭が、その組の起点のプログラムでない。
   // databricks の組は、databricks が CLI として呼ばれうる時（後ろに命令群の語がある、前置き・制御の語・代入・置換・別名の中か後ろにある。databricksInvoked）
   // だけ数える（ls databricks src・cp -r databricks backup の引数の databricks は数えない）。
@@ -1424,11 +1445,12 @@ function judged(source, { shell, product, unattended, size, lexed }) {
   }
   const loose = marks.has(MARKS.rule1) || marks.has(MARKS.rule2) ? 'name' : marks.has(MARKS.place) || marks.has(MARKS.runner);
   const found = dangerOf(source, { shell, exclude: dataSpans, loose, hiddenFlags: marks.has(MARKS.expansion), product }).groups;
-  const groups = found.some(group => group.id === 'databricks') && proven() ? found.filter(group => group.id !== 'databricks') : found;
+  const kept = found.some(group => group.id === 'databricks') && proven() ? found.filter(group => group.id !== 'databricks') : found;
+  const groups = pipeReceivers.length ? [...kept, { id: 'pipe-write', certain: false, words: pipeReceivers }] : kept;
   const markList = [...marks];
   const certain = groups.some(group => group.certain);
   if (!groups.length || !markList.length) return { action: 'none', kind: 'none', oversize: false, limit: null, size, certain, groups, marks: markList, reason: null, shell };
   const action = unattended ? 'deny' : 'ask';
-  const reason = `危険な語の組（${groupText(groups)}）があり、読み切れない書き方（${markList.join('、')}）を含むため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。分けて単純な形で書き直せば自動で判定できます。`;
+  const reason = `危険な語の組（${groupText(groups)}）があり、読み切れない書き方（${markList.join('、')}）を含むため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。分けて単純な形で書き直せば自動で判定できます。${pipeReceivers.length ? PIPE_REWRITE : ''}`;
   return { action, kind: 'gate', oversize: false, limit: null, size, certain, groups, marks: markList, reason, shell };
 }

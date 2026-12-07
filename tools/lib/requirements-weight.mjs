@@ -6,7 +6,7 @@
 //   multi-unit          結ぶ行が 2 つ以上のまとまりに及ぶ（共有の正本はまとまりに数えない）
 //   business-rule       業務の決まり BR に結ぶ
 //   permission-privacy  種類が権限・セキュリティ・個人情報の要求か非機能に結ぶ
-//   scope               AI が足した機能の要求に結ぶ
+//   scope               AI が足した機能の要求に結ぶ（出どころが移行の要求も、AI の側なのでここに入る。行の重さでは移行を別の理由にする）
 //   blocks-start        承認の列が止める（ほかの理由と違い、AI が書く列から来る。点検は「止めない」の検査でこの理由を使わない）
 // 「結ぶ」は 1 段だけ: 未決の行が指す ID と、未決を指す定義の行（表の行と受入条件）。まとまりの文書の、ID の無い表の行
 // （状態の移り変わり・業務での使われ方など）が未決を指していれば、そのまとまりにも及ぶと数える。
@@ -14,7 +14,9 @@ import { compareCodePoints, compareIds, parseRelationCell } from './requirements
 
 export const ISSUE_WEIGHT_REASONS = Object.freeze(['irreversible', 'multi-unit', 'business-rule', 'permission-privacy', 'scope', 'blocks-start']);
 // 行の重さの理由（rowWeight）。heavy-issue は、例が重い未決（開いている物）に結ぶ時。
-export const ROW_WEIGHT_REASONS = Object.freeze(['irreversible', 'business-rule', 'permission-privacy', 'scope', 'heavy-issue']);
+// migration は、出どころが移行（前の文書から AI が書き直した行。isMigrationSource）の機能の要求と業務の決まり。
+// 種類の列が移行の要求・非機能（irreversible）や、AI が足した機能の要求（scope）とは別の理由にする。
+export const ROW_WEIGHT_REASONS = Object.freeze(['irreversible', 'business-rule', 'permission-privacy', 'scope', 'migration', 'heavy-issue']);
 
 const kindOf = id => id.slice(0, id.indexOf('-'));
 const textOf = value => (value === undefined || value === null || String(value).trim() === '' ? null : String(value).trim());
@@ -23,6 +25,8 @@ const CLOSED_ISSUE = /^(?:決定|決まった|解決|取り下げ|不採用|対�
 const PERMISSION_KIND = /権限|セキュリティ|個人情報/;
 const MIGRATION_KIND = /移行/;
 const SCOPE_KIND = /範囲/;
+// 出どころの括弧の外にあれば人の言葉と見る語（依頼か、台帳・回答の記録の問いの ID）。
+const HUMAN_SOURCE = /依頼|(?<![A-Za-z0-9])Q-\d+/;
 
 /** 未決が開いているか（状態の列が 決定・決まった・解決・取り下げ・不採用・対象外 で始まらない。状態の列が無ければ開いている）。 */
 export function isOpenIssue(issue) {
@@ -30,15 +34,31 @@ export function isOpenIssue(issue) {
 }
 
 /**
- * 出どころが AI の提案か仮定だけか。括弧の中は根拠の注記として見ない（「AI の提案（件数は Q-20）」は AI だけ）。
- * 括弧の外に 依頼 か問い（Q-NN）があれば人の言葉が入っている（「依頼、Q-02。項目は AI の提案」は AI だけではない）。
+ * 出どころが人の言葉を含まないか（AI が足した側か）。括弧の中は根拠の注記として見ない（「AI の提案（件数は Q-20）」は AI だけ）。
+ * 括弧の外に 依頼 か問い（Q-NN）がある時だけ人の言葉が入っていると見る（「依頼、Q-02。項目は AI の提案」は AI だけではない）。
+ * それ以外（空・「—」・未確定・なし・不明・調査・AI の提案・仮定など）は、人の言葉と見分けられないので AI が足した側
+ * （確かめが要る側）に倒す。雛形の初期値「未確定」を書き換え忘れても、確かめの外に出ない。
+ * 「依頼」「Q-NN」と書けば人の言葉と見るのは書いた側の申告で、ここでは確かめない（限界）。
  */
 export function isAiAdded(source) {
   const text = textOf(source);
-  if (text === null) return false;
+  if (text === null) return true;
   const outside = text.replace(/[（(][^（）()]*[）)]/g, ' ');
-  if (/依頼|(?<![A-Za-z0-9])Q-\d+/.test(outside)) return false;
-  return /AI|仮定/.test(outside);
+  return !HUMAN_SOURCE.test(outside);
+}
+
+// 移行の道具が書く出どころ「移行（第 N 回の M 行目）」（半角の括弧と、括弧の無い「移行」も含める）。
+// 先頭がこの形なら、後ろに続く物（画面の印を反映した時の「。画面の印 0123456789ab」など）があっても移行と見る。
+// MIGRATION_SOURCE_PREFIX は先頭の部分だけに当たる（表示の言い換えが、後ろを残すのに使う）。
+export const MIGRATION_SOURCE_PREFIX = /^移行(?:[（(][^（）()]*[）)]|(?=$))/;
+/**
+ * 出どころが移行（既存の要件の文書から形 3 へ移す時に、AI が書き直した行）か。先頭が「移行（…）」か、全体が「移行」で、
+ * 括弧の外に人の言葉が無い（isAiAdded が真）時だけ真。
+ * 形を見るだけで、書いた側の申告を確かめない（isAiAdded と同じ限界）。
+ */
+export function isMigrationSource(source) {
+  const text = textOf(source);
+  return text !== null && MIGRATION_SOURCE_PREFIX.test(text) && isAiAdded(text);
 }
 
 // 要求の種類（列が無ければ null）と、非機能の大項目（無ければ種類）。
@@ -142,8 +162,9 @@ export function issueWeight(model, issueId) {
 /**
  * 要求・業務の決まり・非機能・例の行の重さ（前提の台帳と承認の 1 枚で、AI が足した行を重い・軽いに分ける）。
  * 業務の決まりはいつも重い。要求は種類が範囲・権限（セキュリティ・個人情報）・移行なら重く、AI が足した機能の要求も重い（範囲）。
- * 非機能は大項目がセキュリティ（権限・個人情報）か移行なら重い。例は業務の決まりに結ぶか、開いている重い未決に結べば重い。
- * ほかの種類の ID は軽い（理由 0）。
+ * 出どころが移行の機能の要求は、範囲ではなく移行（migration）の理由で重い。出どころが移行の業務の決まりは、業務の決まりに移行の理由を添える。
+ * 非機能は大項目がセキュリティ（権限・個人情報）か移行なら重い（出どころが移行でも、それだけでは重くしない）。
+ * 例は業務の決まりに結ぶか、開いている重い未決に結べば重い。ほかの種類の ID は軽い（理由 0）。
  * @param {import('./requirements-model.mjs').RequirementModel} model
  * @param {string} id
  * @returns {{ heavy: boolean, reasons: string[] }}
@@ -152,12 +173,17 @@ export function rowWeight(model, id) {
   const definition = model.definitions[id];
   if (!definition) throw new RangeError(`定義の無い ID: ${id}`);
   const reasons = new Set();
-  if (definition.kind === 'BR') reasons.add('business-rule');
+  const migrated = isMigrationSource(definition.source);
+  if (definition.kind === 'BR') {
+    reasons.add('business-rule');
+    if (migrated) reasons.add('migration');
+  }
   if (definition.kind === 'REQ') {
     const kind = requirementKind(definition) ?? '';
     if (PERMISSION_KIND.test(kind)) reasons.add('permission-privacy');
     if (MIGRATION_KIND.test(kind)) reasons.add('irreversible');
-    if (SCOPE_KIND.test(kind) || isAiFunctionalRequirement(definition)) reasons.add('scope');
+    if (SCOPE_KIND.test(kind) || (isAiFunctionalRequirement(definition) && !migrated)) reasons.add('scope');
+    if (migrated && isFunctionalRequirement(definition)) reasons.add('migration');
   }
   if (definition.kind === 'NF') {
     const kind = nonFunctionalKind(definition) ?? '';

@@ -288,11 +288,15 @@ function pipelineLocations(previous) {
   const reader = PIPE_READERS[previous.program];
   return reader ? cmdletLocations(previous.args ?? [], reader) : null;
 }
-function literalLocations(previous) {
-  const text = String(previous.text ?? ''), source = String(previous.programSource.text ?? '');
+// 文字列リテラルの段の元の文字列（型の変換・代入の前置きを除いた形）。読めない時は null。
+function literalSource(previous) {
+  const text = String(previous.text ?? ''), source = String(previous.programSource?.text ?? '');
   const at = text.indexOf(source);
-  if (at < 0) return null;
-  const items = literalList(text.slice(at).replace(POWERSHELL_LEADING, ''));
+  return at < 0 ? null : text.slice(at).replace(POWERSHELL_LEADING, '');
+}
+function literalLocations(previous) {
+  const body = literalSource(previous);
+  const items = body === null ? null : literalList(body);
   if (!items || !items.length) return null;
   const places = [...items];
   let current = null;
@@ -388,6 +392,166 @@ function cmdletLocations(args, { table, create }) {
     return bases.flatMap(base => names.map(name => base === '.' ? name : `${base.replace(/[\\/]+$/, '')}/${name}`));
   }
   return paths.length ? [...new Set(paths)] : null;
+}
+
+// ---- パイプの入力を受ける書き込み・削除 ----
+// PowerShell では、パイプの値が受け手の cmdlet の -Path（文字列も物も）・-LiteralPath（物の PSPath）に束縛される。引数に対象を書かなくても、
+// 前の段が出したファイルを消す・移す・書き換える。受け手は次の 6 つ（と別名）の閉じた一覧。Clear-Item・Set-Item・Out-File・Tee-Object は範囲外。
+// 表の place は対象のパスを取る引数、valued は次の語（か -名前:値 の値）を取る引数。位置引数の 0 番目はどれも -Path。
+const PS_RECEIVER_COMMON = [
+  { name: 'path', valued: true, place: true }, { name: 'literalpath', aliases: ['pspath', 'lp'], valued: true, place: true },
+  { name: 'credential', valued: true }, { name: 'force' }, { name: 'whatif', aliases: ['wi'] }, { name: 'confirm', aliases: ['cf'] }, ...PS_COMMON_TABLE,
+];
+const PS_RECEIVER_FILTERS = [{ name: 'filter', valued: true }, { name: 'include', valued: true }, { name: 'exclude', valued: true }];
+const PS_RECEIVER_TABLES = {
+  remove: [...PS_RECEIVER_COMMON, ...PS_RECEIVER_FILTERS, { name: 'recurse' }, { name: 'stream', valued: true }],
+  move: [...PS_RECEIVER_COMMON, ...PS_RECEIVER_FILTERS, { name: 'destination', valued: true }, { name: 'passthru' }],
+  rename: [...PS_RECEIVER_COMMON, { name: 'newname', valued: true }, { name: 'passthru' }],
+  clear: [...PS_RECEIVER_COMMON, ...PS_RECEIVER_FILTERS, { name: 'stream', valued: true }],
+  content: [...PS_RECEIVER_COMMON, ...PS_RECEIVER_FILTERS, { name: 'value', valued: true }, { name: 'passthru' }, { name: 'nonewline' },
+    { name: 'encoding', valued: true }, { name: 'asbytestream' }, { name: 'stream', valued: true }],
+};
+const PIPE_WRITE_RECEIVERS = Object.fromEntries([
+  ...['remove-item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir'].map(name => [name, PS_RECEIVER_TABLES.remove]),
+  ...['move-item', 'mi', 'move', 'mv'].map(name => [name, PS_RECEIVER_TABLES.move]),
+  ...['rename-item', 'rni', 'ren'].map(name => [name, PS_RECEIVER_TABLES.rename]),
+  ...['clear-content', 'clc'].map(name => [name, PS_RECEIVER_TABLES.clear]),
+  ...['set-content', 'sc', 'add-content', 'ac'].map(name => [name, PS_RECEIVER_TABLES.content]),
+]);
+// 受け手の引数に対象のパス（位置引数・-Path・-LiteralPath とその別名・略称・-名前:値）があるか。表に無い旗・曖昧な略称は、
+// 次の語が値か位置引数か分からないので「無い」とみなし、前の段も読む（読む側に倒す）。
+function receiverHasTarget(args, table) {
+  let literal = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = String(args[index]);
+    if (!literal && token === '--') { literal = true; continue; }
+    const match = literal ? null : token.match(/^-([A-Za-z?][\w?]*)(:(.*))?$/s);
+    if (!match) return true;
+    const entry = parameterOf(match[1], table);
+    if (!entry) return false;
+    if (entry.place) return true;
+    if (entry.valued && match[2] === undefined) index += 1;
+  }
+  return false;
+}
+// Get-ChildItem（gci・ls・dir）の引数。allowed の旗だけを読める形とする（-Name・-Depth・-Attributes・共通の引数などは読めない）。
+// 位置引数の 0 番目は -Path、1 番目は -Filter。
+const PS_CHILD_ITEM_TABLE = [
+  { name: 'path', valued: true, place: 'path', allowed: true }, { name: 'literalpath', aliases: ['pspath', 'lp'], valued: true, place: 'path', allowed: true },
+  { name: 'filter', valued: true, place: 'filter', allowed: true }, { name: 'include', valued: true, place: 'include', allowed: true },
+  { name: 'exclude', valued: true, allowed: true }, { name: 'recurse', aliases: ['s'], place: 'recurse', allowed: true },
+  { name: 'force', allowed: true }, { name: 'file', aliases: ['af'], allowed: true }, { name: 'directory', aliases: ['ad', 'd'], allowed: true },
+  { name: 'depth', valued: true }, { name: 'name' }, { name: 'attributes', valued: true }, { name: 'followsymlink' },
+  { name: 'hidden', aliases: ['ah', 'h'] }, { name: 'readonly', aliases: ['ar'] }, { name: 'system', aliases: ['as'] }, ...PS_COMMON_TABLE,
+];
+const CHILD_ITEM_READERS = new Set(['get-childitem', 'gci', 'ls', 'dir']);
+// Get-ChildItem の段が出す物を、フォルダーの一覧（{ listing: { folder, recurse, filter, include } }）にする。読めない時は null
+// （-Filter に < > " を含む時も読めない）。
+function childItemListings(args) {
+  const folders = [], positional = [], include = [];
+  let filter = null, recurse = false, literal = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = String(args[index]);
+    if (!literal && token === '--') { literal = true; continue; }
+    const match = literal ? null : token.match(/^-([A-Za-z?][\w?]*)(:(.*))?$/s);
+    if (!match) { positional.push(token); continue; }
+    const entry = parameterOf(match[1], PS_CHILD_ITEM_TABLE);
+    if (!entry || !entry.allowed) return null;
+    let value;
+    if (entry.valued) {
+      value = match[2] !== undefined ? match[3] : args[index + 1];
+      if (match[2] === undefined) index += 1;
+      if (value === undefined || (match[2] === undefined && /^-[A-Za-z?]/.test(String(value)))) return null;
+    }
+    if (entry.place === 'recurse') recurse = true;
+    else if (entry.place === 'path') folders.push(...String(value).split(',').filter(Boolean));
+    else if (entry.place === 'filter') filter = String(value);
+    else if (entry.place === 'include') include.push(...String(value).split(',').filter(Boolean));
+  }
+  if (positional.length > 2) return null;
+  if (positional[0] !== undefined) folders.push(...positional[0].split(',').filter(Boolean));
+  if (positional[1] !== undefined) { if (filter !== null) return null; filter = positional[1]; }
+  // ワイルドカードを含むフォルダーは、どれが出るか分からない。変数・式・逃がし文字を含む値は、実行の時まで決まらない。
+  if (folders.some(folder => /[*?[]/.test(folder)) || [...folders, filter ?? '', ...include].some(value => UNSETTLED_VALUE.test(value))) return null;
+  // -Filter の < > " は Win32 の照合で別の働きをする（DOS の ? * . の扱い）ので、どれが出るかを読み切れない。
+  if (/[<>"]/.test(filter ?? '')) return null;
+  return (folders.length ? folders : ['.']).map(folder => ({ listing: { folder, recurse, filter, include, outside: outsideFolder(folder) } }));
+}
+const UNSETTLED_VALUE = /[$`(]/;
+// 今の場所の下と決まらない書き方のフォルダー（.. を含む・~・絶対パス・ドライブ・プロバイダーのパス）。
+// 細かい判定（edit-records）は案件の根を知っているので、根の内側・根の祖先なら中身を確かめる。関門は根を知らないので、
+// -Filter・-Include の無いこの形の一覧は、対象を読み切れないものとして扱う（pipeWriteUnreadable）。
+const outsideFolder = folder => /^(?:~|[\\/]|[A-Za-z]:)/.test(folder) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(folder) || folder.includes('::');
+// 前の段の物の一部をそのまま出す（絞り込むだけの）段。Select-Object は -First・-Last・-Skip（数）と -Unique だけの時。
+const NARROWING_STAGES = new Set(['where-object', 'where', '?', 'sort-object', 'sort']);
+const PS_SELECT_TABLE = [
+  { name: 'first', valued: true, allowed: true }, { name: 'last', valued: true, allowed: true }, { name: 'skip', valued: true, allowed: true },
+  { name: 'unique', allowed: true }, { name: 'property', valued: true }, { name: 'excludeproperty', valued: true }, { name: 'expandproperty', valued: true },
+  { name: 'skiplast', valued: true }, { name: 'index', valued: true }, { name: 'skipindex', valued: true }, { name: 'wait' }, { name: 'caseinsensitive' }, ...PS_COMMON_TABLE,
+];
+function narrowingSelect(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const match = String(args[index]).match(/^-([A-Za-z?][\w?]*)(:(.*))?$/s);
+    if (!match) return false;
+    const entry = parameterOf(match[1], PS_SELECT_TABLE);
+    if (!entry || !entry.allowed) return false;
+    if (!entry.valued) continue;
+    const value = match[2] !== undefined ? match[3] : args[++index];
+    if (!/^\d+$/.test(String(value ?? ''))) return false;
+  }
+  return true;
+}
+// パイプの段が出す物（受け手の対象）。読めない時は null。段の数に比例する時間で終える（絞り込みの段を前へたどるだけ）。
+// - 文字列の定数（'p'・"p"・カンマで並べた 'a','b'。$ と ` を含まない）: { path } をそれぞれ。
+// - Get-Item・Resolve-Path・Convert-Path・New-Item（と別名。Set-Location の pipelineLocations と同じ表 PIPE_READERS）: 読んだパスを { path } で。
+// - Get-ChildItem（gci・ls・dir）: フォルダーの一覧 { listing }（childItemListings）。
+// - パスを出す段・一覧の段が、さらに前の段からパイプの値を受ける形: 読めない。
+// - 絞り込むだけの段（Where-Object・Sort-Object・数だけの Select-Object）: さらに前の段を読む。
+// - それ以外（変数・式・Get-Content・ForEach-Object・一覧に無い cmdlet・ワイルドカードのパス・Get-ChildItem の一覧に無い旗）: 読めない。
+function pipeStageItems(stage) {
+  for (let current = stage; current; current = current.pipedFrom) {
+    if (current.shell !== 'powershell') return null;
+    if (powershellLiteral(current.programSource)) {
+      const body = literalSource(current);
+      if (body === null || /[$`]/.test(body)) return null;
+      const items = literalList(body);
+      return items && items.length ? items.filter(Boolean).map(path => ({ path })) : null;
+    }
+    const program = current.program, args = current.args ?? [];
+    if (NARROWING_STAGES.has(program)) continue;
+    if (program === 'select-object' || program === 'select') { if (narrowingSelect(args)) continue; return null; }
+    // パスを出す段・一覧の段がさらに前の段からパイプの値を受ける時（'tools' | gci・gi tools | gci）は、-Path にその値が束縛されるので、
+    // 引数だけから読むと別の場所（今の場所など）と取り違える。読めない段とする。
+    if ((PIPE_READERS[program] || CHILD_ITEM_READERS.has(program)) && current.pipedFrom) return null;
+    if (PIPE_READERS[program]) {
+      const paths = cmdletLocations(args, PIPE_READERS[program]);
+      return paths && !paths.some(path => UNSETTLED_VALUE.test(path)) ? paths.map(path => ({ path })) : null;
+    }
+    if (CHILD_ITEM_READERS.has(program)) return childItemListings(args);
+    return null;
+  }
+  return null;
+}
+// PowerShell の区切りで、パイプの入力を対象にして書き込む・消す受け手なら、その対象。そうでなければ null。返り値:
+// - { receiver, readable: true, items }: 前の段から読めた対象。items は { path }（パスの値）か
+//   { listing: { folder, recurse, filter, include, outside } }（outside は今の場所の下と決まらない書き方のフォルダー）。
+// - { receiver, readable: false }: 前の段から読めない（関門の印「パイプの入力を受ける書き込み（対象を読み切れない）」）。
+// 受け手の引数に対象のパスがある時は null（今どおり引数から読む）。bash・cmd のパイプは対象にしない。
+// edit-records の readingTargets（細かい判定）と command-gate（関門）が共通に使う。関門が印にするかは pipeWriteUnreadable で決める。
+export function pipeWriteUnreadable(result) {
+  if (!result) return false;
+  if (!result.readable) return true;
+  // 今の場所の下と決まらないフォルダーを -Filter・-Include で絞らずに渡す一覧は、根を知らない関門では中身を読み切れない
+  // （根の内側・根の祖先なら細かい判定が中身を確かめて止める）。
+  return result.items.some(item => item.listing?.outside && item.listing.filter === null && !item.listing.include.length);
+}
+export function pipelineWriteTargets(command) {
+  if (!command?.pipedFrom || command.shell !== 'powershell') return null;
+  if (powershellLiteral(command.programSource)) return null;
+  const table = PIPE_WRITE_RECEIVERS[command.program];
+  if (!table || receiverHasTarget(command.args ?? [], table)) return null;
+  const items = pipeStageItems(command.pipedFrom);
+  return items ? { receiver: command.raw || command.program, readable: true, items } : { receiver: command.raw || command.program, readable: false };
 }
 function cdArgumentsOf(command, shell, args) {
   // 外部プログラムの前置き（env・nohup・timeout・sudo・exec など）の後ろの cd は、外部コマンドとして探され場所を動かさないので cd ではない（commandOf の outOfShell）。

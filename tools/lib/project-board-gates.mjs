@@ -194,7 +194,7 @@ async function writeEvidence(root, { session, gate, at, content }) {
   throw new Error("同じ時刻の証拠のファイルが多すぎます。少し待ってからやり直してください。");
 }
 
-function runCli(root, args) {
+export function runCli(root, args) {
   return new Promise((resolve) => {
     execFile(process.execPath, [join(root, "tools/harness.mjs"), ...args],
       { cwd: root, encoding: "utf8", timeout: CLI_TIMEOUT, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },

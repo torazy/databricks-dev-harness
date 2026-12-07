@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "20261101-000000-000-出荷-delivery",
+  "gate": "product-intent",
+  "decision": "approved",
+  "actor": "owner",
+  "evidence": "会話の人の言葉: 進めてください",
+  "decidedAt": "2026-11-02T00:00:00Z",
+  "artifactHashes": {
+    "docs/product/requirements/出荷-要件定義.md": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "provenance": "human-decision-record; local actor labels are not authentication"
+}

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "20261101-000000-000-出荷",
+  "sessionId": "20261101-000000-000-出荷-delivery",
+  "title": "出荷",
+  "summary": "出荷の登録（試験の材料。架空）",
+  "status": "accepted",
+  "capabilities": { "ui": false, "dataUpdate": false, "genie": false, "metrics": false },
+  "sources": [],
+  "questions": [
+    { "id": "Q-01", "question": "誰が、どの判断または業務を、現在よりどう改善する成果物ですか。", "material": true, "category": "product-outcome", "status": "answered", "answer": "倉庫担当が発送漏れを無くす", "answeredBy": "user", "answeredAt": "2026-11-01T01:00:00Z" }
+  ],
+  "decisions": [],
+  "createdAt": "2026-11-01T00:00:00Z",
+  "updatedAt": "2026-11-02T00:00:00Z",
+  "designPath": "docs/product/functions/出荷-機能設計.md",
+  "artifacts": {
+    "requirementPath": "docs/product/requirements/出荷-要件定義.md",
+    "functionsPath": "docs/product/functions/出荷-機能設計.md",
+    "planPath": "work/plans/出荷-実行計画.md",
+    "sessionPath": "work/sessions/20261101-000000-000-出荷-delivery.md"
+  },
+  "approval": { "actor": "owner", "evidence": "会話の人の言葉: 進めてください", "decidedAt": "2026-11-02T00:00:00Z" }
+}

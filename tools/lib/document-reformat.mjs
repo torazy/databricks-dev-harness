@@ -36,8 +36,8 @@ const KIND_ORDER = ['heading', 'item-marker', 'acceptance', 'id', 'question', 't
 const LABEL_LIMIT = 60;
 
 const shorten = (text, limit = LABEL_LIMIT) => (text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
-const squash = text => String(text).replace(/\s+/g, ' ').trim();
-const markerText = key => `<!-- harness:item ${key} -->`;
+export const squash = text => String(text).replace(/\s+/g, ' ').trim();
+export const markerText = key => `<!-- harness:item ${key} -->`;
 
 // 旧形式の文書から、照合する項目（見出し・ID・受入条件・質問・目印・表の 1 列目のキー）を文書の順に取り出す。同じ kind と key は 1 件にまとめる。
 export function documentInventory(text, role) {
@@ -77,7 +77,7 @@ export function itemPlacements(text, role) {
 }
 
 // 最初の ## より前の見出しの文字（文書の題など）。
-function preambleTitles(text) {
+export function preambleTitles(text) {
   const titles = [];
   for (const line of markdownLines(text).lines) {
     if (!line.heading) continue;
@@ -152,12 +152,12 @@ export function uncode(text) {
   return inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') ? inner.slice(1, -1) : inner;
 }
 
-function localDate(now) {
+export function localDate(now) {
   const pad = value => String(value).padStart(2, '0');
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
-function relativePath(value, label) {
+export function relativePath(value, label) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} に repo 相対の path を指定してください。`);
   const path = value.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
   if (!path || isAbsolute(value) || /^[A-Za-z]:/.test(path) || path.startsWith('/') || path.split('/').some(part => part === '..' || part === '.' || part === '')) {
@@ -166,7 +166,7 @@ function relativePath(value, label) {
   return path;
 }
 
-async function lstatOrNull(path) {
+export async function lstatOrNull(path) {
   try { return await lstat(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
@@ -294,7 +294,7 @@ function excludedRanges(lines) {
     ? [{ title: line.heading.title, start: index, end: sectionEnd(lines, index) }] : []));
 }
 // path#節 の節。見つからなければ missing、同じ文字の見出しが複数あれば ambiguous（どれを指すか決まらないので、一意な上位の節を指してもらう）。
-function findSection(text, title) {
+export function findSection(text, title) {
   const { lines } = markdownLines(text);
   const starts = lines.flatMap((line, index) => (line.heading && line.heading.title === title ? [index] : []));
   if (!starts.length) return { missing: true };
@@ -304,18 +304,18 @@ function findSection(text, title) {
   return { text: lines.slice(start, sectionEnd(lines, start)).map(line => line.text).join('\n'), inLedger: Boolean(ledger) };
 }
 // path だけの時に探す本文（front matter・変更の履歴・質問台帳の節を除く）。
-function bodyText(text) {
+export function bodyText(text) {
   const { lines } = markdownLines(text);
   const ranges = excludedRanges(lines);
   return lines.filter((line, index) => !line.frontMatter && !ranges.some(range => index >= range.start && index < range.end)).map(line => line.text).join('\n');
 }
-function containsLiteral(text, item) {
+export function containsLiteral(text, item) {
   if (item.kind === 'item-marker') return text.split('\n').some(line => line.trim() === markerText(item.key));
   const escaped = item.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?<![A-Za-z0-9-])${escaped}(?![A-Za-z0-9])`).test(text);
 }
 // 表のキー: 文字列そのものか、表のセルの書き方（| を \| にしたもの）が移した先にあるか。
-function containsTableKey(text, key) {
+export function containsTableKey(text, key) {
   return text.includes(key) || text.includes(escapeCell(key));
 }
 const headingTitle = item => item.key.replace(/^#{1,6}\s+/, '');

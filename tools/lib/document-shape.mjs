@@ -12,6 +12,9 @@ import { documentFormat, frontMatterValue } from './document-format.mjs';
 export const DOCUMENT_ROLES = Object.freeze(['requirements', 'functions', 'ui', 'interfaces', 'tests', 'architecture', 'data', 'environments', 'runbooks']);
 export const DOCUMENT_TREE_LIMIT = Object.freeze({ depth: 24, files: 20000 });
 export const REFORMAT_GUIDE = 'docs/harness/operations/DOCUMENT_REFORMAT.md';
+// 要件定義を形 3 の正本の組へ移す手順（docs migrate-plan・migrate-check・migrate-apply）。更新や check の中では移さず、別の作業として提案する。
+export const REQUIREMENTS_MIGRATION_GUIDE = 'docs/harness/operations/REQUIREMENTS_MIGRATION.md';
+const MIGRATION_NOTE = `要件定義は、形 2 への作り直しの代わりに形 3 の正本の組へ移す道もある（別の作業として提案する。手順: ${REQUIREMENTS_MIGRATION_GUIDE}）`;
 export const HISTORY_HEADING = '変更の履歴';
 export const HISTORY_COLUMNS = Object.freeze(['日付', '変更の要点', '理由・判断記録', '関連ID']);
 // 要件定義の末尾に道具（intake.mjs）が置く質問台帳の見出し。位置と形は intake.mjs が決める。
@@ -210,7 +213,7 @@ function historyInBody(lines, excluded) {
 // path（案件の根からの / 区切りの相対パス）を渡すと、形 3 の文書の置き場所も見る。渡さなければ役割だけで見る。
 export function productDocumentShape(text, role, path) {
   if (!Object.hasOwn(SHAPE_SECTIONS, role)) throw new Error(`設計書の役割が不明です: ${role}`);
-  if (!isCurrentDocumentFormat(text)) return [finding('warning', 'legacy', `旧形式の設計書（front matter に doc_format: 2 が無い）。作り直しの手順: ${REFORMAT_GUIDE}`)];
+  if (!isCurrentDocumentFormat(text)) return [finding('warning', 'legacy', `旧形式の設計書（front matter に doc_format: 2 が無い）。作り直しの手順: ${REFORMAT_GUIDE}${role === 'requirements' ? `。${MIGRATION_NOTE}` : ''}`)];
   if (documentFormat(text) === 3) return format3DocumentShape(text, role, path);
   const results = [];
   const { lines, unclosed } = markdownLines(text);
@@ -390,6 +393,8 @@ export function format3TableIds(text) {
 export function documentShapeRole(path, role) {
   return role === 'requirements' && /-ベンチマーク\.md$/i.test(path) ? 'benchmark' : role;
 }
+// 要件定義（要件の役割のフォルダーの文書で、ベンチマークを除く）か。形 3 への移行の案内を出す対象。
+const isRequirementDefinitionPath = path => path.startsWith('docs/product/requirements/') && documentShapeRole(path, 'requirements') === 'requirements';
 
 // 役割のフォルダーの .md を集める。リンク（symlink・junction）は外を指すことがあるため辿らず、件数と階層に上限を置く。
 export async function productDocumentFiles(root) {
@@ -449,7 +454,11 @@ function listed(paths) {
 // check の stdout の警告（"- " で始めない。更新後の検査は stderr の "- " 行を指摘として拾う）。無ければ null。
 export function renderDocumentWarnings(report) {
   const blocks = [];
-  if (report.legacy.length) blocks.push([`警告: 旧形式の設計書 ${report.legacy.length} 件（作り直しの手順: ${REFORMAT_GUIDE}）`, ...listed(report.legacy)].join('\n'));
+  if (report.legacy.length) {
+    const lines = [`警告: 旧形式の設計書 ${report.legacy.length} 件（作り直しの手順: ${REFORMAT_GUIDE}）`, ...listed(report.legacy)];
+    if (report.legacy.some(isRequirementDefinitionPath)) lines.push(`${MIGRATION_NOTE}。`);
+    blocks.push(lines.join('\n'));
+  }
   if (report.warnings.length) blocks.push([`警告: 設計書の本文に経緯らしき記述 ${report.warnings.length} 件（本文は今の設計だけにし、経緯は末尾の「${HISTORY_HEADING}」の表へ）`, ...listed(report.warnings.map(item => `${item.path}: ${item.message}`))].join('\n'));
   if (report.skipped.length) blocks.push([`警告: 設計書の形を確かめていないリンク ${report.skipped.length} 件（symlink・junction は辿らない）`, ...listed(report.skipped)].join('\n'));
   return blocks.length ? blocks.join('\n') : null;

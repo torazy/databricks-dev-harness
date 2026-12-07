@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { installWorkloadCatalog } from "./helpers/workloads.mjs";
+import { createIntake } from "../tools/lib/intake.mjs";
 import { createHash } from "node:crypto";
 import { verifyHumanQuote } from "../tools/lib/human-route.mjs";
 import { claudeAssistant, claudeHuman, writeTranscript } from "./helpers/human-route-fixture.mjs";
+import { writeRequirementViews } from "../tools/lib/requirements-views.mjs";
+import { hasFormat3Set, requirementsCheckWithin, requirementsStopReason } from "../tools/lib/requirements-stop.mjs";
+import { requirementsFingerprint } from "../tools/lib/edit-records.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -800,6 +804,31 @@ test("hook は PowerShell のパイプの入力で移る Set-Location の後の�
   for (const [provider, payload] of payloads("cd apps/x; npm run deploy")) assertAllowed(invoke(harmless, provider, "policy", { ...payload, cwd: harmless }), `${provider}: cd apps/x`);
 });
 
+// PowerShell のパイプの値は受け手の -Path・-LiteralPath に束縛される。引数に対象の無い Remove-Item へ前の段から保護したパスを渡す形を、
+// 引数の形と同じく対話でも無人でも deny にする（copilot の powershell・claude の PowerShell）。
+test("hook は PowerShell のパイプの入力で渡す安全装置の削除を対話でも無人でも deny にし、保護していないフォルダーの一覧の削除は通す", async (t) => {
+  const root = await fixture(t);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+  const payloads = command => [["copilot", { toolName: "powershell", toolArgs: { command } }], ["claude", { tool_name: "PowerShell", tool_input: { command } }]];
+  const reason = (result) => result.output.hookSpecificOutput?.permissionDecisionReason ?? result.output.permissionDecisionReason ?? "";
+  for (const command of ["Get-Item tools/agent-hook.mjs | Remove-Item", "'.claude/settings.json' | Remove-Item", "gci .. -Recurse | ri", "gci .. -Recurse -Filter agent-hook.mjs | ri"]) {
+    for (const [provider, payload] of payloads(command)) {
+      for (const env of [{}, { HARNESS_LOOP_ID: "loop-under-test" }]) {
+        const result = invoke(root, provider, "policy", { ...payload, cwd: root }, env);
+        assertDenied(result, `${provider}: ${command} ${JSON.stringify(env)}`);
+        assert.match(reason(result), /シェルからも|案件のフォルダー自身/, `${provider}: ${command}`);
+      }
+    }
+  }
+  // 止めすぎない: 保護していないフォルダーの一覧の削除は通す。
+  await put(root, "dist/x.js", "x");
+  for (const command of ["gci tmp | Remove-Item", "gci dist -Recurse | ri"]) {
+    for (const [provider, payload] of payloads(command)) {
+      for (const env of [{}, { HARNESS_LOOP_ID: "loop-under-test" }]) assertAllowed(invoke(root, provider, "policy", { ...payload, cwd: root }, env), `${provider}: ${command} ${JSON.stringify(env)}`);
+    }
+  }
+});
+
 test("hook は外部プログラムの前置きの後ろの cd・Start-Job の中の Set-Location の後の、元の場所の本番 deploy を止め、逆向きの案件では止めない", async (t) => {
   // 前向き: 最上位の deploy は本番配備、apps/x は無害。作業フォルダーは最上位。
   const { root } = await cdDestinationFixture(t);
@@ -948,6 +977,240 @@ test("Stop selects the matching loop even when a newer unrelated loop exists", a
   const { root, loop } = await stopFixture(t);
   await put(root, "work/loops/z-newer-loop.json", { ...loop, id: "z-newer-loop", sessionId: "another-session" });
   assert.equal(invoke(root, "claude", "stop", {}, { HARNESS_LOOP_ID: "loop-one" }).output.decision, "block");
+});
+
+// 会話の終わりの、形 3 の要件の正本の組の点検（組がこの応答で変わった時だけ 1 回）。
+const REQUIREMENTS_DIR = "docs/product/requirements";
+const REQUIREMENT_SOURCE = `${REQUIREMENTS_DIR}/10-商品の管理.md`;
+
+// 形 3 の正本の組（表示まで揃って点検に通る）と段 2 の依頼の記録がある案件。
+async function requirementsProject(t) {
+  const root = await fixture(t);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+  await cp(join(repository, "tests/fixtures/requirements-v3"), join(root, REQUIREMENTS_DIR), { recursive: true });
+  await writeRequirementViews(join(root, REQUIREMENTS_DIR), { tier: 2 });
+  await put(root, "docs/product/intake/R-001/intake.json", { id: "R-001", tier: 2, createdAt: "2026-12-01T00:00:00Z" });
+  return root;
+}
+const hostInput = (provider, payload = {}) => provider === "claude" ? { session_id: "host-req", ...payload } : { sessionId: "host-req", ...payload };
+// PreToolUse を通してから書く（実際の編集ツールと同じ順）。表示を作り直さずに正本だけを直すと、表示が正本と食い違う。
+async function editThroughHook(root, provider, path, append) {
+  const result = invoke(root, provider, "policy", hostInput(provider, editPayload(provider, path)));
+  assert.equal(result.status, 0, result.stderr);
+  assert.notEqual(result.output.permissionDecision ?? result.output.hookSpecificOutput?.permissionDecision, "deny", path);
+  const previous = await readFile(join(root, path), "utf8").catch(() => "");
+  await put(root, path, previous + append);
+}
+const stopWith = (root, provider, payload = {}) => invoke(root, provider, "stop", hostInput(provider, payload));
+
+for (const provider of ["claude", "copilot"]) {
+  test(`${provider}: 正本を編集ツールで直して表示と食い違ったまま止まると、点検の失敗を 1 回だけ知らせる`, async (t) => {
+    const root = await requirementsProject(t);
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, "\n追記した一文。\n");
+    const blocked = stopWith(root, provider);
+    assert.equal(blocked.status, 0, blocked.stderr);
+    assert.equal(blocked.output.decision, "block");
+    assert.match(blocked.output.reason, /要件の正本の組（docs\/product\/requirements）がこの応答で変わり、点検に失敗が \d+ 件/);
+    assert.match(blocked.output.reason, /views-differ/);
+    assert.match(blocked.output.reason, /node tools\/harness\.mjs requirements check --tier 2/);
+    assert.match(blocked.output.reason, /利用者にコマンドの実行を頼まないでください/);
+    // 知らせた後の停止では、もう点検しない（書くたびには走らせない）。
+    assertAllowed(stopWith(root, provider));
+  });
+
+  test(`${provider}: 続きの停止（stop_hook_active）では、正本が変わっていても点検しない`, async (t) => {
+    const root = await requirementsProject(t);
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, "\n追記した一文。\n");
+    assertAllowed(stopWith(root, provider, provider === "claude" ? { stop_hook_active: true } : { stopHookActive: true }));
+  });
+
+  test(`${provider}: 正本の組が変わらない応答・製品のファイルだけ・形 2 の文書だけの変更では、組が点検に落ちる状態でも点検しない`, async (t) => {
+    const root = await requirementsProject(t);
+    // 応答の前から表示が正本と食い違っている（点検すれば落ちる）。
+    await put(root, REQUIREMENT_SOURCE, (await readFile(join(root, REQUIREMENT_SOURCE), "utf8")) + "\n前の応答の追記。\n");
+    assert.ok(await requirementsStopReason(root), "前提: 点検すれば失敗する");
+    // ツールを使わない応答。
+    assertAllowed(stopWith(root, provider));
+    // 製品のファイルだけ（小さな変更は作業ログへ自動で残る）。
+    await editThroughHook(root, provider, "apps/sales/src/table.tsx", "export const width = 160;\n");
+    assertAllowed(stopWith(root, provider));
+    // 形 2 の文書だけ（同じフォルダーの直下でも doc_format が 3 でない物は組に数えない）。
+    await put(root, `${REQUIREMENTS_DIR}/sales.md`, "---\ndoc_format: 2\nstatus: draft\n---\n# 売上表\n");
+    await editThroughHook(root, provider, `${REQUIREMENTS_DIR}/sales.md`, "- 列幅を広げる\n");
+    assertAllowed(stopWith(root, provider));
+  });
+
+  test(`${provider}: 編集ツールを通らない変更（シェルでの写し）で組が変わっても、終了時に点検する`, async (t) => {
+    const root = await requirementsProject(t);
+    const result = invoke(root, provider, "policy", hostInput(provider, commandPayload(provider, `cp notes.md ${REQUIREMENTS_DIR}/表示/余分.md`)));
+    assert.equal(result.status, 0, result.stderr);
+    assert.notEqual(result.output.permissionDecision ?? result.output.hookSpecificOutput?.permissionDecision, "deny");
+    await put(root, `${REQUIREMENTS_DIR}/表示/余分.md`, "# 余分\n");
+    const blocked = stopWith(root, provider);
+    assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
+    assert.match(blocked.output.reason, /views-differ/);
+  });
+
+  test(`${provider}: 正本と表示を揃えて直した応答は止めず、作業ログの自動記録は今までどおり残る`, async (t) => {
+    const root = await requirementsProject(t);
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, "\n追記した一文。\n");
+    await writeRequirementViews(join(root, REQUIREMENTS_DIR), { tier: 2 });
+    await editThroughHook(root, provider, "apps/sales/src/table.tsx", "export const width = 160;\n");
+    assertAllowed(stopWith(root, provider));
+    const logs = await readdir(join(root, "work/log"));
+    assert.equal(logs.length, 1);
+    const text = await readFile(join(root, "work/log", logs[0]), "utf8");
+    assert.match(text, /apps\/sales\/src\/table\.tsx/);
+    assert.doesNotMatch(text, /docs\/product\/requirements/);
+  });
+}
+
+test("要件の点検は締め切りを過ぎると worker を止め、止めずに null を返す（stderr への 1 行は次の試験で確かめる）", async (t) => {
+  const root = await requirementsProject(t);
+  await put(root, REQUIREMENT_SOURCE, (await readFile(join(root, REQUIREMENT_SOURCE), "utf8")) + "\n追記した一文。\n");
+  assert.deepEqual(await requirementsCheckWithin(root, 2, 1), { timedOut: true });
+  assert.equal(await requirementsStopReason(root, { deadline: 1 }), null);
+  assert.equal(await requirementsStopReason(root, { deadline: 0 }), null);
+  // 締め切りに余裕があれば同じ組で失敗を返す（上の null が時間切れによることを確かめる）。
+  assert.match(await requirementsStopReason(root, { deadline: 30_000 }), /views-differ/);
+});
+
+test("要件の点検が時間切れの時は、止めずに stderr へ確かめ方を 1 行だけ出し、stdout には何も足さない", async (t) => {
+  const root = await requirementsProject(t);
+  await put(root, REQUIREMENT_SOURCE, (await readFile(join(root, REQUIREMENT_SOURCE), "utf8")) + "\n追記した一文。\n");
+  // 既定の知らせ先（process.stderr）を別のプロセスで確かめる。持ち時間 1 ミリ秒（点検の途中で時間切れ。段を書く）と
+  // 0（残りが無い。何も読まないので段を書かない）の 2 通り。
+  const module = pathToFileURL(join(repository, "tools/lib/requirements-stop.mjs")).href;
+  const expected = {
+    1: "要件の点検が時間内に終わらなかった。node tools/harness.mjs requirements check --tier 2 で確かめてください。",
+    0: "要件の点検の時間が残っていなかった。node tools/harness.mjs requirements check --tier 2|3 で確かめてください。",
+  };
+  for (const deadline of [1, 0]) {
+    const code = `const { requirementsStopReason } = await import(process.argv[1]); const reason = await requirementsStopReason(process.argv[2], { deadline: ${deadline} }); process.stdout.write(JSON.stringify(reason));`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", code, module, root], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "null", `deadline ${deadline}: 止めない`);
+    const lines = result.stderr.split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(lines, [expected[deadline]], `deadline ${deadline}`);
+  }
+  // 持ち時間が 0 以下の時は何も読まない（案件でない・組の無い場所でも、読まずに同じ 1 行だけを出す）。
+  const missing = join(root, "まだ無いフォルダー");
+  for (const deadline of [0, -5]) {
+    const told = [];
+    assert.equal(await requirementsStopReason(missing, { deadline, notify: line => told.push(line) }), null);
+    assert.deepEqual(told, [expected[0]], `deadline ${deadline}`);
+  }
+  // 失敗を返す時・点検しない時（段が決まらない）は、知らせを出さない。
+  const notices = [];
+  assert.match(await requirementsStopReason(root, { deadline: 30_000, notify: line => notices.push(line) }), /views-differ/);
+  await rm(join(root, "docs/product/intake"), { recursive: true, force: true });
+  assert.equal(await requirementsStopReason(root, { deadline: 30_000, notify: line => notices.push(line) }), null);
+  assert.deepEqual(notices, []);
+});
+
+test("終了時の点検の要否（形 3 の組があるか）は、形 2 の文書が多くても直下の .md の先頭だけを読んで決める", async (t) => {
+  const root = await fixture(t);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo" });
+  await Promise.all(Array.from({ length: 201 }, (_, index) => put(root, `${REQUIREMENTS_DIR}/a${String(index).padStart(3, "0")}.md`, "---\ndoc_format: 2\n---\n# 形 2\n")));
+  assert.equal(await hasFormat3Set(root), false, "形 2 だけなら点検しない");
+  // 形 2 の後ろに並ぶ、本文が先頭の読み取りの量（4KB）より長い形 3 の文書も見つける。
+  await put(root, `${REQUIREMENTS_DIR}/z-製品.md`, `---\ndoc_format: 3\npart: 製品\n---\n# 製品\n\n${"あ".repeat(20_000)}\n`);
+  assert.equal(await hasFormat3Set(root), true);
+});
+
+// 直下に形 2 の .md を読む上限（2000 件）近くまで置いた案件。
+async function manyFormat2Project(t, count = 1990) {
+  const root = await fixture(t);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo" });
+  for (let start = 0; start < count; start += 100) {
+    await Promise.all(Array.from({ length: Math.min(100, count - start) }, (_, offset) => put(root, `${REQUIREMENTS_DIR}/a${String(start + offset).padStart(4, "0")}.md`, "---\ndoc_format: 2\n---\n# 形 2\n")));
+  }
+  return root;
+}
+
+test("終了時の点検の要否は、直下に形 2 の文書が 2000 件近くあっても stop hook の持ち時間を食わない時間で決まる", async (t) => {
+  const root = await manyFormat2Project(t);
+  // 作った直後の 1 回目はウイルス対策の走査などで揺れるので、時間は 2 回目で測る（終了時の hook が読むのは前からある文書）。
+  assert.equal(await hasFormat3Set(root), false);
+  const started = performance.now();
+  assert.equal(await hasFormat3Set(root), false);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed <= 2500, `1990 件の判定に ${Math.round(elapsed)} ms かかった（点検の締め切り 3 秒より前に使い切らないこと）`);
+});
+
+test("組の指紋は、直下に形 2 の文書が 2000 件近くあっても stop のたびの取り直しが stop hook の持ち時間を食わない時間で取れる", async (t) => {
+  const root = await manyFormat2Project(t);
+  // 作った直後の 1 回目はウイルス対策の走査などで揺れるので、時間は 2 回目で測る（終了時の hook が読むのは前からある文書）。
+  const first = await requirementsFingerprint(root);
+  assert.match(first ?? "", /^[0-9a-f]{64}$/, "上限 2000 の内なので指紋を取る");
+  const started = performance.now();
+  assert.equal(await requirementsFingerprint(root), first, "読み直しても同じ指紋");
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed <= 2500, `1990 件の指紋に ${Math.round(elapsed)} ms かかった（stop の後に作業の記録の確認と点検が続くので、持ち時間を使い切らないこと）`);
+});
+
+test("形 3 の組があるかを読む途中で締め切りを過ぎたら、読み切らずに null を返し、終了時の点検は止めずに stderr へ 1 行だけ出す", async (t) => {
+  const root = await manyFormat2Project(t);
+  await put(root, `${REQUIREMENTS_DIR}/z-製品.md`, "---\ndoc_format: 3\npart: 製品\n---\n# 製品\n");
+  assert.equal(await hasFormat3Set(root), true, "前提: 読み切れば形 3 の文書が見つかる");
+  // 締め切りを過ぎていれば、末尾の形 3 の文書まで読まずに null（決まらない）を返す。
+  assert.equal(await hasFormat3Set(root, { until: performance.now() }), null);
+  // 終了時の点検の持ち時間は、組を読む時間と worker の合計に効く。読み切る前に使い切れば点検せず、時間切れの 1 行を出す。
+  await put(root, `${REQUIREMENTS_DIR}/z-製品.md`, "---\ndoc_format: 2\n---\n# 形 2\n");
+  await put(root, "docs/product/intake/R-001/intake.json", { id: "R-001", tier: 2, createdAt: "2026-12-01T00:00:00Z" });
+  const told = [];
+  assert.equal(await requirementsStopReason(root, { deadline: 1, notify: line => told.push(line) }), null);
+  assert.deepEqual(told, ["要件の点検が時間内に終わらなかった。node tools/harness.mjs requirements check --tier 2 で確かめてください。"]);
+  // 時間が足りれば読み切って形 3 の文書が無いと決め、点検しない（知らせも出さない）。上の 1 行が時間切れによることを確かめる。
+  const quiet = [];
+  assert.equal(await requirementsStopReason(root, { deadline: 30_000, notify: line => quiet.push(line) }), null);
+  assert.deepEqual(quiet, []);
+});
+
+test("intake create --tier 2 の直後（雛形のまま・表示がまだ無い）の停止は、表示の無さで止めて requirements views --write へ導き、表示を作った雛形は点検に通る", async (t) => {
+  const root = await fixture(t);
+  await installWorkloadCatalog(root);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+  const provider = "claude";
+  // 応答の最初のツール（intake create のコマンド）の前に、hook が基準と組の指紋を取る。
+  const policy = invoke(root, provider, "policy", hostInput(provider, commandPayload(provider, "node tools/harness.mjs intake create --tier 2 --title 商品の管理 --summary 合成の依頼")));
+  assert.equal(policy.status, 0, policy.stderr);
+  assert.notEqual(policy.output.permissionDecision ?? policy.output.hookSpecificOutput?.permissionDecision, "deny");
+  t.mock.method(console, "log", () => {});
+  const created = await createIntake(root, { title: "商品の管理", summary: "合成の依頼。実資源へのアクセスはしない。", workload: ["api"], tier: "2" });
+  assert.equal(created.tier, 2);
+  const blocked = stopWith(root, provider);
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
+  assert.match(blocked.output.reason, /要件の正本の組（docs\/product\/requirements）がこの応答で変わり、点検に失敗が \d+ 件あります（views-differ）/);
+  assert.match(blocked.output.reason, /表示が無い/);
+  assert.match(blocked.output.reason, /node tools\/harness\.mjs requirements views --tier 2 --write で表示を作り/);
+  assert.match(blocked.output.reason, /node tools\/harness\.mjs requirements check --tier 2/);
+  // 表示を作れば、作ったばかりの雛形は点検に通る（次の停止で止めない）。
+  await writeRequirementViews(join(root, REQUIREMENTS_DIR), { tier: 2 });
+  assert.equal(await requirementsStopReason(root, { deadline: 30_000 }), null);
+  const policyAgain = invoke(root, provider, "policy", hostInput(provider, commandPayload(provider, "node tools/harness.mjs requirements views --tier 2 --write")));
+  assert.equal(policyAgain.status, 0, policyAgain.stderr);
+  const after = stopWith(root, provider);
+  assert.equal(after.status, 0, after.stderr);
+  assert.doesNotMatch(after.output.reason ?? "", /要件の正本の組/);
+});
+
+test("要件の点検は、段が決まらない・形 3 の文書が無い・案件でない時は走らない", async (t) => {
+  const root = await requirementsProject(t);
+  await put(root, REQUIREMENT_SOURCE, (await readFile(join(root, REQUIREMENT_SOURCE), "utf8")) + "\n追記した一文。\n");
+  assert.ok(await requirementsStopReason(root, { deadline: 30_000 }));
+  await rm(join(root, "docs/product/intake"), { recursive: true, force: true });
+  assert.equal(await requirementsStopReason(root, { deadline: 30_000 }), null);
+  const plain = await fixture(t);
+  await put(plain, "product.config.json", { schemaVersion: 1, name: "demo" });
+  await put(plain, `${REQUIREMENTS_DIR}/sales.md`, "---\ndoc_format: 2\n---\n# 売上表\n");
+  await put(plain, "docs/product/intake/R-001/intake.json", { id: "R-001", tier: 2, createdAt: "2026-12-01T00:00:00Z" });
+  assert.equal(await requirementsStopReason(plain, { deadline: 30_000 }), null);
+  const notProject = await requirementsProject(t);
+  await rm(join(notProject, "product.config.json"));
+  await put(notProject, REQUIREMENT_SOURCE, "壊した\n");
+  assert.equal(await requirementsStopReason(notProject, { deadline: 30_000 }), null);
 });
 
 for (const action of ["compact", "failure"]) {

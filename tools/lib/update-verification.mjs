@@ -27,6 +27,10 @@ const DOCUMENT_TREE_LIMIT = { depth: 24, files: 20000 };
 const FRONT_MATTER_BYTES = 64 * 1024;
 const REFORMAT_GUIDE = "docs/harness/operations/DOCUMENT_REFORMAT.md";
 const REFORMAT_STEPS = `作り直しの手順は ${REFORMAT_GUIDE}（node tools/harness.mjs docs reformat-plan → 作り直し → node tools/harness.mjs docs reformat-check → 独立レビュー → 承認のやり直し）`;
+// 要件定義（要件の役割）は、形 2 への作り直しの代わりに形 3 の正本の組へ移す道もある。更新の中では移さず、別の作業として提案する。
+const MIGRATE_GUIDE = "docs/harness/operations/REQUIREMENTS_MIGRATION.md";
+const MIGRATE_STEPS = `要件定義（docs/product/requirements/）は、形 2 への作り直しの代わりに形 3 の正本の組へ移す道もある。手順は ${MIGRATE_GUIDE}（node tools/harness.mjs docs migrate-plan → 利用者の了承 → 書き直し → node tools/harness.mjs docs migrate-check → 独立レビュー → node tools/harness.mjs docs migrate-apply → まとまりごとの承認のやり直し）`;
+const isRequirementDefinition = (path) => path.startsWith("docs/product/requirements/") && !/-ベンチマーク\.md$/i.test(path);
 const LEGACY_LIST_LIMIT = 20;
 
 const rel = (root, path) => relative(root, path).replaceAll("\\", "/");
@@ -301,7 +305,7 @@ async function roleDocuments(target) {
 // (g) 設計書の形: 旧形式（doc_format: 2 が無い）を数える。旧形式は作り直すまで動き続けるので fail にせず not-run で知らせる。
 async function checkProductDocuments(target) {
   const label = "設計書の形";
-  const details = { roles: DOCUMENT_ROLES, total: 0, current: 0, legacy: [], skippedLinks: [], errors: [], guide: REFORMAT_GUIDE, note: "front matter の doc_format: 2 の有無だけを見る。新しい形の中身（変更の履歴・図の節）は tools/harness.mjs check が検査する。" };
+  const details = { roles: DOCUMENT_ROLES, total: 0, current: 0, legacy: [], format2Requirements: [], skippedLinks: [], errors: [], guide: REFORMAT_GUIDE, migrateGuide: MIGRATE_GUIDE, note: "front matter の doc_format: 2 の有無だけを見る。新しい形の中身（変更の履歴・図の節）は tools/harness.mjs check が検査する。" };
   let found;
   try { found = await roleDocuments(target); }
   catch (error) { return result("product-documents", label, "not-run", `役割のフォルダーを走査できなかった: ${error.message}`, { ...details, errors: [error.message] }); }
@@ -311,9 +315,11 @@ async function checkProductDocuments(target) {
     let head;
     try { head = await readHead(join(target, path)); } catch (error) { details.errors.push(`${path}: ${error.message}`); continue; }
     if (isCurrentFormat(head)) details.current += 1; else details.legacy.push(path);
+    // 形 2 の要件定義（形 3 でない）。状態は変えず、形 3 へ移す道の知らせにだけ使う。
+    if (isRequirementDefinition(path) && isFormat2(head) && !isFormat3(head)) details.format2Requirements.push(path);
   }
   const unchecked = [...(details.errors.length ? [`読めない文書 ${details.errors.length} 件`] : []), ...(details.skippedLinks.length ? [`辿らなかったリンク ${details.skippedLinks.length} 件`] : [])];
-  if (details.legacy.length) return result("product-documents", label, "not-run", `旧形式（front matter に doc_format: 2 が無い）の設計書が ${details.legacy.length} 件ある（役割のフォルダーの設計書 ${details.total} 件中${unchecked.length ? `。ほかに${unchecked.join("・")}` : ""}）。更新の中では作り直さない。${REFORMAT_STEPS}。`, details);
+  if (details.legacy.length) return result("product-documents", label, "not-run", `旧形式（front matter に doc_format: 2 が無い）の設計書が ${details.legacy.length} 件ある（役割のフォルダーの設計書 ${details.total} 件中${unchecked.length ? `。ほかに${unchecked.join("・")}` : ""}）。更新の中では作り直さない。${REFORMAT_STEPS}。${details.legacy.some(isRequirementDefinition) ? `${MIGRATE_STEPS}。` : ""}`, details);
   if (unchecked.length) return result("product-documents", label, "not-run", `${unchecked.join("・")}があり、形を確かめていない（旧形式は 0 件）。`, details);
   if (!details.total) return result("product-documents", label, "pass", "役割のフォルダーに設計書が無い（該当なし）。", details);
   return result("product-documents", label, "pass", `役割のフォルダーの設計書 ${details.total} 件がすべて新しい形（doc_format: 2）。`, details);
@@ -367,8 +373,11 @@ function nextStepsFor(checks, changes, migrations) {
   const legacy = byId["product-documents"]?.details?.legacy ?? [];
   if (legacy.length) {
     const shown = legacy.slice(0, LEGACY_LIST_LIMIT).join("、") + (legacy.length > LEGACY_LIST_LIMIT ? ` ほか ${legacy.length - LEGACY_LIST_LIMIT} 件` : "");
-    steps.push(`設計書 ${legacy.length} 件が旧形式（front matter に doc_format: 2 が無い）: ${shown}。更新で既存の設計書（docs/product/）は変わらない。更新の中では作り直さず、別の作業（中）として利用者に提案する。${REFORMAT_STEPS}。承認待ちの工程がある機能は承認が済んでから作り直し、1 機能ずつ進めてよい。作り直すと文書の hash が変わるので、結び付いた承認をやり直す。`);
+    steps.push(`設計書 ${legacy.length} 件が旧形式（front matter に doc_format: 2 が無い）: ${shown}。更新で既存の設計書（docs/product/）は変わらない。更新の中では作り直さず、別の作業（中）として利用者に提案する。${REFORMAT_STEPS}。承認待ちの工程がある機能は承認が済んでから作り直し、1 機能ずつ進めてよい。作り直すと文書の hash が変わるので、結び付いた承認をやり直す。${legacy.some(isRequirementDefinition) ? `${MIGRATE_STEPS}。` : ""}`);
   }
+  // 形 2 の要件定義だけの案件にも、形 3 へ移す道を 1 行で知らせる（失敗にも未確認にもしない。検査の状態は変えない）。
+  const format2Requirements = byId["product-documents"]?.details?.format2Requirements ?? [];
+  if (format2Requirements.length) steps.push(`知らせ: 形 2 の要件定義が ${format2Requirements.length} 件ある。今のまま使えるが、形 3 の正本の組へ移す道もある（更新の中では移さず、別の作業として利用者に提案する。手順は ${MIGRATE_GUIDE}）。`);
   steps.push("独立レビューと作業記録への記録を済ませてから「更新完了」と言う。このレポートは助言で、受入の認定ではない。");
   return steps;
 }

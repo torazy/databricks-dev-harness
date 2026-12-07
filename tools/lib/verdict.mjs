@@ -11,6 +11,7 @@ import { fileHash } from "./evidence.mjs";
 import { acceptanceDefinitions } from "./acceptance.mjs";
 import { parseTestSpec } from "./test-spec.mjs";
 import { taskRecords } from "./tasks.mjs";
+import { documentFormat, frontMatterValue } from "./document-format.mjs";
 
 export const CHECK_KINDS = Object.freeze(["test", "e2e", "benchmark", "expect", "bundle-validate", "manual"]);
 const GATE = "verdict-contract";
@@ -22,6 +23,9 @@ const AC_PATTERN = /\b[A-Z]+(?:-[A-Z]+)*-[A-Z]*\d+\b/g; // task-evidence.mjs と
 const FILE_REQUIRED_KINDS = Object.freeze(["test", "e2e", "benchmark"]);
 // argv の要素を「案件内のファイルの path」と見なす拡張子（`/` を含まない要素の判定に使う。`catalog.schema.table` のような名前を path と誤認しないため）。
 const FILE_EXTENSIONS = /\.(?:m?[cj]s|[cm]?ts|[jt]sx|py|sql|md|json|ya?ml|toml|sh|ps1|ipynb|csv|txt|html|css)$/i;
+// 形 3 の要件の正本の組の中の、表示の置き場と、まとまりの文書の part（requirements-model.mjs・document-shape.mjs と同じ語）。
+const VIEW_DIRECTORY = "表示";
+const UNIT_PART = "まとまり";
 const RESET_HINT = "verdict init --reset で作り直してください（承認済みなら先に verdict revise）。";
 const OPTIONS = {
   init: { allowed: ["session", "reset"], required: ["session"] },
@@ -233,6 +237,43 @@ function driftMessage(drift) {
   return `承認で固定したファイルが変わっています: ${drift.join(", ")}。verdict revise で承認を取り直してください。`;
 }
 
+/**
+ * 形 3 の要件の承認（product-intent の受領証の requirementScopes）が固定した共有の正本の取り出しが、今と違うか。
+ * 違えば { state: 'needs-review', changed, added, removed, needsReview, unrecorded, unitDocument, message }、同じか固定が無ければ null。
+ * changed・added・removed は共有の正本の行とまとまりの文書の行（受領証の unitRows がある時）の両方、unitDocument はそのうちまとまりの文書の行。
+ * needsReview は変わった ID の下流（変わった ID 自身は除く）、unrecorded は変わった ID のうち変更の記録の「触れる ID」に無い物。
+ * requirements-approval.mjs は表示の道具（読み込みの時に HTML の雛形を読む）を読むので、受領証に requirementScopes がある時だけ
+ * 関数の中で読む（このモジュールは hook から静的に読まれる）。
+ */
+export async function requirementScopeReview(root, session) {
+  assertSession(session);
+  const receiptPath = pathInside(root, `work/approvals/${session}/product-intent.json`, "approval");
+  let receipt = null;
+  // 受領証が無い（形 2 の依頼・承認の前）時は止めない。在るのに読めない時は、approvalScopeStatus と同じく要確認で止める。
+  try { receipt = JSON.parse(await readFile(receiptPath, "utf8")); }
+  catch (error) {
+    if (error?.code === "ENOENT") return null;
+    const relative = `work/approvals/${session}/product-intent.json`;
+    return {
+      state: "needs-review", changed: [], added: [], removed: [], needsReview: [], unrecorded: [], unitDocument: { changed: [], added: [], removed: [] },
+      message: `要件の承認の受領証（${relative}）が読めないため、承認した要件の範囲を確かめられません。受領証を git で戻すか、要件の承認を取り直してください（node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で）。`,
+    };
+  }
+  if (!isPlainObject(receipt) || !Array.isArray(receipt.requirementScopes) || !receipt.requirementScopes.length) return null;
+  const { approvalScopeStatus } = await import("./requirements-approval.mjs");
+  const status = await approvalScopeStatus(root, session);
+  if (status.state !== "needs-review") return null;
+  const ids = [...new Set([...status.changed, ...status.added, ...status.removed])];
+  const needsReview = status.needsReview ?? [], unrecorded = status.unrecorded ?? [];
+  const unitDocument = status.unitDocument ?? { changed: [], added: [], removed: [] };
+  const documentIds = [...new Set([...unitDocument.changed, ...unitDocument.added, ...unitDocument.removed])];
+  const fromDocument = documentIds.length ? `（そのうちまとまりの文書の行: ${documentIds.join("、")}）` : "";
+  const downstream = needsReview.length ? ` 下流の要確認: ${needsReview.join("、")}。` : "";
+  const missingRecord = unrecorded.length ? ` 変更の記録に触れた ID が書かれていません: ${unrecorded.join("、")}（docs/product/requirements/変更/ の記録の「触れる ID」の表に書いてください）。` : "";
+  const message = `承認した要件の範囲が変わっています: ${ids.length ? ids.join("、") : (status.error ?? "取り出しの指紋が違う")}${fromDocument}。${downstream}${missingRecord}変わった行を人に見せ、要件の承認を取り直してください（node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で）。`;
+  return { state: status.state, changed: status.changed, added: status.added, removed: status.removed, needsReview, unrecorded, unitDocument, message };
+}
+
 /** `files` が必須の種類なのに空の検査。--expect-fail と承認はこれがあれば通さない（何も凍結されない検査を防ぐ）。 */
 function checksWithoutFiles(verdict) {
   const problems = [];
@@ -276,7 +317,28 @@ export async function frozenVerdictArtifacts(root) {
       for (const path of verdictArtifacts(verdict)) paths.add(path);
     } catch { unreadable.push(session); }
   }
-  return { paths: [...paths], unreadable };
+  const kept = [];
+  for (const path of paths) if (!(await sharedRequirementDocument(root, path))) kept.push(path);
+  return { paths: kept, unreadable };
+}
+
+// 審判の承認の後でも凍結しない、形 3 の要件の正本: docs/product/requirements/ の下の 表示/（道具が作る物）と、
+// front matter が doc_format: 3 で part が まとまり でない共有の正本。共有の正本は、まとまりの要件の承認が固定した取り出しの
+// 変化を、次の工程（verdict init・run・承認・status）の前で止める（requirementScopeReview）。まとまりの文書と形 2 の文書は凍結のまま。
+// 読めない・大きすぎるファイルは凍結のままにする。
+const REQUIREMENT_SET_PREFIX = "docs/product/requirements/";
+async function sharedRequirementDocument(root, path) {
+  const normalized = String(path).replaceAll("\\", "/");
+  if (!normalized.toLowerCase().startsWith(REQUIREMENT_SET_PREFIX)) return false;
+  const rest = normalized.slice(REQUIREMENT_SET_PREFIX.length);
+  if (rest.startsWith(`${VIEW_DIRECTORY}/`)) return true;
+  if (!/\.md$/i.test(rest)) return false;
+  try {
+    const full = pathInside(root, normalized);
+    if ((await stat(full)).size > FROZEN_READ_LIMIT) return false;
+    const text = await readFile(full, "utf8");
+    return documentFormat(text) === 3 && frontMatterValue(text, "part") !== UNIT_PART;
+  } catch { return false; }
 }
 
 /**
@@ -291,6 +353,8 @@ export async function validateVerdictContract(root, session) {
   if (verdict.session !== session) throw new Error("審判の記録の session が一致しません。");
   const current = await requirementHash(root, verdict.requirement);
   if (current.sha256 !== verdict.requirementSha256) throw new Error(`要件が審判の作成後に変わっています。${RESET_HINT}`);
+  const review = await requirementScopeReview(root, session);
+  if (review) throw new Error(review.message);
   if (!verdict.items.length) throw new Error("審判に項目がありません。");
   const empty = verdict.items.filter((item) => !item.checks.length).map((item) => item.ac);
   if (empty.length) throw new Error(`検査の無い項目があります: ${empty.join(", ")}。verdict check add で検査を登録してください。`);
@@ -452,6 +516,8 @@ async function initVerdict(root, options) {
   }
   const { fields } = await readSessionFields(root, session);
   if (!fields.requirement || fields.requirement === "unassigned") throw new Error("作業記録に requirement がありません。");
+  const review = await requirementScopeReview(root, session);
+  if (review) throw new Error(review.message);
   const requirement = insideRelative(root, fields.requirement, "requirement");
   const { text, sha256: requirementSha256 } = await requirementHash(root, requirement);
   if (parseFrontmatter(text).status !== "accepted") throw new Error(`要件が accepted ではありません: ${requirement}`);
@@ -603,6 +669,11 @@ export async function runVerdict(root, options, { record = true } = {}) {
   // 承認で固定したファイルが hook を通らない経路で変わっていれば、result を書かずに止める（承認の前提が崩れている）。
   const drift = await contractDrift(root, session);
   if (drift.length) return { exitCode: 2, report: { status: "drift", session, reason: `${driftMessage(drift)} result は書きません。`, drift } };
+  // 形 3 の要件の承認が固定した取り出しが変わっていれば（要確認）、result を書かずに止める。
+  const review = await requirementScopeReview(root, session);
+  if (review) {
+    return { exitCode: 2, report: { status: "needs-review", session, reason: `${review.message} result は書きません。`, requirementScope: { state: review.state, changed: review.changed, added: review.added, removed: review.removed, needsReview: review.needsReview, unrecorded: review.unrecorded, unitDocument: review.unitDocument } } };
+  }
   if (expectFail) {
     const withoutFiles = checksWithoutFiles(verdict);
     if (withoutFiles.length) throw new Error(withoutFiles.join("; "));
@@ -732,13 +803,17 @@ async function verdictStatus(root, session) {
   const approval = await approvedVerdictContract(root, session);
   const drift = await contractDrift(root, session);
   const current = checksSha256(verdict);
+  const review = await requirementScopeReview(root, session);
   const reasons = [];
   if (requirementChanged) reasons.push(`要件が審判の作成後に変わっています。${RESET_HINT}`);
   if (drift.length) reasons.push(driftMessage(drift));
+  if (review) reasons.push(review.message);
   const outside = verdict.items.filter((item) => item.result?.status === "pass" && outsideMainline(item.result)).map((item) => item.ac);
   return {
     status: "ok", session, path: verdictFile(session), requirement: verdict.requirement,
-    stale: requirementChanged || drift.length > 0, requirementChanged, drift, ...(reasons.length ? { reason: reasons.join(" ") } : {}),
+    stale: requirementChanged || drift.length > 0 || Boolean(review), requirementChanged, drift, ...(reasons.length ? { reason: reasons.join(" ") } : {}),
+    // 形 3 の要件の承認が固定した取り出しが変わった時だけ（要確認）。
+    ...(review ? { requirementScope: { state: review.state, changed: review.changed, added: review.added, removed: review.removed, needsReview: review.needsReview, unrecorded: review.unrecorded, unitDocument: review.unitDocument } } : {}),
     approved: Boolean(approval), approvedAt: approval?.decidedAt ?? null,
     // records: 機械の AC ごとの記録の状態（valid / missing / checks-changed / files-changed）。valid でない AC は次の --expect-fail で走る。
     baseline: verdict.baseline ? { ...verdict.baseline, current: verdict.baseline.checksSha256 === current, records: (await baselineRecordStates(root, verdict)).map(({ ac, state }) => ({ ac, state })) } : null,

@@ -111,6 +111,32 @@ for (const [name, overrides, code] of mutations) {
   });
 }
 
+test('check（形 3）: 別のまとまりの受入条件を対象ID にしても UNKNOWN にならず、正本のどこにも無い ID は UNKNOWN のまま。網羅は自分の要件の AC だけで見る', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'harness-test-spec-f3-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const front = '---\ndoc_format: 3\npart: まとまり\nstatus: draft\n---\n\n';
+  const unit = (title, req, ac, text) => `${front}# ${title}\n\n## 要求\n\n| 要求 | 要求ID | 種類 | 優先度 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|---|\n| ${title}をする | ${req} | 機能 | 必須 | 合意 | 依頼 | — |\n\n## 受入条件\n\n- ${ac}: ${text}（要求: ${req}）\n`;
+  const stock = 'docs/product/requirements/10-在庫.md';
+  await put(root, stock, unit('在庫', 'REQ-01', 'AC-01', '在庫を引き当てられる'));
+  await put(root, 'docs/product/requirements/10-出荷.md', unit('出荷', 'REQ-02', 'AC-02', '出荷を登録できる'));
+  await put(root, 'tests/sales.test.mjs', "import test from 'node:test';\ntest('x', () => {});\n");
+  const specRows = [
+    ['TC-01', '2', 'AC-01', 'local', '架空データ', '読む', '一致する', 'tests/sales.test.mjs', '作成済み'],
+    ['TC-02', '2', 'AC-02', 'local', '架空データ', '読む', '一致する', 'tests/sales.test.mjs', '作成済み'],
+  ];
+  await put(root, SPEC_PATH, specText({ rows: specRows, requirement: stock }));
+  const ok = await checkTestSpec(root, SPEC_PATH);
+  assert.deepEqual(codes(ok), [], JSON.stringify(ok.findings));
+  await put(root, SPEC_PATH, specText({ rows: [...specRows, ['TC-03', '2', 'AC-09', 'local', '架空データ', '読む', '一致する', 'tests/sales.test.mjs', '作成済み']], requirement: stock }));
+  const unknown = await checkTestSpec(root, SPEC_PATH);
+  assert.deepEqual(unknown.findings.filter(finding => finding.code === 'UNKNOWN_ACCEPTANCE_ID').map(finding => finding.id), ['TC-03']);
+  // 網羅（UNCOVERED）は自分の要件（在庫）の AC だけ。出荷の AC-02 を対象にしない仕様でも、AC-02 の空きは出さない。
+  await put(root, SPEC_PATH, specText({ rows: [specRows[0]], requirement: stock }));
+  assert.deepEqual(codes(await checkTestSpec(root, SPEC_PATH)), []);
+  await put(root, SPEC_PATH, specText({ rows: [specRows[1]], requirement: stock }));
+  assert.deepEqual((await checkTestSpec(root, SPEC_PATH)).findings.map(finding => [finding.code, finding.id]), [['UNCOVERED_ACCEPTANCE', 'AC-01']]);
+});
+
 test('check: 未作成の TC は自動化の path が無くても指摘せず、「→」の無い 1 手順も受け付ける', async t => {
   const { root } = await fixture(t, { rows: rows(r => { r[1][7] = 'tests/todo.test.mjs'; }) });
   const report = await checkTestSpec(root, SPEC_PATH);

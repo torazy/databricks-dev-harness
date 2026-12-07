@@ -1511,3 +1511,57 @@ test('読むだけの databricks AC-7: 二重引用の中に変数を並べ、�
     if (row.shell !== 'cmd') assert.equal(row.action, 'ask', JSON.stringify(row));
   }
 });
+
+// ---- パイプの入力を受ける書き込み（対象を読み切れない）----
+// PowerShell の受け手 6 つ（Remove-Item・Move-Item・Rename-Item・Clear-Content・Set-Content・Add-Content と別名）は、引数に対象が無い時、
+// パイプの値を -Path・-LiteralPath に束縛して書き込む・消す。前の段から対象を読めない形は、新しい印にし、受け手の名前を組にも数える。
+test('対象を読めないパイプの入力を受ける書き込みは、対話では ask・無人では deny にし、理由に新しい印の名前と書き直しの案内を入れる', () => {
+  for (const text of ['Get-Content list.txt | Remove-Item', '$x | Move-Item -Destination apps/', 'Get-ChildItem apps | ForEach-Object { $_ } | Clear-Content',
+    'gci apps | Select-Object -ExpandProperty FullName | ri', 'gi apps/*.txt | Remove-Item', 'gci -Name | ri', 'Get-Content list.txt | sc -Value x',
+    'Get-Content list.txt | ac -Value x', 'Get-Content list.txt | ren -NewName y', 'Get-Content list.txt | MOVE-ITEM -Destination y',
+    // 今の場所の下と決まらないフォルダー（.. を含む・~・絶対パス）を -Filter・-Include で絞らずに渡す一覧は、根を知らない関門では読み切れない。
+    'gci ~ | ri', 'gci .. | ri', 'gci .. -Recurse | ri', 'gci C:/temp/x -Recurse | ri', 'gci /tmp/x | Remove-Item', 'gci ../x -Force | Clear-Content', 'gci apps/../.. | del',
+    // パスを出す段・一覧の段がさらに前の段からパイプの値を受ける形は、受け取ったフォルダーを読めない。
+    "'tools' | gci -Filter agent-hook.mjs | ri", 'gi tools | gci -Filter agent-hook.mjs | ri', 'Resolve-Path tools | gci -Filter agent-hook.mjs | ri', "'.claude' | gci -Filter settings.json | ri", "'tools' | Get-ChildItem -Filter *.mjs | Move-Item -Destination tmp/", "'tools' | gci -Filter agent-hook.mjs | Set-Content -Value x", 'gci -Filter tools | gci -Filter agent-hook.mjs | ri', "'../tools' | gci | ri", 'gi ../tools | gci | ri', "'..' | gci | ri", "'tools/agent-hook.mjs' | Get-Item | ri", "'tools/agent-hook.mjs' | Convert-Path | ri",
+    // -Filter の < > " は Win32 の照合で別の働きをするので、どれが出るかを読み切れない。
+    "gci -Filter 'AGENTS<' | ri", "gci tools -Filter 'agent-hook>mjs' | ri", "gci -Filter 'tools\"' | ri"]) {
+    for (const product of [null, PRODUCT]) {
+      assertGated('powershell', text, { product });
+      const talk = gateOf(text, { shell: 'powershell', product });
+      assert.ok(talk.marks.includes(MARKS.pipe), `${text}: ${show(talk)}`);
+      assert.ok(talk.groups.some(group => group.id === 'pipe-write'), `${text}: ${show(talk)}`);
+      assert.match(talk.reason, /パイプの入力を受ける書き込み（対象を読み切れない）/, text);
+      assert.match(talk.reason, /対象のパスを引数に書くか、`Get-Item パス \| …` の形で書き直せば自動で判定できます/, text);
+    }
+  }
+  // シェルの分からないツール（3 つの読み方）でも、PowerShell の読み方で承認に回す。
+  assert.equal(gateOfShells('Get-Content list.txt | Remove-Item').action, 'ask');
+  assert.equal(gateOfShells('Get-Content list.txt | Remove-Item', { unattended: true }).action, 'deny');
+});
+
+test('前の段から対象を読めるパイプの入力・引数に対象のある受け手・範囲外の受け手・bash のパイプは、関門では何もしない', () => {
+  for (const text of ['Get-ChildItem apps | Select-Object Name', 'Get-ChildItem apps -Recurse -Filter *.ts | Select-Object -First 20 FullName,Length',
+    'Get-Content a.txt -Encoding utf8 | Select-Object -First 5', 'gci tmp | Remove-Item', 'gci tmp -Filter *.log | ri', 'gci -Filter *.log | ri',
+    "'apps/old.txt' | Remove-Item", 'gi apps/a.txt | Move-Item -Destination apps/archive/', 'Get-Content a.txt | Set-Content b.txt',
+    "'tools/agent-hook.mjs' | Set-Content apps/x.txt", "'x' | Out-File apps/out.txt", 'gci dist -Recurse | ri',
+    'Get-ChildItem | Select-Object Name', 'Get-ChildItem | Where-Object Length -gt 0 | Sort-Object Name', 'Get-Content x | Select-String y',
+    // 読める前の段の保護したパスは細かい判定（edit-records の productShellDenial）が deny にする。関門は印を付けない。
+    'Get-Item tools/agent-hook.mjs | Remove-Item', "'.claude/settings.json' | Remove-Item",
+    // 根の外・祖先の一覧でも、-Filter・-Include で絞った形は細かい判定（根の中の保護したパス・どこでも守る名前）に任せる。
+    'gci C:/temp/x -Filter *.log | ri', 'gci .. -Recurse -Filter agent-hook.mjs | ri', 'gci ~ -Force -Filter .databrickscfg | ri']) {
+    for (const product of [null, PRODUCT]) assertNone('powershell', text, { product });
+  }
+  for (const text of ['ls | grep x', 'echo a | rm']) assertNone('bash', text);
+});
+
+test('パイプの入力を受ける書き込みを 300 段並べた入力の関門の判定が 2 秒未満で返る', () => {
+  for (const text of [Array.from({ length: 300 }, (_, index) => `'d${index}' | `).join('') + 'Remove-Item', Array.from({ length: 300 }, () => 'gci x | Sort-Object | ').join('') + 'Remove-Item']) {
+    for (const unattended of [false, true]) {
+      const started = performance.now();
+      const result = gateOf(text, { shell: 'powershell', product: PRODUCT, unattended });
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 2000, `${Math.round(elapsed)}ms`);
+      assert.notEqual(result.action, 'none', show(result));
+    }
+  }
+});

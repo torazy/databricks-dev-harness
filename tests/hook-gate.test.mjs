@@ -1482,3 +1482,35 @@ test("読むだけの databricks AC-4: 案件の対話で、変数・ループ�
   assert.equal(gateOfShells(loop, { product: { frozen: [] } }).action, "ask");
   assert.equal(gateOfShells('databricks tables list main "$SCHEMA" --profile DEV', { product: { frozen: [] } }).action, "none");
 });
+
+// ---- パイプの入力を受ける書き込み（対象を読み切れない）----
+// 対象を読めない前の段から PowerShell の受け手 6 つへ渡す形は、案件でもハーネス本体でも、対話では ask・無人では deny（claude の PowerShell・copilot の powershell）。
+// 前の段から読める形は細かい判定が決める（保護したパスなら deny、そうでなければ何もしない）。
+test("hook は対象を読めないパイプの入力を受ける書き込みを対話では ask・無人では deny にし、読める形の製品のファイルは通す", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  for (const root of [plain, product]) {
+    for (const command of ["Get-Content list.txt | Remove-Item", "$x | Move-Item -Destination apps/", "Get-ChildItem apps | ForEach-Object { $_ } | Clear-Content",
+      "gci apps | Select-Object -ExpandProperty FullName | ri", "gi apps/*.txt | Remove-Item", "gci -Name | ri",
+      "'tools' | gci -Filter agent-hook.mjs | ri", "gi ../tools | gci | ri"]) {
+      for (const provider of ["claude", "copilot"]) {
+        const talk = invoke(root, provider, shellPayload(provider, "powershell", command));
+        assertAsked(talk, `${provider}: ${command}`);
+        assert.match(reasonOf(talk), /パイプの入力を受ける書き込み（対象を読み切れない）/, `${provider}: ${command}`);
+        // 無人の印は 2 つとも同じ扱い（試験の時間を抑えるため、HARNESS_DRIVE_ID は案件の copilot だけで確かめる）。
+        for (const env of root === product && provider === "copilot" ? [LOOP, DRIVE] : [LOOP]) {
+          const alone = invoke(root, provider, shellPayload(provider, "powershell", command), env);
+          assertDenied(alone, `${provider}: ${command} ${Object.keys(env)[0]}`);
+          assert.match(reasonOf(alone), /パイプの入力を受ける書き込み（対象を読み切れない）/, `${provider}: ${command}`);
+        }
+      }
+    }
+  }
+  // 止めすぎない（案件）: 読める前の段の製品のファイル・保護していないフォルダーの一覧・引数に対象のある受け手。
+  for (const command of ["gci tmp | Remove-Item", "'apps/old.txt' | Remove-Item", "gci dist -Recurse | ri", "Get-Content a.txt | Set-Content b.txt",
+    "gi apps/a.txt | Move-Item -Destination apps/archive/", "Get-ChildItem apps | Select-Object Name"]) {
+    for (const provider of ["claude", "copilot"]) {
+      for (const env of [{}, LOOP]) assertNothing(invoke(product, provider, shellPayload(provider, "powershell", command), env), provider, `${provider}: ${command}`);
+    }
+  }
+});

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "20261001-000000-000-在庫",
+  "sessionId": "20261001-000000-000-在庫-delivery",
+  "title": "在庫",
+  "summary": "在庫の引き当てと一覧（試験の材料。架空）",
+  "status": "accepted",
+  "capabilities": { "ui": false, "dataUpdate": false, "genie": false, "metrics": false },
+  "sources": [],
+  "questions": [
+    { "id": "Q-01", "question": "誰が、どの判断または業務を、現在よりどう改善する成果物ですか。", "material": true, "category": "product-outcome", "status": "answered", "answer": "受注担当が在庫の二重の引き当てを無くす", "answeredBy": "user", "answeredAt": "2026-10-01T01:00:00Z" },
+    { "id": "Q-02", "question": "今回の対象範囲と、明示的に対象外にする範囲は何ですか。", "material": true, "category": "scope", "status": "answered", "answer": "引き当てと一覧。発注は対象外", "answeredBy": "user", "answeredAt": "2026-10-01T01:10:00Z" }
+  ],
+  "decisions": [],
+  "createdAt": "2026-10-01T00:00:00Z",
+  "updatedAt": "2026-10-02T00:00:00Z",
+  "designPath": "docs/product/functions/在庫-機能設計.md",
+  "artifacts": {
+    "requirementPath": "docs/product/requirements/在庫-要件定義.md",
+    "functionsPath": "docs/product/functions/在庫-機能設計.md",
+    "planPath": "work/plans/在庫-実行計画.md",
+    "sessionPath": "work/sessions/20261001-000000-000-在庫-delivery.md"
+  },
+  "approval": { "actor": "owner", "evidence": "会話の人の言葉: この内容で進めてください", "decidedAt": "2026-10-02T00:00:00Z" }
+}

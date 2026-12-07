@@ -48,6 +48,22 @@
         },
         "additionalProperties": false
       }
+    },
+    "requirementScopes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["unit", "method", "sha256", "rows"],
+        "properties": {
+          "unit": { "type": "string", "pattern": "^docs/product/requirements/(?!(?:00-製品|01-回答の記録|02-全体に関わること|20-業務フロー|21-機能と画面|22-データ|23-用語|24-確かめる例|30-未決)\\.md$)[^/]+\\.md$" },
+          "method": { "const": "requirements-scope/1" },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "rows": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          "unitRows": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          "changeRecords": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+        },
+        "additionalProperties": false
+      }
     }
   },
   "additionalProperties": false

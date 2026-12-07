@@ -82,7 +82,8 @@ import { REQUIREMENT_ID_KINDS } from './product-documents.mjs';
  * @property {string|null} when  決める時。
  * @property {string|null} trouble  困ること。
  * @property {Candidates} candidates
- * @property {string|null} recommendation  仮の答え（おすすめ）。
+ * @property {string|null} recommendation  仮の答え（おすすめ）。先頭の候補の記号（「C。…」の C。）は外した文。
+ * @property {string|null} recommendationLabel  仮の答えの先頭に書いた候補の記号（候補にある記号の時だけ。無ければ null）。
  * @property {string|null} reason  理由の列（雛形のように別の列にある時だけ）。
  * @property {string|null} decider  決める人。
  * @property {string|null} deadline  いつまでに。
@@ -104,8 +105,8 @@ import { REQUIREMENT_ID_KINDS } from './product-documents.mjs';
  * @property {string[]} issues  未決の列の ID。
  * @property {Record<string, string>} columns
  *
- * @typedef {{ question: string, id: string, answer: string|null, answeredBy: string|null, issues: string[], line: number, columns: Record<string, string> }} AnswerRecord
- *   01-回答の記録 の答えの 1 行。
+ * @typedef {{ question: string, id: string, answer: string|null, answeredBy: string|null, issues: string[], document: string, line: number, section: Section, columns: Record<string, string> }} AnswerRecord
+ *   01-回答の記録 の答えの 1 行。document と section は行のある文書と節（画面からの取り込みの節の照合に使う）。
  *
  * @typedef {{ task: string, now: string|null, nowLabel: string|null, future: string|null, related: string[], issues: string[], document: string, line: number, columns: Record<string, string> }} FlowRow
  *   業務の今とこれからの 1 行。related は「関連」の列の ID（範囲は展開済み）。
@@ -238,7 +239,7 @@ const rowColumns = (header, cells) => {
 function readDocument(text) {
   const { lines } = markdownLines(text);
   let title = null, h2 = null, h3 = null, ledger = false;
-  const tables = [], prose = [];
+  const tables = [], prose = [], ledgerIds = [];
   let current = null;
   for (const line of lines) {
     if (line.frontMatter) continue;
@@ -249,6 +250,8 @@ function readDocument(text) {
       if (depth <= 2) { ledger = depth === 2 && heading === QUESTION_LEDGER_HEADING; h2 = depth === 2 ? heading : null; h3 = null; }
       else if (depth === 3) h3 = heading;
       if (!ledger) prose.push({ text: heading, line: line.number, section: { h2, h3 } });
+      // 質問台帳の問い（### Q-NN category）。定義にはしないが、参照の点検で台帳の問いとして認める（台帳の問いの参照）。
+      else if (depth === 3) { const match = /^(Q-\d+)(?!\d)/.exec(heading); if (match) ledgerIds.push(match[1]); }
       continue;
     }
     if (ledger) { current = null; continue; }
@@ -271,7 +274,7 @@ function readDocument(text) {
     parsed.push({ line: table.line, section: table.section, header, rows });
   }
   prose.sort((a, b) => a.line - b.line);
-  return { title, tables: parsed, prose };
+  return { title, tables: parsed, prose, ledger: ledgerIds };
 }
 
 function parseApproval(text) {
@@ -291,14 +294,29 @@ function parseApproval(text) {
 export function parseRespondent(text) {
   const value = String(text ?? '').trim();
   if (EMPTY_CELL.test(value)) return { name: null, consult: [], note: null, text: value };
-  const match = /^(.*?)\s*[（(]([^（）()]*)[）)]$/.exec(value);
-  if (!match) return { name: value, consult: [], note: null, text: value };
-  const inner = match[2].trim();
+  const group = trailingBracket(value);
+  if (!group) return { name: value, consult: [], note: null, text: value };
+  const inner = group.inner.trim();
   if (inner.endsWith('とも')) {
     const consult = inner.slice(0, -2).split(/、|,\s*|，/).map(part => part.trim()).filter(Boolean);
-    return { name: match[1].trim() || null, consult, note: null, text: value };
+    return { name: group.before.trim() || null, consult, note: null, text: value };
   }
-  return { name: match[1].trim() || null, consult: [], note: inner || null, text: value };
+  return { name: group.before.trim() || null, consult: [], note: inner || null, text: value };
+}
+// 文の終わりの括弧（全角・半角）を、中の括弧の入れ子を数えて外す（例: 「倉庫の人（管理者が「倉庫の人（在庫の担当）に聞いて」）」）。
+// 終わりが閉じ括弧でない・対になる開き括弧が無い時は null。
+function trailingBracket(value) {
+  if (!/[）)]$/.test(value)) return null;
+  let depth = 0;
+  for (let index = value.length - 1; index >= 0; index -= 1) {
+    const char = value[index];
+    if (char === '）' || char === ')') depth += 1;
+    else if (char === '（' || char === '(') {
+      depth -= 1;
+      if (depth === 0) return { before: value.slice(0, index), inner: value.slice(index + 1, -1) };
+    }
+  }
+  return null;
 }
 
 const CHOICE_LABEL = /(?:^|(?<=[。．.\s]))([A-Z])[:：]\s*/g;
@@ -324,6 +342,15 @@ function splitRecommendation(text) {
   const match = /[（(]おすすめ\s*([A-Z])(?![A-Za-z0-9])\s*[。、]?\s*([^（）()]*)[）)]\s*$/.exec(value);
   if (!match) return { rest: value, recommendation: null };
   return { rest: value.slice(0, match.index).trim(), recommendation: { label: match[1], note: match[2].trim() || null } };
+}
+
+// 未決の仮の答えの先頭の「C。」「C: 」を外す。記号は候補にある物だけ読む（無い記号や、記号の無い今の書き方は文のまま）。
+function splitIssueRecommendation(text, candidates) {
+  if (text === null || text === undefined) return { recommendation: text ?? null, recommendationLabel: null };
+  const match = /^([A-Z])(?:[。．.:：]\s*|\s*$)/.exec(text);
+  if (!match || candidates.kind !== 'choices' || !candidates.choices.some(choice => choice.label === match[1])) return { recommendation: text, recommendationLabel: null };
+  const rest = text.slice(match[0].length).trim();
+  return { recommendation: rest === '' ? null : rest, recommendationLabel: match[1] };
 }
 
 function parseAnswer(text) {
@@ -391,6 +418,9 @@ export function parseRequirementSet(files) {
       for (const row of table.rows) {
         const id = row.cells[idIndex];
         if (!ID_CELL.test(id)) continue;
+        // 回答の記録の ID の列が定義するのは問い Q だけ。ほかの ID（画面から取り込んだ未決・例・前提の行の答え）は、答えた先への参照で、
+        // 定義にも関係にも数えない（同じ ID を 2 か所で定義したことにせず、答えの行が重さやまとまりを変えないため）。
+        if (document.part === '回答の記録' && kindOf(id) !== 'Q') continue;
         const columns = rowColumns(table.header, row.cells);
         const references = [];
         table.header.forEach((name, index) => {
@@ -455,8 +485,13 @@ export function parseRequirementSet(files) {
   // 定義の無い ID への参照（表の行と表の外の行。変更/ の記録は、これから足す ID を書くので数えない）。
   const undefinedReferences = [];
   const undefinedSeen = new Set();
-  const noteUndefined = (id, document, line, column) => {
+  // まとまりの文書の質問台帳の問い（Q-NN）。正本の文と出どころの括弧の中では参照として認める。出どころの括弧の外は
+  // 人の言葉の印になるので認めない（台帳の問いは AI の調査の答え --via agent を含む。括弧の外の判定は isAiAdded と同じ置き換え）。
+  const ledgerQuestions = new Set(canonical.filter(document => document.part === FORMAT3_UNIT_PART).flatMap(document => document.body.ledger));
+  const outsideParentheses = text => String(text ?? '').replace(/[（(][^（）()]*[）)]/g, ' ');
+  const noteUndefined = (id, document, line, column, cellText = null) => {
     if (Object.hasOwn(definitions, id)) return;
+    if (ledgerQuestions.has(id) && (column !== '出どころ' || !parseRelationCell(outsideParentheses(cellText), kinds).some(reference => reference.id === id))) return;
     const key = `${document}\u0000${line}\u0000${id}\u0000${column ?? ''}`;
     if (undefinedSeen.has(key)) return;
     undefinedSeen.add(key);
@@ -465,7 +500,7 @@ export function parseRequirementSet(files) {
   for (const document of canonical) {
     for (const table of document.body.tables) {
       for (const row of table.rows) table.header.forEach((name, index) => {
-        for (const reference of parseRelationCell(row.cells[index], kinds)) noteUndefined(reference.id, document.path, row.line, name);
+        for (const reference of parseRelationCell(row.cells[index], kinds)) noteUndefined(reference.id, document.path, row.line, name, row.cells[index]);
       });
     }
     for (const line of document.body.prose) for (const reference of parseRelationCell(line.text, kinds)) noteUndefined(reference.id, document.path, line.line, null);
@@ -537,6 +572,7 @@ export function parseRequirementSet(files) {
         const id = row.cells[idIndex];
         if (!ID_CELL.test(id)) continue;
         const columns = rowColumns(table.header, row.cells), header = table.header;
+        const candidates = parseCandidates(pick(columns, header, { names: ['候補'] }) ?? '');
         issues.push({
           id, document: document.path, line: row.line, title: row.cells[0] ?? '',
           approval: parseApproval(pick(columns, header, { names: ['承認', '承認を止めるか'] }) ?? ''),
@@ -544,8 +580,8 @@ export function parseRequirementSet(files) {
           answerer: parseRespondent(pick(columns, header, { names: ['答える人'] }) ?? ''),
           when: pick(columns, header, { names: ['決める時'] }),
           trouble: pick(columns, header, { names: ['困ること'] }),
-          candidates: parseCandidates(pick(columns, header, { names: ['候補'] }) ?? ''),
-          recommendation: pick(columns, header, { prefixes: ['仮の答え'] }),
+          candidates,
+          ...splitIssueRecommendation(pick(columns, header, { prefixes: ['仮の答え'] }), candidates),
           reason: pick(columns, header, { names: ['理由'] }),
           decider: pick(columns, header, { names: ['決める人'] }),
           deadline: pick(columns, header, { names: ['いつまでに'] }),
@@ -598,7 +634,7 @@ export function parseRequirementSet(files) {
           question: row.cells[0] ?? '', id,
           answer: pick(columns, header, { prefixes: ['答え'], exclude: ['答えた人'] }),
           answeredBy: pick(columns, header, { names: ['答えた人'] }),
-          issues: refsOf(columns, header, { names: ['未決'] }, kinds), line: row.line, columns,
+          issues: refsOf(columns, header, { names: ['未決'] }, kinds), document: document.path, line: row.line, section: table.section, columns,
         });
       }
     }
@@ -718,6 +754,39 @@ export function parseRequirementSet(files) {
     answerers, issues, examples, answers, businessFlow, stateTransitions, screenTransitions, screenContents, dataExamples, dataMatrix, changes,
     tables, warnings,
   };
+}
+
+// 下流の要確認でたどる種類（要求・業務の決まり・非機能・機能・画面・受入条件・例）。未決・目標・問い・データからは広げない
+// （未決の「影響」の列や出どころの問いは from → to の向きに書かれるので、素朴にたどると未決が受入条件の下流に入る）。
+export const DOWNSTREAM_KINDS = Object.freeze(['REQ', 'BR', 'NF', 'FN', 'UI', 'AC', 'EX']);
+
+/**
+ * ids の下流（関係を書いた側。model.incoming を 1 段ずつ推移的にたどる）。たどるのも結果に入れるのも DOWNSTREAM_KINDS の ID だけ。
+ * ids 自身は結果に入れない（ほかの ids の下流でも入れない）。並びは ID の順。純粋な関数。
+ * @param {RequirementModel} model
+ * @param {string[]} ids
+ * @returns {string[]}
+ */
+export function downstreamOf(model, ids) {
+  if (!model || !model.incoming) throw new TypeError('downstreamOf には parseRequirementSet のモデルを渡します。');
+  const traced = id => DOWNSTREAM_KINDS.includes(kindOf(id));
+  const starts = new Set(ids);
+  const found = new Set();
+  let frontier = [...starts].filter(id => /^[A-Z]+-\d+$/.test(id) && traced(id));
+  const seen = new Set(frontier);
+  while (frontier.length) {
+    const next = [];
+    for (const id of frontier) {
+      for (const entry of model.incoming[id] ?? []) {
+        if (!traced(entry.id) || seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        next.push(entry.id);
+        if (!starts.has(entry.id)) found.add(entry.id);
+      }
+    }
+    frontier = next;
+  }
+  return [...found].sort(compareIds);
 }
 
 /**

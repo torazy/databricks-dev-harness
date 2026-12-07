@@ -7,7 +7,8 @@ import { isAbsolute, join, resolve, win32 } from 'node:path';
 import { cleanInline, parseFrontmatter, pathInside } from './shared.mjs';
 import { currentCheckpoint, sessionRecords } from './session-state.mjs';
 import { taskRecords } from './tasks.mjs';
-import { productDocumentFiles } from './document-shape.mjs';
+import { FORMAT3_DIRECTORY, productDocumentFiles } from './document-shape.mjs';
+import { isFormat3Document } from './document-format.mjs';
 import { assertRelative, featureName, parseTestSpec } from './test-spec.mjs';
 import { DEPLOYMENT_RECORDS } from './platform.mjs';
 
@@ -207,15 +208,40 @@ function documentTitle(text) {
   return heading ? short(heading[1], 200) : null;
 }
 
-async function readDocuments(root, errors) {
+async function readDocuments(root, errors, options) {
   let listed;
   try { listed = await productDocumentFiles(root); }
   catch (error) { errors.push({ path: 'docs/product', reason: `製品文書の一覧を読めない: ${message(error)}` }); return []; }
   for (const path of listed.skipped) errors.push({ path, reason: 'リンクは辿らない' });
   const documents = [];
   for (const file of listed.files) {
-    try { documents.push({ path: file.path, role: file.role, title: documentTitle(await readText(root, file.path)) }); }
-    catch (error) { errors.push({ path: file.path, reason: message(error) }); documents.push({ path: file.path, role: file.role, title: null, unreadable: true }); }
+    let text;
+    try { text = await readText(root, file.path); }
+    catch (error) { errors.push({ path: file.path, reason: message(error) }); documents.push({ path: file.path, role: file.role, title: null, unreadable: true }); continue; }
+    // 形 3 の要件の正本（AI が読み書きする物）は一覧に出さない。人が読むのは下の表示（パスを指せば正本も読める）。
+    if (file.path.startsWith(`${FORMAT3_DIRECTORY}/`) && isFormat3Document(text)) continue;
+    documents.push({ path: file.path, role: file.role, title: documentTitle(text) });
+  }
+  documents.push(...await readRequirementViewDocuments(root, errors, options));
+  return documents;
+}
+
+// 形 3 の要件の表示のうち、人が読む物（承認の 1 枚・要求一覧・追跡表・前提の台帳・点検の結果）。表示/ の直下の .md だけ。
+export const REQUIREMENT_VIEW_ROLE = '要件の表示（形 3）';
+const HUMAN_VIEW = /^(?:承認の1枚-.+|要求一覧|追跡表|前提の台帳|点検の結果)\.md$/;
+// 回答用紙に答え待ちで伏せた行がある間、一覧に出さない表示（AI の案がそのまま読める物。引き継ぐ人・設計の担当が読むので、表示そのものは伏せない）。
+const WITHHELD_VIEW = /^(?:要求一覧|追跡表|前提の台帳)\.md$/;
+/** 伏せた表示を一覧に出さない間に、一覧に出す 1 行。 */
+export const REQUIREMENT_VIEWS_WITHHELD_NOTE = '答え待ちの問いがある間は、前提の台帳・追跡表・要求一覧は出しません（答える前に AI の案が見えるため）。';
+async function readRequirementViewDocuments(root, errors, { withhold = false } = {}) {
+  const dir = `${FORMAT3_DIRECTORY}/表示`;
+  const names = await regularFiles(root, dir, name => HUMAN_VIEW.test(name) && !(withhold && WITHHELD_VIEW.test(name)), errors);
+  const order = name => (name.startsWith('承認の1枚-') ? 0 : 1);
+  const documents = [];
+  for (const name of names.sort((a, b) => order(a) - order(b) || a.localeCompare(b, 'ja'))) {
+    const path = `${dir}/${name}`;
+    try { documents.push({ path, role: REQUIREMENT_VIEW_ROLE, title: documentTitle(await readText(root, path)) ?? name.replace(/\.md$/, '') }); }
+    catch (error) { errors.push({ path, reason: message(error) }); documents.push({ path, role: REQUIREMENT_VIEW_ROLE, title: null, unreadable: true }); }
   }
   return documents;
 }
@@ -291,8 +317,10 @@ async function readDeployments(root, errors) {
  * 案件の board の読み取りの集約。root は案件の根。ファイルは書かない。
  * 戻り値 { sessions, waiting, documents, tests: { specs, plans, results }, deployments, errors }。
  * errors は読めなかったファイルの { path, reason }（path は root からの相対）。ほかの値はその分を除いて返す。
+ * withholdRequirementViews が真なら、形 3 の要件の表示のうち前提の台帳・追跡表・要求一覧を documents に出さない
+ * （回答用紙に答え待ちで伏せた行がある間。決めるのは board のサーバー。承認の 1 枚と点検の結果は出す）。
  */
-export async function readProjectBoardState(root) {
+export async function readProjectBoardState(root, { withholdRequirementViews = false } = {}) {
   const errors = [];
   const guarded = async (label, fallback, action) => {
     try { return await action(); } catch (error) { errors.push({ path: label, reason: message(error) }); return fallback; }
@@ -305,7 +333,7 @@ export async function readProjectBoardState(root) {
   }));
   const driveWaiting = await guarded('work/drive', [], () => readDriveWaiting(root, errors));
   const intakeWaiting = await guarded('docs/product/intake', [], () => readIntakeWaiting(root, errors));
-  const documents = await guarded('docs/product', [], () => readDocuments(root, errors));
+  const documents = await guarded('docs/product', [], () => readDocuments(root, errors, { withhold: withholdRequirementViews === true }));
   const tests = await guarded('tests', { specs: [], plans: [], results: [] }, () => readTests(root, errors));
   const deployments = await guarded(DEPLOYMENT_RECORDS, [], () => readDeployments(root, errors));
   return { sessions, waiting: [...gateWaiting, ...driveWaiting, ...intakeWaiting], documents, tests, deployments, errors };

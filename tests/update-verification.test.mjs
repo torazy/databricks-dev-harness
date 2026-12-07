@@ -279,6 +279,41 @@ test("(b) 設計書の形: 役割のフォルダーの設計書がすべて doc_
   assert.deepEqual(check(v, "product-documents").details.legacy, ["docs/product/tests/受注-テスト仕様.md"]);
 });
 
+test("(c) 設計書の形: 旧形式の要件定義には形 3 へ移す道も示し、形 2 の要件定義だけの案件にも知らせを 1 行出す（検査の状態は pass のまま）", async (t) => {
+  // 旧形式の要件定義: 理由と「開発者がすべきこと」の作り直しの案内に、形 3 へ移す道と手順書が付く。
+  const legacy = await root(t);
+  await put(legacy, "docs/product/requirements/受注-要件定義.md", legacyDocument("REQ-01"));
+  let v = await verifyUpdate(legacy, { plan: plan(), result: applied });
+  assert.equal(check(v, "product-documents").status, "not-run");
+  assert.match(check(v, "product-documents").reason, /形 3 の正本の組へ移す道もある。手順は docs\/harness\/operations\/REQUIREMENTS_MIGRATION\.md[^\n]*docs migrate-plan[^\n]*docs migrate-check[^\n]*独立レビュー[^\n]*docs migrate-apply/);
+  const step = v.nextSteps.find((text) => text.includes("DOCUMENT_REFORMAT.md"));
+  assert.match(step, /REQUIREMENTS_MIGRATION\.md/);
+  // 旧形式が設計書だけ（要件定義でない）なら、形 3 へ移す道は出さない。
+  const design = await root(t);
+  await put(design, "docs/product/functions/受注-機能設計.md", legacyDocument("FN-01"));
+  v = await verifyUpdate(design, { plan: plan(), result: applied });
+  assert.doesNotMatch(check(v, "product-documents").reason, /REQUIREMENTS_MIGRATION/);
+  assert.ok(!v.nextSteps.some((text) => text.includes("REQUIREMENTS_MIGRATION.md")), v.nextSteps.join("\n"));
+  // 形 2 の要件定義だけ: 状態・overall は変えず、知らせを 1 行だけ出す（ベンチマークと形 3 の文書は数えない）。
+  const current = await root(t);
+  await put(current, "docs/product/requirements/受注-要件定義.md", currentDocument("REQ-01"));
+  await put(current, "docs/product/requirements/受注-ベンチマーク.md", currentDocument("REQ-02"));
+  await put(current, "docs/product/functions/受注-機能設計.md", currentDocument("FN-01"));
+  v = await verifyUpdate(current, { plan: plan(), result: applied });
+  const item = check(v, "product-documents");
+  assert.equal(item.status, "pass", JSON.stringify(item));
+  assert.match(item.reason, /3 件がすべて新しい形/);
+  assert.deepEqual(item.details.format2Requirements, ["docs/product/requirements/受注-要件定義.md"]);
+  const notices = v.nextSteps.filter((text) => text.includes("REQUIREMENTS_MIGRATION.md"));
+  assert.equal(notices.length, 1, v.nextSteps.join("\n"));
+  assert.match(notices[0], /^知らせ: 形 2 の要件定義が 1 件ある。[^\n]*形 3 の正本の組へ移す道もある（更新の中では移さず、別の作業として利用者に提案する。手順は docs\/harness\/operations\/REQUIREMENTS_MIGRATION\.md）。$/);
+  assert.ok(!v.nextSteps.some((text) => text.includes("DOCUMENT_REFORMAT.md")));
+  const paths = await writeUpdateReport(current, v);
+  assert.ok((await readFile(join(current, paths.reportPath), "utf8")).includes("知らせ: 形 2 の要件定義が 1 件ある"));
+  // 検査は要件定義を変えない。
+  assert.equal(await readFile(join(current, "docs/product/requirements/受注-要件定義.md"), "utf8"), currentDocument("REQ-01"));
+});
+
 test("(b) 設計書の形: 形 2 の端の形（引用符の食い違い・次の行の値）は今までどおり新しい形に数え、同じ形の 3 は旧形式に数える", async (t) => {
   const target = await root(t);
   await put(target, "docs/product/tests/a.md", "---\nid: TC-01\ndoc_format: \"2'\n---\n# a\n");

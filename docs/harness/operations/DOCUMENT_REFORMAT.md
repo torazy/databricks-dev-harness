@@ -4,6 +4,8 @@
 
 通常はエージェントが操作する。利用者は作り直しを始めるかどうかと、作り直した文書の承認だけを判断する。
 
+要件定義（旧形式・形 2）には、形 2 への作り直しの代わりに、形 3（`doc_format: 3`）の正本の組へ移す道もある。手順は [要件定義を形 3 の正本の組へ移す](REQUIREMENTS_MIGRATION.md)（`docs migrate-plan` / `docs migrate-check` / `docs migrate-apply`）。この文書の道具（`docs reformat-plan`）は形 2 が目的で、形 2 と形 3 の文書を断る。
+
 ## 対象
 
 - 旧形式の設計書: 役割のフォルダー（`docs/product/` の `requirements`・`functions`・`ui`・`interfaces`・`tests`・`architecture`・`data`・`environments`・`runbooks`）にある `.md` で、front matter に `doc_format: 2` を持たないもの。`README.md`・`standards/`・`intake/`・`decisions/` は対象外。

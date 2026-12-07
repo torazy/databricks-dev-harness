@@ -1,0 +1,530 @@
+// 回答の画面（file の控え。tools/lib/requirements-answer-page.html から tools/lib/requirements-views.mjs が作る HTML 1 枚）の試験。
+// 試験の材料（tests/fixtures/requirements-v3/）から画面を作り、画面の script を偽の DOM（tests/helpers/fake-dom.mjs）の上で
+// node:vm で動かして、部品の状態（選ばれているか・使えるか）と書き出しの文字を確かめる。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readRequirementSources } from '../tools/lib/requirements-model.mjs';
+import { ANSWER_PAGE_ASSETS, listApprovalSheets, renderAnswerPageData, renderRequirementViews } from '../tools/lib/requirements-views.mjs';
+import { runAnswerPage, runAnswerScript } from './helpers/fake-dom.mjs';
+
+const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SOURCES = await readRequirementSources(join(repository, 'tests/fixtures/requirements-v3'));
+const VIEWS = renderRequirementViews(SOURCES, { tier: 3 });
+const RECORD = JSON.parse(VIEWS.get('作った記録.json'));
+const pageData = page => JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(page)[1]);
+
+// 画面を動かし、節を移る・問いを選ぶ・書き出しを読む小道具を返す。
+function open(person) {
+  const page = VIEWS.get(`回答-${person}.html`);
+  const data = pageData(page);
+  const dom = runAnswerPage(page);
+  const { document, find, findAll, byText } = dom;
+  const nav = document.getElementById('nav');
+  const go = title => { const button = byText(nav, 'button', title); assert.ok(button, `${title} の節へ移るボタンがある`); button.click(); };
+  const questions = document.getElementById('s-qs');
+  const card = () => find(questions, node => node.tagName === 'div' && node.classList.contains('card'));
+  const openQuestion = n => {
+    go('答えてほしいこと');
+    const chip = find(questions, node => node.tagName === 'button' && new RegExp(`^問 ${n}(?: |$)`).test(node.textContent));
+    assert.ok(chip, `問 ${n} のボタンがある`);
+    chip.click();
+    return card();
+  };
+  const radios = () => findAll(card(), node => node.tagName === 'input' && node.type === 'radio');
+  const radio = value => radios().find(node => node.value === value);
+  const button = text => byText(card(), 'button', text);
+  const exported = () => {
+    go('書き出す');
+    const out = document.getElementById('s-out');
+    const area = find(out, node => node.tagName === 'textarea');
+    const list = find(out, node => node.getAttribute('id') === 'unconfirmed');
+    return { text: area.value, items: list ? list.children.map(item => item.textContent) : [] };
+  };
+  return { page, data, dom, document, go, openQuestion, card, radios, radio, button, exported };
+}
+
+test('回答の画面は外の資源を読まない（CSP の meta があり、http の参照は SVG の xmlns だけ、外の字体・外の script が 0）', () => {
+  for (const sheet of RECORD.answerSheets) {
+    const page = VIEWS.get(sheet.page);
+    const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(page);
+    assert.ok(csp, `${sheet.page} に CSP の meta がある`);
+    assert.match(csp[1], /default-src 'none'/);
+    assert.ok(!/connect-src|font-src|img-src|https?:/.test(csp[1]), `${sheet.page} の CSP は外を許さない`);
+    const references = [...page.matchAll(/https?:\/\/[^\s"'<>)]*/g)].map(match => match[0]).filter(url => url !== 'http://www.w3.org/2000/svg');
+    assert.deepEqual(references, [], `${sheet.page} の http の参照は xmlns の値だけ`);
+    assert.ok(!/@font-face|@import|<link\b/i.test(page), `${sheet.page} に外の字体・外の読み込みが無い`);
+    assert.ok(![...page.matchAll(/<script\b([^>]*)>/g)].some(match => /\bsrc\s*=/.test(match[1])), `${sheet.page} に外の script が無い`);
+    assert.equal((page.match(/<script\b/g) ?? []).length, 2, `${sheet.page} の script はデータと画面の 2 つだけ`);
+  }
+});
+
+test('重い問いは選ばれた状態で始まらず、AI の見立ては答えを選ぶまで使えない。選ぶと使え、最初の答えと同じか違うかが出る', () => {
+  // 倉庫担当: 見立てに記号のある重い未決と、記号の無い重い未決（ISS-02）がある。
+  const screen = open('倉庫担当');
+  const heavy = screen.data.qs.filter(question => question.heavy);
+  assert.ok(heavy.length >= 2);
+  for (const question of heavy) {
+    screen.openQuestion(question.n);
+    assert.ok(screen.radios().length >= 3, `問 ${question.n} に選択肢がある`);
+    assert.deepEqual(screen.radios().filter(node => node.checked).map(node => node.value), [], `問 ${question.n} は何も選ばれていない`);
+    for (const value of ['free', 'unknown', 'ask']) assert.ok(screen.radio(value), `問 ${question.n} に ${value} が同じ並びにある`);
+    assert.ok(!screen.radio('rec'), '重い問いに「AI のおすすめでよい」は無い');
+    const see = screen.button('AI の見立てを見る');
+    assert.ok(see && see.disabled, `問 ${question.n} の見立ては答えを選ぶまで使えない`);
+    see.click();
+    assert.ok(!/AI の見立て: /.test(screen.card().textContent), '使えない間に押しても見立ては出ない');
+  }
+  const labelled = heavy.find(question => question.ai && question.ai.label);
+  const unlabelled = heavy.find(question => question.id === 'ISS-02');
+  assert.ok(labelled, '見立てに記号のある重い問いがある');
+  assert.ok(unlabelled && unlabelled.ai && unlabelled.ai.label === null, 'ISS-02 は仮の答えに記号が無い（今の書き方）');
+  // 見立てと同じ記号を選ぶ → 同じと出る。
+  screen.openQuestion(labelled.n);
+  screen.radio(labelled.ai.label).click();
+  assert.equal(screen.radio(labelled.ai.label).checked, true);
+  assert.equal(screen.button('AI の見立てを見る').disabled, false, '答えを選ぶと見立てが使える');
+  screen.button('AI の見立てを見る').click();
+  assert.match(screen.card().textContent, /AI の見立て: /);
+  assert.match(screen.card().textContent, /最初の答えと同じです。/);
+  // 別の記号を選んでから見る → 違うと出る。
+  const other = labelled.cands.find(choice => choice.label !== labelled.ai.label);
+  const second = open('倉庫担当');
+  second.openQuestion(labelled.n);
+  second.radio(other.label).click();
+  second.button('AI の見立てを見る').click();
+  assert.match(second.card().textContent, new RegExp(`最初の答え（${other.label}）と違います。`));
+  // 見立てを見た後に変えると、変えたことが書き出しに残る。
+  second.radio(labelled.ai.label).click();
+  assert.match(second.exported().text, new RegExp(`${labelled.id}: ${labelled.ai.label}.*AI の見立てを見た後に変えた（最初: ${other.label}）`));
+});
+
+test('軽い問いの「AI のおすすめでよい」は、おすすめを見るまで選べない', () => {
+  const screen = open('IT');
+  const light = screen.data.qs.find(question => !question.heavy && question.rec);
+  assert.ok(light, 'IT の画面に、おすすめのある軽い問いがある');
+  screen.openQuestion(light.n);
+  assert.deepEqual(screen.radios().filter(node => node.checked).map(node => node.value), [], '軽い問いも選ばれた状態で始まらない');
+  assert.equal(screen.radio('rec').disabled, true, 'おすすめを見る前は選べない');
+  screen.radio('rec').click();
+  assert.equal(screen.radio('rec').checked, false, '使えない間に押しても選ばれない');
+  screen.button('おすすめを見る').click();
+  assert.equal(screen.radio('rec').disabled, false, 'おすすめを見た後は選べる');
+  assert.match(screen.card().textContent, new RegExp(`AI のおすすめ: ${light.rec.slice(0, 10).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  screen.radio('rec').click();
+  assert.equal(screen.radio('rec').checked, true);
+});
+
+test('答えの無い問い・書き込みの無い絵・印の無い行・伏せた行は、書き出しに「確かめていない」として並ぶ（伏せた行は ID だけ）', () => {
+  const screen = open('倉庫担当');
+  const sheet = RECORD.answerSheets.find(entry => entry.answerer === '倉庫担当');
+  assert.ok(sheet.hidden.length > 0 && screen.data.figs.length > 0, '倉庫担当の画面に伏せた行と絵がある');
+  // 問 1 だけ答える。
+  const first = screen.data.qs[0];
+  screen.openQuestion(first.n);
+  screen.radio('unknown').click();
+  const { text, items } = screen.exported();
+  assert.match(text, /^【要件の回答】倉庫担当（/);
+  assert.match(text, new RegExp(`^問 ${first.n}(?: ◆)? ${first.id}: unknown$`, 'm'));
+  for (const question of screen.data.qs.slice(1)) {
+    assert.match(text, new RegExp(`^問 ${question.n}(?: ◆)? ${question.id}: （未回答 = 確かめていない）$`, 'm'), question.id);
+    assert.ok(items.some(item => item.startsWith(`${question.id}`) && item.includes('確かめていない')), `${question.id} が確かめていないの一覧にある`);
+  }
+  assert.ok(!items.some(item => item.startsWith(`${first.id}:`) || item.startsWith(`${first.id} `)), '答えた問いは確かめていないに入らない');
+  for (const line of screen.data.ai.filter(entry => entry.markable)) {
+    assert.match(text, new RegExp(`^${line.id}(?: ◆)?: （印なし = 確かめていない）$`, 'm'), line.id);
+  }
+  for (const id of sheet.hidden) {
+    assert.match(text, new RegExp(`^${id}(?: ◆)?: 確かめていない（答えの後に確かめる）$`, 'm'), id);
+    assert.ok(items.some(item => item.startsWith(id) && item.includes('確かめていない（答えの後に確かめる）')), `${id} が確かめていないの一覧にある`);
+  }
+  for (const figure of screen.data.figs) {
+    assert.ok(text.includes(`${figure.title}: （書き込みなし = 確かめていない）`), figure.title);
+    assert.ok(items.some(item => item.startsWith(`絵 ${figure.n}:`)), `絵 ${figure.n} が確かめていないの一覧にある`);
+  }
+  assert.match(text, /^確かめていない \d+ 件: /m);
+});
+
+test('書き出す頁に、書き出しの JSON をそのまま写せる読み取り専用の欄があり、答えを変えるたびに変わる。保存のボタンはファイル名と保存の場所を出す', () => {
+  const screen = open('倉庫担当');
+  screen.go('書き出す');
+  const out = screen.document.getElementById('s-out');
+  const area = screen.document.getElementById('export-json');
+  assert.ok(area && area.tagName === 'textarea', '書き出しの JSON の欄がある');
+  assert.equal(area.getAttribute('readonly'), 'readonly', '欄は読み取り専用');
+  assert.match(out.textContent, /ボタンでファイルを保存できない時/);
+  assert.match(out.textContent, /この欄の文字をすべて選んで写し、そのままファイル.*にして AI に渡して/);
+  const before = JSON.parse(area.value);
+  assert.equal(before.format, 'requirements-answer/1');
+  assert.equal(before.person, '倉庫担当');
+  assert.equal(before.version, screen.data.version);
+  const first = screen.data.qs[0];
+  assert.equal(before.questions[0].choice, null);
+  // 問いの答えを変えると、書き出す頁を開き直さなくても同じ欄が変わる。
+  screen.openQuestion(first.n);
+  screen.radio('unknown').click();
+  const after = JSON.parse(area.value);
+  assert.equal(after.questions[0].id, first.id);
+  assert.equal(after.questions[0].choice, 'unknown', '欄の JSON に答えが入る');
+  assert.notEqual(area.value, JSON.stringify(before, null, 1));
+  // 保存のボタン: ファイル名とダウンロードの場所を出す。
+  screen.go('書き出す');
+  const save = screen.dom.byText(screen.document.getElementById('s-out'), 'button', '答えを file に保存する');
+  save.click();
+  const name = `回答-倉庫担当-${screen.data.version}.json`;
+  assert.ok(screen.document.getElementById('s-out').textContent.includes(`保存しました: ${name}（ブラウザーのダウンロードの場所に保存しました）`), '保存しました にファイル名と場所が出る');
+});
+
+test('伏せた重い行（◆）は、書き出しの counts と画面の頭の数で重い側（印の無い ◆ の前提）に数え、確かめていない軽い行に数えない', () => {
+  const people = RECORD.answerSheets.map(sheet => sheet.answerer);
+  const person = people.find(name => pageData(VIEWS.get(`回答-${name}.html`)).ai.some(line => line.hidden && line.heavy));
+  assert.ok(person, '伏せた重い行のある画面がある');
+  const screen = open(person);
+  const hiddenHeavy = screen.data.ai.filter(line => line.hidden && line.heavy).length;
+  const markable = screen.data.reqs.concat(screen.data.ai).filter(line => line.markable);
+  const heavyMarkable = markable.filter(line => line.heavy).length;
+  const lightMarkable = markable.filter(line => !line.heavy).length;
+  screen.go('書き出す');
+  const counts = JSON.parse(screen.document.getElementById('export-json').value).counts;
+  assert.equal(counts.unmarkedHeavy, heavyMarkable + hiddenHeavy, '印の無い ◆ の前提に伏せた ◆ を含める');
+  assert.equal(counts.unconfirmedLight, lightMarkable, '確かめていない軽い行は印の付けられる軽い行だけ');
+  const status = screen.document.getElementById('status').textContent;
+  assert.ok(status.includes(`答えの後に確かめる ◆ の前提 ${hiddenHeavy}`), status);
+  assert.ok(status.includes(`確かめていない軽い行 ${lightMarkable}`), status);
+});
+
+test('画面の文字に中の値（ask・free・unknown・rec・start）が単独で出ない（見立ての「最初の答え」・たどった道は人の言葉と画面の名前）', () => {
+  const screen = open('倉庫担当');
+  // 重い問いで「ほかの人に聞く」を選んでから見立てを見る（見立てに記号がある問い）。
+  const labelled = screen.data.qs.find(question => question.heavy && question.ai && question.ai.label);
+  screen.openQuestion(labelled.n);
+  screen.radio('ask').click();
+  screen.button('AI の見立てを見る').click();
+  assert.match(screen.card().textContent, /最初の答え（ほかの人に聞く）と違います。/);
+  // 別の重い問いで「どれでもない・直して書く」、もう 1 つで「分からない」を選んでから見る。
+  const others = screen.data.qs.filter(question => question.heavy && question.ai && question.ai.label && question.id !== labelled.id);
+  assert.ok(others.length >= 2, '見立てに記号のある重い問いが 3 つ以上ある');
+  for (const [question, value, word] of [[others[0], 'free', 'どれでもない・直して書く'], [others[1], 'unknown', '分からない']]) {
+    screen.openQuestion(question.n);
+    screen.radio(value).click();
+    screen.button('AI の見立てを見る').click();
+    assert.ok(screen.card().textContent.includes(`最初の答え（${word}）と違います。`), `${question.id} の最初の答えは「${word}」`);
+  }
+  // 画面をたどって道を残す。
+  screen.go('画面をたどる');
+  const walk = screen.document.getElementById('s-walk');
+  const step = screen.dom.find(walk, node => node.tagName === 'button' && node.textContent.includes(' → '));
+  assert.ok(step, 'たどる操作のボタンがある');
+  step.click();
+  screen.dom.byText(walk, 'button', 'この道を残して最初から').click();
+  assert.match(walk.textContent, /残した道: （はじめ）→/);
+  // 書き出す頁と写す文字のたどった道も（はじめ）と画面の名前。
+  const { text } = screen.exported();
+  const walkLines = text.split('\n').filter(line => line.startsWith('たどった道: '));
+  assert.equal(walkLines.length, 1);
+  assert.match(walkLines[0], /^たどった道: （はじめ） → (?!UI-)\S/, '始まりは（はじめ）、次は UI の ID ではなく画面の名前');
+  const names = walkLines[0].slice('たどった道: '.length).split(' → ');
+  assert.ok(walk.textContent.includes(`残した道: ${names.join('→')}`), 'たどる頁と同じ画面の名前');
+  // 画面に出る文字（要素の文字。SVG の中・script・JSON の欄・属性・ID は除く）に中の値が単独で出ない。
+  const visible = [];
+  const collect = node => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) visible.push(child.textContent);
+      else if (!['svg', 'script', 'template'].includes(child.tagName) && child.getAttribute('id') !== 'export-json') collect(child);
+    }
+  };
+  for (const id of ['status', 'nav', 's-intro', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out']) {
+    // 節を順に開いて、その時の文字を集める（書き出す頁は開いた時に作る）。
+    collect(screen.document.getElementById(id));
+  }
+  const words = /(?<![A-Za-z_])(?:ask|free|unknown|rec|start)(?![A-Za-z_])/;
+  const found = visible.filter(value => words.test(value));
+  assert.deepEqual(found, [], '画面の文字に中の値が出ない');
+  for (const value of walkLines) assert.doesNotMatch(value, words);
+});
+
+test('上の段の「答えてほしいこと」を押すと、まだ答えていない最初の問い（全部答えていれば問 1）を出す', () => {
+  const screen = open('倉庫担当');
+  const qs = screen.data.qs;
+  assert.ok(qs.length >= 3);
+  const heading = () => screen.dom.find(screen.card(), node => node.tagName === 'h3').textContent;
+  // 問 1 に答え、問 3 を見たまま別の節へ移ってから戻る → 問 2。
+  screen.openQuestion(qs[0].n);
+  screen.radio('unknown').click();
+  screen.openQuestion(qs[2].n);
+  assert.match(heading(), new RegExp(`^問 ${qs[2].n}\\. `));
+  screen.go('AI が足したこと');
+  screen.go('答えてほしいこと');
+  assert.match(heading(), new RegExp(`^問 ${qs[1].n}\\. `), 'まだ答えていない最初の問い');
+  // 全部答えると問 1。
+  for (const question of qs) {
+    screen.openQuestion(question.n);
+    if (!screen.radios().some(node => node.checked)) screen.radio('unknown').click();
+  }
+  screen.openQuestion(qs[qs.length - 1].n);
+  screen.go('書き出す');
+  screen.go('答えてほしいこと');
+  assert.match(heading(), new RegExp(`^問 ${qs[0].n}\\. `), '全部答えていれば問 1');
+});
+
+test('絵に書き込むと、その絵は確かめていないの一覧から外れる', () => {
+  const screen = open('倉庫担当');
+  screen.go('絵で確かめる');
+  const figures = screen.document.getElementById('s-figs');
+  const area = screen.dom.find(figures, node => node.tagName === 'textarea' && /^絵 1 で/.test(node.getAttribute('placeholder') ?? ''));
+  assert.ok(area, '絵 1 の書き込み欄がある');
+  area.value = '無し';
+  area.dispatch('input');
+  const { text, items } = screen.exported();
+  assert.ok(!items.some(item => item.startsWith('絵 1:')), '書き込んだ絵 1 は確かめていないに入らない');
+  assert.ok(text.includes(`${screen.data.figs[0].title}: 無し`));
+});
+
+test('控えの画面は共有の JS・CSS（requirements-answer-page.js・.css）から作り、共有の JS は board の画面の JS と同じ禁止に合う。style 属性を使わない', () => {
+  const { script, style } = ANSWER_PAGE_ASSETS;
+  assert.ok(script.length > 1000 && style.length > 100, '共有の JS と CSS がある');
+  for (const sheet of RECORD.answerSheets) {
+    const page = VIEWS.get(sheet.page);
+    assert.equal(page.split(script).length - 1, 1, `${sheet.page} に共有の JS がそのまま 1 回入る`);
+    assert.equal(page.split(style).length - 1, 1, `${sheet.page} に共有の CSS がそのまま 1 回入る`);
+    assert.equal((page.match(/<style\b/g) ?? []).length, 1, `${sheet.page} の style は 1 つ`);
+    assert.ok(page.indexOf('window.RequirementsAnswerAdapter =') < page.indexOf(script), 'file の出す側は共有の JS の前に置く');
+    assert.doesNotMatch(page, /\sstyle\s*=/i, `${sheet.page} に style 属性が無い`);
+    assert.doesNotMatch(page, /@@(?:TITLE|FIGS|DATA|STYLE|SCRIPT)@@/, `${sheet.page} に差し込みの印が残らない`);
+  }
+  // 共有の JS: inline の script の外へ出る札・差し込みの印・HTML として入れる書き方・on 性質への代入・外への URL を書かない。
+  for (const pattern of [/<\/?script/i, /@@/, /\bconfirm\(/, /\bprompt\(/, /\balert\(/, /innerHTML/, /outerHTML/, /insertAdjacentHTML/, /document\.write/, /\.on[a-z]+\s*=/, /setAttribute\(\s*['"]on/i, /\beval\(/, /new Function/, /https?:\/\//, /\sstyle\s*:/]) {
+    assert.ok(!pattern.test(script), String(pattern));
+  }
+  assert.match(script, /window\[NAME\]/);
+  assert.match(script, /'RequirementsAnswerAdapter'/, '出す側のグローバル名は 1 つ');
+  assert.doesNotMatch(style, /@import|url\(|<\/?style/i);
+});
+
+// 書き出す物は、書き出す時に画面に見えている物と同じ（見えなくなった補足・聞く人を書き出しに残さない）。
+test('補足を書いた印 ？ を ○ に変える（補足の欄が消える）と書き出しの note も空。× の補足のまま印を外しても空。もう一度 ？ にすると補足の欄は空', () => {
+  const screen = open('倉庫担当');
+  const line = screen.data.ai.find(entry => entry.markable);
+  assert.ok(line, '印を付けられる行がある');
+  screen.go('AI が足したこと');
+  const section = screen.document.getElementById('s-ai');
+  const rowNode = () => screen.dom.find(section, node => node.tagName === 'div' && node.classList.contains('row') && screen.dom.find(node, child => child.tagName === 'span' && child.textContent === line.id));
+  const press = mark => screen.dom.find(rowNode(), node => node.tagName === 'button' && node.textContent === mark).click();
+  const noteInput = () => screen.dom.find(rowNode(), node => node.tagName === 'input' && node.type === 'text');
+  const exportedMark = () => { screen.go('書き出す'); const value = JSON.parse(screen.document.getElementById('export-json').value).marks.find(entry => entry.id === line.id); screen.go('AI が足したこと'); return value; };
+  press('？');
+  noteInput().value = '在庫を引き当てる時期が分からない';
+  noteInput().dispatch('input');
+  assert.equal(exportedMark().note, '在庫を引き当てる時期が分からない', '？ の補足は書き出しに入る');
+  press('○');
+  assert.equal(noteInput(), null, '○ では補足の欄が消える');
+  assert.deepEqual(exportedMark(), { id: line.id, heavy: line.heavy, mark: '○', note: '' }, '○ に変えると書き出しの note も空');
+  screen.go('書き出す');
+  assert.ok(!screen.document.getElementById('s-out').textContent.includes('在庫を引き当てる時期が分からない') && !screen.dom.find(screen.document.getElementById('s-out'), node => node.tagName === 'textarea').value.includes('在庫を引き当てる時期'), '写す文字にも残らない');
+  screen.go('AI が足したこと');
+  press('？');
+  assert.equal(noteInput().value, '', 'もう一度 ？ にしても前の補足は戻らない（見えない値を持たない）');
+  press('×');
+  noteInput().value = '違う';
+  noteInput().dispatch('input');
+  press('×');
+  assert.deepEqual(exportedMark(), { id: line.id, heavy: line.heavy, mark: null, note: '' }, '印を外すと note も空');
+});
+
+test('「ほかに聞く」の聞く人は、ほかの答えに変える・答えを取り消すと（欄が消えると）書き出しにも残らない', () => {
+  const screen = open('倉庫担当');
+  const question = screen.data.qs[0];
+  const exportedQuestion = () => { const { text } = screen.exported(); const value = JSON.parse(screen.document.getElementById('export-json').value).questions.find(entry => entry.id === question.id); return { text, value }; };
+  screen.openQuestion(question.n);
+  screen.radio('ask').click();
+  const who = screen.dom.find(screen.card(), node => node.tagName === 'input' && node.type === 'text');
+  who.value = '倉庫の責任者';
+  who.dispatch('input');
+  assert.equal(exportedQuestion().value.who, '倉庫の責任者');
+  screen.openQuestion(question.n);
+  screen.radio('unknown').click();
+  assert.equal(screen.dom.find(screen.card(), node => node.tagName === 'input' && node.type === 'text'), null, '聞く人の欄が消える');
+  let result = exportedQuestion();
+  assert.equal(result.value.who, '', '聞く人は書き出しに残らない');
+  assert.ok(!result.text.includes('倉庫の責任者'), '写す文字にも残らない');
+  // もう一度「ほかに聞く」にして書き、答えを取り消す。
+  screen.openQuestion(question.n);
+  screen.radio('ask').click();
+  const again = screen.dom.find(screen.card(), node => node.tagName === 'input' && node.type === 'text');
+  assert.equal(again.value, '', '前の聞く人は戻らない');
+  again.value = '事務所';
+  again.dispatch('input');
+  screen.openQuestion(question.n);
+  screen.button('答えを取り消す').click();
+  result = exportedQuestion();
+  assert.deepEqual([result.value.choice, result.value.who], [null, ''], '取り消すと聞く人も残らない');
+});
+
+// 画面に描いた文字（データの script と絵の template の中は除く）。
+function screenText(document) {
+  const parts = [];
+  const walk = node => { for (const child of node.childNodes) { if (child.nodeType === 3) parts.push(child.textContent); else if (!['script', 'template'].includes(child.tagName)) walk(child); } };
+  walk(document.body);
+  return parts.join('\n');
+}
+
+// 答えの後に出す伏せた行:伏せた行は、結ぶ重い問いのすべてに答えが入るまで画面に文も印も出さず、入ると同じ画面に出す。
+test('伏せた行（file の道）: 答える前と、結ぶ重い問いの一部だけに答えた時は文も印のボタンも描かず、全部に答えると出て印を付けられ、書き出しの marks・sawAi・firstChoice に入る。答えを取り消すとまた伏せて印を消す', () => {
+  const screen = open('依頼者');
+  const row = screen.data.ai.find(entry => entry.id === 'BR-09');
+  assert.ok(row && row.hidden && !row.markable && row.heavy, '材料の依頼者の BR-09 は伏せた重い行');
+  assert.deepEqual(row.after, ['EX-18', 'ISS-01'], 'BR-09 は EX-18 と ISS-01 の答えの後に出す（材料。変わったら試験の前提を見直す）');
+  assert.equal(typeof row.rowText, 'string', 'file の道のデータには答えの後に出す文がある');
+  const name = row.rowText.split(' — 出どころ: ')[0];
+  const aiSection = () => screen.document.getElementById('s-ai');
+  const rowNode = () => screen.dom.find(aiSection(), node => node.tagName === 'div' && node.classList.contains('row') && screen.dom.find(node, child => child.tagName === 'span' && child.textContent === 'BR-09'));
+  const markButtons = () => screen.dom.findAll(rowNode(), node => node.tagName === 'button' && ['○', '×', '？'].includes(node.textContent));
+  const exportJson = () => { screen.go('書き出す'); return JSON.parse(screen.document.getElementById('export-json').value); };
+  const question = id => screen.data.qs.find(entry => entry.id === id);
+  const choose = id => { const q = question(id); screen.openQuestion(q.n); const value = q.cands[0]?.label ?? 'unknown'; screen.radio(value).click(); return value; };
+  const hiddenHeavyBefore = screen.data.ai.filter(entry => entry.hidden && entry.heavy).length;
+  // 答える前: 画面の文字に文が無く、印のボタンも無い。
+  screen.go('AI が足したこと');
+  assert.ok(!screenText(screen.document).includes(name), '答える前は画面に伏せた文が無い');
+  assert.ok(rowNode().textContent.includes('答えの後に書きます'), '答える前は「答えの後に書きます」');
+  assert.equal(markButtons().length, 0, '答える前は印のボタンが無い');
+  // 一部（EX-18）だけ答えた時も出ない。
+  const first18 = choose('EX-18');
+  screen.go('AI が足したこと');
+  assert.ok(!screenText(screen.document).includes(name), '一部だけ答えた時も画面に伏せた文が無い');
+  assert.equal(markButtons().length, 0, '一部だけ答えた時も印のボタンが無い');
+  let exported = exportJson();
+  assert.ok(!exported.marks.some(mark => mark.id === 'BR-09'), '出す前は書き出しの marks に入らない');
+  assert.ok(exported.unconfirmed.some(item => item.kind === 'hidden' && item.id === 'BR-09'));
+  assert.ok(!screenText(screen.document).includes(name), '書き出す頁にも伏せた文が無い');
+  // 全部（ISS-01）に答えると出て、印を付けられる。
+  const first01 = choose('ISS-01');
+  assert.ok(screen.button('AI の見立てを見る'), '問いのカードは見立てを押すまで出さない（ボタンを残す）');
+  screen.go('AI が足したこと');
+  assert.ok(screenText(screen.document).includes(name), '全部に答えると画面に文が出る');
+  assert.equal(markButtons().length, 3, '印のボタンが出る');
+  markButtons().find(node => node.textContent === '○').click();
+  exported = exportJson();
+  const mark = exported.marks.find(entry => entry.id === 'BR-09');
+  assert.deepEqual(mark, { id: 'BR-09', heavy: true, mark: '○', note: '' }, '出した行の印が書き出しの marks に入る');
+  const markableCount = screen.data.ai.filter(entry => entry.markable).length;
+  // EX-18 と ISS-01 に答えて出る行（after がその 2 つの中だけの伏せた行。材料では BR-09 と BR-16）。
+  const openedRows = screen.data.ai.filter(entry => entry.hidden && Array.isArray(entry.after) && entry.after.every(id => ['EX-18', 'ISS-01'].includes(id)));
+  assert.deepEqual(exported.marks.slice(markableCount).map(entry => entry.id), openedRows.map(entry => entry.id), '出した行の印は印の付けられる行の後ろに、データの並びで入る');
+  assert.ok(!exported.unconfirmed.some(item => item.id === 'BR-09'), '印を付けた出した行は確かめていないに入らない');
+  for (const [id, value] of [['EX-18', first18], ['ISS-01', first01]]) {
+    const entry = exported.questions.find(item => item.id === id);
+    assert.deepEqual([entry.choice, entry.sawAi, entry.firstChoice, entry.changedAfterAi], [value, true, value, false], `${id} は見立てを見たことになり、最初の答えは出した時の答え`);
+  }
+  // 頭の数: 出した ◆ は印を付けられる重い行として数え（BR-09 は印あり）、伏せた ◆ の数から外す。
+  const openedHeavy = openedRows.filter(entry => entry.heavy).length;
+  const heavyMarkable = screen.data.ai.filter(entry => entry.markable && entry.heavy).length;
+  assert.equal(exported.counts.unmarkedHeavy, heavyMarkable + openedHeavy - 1 + (hiddenHeavyBefore - openedHeavy), '出した ◆ は印を付けられる重い行として数える');
+  const status = screen.document.getElementById('status').textContent;
+  assert.ok(status.includes(`答えの後に確かめる ◆ の前提 ${hiddenHeavyBefore - openedHeavy}`), status);
+  assert.ok(status.includes(`◆ の前提の印 1 / ${heavyMarkable + openedHeavy}`), status);
+  // 答えを取り消す（ISS-01 を未回答に戻す）と、また伏せて印を消す。
+  screen.openQuestion(question('ISS-01').n);
+  screen.button('答えを取り消す').click();
+  screen.go('AI が足したこと');
+  assert.ok(!screenText(screen.document).includes(name), '取り消すと画面から文が消える');
+  assert.equal(markButtons().length, 0, '取り消すと印のボタンが消える');
+  exported = exportJson();
+  assert.ok(!exported.marks.some(entry => entry.id === 'BR-09'), '取り消すと書き出しの marks から外れる');
+  assert.ok(exported.unconfirmed.some(item => item.kind === 'hidden' && item.id === 'BR-09'));
+  // もう一度答えると出るが、前の印は消えている。
+  choose('ISS-01');
+  exported = exportJson();
+  assert.deepEqual(exported.marks.find(entry => entry.id === 'BR-09'), { id: 'BR-09', heavy: true, mark: null, note: '' }, '出し直した行の印は消えている');
+});
+
+test('伏せた行の文は、回答用紙の md と、まだ承認できない承認の 1 枚には出ない（答えの後に出す文を持つ行も）', () => {
+  const data = pageData(VIEWS.get('回答-依頼者.html'));
+  const rows = data.ai.filter(entry => entry.hidden && typeof entry.rowText === 'string');
+  assert.ok(rows.length > 0);
+  const md = VIEWS.get(RECORD.answerSheets.find(entry => entry.answerer === '依頼者').sheet);
+  const approvals = listApprovalSheets(SOURCES, { tier: 3 }).filter(entry => !entry.canApprove).flatMap(entry => [entry.md, entry.html]);
+  assert.ok(approvals.length > 0, '材料にまだ承認できない承認の 1 枚がある');
+  for (const row of rows) {
+    const name = row.rowText.split(' — 出どころ: ')[0];
+    assert.ok(!md.includes(name), `回答用紙の md に ${row.id} の文が無い`);
+    for (const key of approvals) assert.ok(!VIEWS.get(key).includes(name), `${key} に ${row.id} の文が無い`);
+  }
+});
+
+// board の回答の頁のように、見立てを埋めないデータと、呼ばれた順を記録する出す側で共有の JS を動かす。
+function openBoardLike(person) {
+  const board = renderAnswerPageData(SOURCES, { tier: 3, person });
+  const calls = { reveal: [], save: [] };
+  const dom = runAnswerScript({
+    script: ANSWER_PAGE_ASSETS.script,
+    adapter: document => ({
+      load: done => done(board.data),
+      figure: n => { const image = document.createElement('img'); image.setAttribute('src', `/answer/fig/${board.data.figs.find(figure => String(figure.n) === String(n))?.name}`); return image; },
+      reveal: (question, choice, done) => { calls.reveal.push({ id: question.id, choice, keys: Object.keys(question) }); done(board.reveals[question.id]); },
+      saveLabel: 'board に送る',
+      saveNote: 'board が受けて取り込みます。',
+      save: (json, name, report) => { calls.save.push({ json, name }); report('　送りました。'); },
+    }),
+  });
+  const { document, find, findAll, byText } = dom;
+  const nav = document.getElementById('nav');
+  const go = title => byText(nav, 'button', title).click();
+  const questions = document.getElementById('s-qs');
+  const card = () => find(questions, node => node.tagName === 'div' && node.classList.contains('card'));
+  const openQuestion = n => { go('答えてほしいこと'); find(questions, node => node.tagName === 'button' && new RegExp(`^問 ${n}(?: |$)`).test(node.textContent)).click(); return card(); };
+  const radio = value => findAll(card(), node => node.tagName === 'input' && node.type === 'radio').find(node => node.value === value);
+  const button = text => byText(card(), 'button', text);
+  return { board, calls, dom, document, go, card, openQuestion, radio, button };
+}
+
+test('共有の JS は出す側から見立てを受ける: 重い問いは答えを選ぶまで reveal を呼ばず、選んだ答えを渡して受けた見立てを出す（データに見立ては無い）', () => {
+  const screen = openBoardLike('倉庫担当');
+  const labelled = screen.board.data.qs.find(question => question.heavy && screen.board.reveals[question.id].ai?.label);
+  assert.ok(labelled, '見立てに記号のある重い問いがある');
+  assert.ok(!('ai' in labelled) && labelled.hasAi === true, 'board のデータの問いは ai を持たず hasAi だけ');
+  screen.openQuestion(labelled.n);
+  screen.button('AI の見立てを見る').click();
+  assert.deepEqual(screen.calls.reveal, [], '答えを選ぶまで出す側に見立てを求めない');
+  const view = screen.board.reveals[labelled.id].ai;
+  const other = labelled.cands.find(choice => choice.label !== view.label);
+  screen.radio(other.label).click();
+  screen.button('AI の見立てを見る').click();
+  assert.equal(screen.calls.reveal.length, 1);
+  assert.equal(screen.calls.reveal[0].id, labelled.id);
+  assert.equal(screen.calls.reveal[0].choice, other.label, '最初の答えを渡す');
+  assert.ok(!screen.calls.reveal[0].keys.includes('ai'), '渡す問いに見立ては無い');
+  assert.match(screen.card().textContent, /AI の見立て: /);
+  if (view.text) assert.ok(screen.card().textContent.includes(view.text), '受けた見立ての理由を出す');
+  assert.ok(screen.card().textContent.includes(`最初の答え（${other.label}）と違います。`));
+  // 見た後に変えても、出す側にもう一度は求めない。書き出しは save に渡り、最初の答えと見たことが入る。
+  screen.radio(view.label).click();
+  assert.equal(screen.calls.reveal.length, 1);
+  screen.go('書き出す');
+  screen.dom.byText(screen.document.getElementById('s-out'), 'button', 'board に送る').click();
+  assert.equal(screen.calls.save.length, 1);
+  const sent = JSON.parse(screen.calls.save[0].json);
+  const item = sent.questions.find(question => question.id === labelled.id);
+  assert.deepEqual([item.choice, item.firstChoice, item.sawAi, item.changedAfterAi], [view.label, other.label, true, true]);
+  assert.equal(screen.calls.save[0].name, `回答-倉庫担当-${screen.board.version}.json`);
+  assert.match(screen.document.getElementById('s-out').textContent, /送りました。/);
+  assert.match(screen.document.getElementById('s-out').textContent, /board が受けて取り込みます。/);
+});
+
+test('共有の JS: 軽い問いは hasRec で「おすすめでよい」を置き、おすすめを受けるまで選べない。絵は出す側の要素を使う', () => {
+  const screen = openBoardLike('IT');
+  const light = screen.board.data.qs.find(question => !question.heavy && question.hasRec);
+  assert.ok(light && !('rec' in light), 'IT の board のデータに、おすすめのある軽い問いがあり、rec の文は無い');
+  screen.openQuestion(light.n);
+  assert.equal(screen.radio('rec').disabled, true);
+  screen.button('おすすめを見る').click();
+  assert.deepEqual(screen.calls.reveal.map(call => call.id), [light.id]);
+  assert.equal(screen.radio('rec').disabled, false);
+  assert.ok(screen.card().textContent.includes(`AI のおすすめ: ${screen.board.reveals[light.id].rec}`));
+  const warehouse = openBoardLike('倉庫担当');
+  warehouse.go('絵で確かめる');
+  const images = warehouse.dom.findAll(warehouse.document.getElementById('s-figs'), node => node.tagName === 'img');
+  assert.ok(images.length >= warehouse.board.data.figs.length, '絵は出す側の img');
+  assert.ok(images.every(image => /^\/answer\/fig\/.+\.svg$/.test(image.getAttribute('src'))));
+});

@@ -7,17 +7,18 @@
 //    作業記録が無ければ作業メモ（log）を1回求める。案件がGitのリポジトリなら、応答の最初の時点の差分を基準にして、
 //    シェルでの改名・移動・一括置換もGitの差分から数える。
 import { spawnSync } from 'node:child_process';
-import { realpathSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { assertNoSecrets, atomicWrite, cleanInline, exists, pathInside, repoRelative, sha256, withWaitingLock, writeJson } from './shared.mjs';
 import { sessionRecords } from './session-state.mjs';
 import { languageProfile, lastAssistantText } from './language-guard.mjs';
-import { cdArguments, cdTarget, cygdrivePath, detachedOuterPlaces, parentScope, parseCommands, pathShell, shellPath, shellPaths, stripLongPath } from './shell-parse.mjs';
+import { cdArguments, cdTarget, cygdrivePath, detachedOuterPlaces, parentScope, parseCommands, pathShell, pipelineWriteTargets, shellPath, shellPaths, stripLongPath } from './shell-parse.mjs';
 import { NOT_WRAPPERS, harnessCli } from './command-policy.mjs';
 import { harnessManagedPath } from './distribution.mjs';
 import { frozenVerdictArtifacts } from './verdict.mjs';
+import { FORMAT_READ_BATCH, FORMAT_READ_LIMIT, isFormat3File } from './document-format.mjs';
 
 const EDIT_TOOL = /edit|write|create|patch|replace|insert|delete|notebook/;
 // プロジェクト内で直接編集させない場所: ハーネスの安全装置、専用コマンドで管理する記録、設定、エディターの自動承認、
@@ -45,6 +46,19 @@ const RISKY = [
   /(?:^|\/)(?:pyproject\.toml|requirements[^/]*\.txt|uv\.lock|poetry\.lock)$/i, /(?:^|\/)\.env/i,
 ];
 const SMALL_CHANGE_FILES = 3;
+// 形 3 の要件の正本の組の置き場。終了時に、この応答で組が変わったかだけを見る（変わった時だけ hook が点検を 1 回走らせる。
+// tools/lib/requirements-stop.mjs）。上の記録の対象・判定（docs/ は数えない）は変えず、別の印（state.requirements）として覚える。
+// 形 2 の文書（直下の .md で doc_format が 3 でない物）は組に数えない。
+const REQUIREMENTS_SET = 'docs/product/requirements';
+const REQUIREMENTS_PATH = /^docs\/product\/requirements\//;
+const REQUIREMENTS_TOP_DOCUMENT = /^docs\/product\/requirements\/[^/]+\.md$/i;
+// 指紋の上限: 見るファイルとフォルダーの数（形を確かめるために読む直下の .md もこの中で数える。上限は document-format.mjs の
+// FORMAT_READ_LIMIT と同じ）。1 つの .md から読むのは先頭の FORMAT_HEAD_BYTES だけ（front matter だけを見る。isFormat3File）。
+// 超えたら指紋を取らない（その応答は編集の印だけで判定する）。正本の組は製品に 1 組で、上限は実際の組より十分大きい。
+const REQUIREMENTS_FINGERPRINT_LIMIT = FORMAT_READ_LIMIT;
+const REQUIREMENTS_EDIT_LIMIT = 50;
+// 終了時（hook の stop）に今の指紋を取り直す時間の上限（requirementsChanged。stop の持ち時間の残りがこれより短ければ残りまで）。
+export const REQUIREMENTS_CHANGED_STOP_MS = 2000;
 
 export async function isProduct(root) { return exists(pathInside(root, 'product.config.json')); }
 export const protectedPath = name => PROTECTED.test(name);
@@ -85,8 +99,54 @@ async function readState(file) {
     const baseline = state.baseline && typeof state.baseline === 'object' && !Array.isArray(state.baseline) ? { baseline: state.baseline } : {};
     // 書き込み先が多く記録しきれなかった印（trackEdits）。
     const incomplete = state.incomplete && typeof state.incomplete === 'object' && Number.isFinite(Date.parse(state.incomplete.at)) ? { incomplete: state.incomplete } : {};
-    return { schemaVersion: 2, edits, records: Array.isArray(state.records) ? state.records : [], ...baseline, ...incomplete };
+    // 要件の正本の組の印（応答の最初の指紋 fingerprint と、編集ツールで触れた組のファイル edited: { 相対パス: 時刻 }）。
+    const requirements = readRequirementMarks(state.requirements);
+    return { schemaVersion: 2, edits, records: Array.isArray(state.records) ? state.records : [], ...baseline, ...incomplete, ...(requirements ? { requirements } : {}) };
   } catch { return empty; }
+}
+function readRequirementMarks(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const marks = {};
+  if (typeof value.fingerprint === 'string' && value.fingerprint) marks.fingerprint = value.fingerprint;
+  if (value.edited && typeof value.edited === 'object' && !Array.isArray(value.edited)) {
+    const edited = Object.entries(value.edited).filter(([name, at]) => REQUIREMENTS_PATH.test(name) && typeof at === 'string' && Number.isFinite(Date.parse(at)));
+    if (edited.length) marks.edited = Object.fromEntries(edited.slice(-REQUIREMENTS_EDIT_LIMIT));
+  }
+  return Object.keys(marks).length ? marks : null;
+}
+
+// 要件の正本の組の指紋: 組のファイル（形 2 の文書を除く。表示/・変更/ などの下も含む）の相対パス・大きさ・更新時刻の一覧の sha256。
+// 編集ツールを通らない変更（シェルでの写し・requirements import・requirements views --write）も、応答の最初と終了時の指紋の違いで分かる。
+// deadline（Date.now() の時刻）を過ぎた時と、上の上限を超えた時は null（指紋を取らない）。組が無い時も空の一覧の指紋を返す。
+// 1 件ずつ開くと開く待ちが積み重なるので、フォルダーごとにファイルを FORMAT_READ_BATCH 件ずつまとめて読み（形の確認と stat）、
+// まとまりの間で締め切りを見る。行は並べ替えてから hash するので、読む順に依らず 1 件ずつ読んだ時と同じ指紋になる。
+export async function requirementsFingerprint(root, { deadline = Infinity } = {}) {
+  const rows = [];
+  let seen = 0, gaveUp = false;
+  const row = async (name, full, top) => {
+    if (top && /\.md$/i.test(name) && !await isFormat3File(full)) return;
+    try { const info = await stat(full); rows.push(`${name}\t${info.size}\t${info.mtimeMs}`); } catch { /* 読む間に消えた物は数えない */ }
+  };
+  const walk = async (directory, relative) => {
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); } catch { return; }
+    // 見るファイルとフォルダーの数は、フォルダーを読んだ時点で数える（合計が上限を超えれば、どの順に読んでも null）。
+    seen += entries.length;
+    if (gaveUp || pastDeadline(deadline) || seen > REQUIREMENTS_FINGERPRINT_LIMIT) { gaveUp = true; return; }
+    const files = [];
+    for (const entry of entries) {
+      const name = relative ? `${relative}/${entry.name}` : entry.name, full = join(directory, entry.name);
+      if (entry.isDirectory()) { await walk(full, name); if (gaveUp) return; continue; }
+      if (entry.isFile()) files.push([name, full]);
+    }
+    for (let start = 0; start < files.length; start += FORMAT_READ_BATCH) {
+      if (pastDeadline(deadline)) { gaveUp = true; return; }
+      await Promise.all(files.slice(start, start + FORMAT_READ_BATCH).map(([name, full]) => row(name, full, !relative)));
+    }
+  };
+  await walk(pathInside(root, REQUIREMENTS_SET), '');
+  if (gaveUp || pastDeadline(deadline)) return null;
+  return sha256(rows.sort().join('\n'));
 }
 
 // ---- pathの解決 ----
@@ -124,14 +184,23 @@ function locate(root, base, value) {
   return { absolute, name };
 }
 // プロジェクトの外でも編集してよい場所: 一時フォルダーと、エージェントの記憶・計画の保存先（設定・hook・指示のファイルは含まない）。
+// 実体のpathを求めた置き場所は、ホームと一時フォルダーが同じ間は覚えておく（一覧の中のファイルを 1 つずつ確かめる時に何度も解決しない）。
+let homePlaces = null;
+function homePlacesOf() {
+  const key = `${homedir()}\u0000${tmpdir()}`;
+  if (homePlaces?.key !== key) {
+    const allowed = [tmpdir(), join(homedir(), '.claude', 'projects'), join(homedir(), '.claude', 'plans')].map(base => realPath(resolve(base)));
+    if (process.platform !== 'win32') allowed.push('/tmp', '/private/tmp');
+    homePlaces = { key, allowed, claude: realPath(resolve(homedir(), '.claude')) };
+  }
+  return homePlaces;
+}
 function allowedOutside(absolute) {
-  const bases = [tmpdir(), join(homedir(), '.claude', 'projects'), join(homedir(), '.claude', 'plans')].map(base => realPath(resolve(base)));
-  if (process.platform !== 'win32') bases.push('/tmp', '/private/tmp');
-  return bases.some(base => within(absolute, base));
+  return homePlacesOf().allowed.some(base => within(absolute, base));
 }
 // エージェントの設定の置き場所（~/.claude の記憶・計画以外、~/.copilot）。
 function agentHome(absolute) {
-  const claude = realPath(resolve(homedir(), '.claude'));
+  const { claude } = homePlacesOf();
   return (within(absolute, claude) || fold(absolute) === fold(claude)) && !allowedOutside(absolute);
 }
 const cwdOf = (root, input) => typeof input?.cwd === 'string' && isAbsolute(input.cwd) ? input.cwd : root;
@@ -160,6 +229,8 @@ function frozenChecker(root) {
       if (unreadable.length && FROZEN_DOCS.test(name)) return unreadableReason(name, unreadable);
       return null;
     },
+    // 凍結対象の相対path の一覧（パイプの入力で渡すフォルダーの一覧の判定）。
+    async list() { return (await load()).paths; },
     // スクリプト（node -e 等）の中に凍結対象の名前が書かれていれば理由を返す。
     async script(code) {
       const { paths } = await load();
@@ -391,7 +462,7 @@ function shellTargets(root, command, cwd, shell, platform = process.platform, is
   for (const reading of differs ? ['value', 'written'] : ['value']) {
     const found = readingTargets(parsedCommands.map(parsed => reading === 'written' && parsed.written ? { ...parsed, args: parsed.written.args, redirects: parsed.written.redirects } : parsed), cwd, shell, platform, isDirectory);
     for (const target of found.targets) {
-      const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : 0}`;
+      const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : 0}\u0000${target.listing ? JSON.stringify(target.listing) : ''}`;
       if (seenTargets.has(key)) continue;
       seenTargets.add(key);
       targets.push(target);
@@ -481,6 +552,13 @@ function readingTargets(parsedCommands, cwd, shell, platform = process.platform,
       // リダイレクトはシェル自身が開くので、シェルの決まりで読む。
       for (const path of redirects) for (const each of shellPaths(path, commandShell, platform)) targets.push({ path: each, base });
       add(commandTargets(program, args, at, commandShell, platform));
+      // PowerShell のパイプの入力を対象にして書き込む・消す受け手（引数に対象の無い Remove-Item など）は、前の段から読めた対象も
+      // 引数で書いた時と同じ書込み先にする（shell-parse の pipelineWriteTargets）。Get-ChildItem の段はフォルダーの一覧（listing）として渡し、
+      // productShellDenial がフォルダー自身とその下の保護したパスを確かめる。読めない前の段は関門（command-gate）が承認に回す。
+      const piped = pipelineWriteTargets(parsed);
+      if (piped?.readable) add(piped.items.map(item => item.listing
+        ? { path: shellPath(item.listing.folder, 'powershell', platform), base: at, listing: item.listing }
+        : { path: shellPath(item.path, 'powershell', platform), base: at }));
       // 前置き・ランナー（npx dotenv --、pnpm exec、flock など）の引数の中の書込みのコマンドも取り出す。
       // 文字列を扱うだけのプログラム、ハーネス自身の記録のコマンド、遠隔・コンテナの中で実行するものは除く。
       // パッケージの導入（npm install harness、pip install tools）の install は、ファイルを写す install コマンドとして読まない。
@@ -495,14 +573,232 @@ function readingTargets(parsedCommands, cwd, shell, platform = process.platform,
   return { targets, scripts };
 }
 
+// ---- パイプの入力で渡す Get-ChildItem の一覧 ----
+// `gci フォルダー | Remove-Item` は、フォルダーの中身（-Recurse なら下の全部）を受け手に渡す。子のフォルダーを消せばその下も消えるので、
+// 次のどれかなら止める。フォルダー自身が保護したパス（かその下）の時は、引数で書いた時と同じ理由。それ以外は同じ理由に、一覧の下にある旨と
+// 「範囲を絞れば通る」を添える。
+// 1. 案件の根の内側の一覧: 最上位からの決まった場所（LISTED_PROTECTED）と凍結の対象がフォルダーの下にあり、型に合う
+//    （-Filter・-Include は道の最初の名前、-Recurse なら道の途中のどの名前でも。-Recurse の一覧の下の保護したフォルダーは、中の名前が
+//    決まっていないので合うものがあるとみなす）。
+// 2. 根の祖先の一覧（`gci ..`）: 根のフォルダー自身が渡る（-Recurse が無い時は根の名前が型に合う時、-Recurse の時は根までの道の名前が
+//    型に合う時）か、-Recurse で根の下を 1 と同じに当てて止まる。
+// 3. 実際にあるファイルを上限（LISTING_WALK_LIMIT 件。1 回の判定の中の一覧どうしで分け合う。型に合わない子も数える）まで歩き、一覧に出る物の
+//    中に保護したパスがある（リンク・ジャンクションは実体の場所でも確かめる）。上限を超えたら、確かめられないので止める。
+//    どこでも守る名前（指示ファイル・settings.json・*.code-workspace・*.receipt.json・.databrickscfg など）は、名前の型だけでは止めず、
+//    ここで実物がある時だけ止める。
+// 根の外で祖先でもない一覧は、3 を -Filter・-Include がある時だけ見る（無い時は関門が対象を読み切れないものとして承認に回す）。
+// -Filter の型は PowerShell の照合に加えて Win32 の緩い照合（win32FilterMatches）と 8.3 形式の短い名前の近似（shortNames）でも当て、
+// どれかで合えば合うとする。-Filter の < > " は読めない（shell-parse の childItemListings が一覧にしない）。
+const LISTED_PROTECTED = ['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md', 'product.config.json', 'harness.config.json', 'platform.config.json',
+  'tools', 'harness', '.claude', '.github', '.github/hooks', '.harness', '.git', '.vscode/settings.json', 'work/tasks', 'work/project-state', 'work/approvals', 'work/verdict', 'work/drive', 'work/hook-events'];
+// 一覧のうちフォルダーのもの。-Recurse の一覧は中のファイルの名前も型に当てるが、中の名前は決まっていないので、合うものがあるとみなす（止める側に倒す）。
+const LISTED_FOLDERS = new Set(['tools', 'harness', '.claude', '.github', '.github/hooks', '.harness', '.git', 'work/tasks', 'work/project-state', 'work/approvals', 'work/verdict', 'work/drive', 'work/hook-events']);
+// 実際のファイルを歩く上限（件）。超えたら止める（理由に範囲を絞るよう書く）。
+const LISTING_WALK_LIMIT = 5000;
+// 型から組んだ正規表現（1 つの型は 1 度だけ組む）。null は「正規表現にできないので何にでも合う」（止める側に倒す）。
+const patternCache = new Map();
+function cachedPattern(kind, pattern, build) {
+  const key = `${kind}\u0000${pattern}`;
+  if (patternCache.has(key)) return patternCache.get(key);
+  if (patternCache.size > 500) patternCache.clear();
+  let value;
+  try { value = build(); } catch { value = null; }
+  patternCache.set(key, value);
+  return value;
+}
+// PowerShell のワイルドカード（* ? [abc]）。正規表現にできない型は合うものとして扱う（止める側に倒す）。
+function wildcardMatches(pattern, name) {
+  const regex = cachedPattern('ps', pattern, () => {
+    let source = '';
+    for (let index = 0; index < pattern.length; index += 1) {
+      const character = pattern[index];
+      if (character === '*') source += '.*';
+      else if (character === '?') source += '.';
+      else if (character === '[') {
+        const close = pattern.indexOf(']', index + 1);
+        if (close < 0) return null;
+        source += `[${pattern.slice(index + 1, close).replace(/[\\\]^]/g, '\\$&')}]`;
+        index = close;
+      } else source += character.replace(/[.+^$(){}|\\]/g, '\\$&');
+    }
+    return new RegExp(`^${source}$`, 'i');
+  });
+  return regex === null || regex.test(name);
+}
+// ファイルシステムの -Filter は Win32 の決まりで合わせる（PowerShell の照合より緩い）。止める側に寄せて、次のように広く読む:
+// 型の末尾の空白と . を落としてから照合し、落とした中に . があれば拡張子の無い名前と . を除いた名前にも合う。? は 0 文字か 1 文字。
+// . の後ろがちょうど 3 文字の拡張子の型（*.jso）は、その 3 文字で始まる拡張子（.json）に合う。型の終わりの「. と * ? だけ」は名前の終わりにも
+// 合う（tools.* は tools に合う）。[ は文字のまま。
+function win32FilterMatches(pattern, name) {
+  const compiled = cachedPattern('win32', pattern, () => {
+    const body = pattern.replace(/[ .]+$/, '');
+    const trailingDot = pattern.slice(body.length).includes('.');
+    const toRegex = text => {
+      // 3 文字の拡張子の型は、その 3 文字で始まる拡張子（最後の . の後ろ）に合う（*.jso は settings.json に合い、a.mjsx.code-workspace には合わない）。
+      const longer = /\.[^.*?]{3}$/.test(text);
+      let source = '';
+      for (const character of text) source += character === '*' ? '.*' : character === '?' ? '.?' : character.replace(/[.+^$(){}|\\[\]]/g, '\\$&');
+      if (longer) source += '[^.]*';
+      return new RegExp(`^${source}$`, 'i');
+    };
+    // 名前の終わりに合わせる時、. の直前の * は最後の . を越えない（*.? は拡張子の無い tools に合い、AGENTS.md には合わない）。
+    const head = body.replace(/\.[*?]+$/, '');
+    const bare = head !== body ? toRegex(head) : null;
+    return { regex: toRegex(body), bare, bareWithoutDot: head.endsWith('*'), trailingDot };
+  });
+  if (compiled === null) return true;
+  const bare = compiled.bare !== null && compiled.bare.test(name) && !(compiled.bareWithoutDot && name.includes('.'));
+  return compiled.regex.test(name) || bare || (compiled.trailingDot && compiled.regex.test(name.replace(/\.[^.]*$/, '')));
+}
+// 8.3 形式の短い名前の近似。実物の短い名前は取らない。長い名前が 8.3 に収まらない時（本体が 8 文字を超える、拡張子が 3 文字を超える、
+// . が 2 つ以上、先頭が .、許されない文字がある）、「本体の先頭 6 文字（. と空白を除き大文字）+ ~ + 1〜4 の数字 + . + 拡張子の先頭 3 文字
+// （大文字）」を候補とする。収まる名前は短い名前を持たない（長い名前で照合する）。
+const SHORT_NAME_INVALID = /[^\x21-\x7e]|[+,;=[\]]/g;
+function shortNames(name) {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot + 1) : '';
+  const fits = stem.length > 0 && stem.length <= 8 && extension.length <= 3 && !name.startsWith('.') && (name.match(/\./g) ?? []).length <= 1
+    && !new RegExp(SHORT_NAME_INVALID.source).test(name);
+  if (fits) return [];
+  const head = stem.replace(/[.\s]/g, '').replace(SHORT_NAME_INVALID, '_').toUpperCase().slice(0, 6);
+  const tail = extension.replace(/[.\s]/g, '').replace(SHORT_NAME_INVALID, '_').toUpperCase().slice(0, 3);
+  return [1, 2, 3, 4].map(number => `${head}~${number}${tail ? `.${tail}` : ''}`);
+}
+const filterMatches = (pattern, name) => wildcardMatches(pattern, name) || win32FilterMatches(pattern, name) || shortNames(name).some(short => win32FilterMatches(pattern, short));
+// -Filter は Win32 の照合・短い名前も、-Include は PowerShell の照合で当てる。
+const nameListed = (name, { filter, include }) => (filter === null || filter === undefined || filterMatches(filter, name)) && (!include?.length || include.some(pattern => wildcardMatches(pattern, name)));
+const listedName = (names, listing) => (listing.recurse ? names : names.slice(0, 1)).some(name => nameListed(name, listing));
+// 書込み先 1 つの場所が、設定・保護したパス・凍結の対象なら理由（productShellDenial の引数の形と同じ文）。
+async function placeReason(absolute, name, frozen) {
+  if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためシェルからも変更できません。';
+  if (name && protectedPath(name)) return protectedReason(name, 'シェルからも');
+  return frozen.path(name);
+}
+const present = path => { try { statSync(path); return true; } catch { return false; } };
+// 理由に添える文。実物を見つけて止めた時（found）と、名前の型だけで止めた時（決まった場所・凍結の対象）で書き分ける。
+const listingHint = (folder, found) => found
+  ? `（パイプで渡す「${folder}」の一覧の下に、このパスがあります。範囲を絞れば通ります。）`
+  : `（パイプで渡す「${folder}」の一覧には、型に合う名前のこのパスが入りえます。範囲を絞れば通ります。）`;
+const listingAncestorReason = folder => `パイプで渡す「${folder}」の一覧には、この案件のフォルダー自身（ハーネスの安全装置・エージェントへの指示・管理記録を含む）が入るため止めました。範囲を絞って実行してください。`;
+const listingTooLargeReason = folder => `パイプで渡す「${folder}」の一覧の下のファイルが多く（1 回の判定で合わせて ${LISTING_WALK_LIMIT} 件を超える）、保護したパス（安全装置・エージェントへの指示・設定）が無いことを確かめられないため止めました。範囲を絞って（下のフォルダーを指す・-Filter を付ける）実行してください。`;
+// 案件の根の内側の一覧の 1（決まった場所と凍結の対象）。place は根からの相対の場所（根は ''）。返り値 { reason, found } か null。
+async function listedProtected(root, place, listing, frozen) {
+  const prefix = place ? `${place.replace(/\/+$/, '')}/` : '';
+  for (const candidate of [...LISTED_PROTECTED, ...await frozen.list()]) {
+    if (prefix && !candidate.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+    const named = listedName(candidate.slice(prefix.length).split('/'), listing);
+    if (!(listing.recurse && LISTED_FOLDERS.has(candidate)) && !named) continue;
+    const { absolute } = locate(root, root, candidate);
+    const reason = await placeReason(absolute, candidate, frozen);
+    if (reason) return { reason, found: named && present(absolute) };
+  }
+  return null;
+}
+// フォルダーの中身（1 回の判定の中で、同じフォルダーは 1 度だけ読む）。読めない時は null。
+function folderEntries(walk, path) {
+  const key = fold(path).replace(/[\\/]+$/, '');
+  if (walk.entries.has(key)) return walk.entries.get(key);
+  let entries;
+  try { entries = walk.read(path); } catch { entries = null; }
+  walk.entries.set(key, entries);
+  return entries;
+}
+// 3（実際にあるファイル）。一覧に出る物（-Recurse の無い一覧は最初の名前が型に合う物とその下）を、深さ優先で確かめる。
+// walk は 1 回の判定（1 つのコマンドの文字列）の中で共有する: seen は歩いた件数（上限 LISTING_WALK_LIMIT を一覧どうしで分け合う）、
+// done は確かめ終えた一覧（実体のパスと型。書き方を変えて同じフォルダーを並べても 2 回は歩かない）、entries は読んだフォルダーの中身、
+// read はフォルダーを読む手（既定は readdirSync。試験で数える）。
+// リンク・ジャンクションの入口は、書いたままの場所と実体の場所の両方で確かめる。-Recurse の時は、実体が案件の根か根の祖先、保護したパス、
+// 保護したパスの祖先なら止め、実体の場所の下を歩く（実体のパスの訪問済みの集合で同じフォルダーを 2 回歩かない）。
+async function listedFiles(realRoot, absolute, listing, frozen, walk) {
+  const nameOf = at => within(at, realRoot) ? slash(at.slice(realRoot.length).replace(/^[\\/]+/, '')) : null;
+  const trimmed = path => fold(path).replace(/[\\/]+$/, '');
+  const visited = new Set([trimmed(absolute)]);
+  const stack = [{ path: absolute, names: [] }];
+  while (stack.length) {
+    const { path, names } = stack.pop();
+    const entries = folderEntries(walk, path);
+    if (!entries) continue;
+    for (const entry of entries) {
+      // 型に合わない子も上限に数える（型に当てる手間がかかる）。
+      if (++walk.seen > LISTING_WALK_LIMIT) return { over: true };
+      const childNames = [...names, entry.name];
+      // -Recurse の無い一覧は、最初の名前が型に合わない子を渡さない（その下も消えない）。
+      if (!listing.recurse && !listedName(childNames, listing)) continue;
+      const child = join(path, entry.name);
+      const link = entry.isSymbolicLink();
+      let real = child, directory = entry.isDirectory();
+      if (link) {
+        try { real = realpathSync.native(child); directory = statSync(real).isDirectory(); } catch { real = null; directory = false; }
+      }
+      if (listedName(childNames, listing)) {
+        for (const at of link && real ? [child, real] : [child]) {
+          const reason = await placeReason(at, nameOf(at), frozen);
+          if (reason) return { reason, found: true };
+        }
+      }
+      if (link && real && directory && listing.recurse) {
+        if (trimmed(real) === trimmed(realRoot) || within(realRoot, real)) return { ancestor: true };
+        const realName = nameOf(real);
+        const own = await placeReason(real, realName, frozen);
+        if (own) return { reason: own, found: true };
+        const inner = realName === null ? null : LISTED_PROTECTED.find(candidate => candidate.toLowerCase().startsWith(`${realName.toLowerCase()}/`));
+        if (inner) return { reason: protectedReason(inner, 'シェルからも'), found: false };
+      }
+      if (directory && real && !visited.has(trimmed(real))) {
+        visited.add(trimmed(real));
+        stack.push({ path: real, names: childNames });
+      }
+    }
+  }
+  return null;
+}
+const newWalk = (read = path => readdirSync(path, { withFileTypes: true })) => ({ seen: 0, done: new Set(), entries: new Map(), read });
+async function listingDenial(root, base, folder, listing, frozen, walk = newWalk()) {
+  const { absolute, name } = locate(root, base ?? root, folder);
+  const own = await placeReason(absolute, name, frozen);
+  if (own) return own;
+  const realRoot = realPath(resolve(root));
+  const trimmed = path => fold(path).replace(/[\\/]+$/, '');
+  const place = trimmed(absolute) === trimmed(realRoot) ? '' : name;
+  const filtered = listing.filter !== null || listing.include.length > 0;
+  const ancestor = place === null && within(realRoot, absolute);
+  // 根の外で祖先でもない一覧を絞らずに渡す形は、関門が承認に回す（ここでは中を歩かない）。
+  if (place === null && !ancestor && !filtered) return null;
+  const hinted = result => result ? result.reason + listingHint(folder, result.found) : null;
+  if (ancestor) {
+    const steps = realRoot.slice(absolute.replace(/[\\/]+$/, '').length).split(/[\\/]+/).filter(Boolean);
+    if (listedName(steps, listing)) return listingAncestorReason(folder);
+    if (listing.recurse) {
+      const reason = hinted(await listedProtected(root, '', listing, frozen));
+      if (reason) return reason;
+    }
+  }
+  if (place !== null) {
+    const reason = hinted(await listedProtected(root, place, listing, frozen));
+    if (reason) return reason;
+  }
+  const key = `${trimmed(absolute)}\u0000${JSON.stringify([listing.recurse, listing.filter, listing.include])}`;
+  if (walk.done.has(key)) return null;
+  const found = await listedFiles(realRoot, absolute, listing, frozen, walk);
+  if (found?.over) return listingTooLargeReason(folder);
+  if (found?.ancestor) return listingAncestorReason(folder);
+  if (found?.reason) return hinted(found);
+  walk.done.add(key);
+  return null;
+}
+
 const TOO_MANY_PLACES_REASON = '場所の候補（パイプ・バックグラウンドの段の cd や、行き先の分からない cd で移りうる場所）が多すぎるため、編集対象を確認できず止めました。cd を減らすか、書き込む先を絶対パスで指定してください。';
 // 開発中プロジェクトで、シェルから安全装置・管理記録・設定へ書き込む操作を拒否する理由（日本語）。該当しなければnull。
 // hostPlatform: OS の種類（既定は process.platform）。win32 の bash の /c/… を C:/… と読む（試験で差し替える）。
 // isDirectory(path) → boolean: cd の行き先が存在するフォルダーかの確かめ手（既定はキャッシュ付きの statSync。hook は command-policy と同じものを渡す）。
-export async function productShellDenial(root, command, input = {}, shell = 'bash', { hostPlatform = process.platform, isDirectory = directoryChecker() } = {}) {
+// readDirectory(path) → Dirent[]: パイプで渡す一覧の下のフォルダーを読む手（既定は readdirSync。試験で読む回数を数える）。
+export async function productShellDenial(root, command, input = {}, shell = 'bash', { hostPlatform = process.platform, isDirectory = directoryChecker(), readDirectory } = {}) {
   if (!await isProduct(root)) return null;
   const { targets, scripts } = shellTargets(root, String(command), cwdOf(root, input), shell, hostPlatform, isDirectory);
   const frozen = frozenChecker(root);
+  // パイプで渡す一覧の実際のファイルを歩く件数・確かめ終えた一覧・読んだフォルダーの中身（1 回の判定の中で共有する）。
+  const walk = newWalk(readDirectory);
   for (const { code, base } of scripts) {
     // 場所の候補が多すぎる時は、保護対象のフォルダーの中かを確かめられないので、書込みのスクリプトを止める。
     if (base === TOO_MANY_PLACES && SCRIPT_WRITE.test(code)) return TOO_MANY_PLACES_REASON;
@@ -514,11 +810,17 @@ export async function productShellDenial(root, command, input = {}, shell = 'bas
     const reason = SCRIPT_WRITE.test(code) ? await frozen.script(code) : null;
     if (reason) return reason;
   }
-  for (const { path, base: placeBase, contents } of targets) {
+  for (const { path, base: placeBase, contents, listing } of targets) {
     if (!path) continue;
     // 場所の候補が多すぎる時は、絶対パスの書込み先だけを確かめ（場所に関係なく決まる）、それ以外は編集対象を確かめられないので止める。
     if (placeBase === TOO_MANY_PLACES && !isAbsolute(expandPath(path))) return TOO_MANY_PLACES_REASON;
     const base = placeBase === TOO_MANY_PLACES ? root : placeBase;
+    // パイプの入力で渡す Get-ChildItem の一覧。置き場所が分からない時は最上位から読む。
+    if (listing) {
+      const reason = await listingDenial(root, base, path, listing, frozen, walk);
+      if (reason) return reason;
+      continue;
+    }
     // 中身をまとめて最上位へ写す・移す操作は、指示ファイルや安全装置を上書きしうるため止める。
     const top = absolute => fold(absolute).replace(/[\\/]+$/, '') === fold(realPath(resolve(root))).replace(/[\\/]+$/, '');
     if (contents && (base !== null || isAbsolute(expandPath(path))) && top(locate(root, base ?? root, path).absolute)) return 'プロジェクトの最上位へ、中身をまとめて写す・移す操作は、エージェントへの指示や安全装置を上書きするおそれがあるため止めています。写すファイルを名前で指定してください。ハーネス自体の変更は更新手順で行います。';
@@ -558,16 +860,17 @@ export async function trackEdits(root, input, tool, targets, { deadline = Infini
   if (pastDeadline(deadline) || !EDIT_TOOL.test(tool) || !await isProduct(root)) return;
   // 書き終えるための時間しか残っていなければ、対象を覚えずに印だけ残す。
   if (pastDeadline(deadline - RECORD_WRITE_MS)) { if (targets.length) await markIncomplete(root, input, EDITS_LATE_REASON, deadline); return; }
-  const product = [], records = [];
+  const product = [], records = [], requirements = [];
   let incomplete = false;
   for (const target of targets) {
     if (pastDeadline(deadline - RECORD_WRITE_MS)) { incomplete = true; break; }
     const { name } = locate(root, cwdOf(root, input), target);
     if (!name) continue;
+    if (REQUIREMENTS_PATH.test(name)) requirements.push(name);
     if (RECORD_FILE.test(name)) records.push(name);
     else if (!RECORD_AREA.test(name)) product.push(name);
   }
-  if (!product.length && !records.length && !incomplete) return;
+  if (!product.length && !records.length && !requirements.length && !incomplete) return;
   if (pastDeadline(deadline)) return;
   await updateState(root, input, async state => {
     const now = new Date().toISOString();
@@ -576,6 +879,11 @@ export async function trackEdits(root, input, tool, targets, { deadline = Infini
       state.edits[name] = { at: now, existed: state.edits[name]?.existed ?? await exists(pathInside(root, name)) };
     }
     for (const name of records) state.records.push({ path: name, at: now });
+    if (requirements.length) {
+      const edited = { ...state.requirements?.edited };
+      for (const name of requirements) { delete edited[name]; edited[name] = now; }
+      state.requirements = { ...state.requirements, edited: Object.fromEntries(Object.entries(edited).slice(-REQUIREMENTS_EDIT_LIMIT)) };
+    }
     if (incomplete) state.incomplete = { at: now, reason: INCOMPLETE_REASON };
   }, deadline);
 }
@@ -793,8 +1101,14 @@ export async function trackBaseline(root, input, { deadline = Infinity } = {}) {
     if (pastDeadline(deadline - RECORD_WRITE_MS)) return await markIncomplete(root, input, BASELINE_LATE_REASON, deadline);
     const baseline = await gitBaseline(root, deadline - RECORD_WRITE_MS);
     if (baseline.cut) return await markIncomplete(root, input, BASELINE_LATE_REASON, deadline);
+    // 要件の正本の組の指紋も、ツールが動く前に取る。Git の基準の後に、残りの時間で取る（指紋が時間を使って Git の基準を打ち切らせない）。
+    // 締め切り・上限で取れなければ null で、指紋を残さない（その応答は編集の印だけで判定する。記録しきれなかった印は付けない）。
+    const fingerprint = await requirementsFingerprint(root, { deadline: deadline - RECORD_WRITE_MS }).catch(() => null);
     if (pastDeadline(deadline)) return;
-    await updateState(root, input, async state => { state.baseline ??= baseline; }, deadline);
+    await updateState(root, input, async state => {
+      state.baseline ??= baseline;
+      if (fingerprint && !state.requirements?.fingerprint) state.requirements = { ...state.requirements, fingerprint };
+    }, deadline);
   } catch { /* 記録の補助。失敗しても操作は止めない */ }
 }
 
@@ -923,6 +1237,30 @@ const sessionRecord = record => Boolean(record?.session || record?.start || (rec
 const coveredBy = (change, at) => at > 0 && (change.editAt !== undefined ? at >= change.editAt : change.touched === null || change.touched < at);
 async function openSessions(root) {
   try { return (await sessionRecords(root)).filter(session => session.status === 'active').map(session => session.id); } catch { return []; }
+}
+
+// この応答で形 3 の要件の正本の組が変わったか（応答の最初の指紋と今の指紋が違う、または編集ツールで触れた組のファイルがその後に変わった）。
+// 記録は stopRecordCheck が終わりに消すので、それより前に呼ぶ。案件でない・記録が無い・印が無い時は false。
+// deadline（Date.now() の時刻）は今の指紋を取る締め切り。hook の stop は今から REQUIREMENTS_CHANGED_STOP_MS と
+// stop の持ち時間（hook の起動から STOP_HOOK_BUDGET_MS。document-format.mjs）の残りの短い方を渡す（後に作業の記録の確認と点検が続くため）。
+export async function requirementsChanged(root, input, { deadline = Infinity } = {}) {
+  if (!await isProduct(root)) return false;
+  const file = runtimeFile(root, input);
+  if (!await exists(file)) return false;
+  const marks = (await readState(file)).requirements;
+  if (!marks) return false;
+  // 今の指紋が上限・締め切りで取れない（null）時は、指紋では変わったと数えない（編集の印だけで判定する。止めない側）。
+  if (marks.fingerprint) {
+    const now = await requirementsFingerprint(root, { deadline });
+    if (now && now !== marks.fingerprint) return true;
+  }
+  for (const [name, at] of Object.entries(marks.edited ?? {})) {
+    let changed;
+    try { changed = await changedSince(root, name, Date.parse(at), true); } catch { changed = false; }
+    // 直下の .md は形 3 の文書の時だけ数える（形 2 の文書だけの変更では点検しない）。消えた直下の .md は指紋の違いで分かる。
+    if (changed && (!REQUIREMENTS_TOP_DOCUMENT.test(name) || await isFormat3File(pathInside(root, name)))) return true;
+  }
+  return false;
 }
 
 // 終了時の確認。記録を求める場合はその理由（日本語）、それ以外はnull。

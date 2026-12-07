@@ -6,6 +6,7 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, posix } from 'node:path';
 import { reader, digest, checkDelivery } from './delivery-assurance.mjs';
 import { acceptanceIds, assertAcceptanceId } from './acceptance.mjs';
+import { documentFormat } from './document-format.mjs';
 import { atomicWrite, writeJson, pathInside, parseFrontmatter, timestamp } from './shared.mjs';
 import { OWNED_FILES } from './distribution.mjs';
 
@@ -196,6 +197,22 @@ async function loadAcceptance(root, read, spec, findings) {
   try { return new Set(acceptanceIds(await readText(read, requirement))); }
   catch (error) { findings.push({ code: 'UNREADABLE_REQUIREMENT', message: `要件定義 ${requirement} を読めないか受入条件の形が不正です: ${error.message}` }); return null; }
 }
+// 対象ID として知っている受入 ID。形 2 は要件の文書の受入条件だけ（own のまま）。形 3（doc_format: 3）は、正本の組の
+// 全部のまとまりの受入条件の ID の和（別の依頼が足した受入条件もテストの対象にできる）。網羅（UNCOVERED）は own だけで見る。
+// 正本の組が読めない時は own に戻す（知らない ID は UNKNOWN のまま。緩めない）。
+async function knownAcceptance(root, read, spec, own) {
+  if (!own) return own;
+  const requirement = spec.frontmatter.requirement;
+  let text;
+  try { text = await readText(read, requirement); } catch { return own; }
+  if (documentFormat(text) !== 3) return own;
+  const { parseRequirementSet, readRequirementSources } = await import('./requirements-model.mjs');
+  let model;
+  try { model = parseRequirementSet(await readRequirementSources(pathInside(root, posix.dirname(requirement), 'requirement'))); } catch { return own; }
+  const known = new Set(own);
+  for (const [id, definition] of Object.entries(model.definitions)) if (id.startsWith('AC-') && definition.unit !== null) known.add(id);
+  return known;
+}
 async function loadSpec(root, read, specPath) {
   return parseTestSpec(await readText(read, assertRelative(specPath, '--spec')), specPath);
 }
@@ -210,8 +227,9 @@ export async function checkTestSpec(root, specPath) {
   const spec = await loadSpec(root, read, specPath);
   const findings = [...spec.problems];
   const acceptance = await loadAcceptance(root, read, spec, findings);
+  const known = await knownAcceptance(root, read, spec, acceptance);
   for (const tc of spec.cases) {
-    if (acceptance) for (const id of tc.acceptance) if (!acceptance.has(id)) findings.push({ code: 'UNKNOWN_ACCEPTANCE_ID', id: tc.id, message: `${tc.id}: 対象ID ${id} は要件定義 ${spec.frontmatter.requirement} の受入条件にありません。` });
+    if (known) for (const id of tc.acceptance) if (!known.has(id)) findings.push({ code: 'UNKNOWN_ACCEPTANCE_ID', id: tc.id, message: `${tc.id}: 対象ID ${id} は要件定義 ${spec.frontmatter.requirement} の受入条件にありません。` });
     if (tc.status === '作成済み') for (const path of tc.automationPaths) if (!(await fileExists(root, path))) findings.push({ code: 'MISSING_AUTOMATION', id: tc.id, message: `${tc.id}: 状態が作成済みですが、自動化の path ${path} がありません。` });
   }
   if (acceptance) for (const id of acceptance) if (!spec.cases.some(tc => tc.acceptance.includes(id))) findings.push({ code: 'UNCOVERED_ACCEPTANCE', id, message: `受入条件 ${id} を確かめる TC がありません。` });

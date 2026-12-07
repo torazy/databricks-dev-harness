@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { installWorkloadCatalog } from "./helpers/workloads.mjs";
 import { countCommitsSinceRecords, routeFocus, ROUTE_FOCUS_LIMIT } from "../tools/lib/work-state.mjs";
+import { writeRequirementViews } from "../tools/lib/requirements-views.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REQUIREMENT = "docs/product/requirements/sales.md";
@@ -146,6 +147,8 @@ test("作るものの決定が承認済みの作業記録でも、build・define
         assert.match(message, new RegExp(`作業の入口の推定: ${routeId}（skill: ${routeId}-work）`), `${provider} ${routeId}`);
         assert.match(message, GATE, `${provider} ${routeId} ${gateStatus}`);
         assert.match(message, /雛形も含めて実装を始めず/);
+        assert.match(message, /intake approve まで/);
+        assert.match(message, /--via agent/);
         assert.doesNotMatch(message, /作るものの決定は承認済み/);
         assert.equal(focus.length, 1, message);
         assert.ok(focus[0].includes(`人の判断 product-intent [${gateStatus}]`), focus[0]);
@@ -205,6 +208,27 @@ test("注目 task のファイルが壊れている・作業記録が読めな�
   }
   await assert.rejects(routeFocus(brokenTask));
   await assert.rejects(routeFocus(unreadable));
+});
+
+// 段 1（小さな修正）の依頼の差し込みは、0.18.0 の字数（367 字。改行は 1 字）を超えない。形 3 の要件の正本の組がある案件でも、
+// 正本・点検・回答の画面・承認の 1 枚の話は出さない（その話は段 2・3 の手順書が持つ）。
+const SMALL_FIX_PROMPT = "売上表の「商品名」の列幅を少し広げてください。今は120pxで、160pxにしたいです。";
+const SMALL_FIX_CONTEXT_LIMIT = 367;
+test("形 3 の要件の正本の組がある案件でも、小さな修正の依頼の差し込みは 367 字以下で、形 3 の話を出さない", async t => {
+  const root = await fixture(t);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+  const dir = join(root, "docs/product/requirements");
+  await cp(join(repository, "tests/fixtures/requirements-v3"), dir, { recursive: true });
+  await writeRequirementViews(dir, { tier: 2 });
+  await put(root, "docs/product/intake/R-001/intake.json", { id: "R-001", tier: 2, createdAt: "2026-12-01T00:00:00Z" });
+  for (const provider of ["claude", "copilot"]) {
+    const { message, focus } = route(root, provider, SMALL_FIX_PROMPT);
+    assert.equal(focus.length, 0, message);
+    assert.match(message, /作業の入口の推定: build（skill: build-work）/);
+    assert.match(message, /小さな修正は要件が無くても直してよい/);
+    assert.ok(message.length <= SMALL_FIX_CONTEXT_LIMIT, `${provider}: ${message.length} 字`);
+    for (const word of [/正本/, /点検/, /回答の画面/, /承認の\s*1\s*枚/, /requirements (?:check|views|import)/, /doc_format/, /形\s*3/]) assert.doesNotMatch(message, word, provider);
+  }
 });
 
 // 時間の判定: 2 秒は hook の route の打ち切り（tools/agent-hook.mjs の Promise.race）に合わせた値。

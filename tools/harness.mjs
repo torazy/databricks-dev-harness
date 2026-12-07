@@ -17,8 +17,11 @@ import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { connectDatabricks, doctorDatabricks } from "./lib/databricks.mjs";
 import { assertSetupEntry } from './lib/project-creation.mjs';
-import { createIntake, answerIntake, approveIntake, showIntake } from "./lib/intake.mjs";
+import { createIntake, answerIntake, approveIntake, showIntake, addIntakeQuestion } from "./lib/intake.mjs";
 import { allocateRequirementIds } from "./lib/product-documents.mjs";
+import { REQUIREMENTS_SET_DIRECTORY, importAnswerExport } from "./lib/requirements-import.mjs";
+import { checkRequirementSet, compareRequirementViews, writeRequirementViews } from "./lib/requirements-views.mjs";
+import { approvalScopeErrors } from "./lib/requirements-approval.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
 import * as memory from "./lib/memory.mjs";
@@ -48,6 +51,7 @@ import { deliveryCommand } from "./lib/delivery-assurance.mjs";
 import { testSpecCommand } from "./lib/test-spec.mjs";
 import { inspectProductDocuments, renderDocumentWarnings } from "./lib/document-shape.mjs";
 import { documentReformatCommand } from "./lib/document-reformat.mjs";
+import { MIGRATE_SUBCOMMANDS, documentMigrateCommand } from "./lib/document-migrate.mjs";
 import { runVerdictCommand } from "./lib/verdict.mjs";
 import { runDriveCommand } from "./lib/drive.mjs";
 import { runBenchmarkCommand } from "./lib/benchmark.mjs";
@@ -583,7 +587,12 @@ Commands:
   official-skills recheck [--skills-dir DIR] [--json]   (公式の誤りへの上書きごとに、公式の skill に目印が残るかを示す。既定は ~/.databricks/aitools/skills。読むだけで終了 0)
   intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3（段 2・3 の依頼は要件を形 3 の正本の組に作る。省くと今の形）]
   requirements id --kind G|REQ|BR|NF|FN|UI|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
+  requirements views --tier 2|3 [--write]   # 形 3 の正本から表示（docs/product/requirements/表示/）を作る。--write で書き、無ければ違いだけを出す（違えば終了 1）
+  requirements check --tier 2|3   # 形 3 の正本の組の点検（表示との一致、回答の記録の取り込みの節の照合、承認した取り出しが承認の後に変わった要確認 approval-scope-changed を含む）。失敗が 1 件でもあれば終了 1
+  requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]   # 回答の画面の書き出しを回答の記録に足す（版が違えば断る。同じ書き出しは 2 回足さない。経路は screen（file の控え）、--board-receipt がある時は screen（board）で受領と照らし合わせる。足した後に表示を作り直す）
+  requirements prototype set --screen UI-NN --url http://localhost:PORT/PATH | clear | show   # 試作の画面の URL を画面ごとに記録（.harness/runtime/prototype-links.json。Git の外。board の回答の頁の「試作の画面を開く」に出る）。許すのは http・https で host が localhost・127.0.0.1・[::1] の URL だけ（利用者名・?・#・2,048 字超は断る）。形 3 の正本の組がある案件だけ
   intake show --id ID
+  intake question add --id ID --question TEXT [--owner human|agent] [--issue ISS-NN] [--category 小文字]   # 質問台帳に問いを後から足す（足した問いの ID を stdout の JSON の added に出す。答えは intake answer で記録する）
   intake answer --id ID --question Q-01 --answer TEXT --via chat --quote "人の言葉そのまま" [--actor 表示の名]   (人が会話で答えた時。原文を今の会話の記録の人の発言と照らす)
   intake answer --id ID --question Q-01 --answer TEXT --via agent   (AI が資料・調査・推測で埋めた案。actor は agent)
   intake approve --id ID --via chat --quote "人の承認の言葉そのまま" [--actor 表示の名] [--evidence 補足]   (--via board は board のボタンだけが使う)
@@ -605,6 +614,9 @@ Commands:
   testspec check|contract|plan|report|coverage|draft ... (テスト仕様書 docs/product/tests/ の検査・契約生成・計画・結果・網羅・逆起こし。引数は docs/harness/operations/TEST_SPECIFICATION.md)
   docs reformat-plan [--out work/evidence/NEW_DIR] [--doc docs/product/ROLE/FILE.md (repeat)]   # 旧形式の設計書の作り直しの計画（docs/product/ は変えない）
   docs reformat-check --plan work/evidence/DIR [--json]   # 作り直しの照合（手順は docs/harness/operations/DOCUMENT_REFORMAT.md）
+  docs migrate-plan [--out work/evidence/NEW_DIR] [--doc docs/product/requirements/FILE.md (repeat)] [--design docs/product/ROLE/FILE.md (repeat)]   # 旧形式・形 2 の要件定義を形 3 の正本の組へ移す計画（docs/product/ は変えない）
+  docs migrate-check --plan work/evidence/DIR [--tier 2|3] [--json]   # 移行の照合（書かない）
+  docs migrate-apply --plan work/evidence/DIR [--tier 2|3] [--json]   # 照合が通った時だけ確定（依頼の記録の段・受領証の取り消し・作業記録と計画の結び直し）
   verdict init --session ID [--reset]   (審判: accepted 要件の受入条件ごとの検査と、終了コードだけで決まる合否。work/verdict/ID.json。--reset は要件が変わった後に作り直す。承認済みなら先に revise)
   verdict check add --session ID --ac AC-01 --kind test|e2e|benchmark|expect|bundle-validate|manual [--file PATH]... [--note TEXT] -- ARGV...
   verdict check remove --session ID --ac AC-01 --index N | status --session ID | revise --session ID --reason TEXT
@@ -737,9 +749,67 @@ try {
   else if (command === "intake" && subcommand === "answer") await answerIntake(root, options);
   else if (command === "intake" && subcommand === "approve") await approveIntake(root, options);
   else if (command === "intake" && subcommand === "show") await showIntake(root, options);
+  else if (command === "intake" && subcommand === "question") {
+    const allowed = ["id", "question", "owner", "issue", "category"];
+    if (options._.length !== 1 || options._[0] !== "add") throw new Error("intake question は add だけです（intake question add --id ID --question TEXT [--owner human|agent] [--issue ISS-NN] [--category 小文字]）。");
+    const unknown = Object.keys(options).filter((key) => !["_", ...allowed].includes(key));
+    if (unknown.length) throw new Error(`intake question add で指定できるのは ${allowed.map((key) => `--${key}`).join(" と ")} だけです（知らない引数: ${unknown.map((key) => `--${key.replaceAll("_", "-")}`).join("、")}）。`);
+    if (typeof options.id !== "string" || options.id === "") throw new Error("intake question add には --id <依頼の ID> を 1 つ指定してください。");
+    await addIntakeQuestion(root, { id: options.id, question: options.question, owner: options.owner, issue: options.issue, category: options.category });
+  }
   else if (command === "requirements" && subcommand === "id") {
     if (options._.length || Object.keys(options).some((key) => !["_", "kind", "count"].includes(key))) throw new Error("requirements id で指定できるのは --kind と --count だけです。");
     console.log(JSON.stringify(await allocateRequirementIds(root, { kind: options.kind, count: options.count ?? 1 }), null, 2));
+  }
+  // 試作の画面へのリンクの記録（.harness/runtime/prototype-links.json。Git の外）。正本と表示は変えない。
+  else if (command === "requirements" && subcommand === "prototype") {
+    const [action, ...extra] = options._;
+    const allowed = { set: ["screen", "url"], clear: [], show: [] }[action];
+    if (!allowed || extra.length) throw new Error("requirements prototype は set・clear・show のどれか 1 つです（requirements prototype set --screen <画面 ID> --url <URL> | clear | show）。");
+    const unknown = Object.keys(options).filter((key) => !["_", ...allowed].includes(key));
+    if (unknown.length) throw new Error(`requirements prototype ${action} で指定できるのは ${allowed.length ? allowed.map((key) => `--${key}`).join(" と ") : "引数なし"} です（知らない引数: ${unknown.map((key) => `--${key.replaceAll("_", "-")}`).join("、")}）。`);
+    const { clearPrototypeLinks, setPrototypeLink, showPrototypeLinks } = await import("./lib/requirements-prototype.mjs");
+    const result = action === "set" ? await setPrototypeLink(root, { screen: options.screen, url: options.url })
+      : action === "clear" ? await clearPrototypeLinks(root)
+      : await showPrototypeLinks(root);
+    console.log(JSON.stringify(result, null, 2));
+  }
+  else if (command === "requirements" && ["views", "check", "import"].includes(subcommand)) {
+    const allowed = { views: ["tier", "write"], check: ["tier"], import: ["tier", "file", "board_receipt"] }[subcommand];
+    if (options._.length || Object.keys(options).some((key) => !["_", ...allowed].includes(key))) throw new Error(`requirements ${subcommand} で指定できるのは ${allowed.map((key) => `--${key.replaceAll("_", "-")}`).join(" と ")} だけです。`);
+    if (!["2", "3"].includes(String(options.tier))) throw new Error(`requirements ${subcommand} には --tier 2 か --tier 3 を 1 つだけ指定してください（依頼の段。点検の結果の表示も段で変わる）。`);
+    const tier = Number(options.tier);
+    const dir = join(root, REQUIREMENTS_SET_DIRECTORY);
+    if (subcommand !== "import" && !(await exists(dir))) throw new Error(`要件の正本の組（${REQUIREMENTS_SET_DIRECTORY}）がありません。requirements ${subcommand} は形 3 の正本の組がある案件だけで使えます。`);
+    if (subcommand === "views" && options.write !== undefined && options.write !== true) throw new Error("requirements views の --write は値を取りません。");
+    if (subcommand === "views" && options.write) {
+      const result = await writeRequirementViews(dir, { tier });
+      console.log(JSON.stringify({ written: result.written.length, removed: result.removed }, null, 2));
+    } else if (subcommand === "views") {
+      const difference = await compareRequirementViews(dir, { tier });
+      console.log(JSON.stringify(difference, null, 2));
+      if (difference.missing.length || difference.stale.length || difference.extra.length) {
+        console.error("表示/ が正本から作り直した物と違います。requirements views --write で作り直してください。");
+        process.exitCode = 1;
+      }
+    } else if (subcommand === "check") {
+      const result = await checkRequirementSet(dir, { tier });
+      // 承認の要確認（承認した取り出しが承認の後に変わった）。work/approvals を読むので、表示/ と 点検の結果.md には入れず、ここで足す。
+      result.errors.push(...await approvalScopeErrors(root));
+      console.log(JSON.stringify(result, null, 2));
+      if (result.errors.length) {
+        console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${[...new Set(result.errors.map((entry) => entry.code))].join("、")}）。`);
+        process.exitCode = 1;
+      }
+    } else {
+      if (typeof options.file !== "string" || options.file === "") throw new Error("requirements import には --file <回答の画面の書き出しの JSON> を 1 つ指定してください。");
+      // --board-receipt がある時だけ道は board（board の受領と書き出しを照らし合わせる）。無ければ file の控え。
+      if (options.board_receipt !== undefined && (typeof options.board_receipt !== "string" || options.board_receipt === "")) throw new Error("requirements import の --board-receipt には board の受領の JSON のパスを 1 つ指定してください。");
+      const board = typeof options.board_receipt === "string";
+      const result = await importAnswerExport(root, { file: resolve(process.cwd(), options.file), tier, ...(board ? { road: "board", receipt: resolve(process.cwd(), options.board_receipt) } : {}) });
+      console.log(JSON.stringify(result, null, 2));
+      if (result.status === "already") console.error(`取り込み済みです（書き出しの印 ${result.exportSha}）。回答の記録には足していません。`);
+    }
   }
   else if (command === "delivery") {
     try {
@@ -757,7 +827,7 @@ try {
   }
   // 設計書の作り直し。手順は docs/harness/operations/DOCUMENT_REFORMAT.md。
   else if (command === "docs") {
-    const result = await documentReformatCommand(root, subcommand, rest);
+    const result = MIGRATE_SUBCOMMANDS.includes(subcommand) ? await documentMigrateCommand(root, subcommand, rest) : await documentReformatCommand(root, subcommand, rest);
     if (result.stdout) console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
     process.exitCode = result.exitCode;

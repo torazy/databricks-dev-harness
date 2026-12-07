@@ -16,12 +16,13 @@ const [
   { writeJson, timestamp, parseFrontmatter },
   { resolveRoute },
   { workState, renderWorkState, routeFocus, renderRouteFocus },
-  { trackBaseline, trackEdits, trackCommand, stopRecordCheck },
+  { trackBaseline, trackEdits, trackCommand, stopRecordCheck, requirementsChanged, REQUIREMENTS_CHANGED_STOP_MS },
   { rememberPromptLanguage, languageStopReason },
   { platformStatusLine },
   { RECORD_DEADLINE_MS, policyWithinBudget },
   { SHELL_TOOL },
   { recordConversationPointer },
+  { STOP_HOOK_BUDGET_MS },
 ] = await Promise.all([
   import("./lib/loop.mjs"),
   import("./lib/shared.mjs"),
@@ -33,13 +34,16 @@ const [
   import("./lib/hook-policy.mjs"),
   import("./lib/hook-detailed.mjs"),
   import("./lib/human-route.mjs"),
+  import("./lib/document-format.mjs"),
 ]);
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const responseLanguage = "回答・進捗・質問・レビューは日本語。明示的な別言語指定はその出力に限る。コード・ログ・引用は原文。英語の資料やツール出力に合わせて回答言語を変えない。";
 // 依頼の種類ごとの最初の関門（人の判断）。推定だけでは実装の手順書から入って承認を飛ばすことがあるため、短く添える。
 const GATE_HINT = {
-  "product-intent": "最初の関門は「作るもの（要件）の決定」。承認済みの要件（要件定義の状態 accepted、intake approve 済み）が無い新しい機能・API・データ・権限の依頼は、雛形も含めて実装を始めず、define-work で要件・設計のたたき台を作って利用者の判断を待つ。依頼の人の判断の問いは、人が言った言葉か人に見せて了承された案だけを人の答えにし（intake answer --via chat --quote）、資料・推測で埋めた物は --via agent の案として承認の前にまとめて人に見せる。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  // 小さな修正の依頼にも付くので短く保つ（段 1 の依頼の差し込みの字数を増やさない。tests/route-focus.test.mjs が上限を確かめる）。
+  // 承認の基準は intake approve（会話の「いいよ」を承認と読まない）。
+  "product-intent": "最初の関門は「作るもの（要件）の決定」。intake approve まで新機能・API・データ・権限を雛形も含めて実装を始めず、define-work の案で人の判断を待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
   "ui-mock": "最初の関門は「画面の承認」。実際の部品と架空データの試作で承認を得るまで、本番のデータにつながない。",
   "production-deploy": "本番への反映は人が行う。エージェントは dev 環境までを確かめる。",
   "harness-policy-review": "ハーネス本体の変更は、要件・証拠・独立レビューを揃えてから行う。",
@@ -152,13 +156,13 @@ if (action === "context") {
     const selected = await resolveRoute(root, prompt);
     hint = selected.reason === "no-keyword-default"
       ? `作業の入口の手がかりはありません。続きの依頼なら該当する作業記録から再開し、新しい依頼なら ${selected.skill} から始める。`
-      : `作業の入口の推定: ${selected.id}（skill: ${selected.skill}）。対象の種類: ${selected.workload.selectedIds.join(", ") || "不明"}。`;
+      : `作業の入口の推定: ${selected.id}（skill: ${selected.skill}）。${selected.workload.selectedIds.length ? `対象の種類: ${selected.workload.selectedIds.join(", ")}。` : ""}`;
     // 最初の関門を明示する（推定だけを渡すと、実装の手順書から入って承認を飛ばす）。手がかりの無い続きの依頼には足さない。
     if (selected.reason !== "no-keyword-default") hint += GATE_HINT[selected.firstGate] ?? "";
     // 配備に関わる依頼では、基盤の決め事の有無を知らせる。
     if (selected.id === "release") hint += `${await platformStatusLine(root).catch(() => "")}。`;
   } catch { hint = "作業の入口を推定できませんでした。harness/router.json と skill を確認してください。"; }
-  emitContext("UserPromptSubmit", `${responseLanguage}\n${hint}これは推定で、実行の許可ではありません。続きの依頼なら該当する作業記録と今の段階から再開し、最初からやり直さない。修正の大きさ（小・中・大）で確認の量を決める。${focusLine ? "\n" + focusLine : ""}`,
+  emitContext("UserPromptSubmit", `${responseLanguage}\n${hint}推定は実行の許可ではありません。続きの依頼なら該当する作業記録と今の段階から再開し、やり直さない。確認は修正の大きさに合わせる。${focusLine ? "\n" + focusLine : ""}`,
     // 時間切れの時は読み取りが残るので、出力を書き終えてから終わる（hook の timeout で出力ごと捨てられないように。書き終えの合図が来なければ 3 秒で終わる）。
     focusTimedOut ? () => process.exit(0) : undefined);
   if (focusTimedOut) setTimeout(() => process.exit(0), 3000).unref();
@@ -188,8 +192,21 @@ if (action === "context") {
 } else if (action === "stop") {
   const continuing = Boolean(input.stop_hook_active || input.stopHookActive);
   const reasons = [];
+  // この応答で形 3 の要件の正本の組が変わったか。記録は下の stopRecordCheck が消すので先に読む。続きの停止では点検しない。
+  // 今の指紋を取り直す時間は、REQUIREMENTS_CHANGED_STOP_MS と stop の持ち時間（hook の起動から STOP_HOOK_BUDGET_MS）の残りの短い方（過ぎたら編集の印だけで判定する）。
+  let requirementsTouched = false;
+  const fingerprintDeadline = Date.now() + Math.min(REQUIREMENTS_CHANGED_STOP_MS, STOP_HOOK_BUDGET_MS - performance.now());
+  if (!continuing) try { requirementsTouched = await requirementsChanged(root, input, { deadline: fingerprintDeadline }); } catch { /* 判定できない時は点検しない */ }
   try { const reason = await languageStopReason(root, input); if (reason) reasons.push(reason); } catch { /* 判定できない時は止めない */ }
   try { const reason = await stopRecordCheck(root, input); if (reason) reasons.push(reason); } catch { /* 記録の補助。失敗しても停止は妨げない */ }
+  // 組が変わった時だけ、点検を 1 回走らせて失敗を同じ理由にまとめる（点検のモジュールはこの時だけ読む。時間切れ・例外・段が決まらない時は止めない）。
+  if (requirementsTouched) {
+    try {
+      const { requirementsStopReason, REQUIREMENTS_STOP_DEADLINE_MS, REQUIREMENTS_STOP_HOOK_BUDGET_MS } = await import("./lib/requirements-stop.mjs");
+      const reason = await requirementsStopReason(root, { deadline: Math.min(REQUIREMENTS_STOP_DEADLINE_MS, REQUIREMENTS_STOP_HOOK_BUDGET_MS - performance.now()) });
+      if (reason) reasons.push(reason);
+    } catch { /* 点検の補助。失敗しても停止は妨げない */ }
+  }
   // 自律ループの作業記録の要求も同じ理由にまとめる（先に別の理由で止めると、次の停止では飛ばされるため）。
   const loop = await activeAutoLoop(root);
   const matching = loop && (process.env.HARNESS_LOOP_ID === loop.state.id || process.env.HARNESS_SESSION_ID === loop.state.sessionId);

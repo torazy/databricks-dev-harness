@@ -176,6 +176,9 @@ test('依頼ごとの案内に、依頼の種類の最初の関門（人の判�
   assert.match(feature, /作業の入口の推定: define（skill: define-work）/);
   assert.match(feature, /最初の関門は「作るもの（要件）の決定」/);
   assert.match(feature, /雛形も含めて実装を始めず/);
+  // 承認の基準は intake approve（会話の「いいよ」を承認と読まない）。資料・推測は --via agent で示す。
+  assert.match(feature, /intake approve まで/);
+  assert.match(feature, /--via agent/);
   const small = hook(root, 'claude', 'route', { prompt: '売上表の「商品名」の列幅を少し広げてください。今は120pxで、160pxにしたいです。' }).additionalContext;
   assert.match(small, /作業の入口の推定: build（skill: build-work）/);
   assert.match(small, /小さな修正は要件が無くても直してよい/);

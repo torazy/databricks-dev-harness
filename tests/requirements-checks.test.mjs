@@ -7,8 +7,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CHECK_ERROR_CODES, CHECK_NOTICE_CODES, checkRequirements, hasScreenAnswer, requirementCriticality } from '../tools/lib/requirements-checks.mjs';
-import { parseRequirementSet } from '../tools/lib/requirements-model.mjs';
-import { ISSUE_WEIGHT_REASONS, issueWeight, rowWeight } from '../tools/lib/requirements-weight.mjs';
+import { ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_SCHEMA_VERSION, answerImportSections, checkAnswerImports } from '../tools/lib/requirements-checks.mjs';
+import { parseRequirementSet, parseRespondent } from '../tools/lib/requirements-model.mjs';
+import { ISSUE_WEIGHT_REASONS, ROW_WEIGHT_REASONS, isAiAdded, isMigrationSource, issueWeight, rowWeight } from '../tools/lib/requirements-weight.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES = join(repository, 'tests/fixtures/requirements-v3');
@@ -79,6 +80,39 @@ test('失敗にする code ごとに 1 つずつ誤りを入れると、その c
     assert.ok(errors.some(entry => entry.code === code), `${code} が出ない`);
     assert.deepEqual(codes(errors), [code], `${code} のほかの失敗が出た: ${JSON.stringify(errors.filter(entry => entry.code !== code).slice(0, 3))}`);
   }
+});
+
+test('answer-not-reflected の未決・例の側の失敗は、文書と行が組になって直す行（未決・例の行）を指し、答えの行は文に添える', () => {
+  const lineOf = (sources, path, needle) => sources.find(source => source.path === path).text.split(/\r?\n/).findIndex(text => text.includes(needle)) + 1;
+  // 未決の側: Q-07 の決まった答えがあるのに、ISS-04 が開いたまま。
+  const issueCase = broken('01-回答の記録.md', 'あり。月次の売上の「売上」をいつ計上するか（受付日か発送日か）は未定。', '発送日の月で入れる。');
+  const [issueEntry] = check(issueCase).errors.filter(entry => entry.code === 'answer-not-reflected');
+  assert.deepEqual([issueEntry.document, issueEntry.line, issueEntry.id], ['30-未決.md', lineOf(issueCase, '30-未決.md', '| ISS-04 |'), 'Q-07'], '未決の文書と未決の行');
+  assert.ok(issueEntry.detail.includes(`回答の記録 01-回答の記録.md の ${lineOf(issueCase, '01-回答の記録.md', '| Q-07 |')} 行目の答え`), issueEntry.detail);
+  // 例の側: EX-03 の決まった答えがあるのに、例の人の答えが空。
+  const qRow = '| 正解が未確定な部分（指標の定義・画面の切り口・Genie の答え）はありますか。あれば、どれか。 | Q-07 |';
+  const exampleCase = broken('01-回答の記録.md', qRow, `| 発送日はどちらか | EX-03 | A: 発送日は 12 月 31 日 | 倉庫担当 | — |\n${qRow}`);
+  const exampleEntries = check(exampleCase).errors.filter(entry => entry.code === 'answer-not-reflected' && /例 EX-03/.test(entry.detail));
+  assert.equal(exampleEntries.length, 1);
+  const [exampleEntry] = exampleEntries;
+  assert.deepEqual([exampleEntry.document, exampleEntry.line, exampleEntry.id], ['24-確かめる例.md', lineOf(exampleCase, '24-確かめる例.md', '| EX-03 |'), 'EX-03'], '例の文書と例の行');
+  assert.ok(exampleEntry.detail.includes(`回答の記録 01-回答の記録.md の ${lineOf(exampleCase, '01-回答の記録.md', '| EX-03 |')} 行目の答え`), exampleEntry.detail);
+});
+
+test('答える人の列の括弧の中に括弧があっても、終わりの括弧を入れ子で外して名前を読む（unknown-answerer にしない）', () => {
+  const from = '| ISS-03 | 止める（注文の受付） | 戻せる | 受注担当 |';
+  const nested = '受注担当（管理者が書き出し 23dd1033651e で「受注担当（注文の入力の人）に聞いて」）';
+  const sources = broken('30-未決.md', from, `| ISS-03 | 止める（注文の受付） | 戻せる | ${nested} |`);
+  assert.deepEqual(check(sources).errors, []);
+  const issue = parseRequirementSet(sources).issues.find(row => row.id === 'ISS-03');
+  assert.deepEqual([issue.answerer.name, issue.answerer.note, issue.answerer.consult], ['受注担当', '管理者が書き出し 23dd1033651e で「受注担当（注文の入力の人）に聞いて」', []]);
+  // 雛形の注記の例（括弧の中に括弧の無い形）と、半角の括弧の入れ子も同じに読む。
+  for (const [text, name] of [['部長（総務担当が書き出し 23dd1033651e で「ほかの人に聞く」）', '部長'], ['受注担当(管理者が「受注担当(入力)に聞いて」)', '受注担当']]) {
+    assert.equal(parseRespondent(text).name, name, text);
+  }
+  // 相談先の形（「…とも」）と、閉じていない括弧は今までどおり。
+  assert.deepEqual(parseRespondent('倉庫担当（経理とも）').consult, ['経理']);
+  assert.equal(parseRespondent('受注担当）').name, '受注担当）');
 });
 
 test('決まっていない語: 出どころの列の「仮定」と、未決の文書の中は見ない。開いている未決を指す行は通る', () => {
@@ -272,6 +306,41 @@ test('行の重さ: 業務の決まりは重く、要求は種類と AI が足�
   assert.deepEqual(rowWeight(model, 'EX-02').reasons, ['business-rule', 'heavy-issue']);
 });
 
+test('行の重さ: 出どころが移行の機能の要求は理由「移行」で重く、範囲・戻せないと混ざらない。業務の決まりは今どおり重く、非機能は出どころだけでは重くならない', () => {
+  assert.ok(ROW_WEIGHT_REASONS.includes('migration') && !ISSUE_WEIGHT_REASONS.includes('migration'), '移行は行の重さの理由');
+  for (const source of ['移行（第 1 回の 3 行目）', '移行(第 2 回の 10 行目)', '移行']) {
+    assert.equal(isMigrationSource(source), true, source);
+    assert.equal(isAiAdded(source), true, `${source} は AI の側`);
+  }
+  for (const source of ['AI の提案', '依頼、移行（第 1 回の 3 行目）', '移行の要求', '仮定', null, '']) assert.equal(isMigrationSource(source), false, String(source));
+  // 先頭が「移行（…）」なら、画面の印を書き足した後も移行（半角の括弧も）。括弧の外に人の言葉があれば移行と見ない。
+  for (const source of ['移行（第 1 回の 9 行目）。画面の印 0123456789ab', '移行(第 1 回の 9 行目)。画面の印 0123456789ab']) assert.equal(isMigrationSource(source), true, source);
+  for (const source of ['移行（第 1 回の 9 行目）。依頼の言葉', '移行（第 1 回の 9 行目）、Q-02', '移行する（第 1 回の 9 行目）']) assert.equal(isMigrationSource(source), false, source);
+  let sources = broken('10-注文の受付.md', '| REQ-05 | 機能 | 必須 | 1 | 合意待ち | 依頼、Q-02、Q-03 |', '| REQ-05 | 機能 | 必須 | 1 | 合意待ち | 移行（第 1 回の 3 行目） |');
+  sources = broken('10-注文の受付.md', '| REQ-14 | 機能 | 必須 | 1 | 提案 | AI の提案 |', '| REQ-14 | 機能 | 必須 | 1 | 合意待ち | 移行（第 1 回の 4 行目） |', sources);
+  sources = broken('10-注文の受付.md', '| BR-06 | REQ-05 | 提案 | AI の提案 |', '| BR-06 | REQ-05 | 合意待ち | 移行（第 1 回の 8 行目） |', sources);
+  sources = broken('10-商品の管理.md', '| REQ-24 | 移行 | 必須 | 1 | 提案 | AI の提案（Q-01 の「Excel」と Q-20 の件数から） |', '| REQ-24 | 移行 | 必須 | 1 | 合意待ち | 移行（第 1 回の 2 行目） |', sources);
+  sources = broken('02-全体に関わること.md', '| NF-01 | 可用性 | 平日 8 時〜19 時 | 依頼者 | 提案 | AI の提案 |', '| NF-01 | 可用性 | 平日 8 時〜19 時 | 依頼者 | 合意待ち | 移行（第 1 回の 20 行目） |', sources);
+  const model = parseRequirementSet(sources);
+  // 人の言葉の要求（前は軽い）が、移した後は移行の理由で重い。AI の提案の機能の要求（前は範囲）も、移した後は移行だけ。
+  assert.deepEqual(rowWeight(model, 'REQ-05'), { heavy: true, reasons: ['migration'] });
+  assert.deepEqual(rowWeight(model, 'REQ-14'), { heavy: true, reasons: ['migration'] });
+  // 種類が移行の要求（機能でない）は、今どおり戻せないだけ（出どころの移行と混ざらない）。
+  assert.deepEqual(rowWeight(model, 'REQ-24'), { heavy: true, reasons: ['irreversible'] });
+  assert.deepEqual(rowWeight(model, 'BR-06'), { heavy: true, reasons: ['business-rule', 'migration'] });
+  assert.deepEqual(rowWeight(model, 'NF-01'), { heavy: false, reasons: [] });
+  // 移していない行は今どおり。
+  assert.deepEqual(rowWeight(model, 'REQ-13').reasons, ['scope']);
+  assert.deepEqual(rowWeight(model, 'BR-01').reasons, ['business-rule']);
+  // 画面の印を出どころに書き足した後も、重さの理由は移行のまま（範囲に変わらない）。
+  sources = broken('10-注文の受付.md', '| 合意待ち | 移行（第 1 回の 3 行目） |', '| 合意待ち | 移行（第 1 回の 3 行目）。画面の印 0123456789ab |', sources);
+  sources = broken('10-注文の受付.md', '| 合意待ち | 移行（第 1 回の 8 行目） |', '| 合意待ち | 移行（第 1 回の 8 行目）。画面の印 0123456789ab |', sources);
+  const marked = parseRequirementSet(sources);
+  assert.equal(marked.definitions['REQ-05'].source, '移行（第 1 回の 3 行目）。画面の印 0123456789ab', '材料の前提: 出どころの後ろに画面の印');
+  assert.deepEqual(rowWeight(marked, 'REQ-05'), { heavy: true, reasons: ['migration'] });
+  assert.deepEqual(rowWeight(marked, 'BR-06'), { heavy: true, reasons: ['business-rule', 'migration'] });
+});
+
 test('知らせ（確かめていない軽い前提・試作を見ての未決・モデルの知らせ・受入条件をまだ書けない行・承認の列が読めない未決）は出ても失敗に入らない', () => {
   // モデルの知らせ: 画面の移り変わりの表の列の名前を変えると、モデルがその表を見つけられない。
   // 承認の列が読めない未決: 軽い未決 ISS-55 の承認の列を括弧の無い 止める にする。
@@ -291,4 +360,94 @@ test('同じ入力から 2 回点検すると、結果が JSON で一致する�
   const first = JSON.stringify(check(sources));
   assert.equal(JSON.stringify(check(sources)), first);
   assert.equal(JSON.stringify(check([...sources].reverse())), first);
+});
+
+test('未決の重さ: 6 つの条件ごとに、その条件の元の列を外すと、その理由だけが消える（重さは正本の列から見分ける）', () => {
+  // [理由, 未決, 文書, 置き換え元, 置き換え先] … 置き換えは、その理由の元の列だけを変える。
+  const cases = [
+    ['irreversible', 'ISS-01', [['30-未決.md', '| ISS-01 | 止める（商品の管理） | 戻せない |', '| ISS-01 | 止める（商品の管理） | 戻せる |']]],
+    ['multi-unit', 'ISS-45', [['30-未決.md', '| 移行の手順を書く前 | AC-32 | 未決 |', '| 移行の手順を書く前 | — | 未決 |']]],
+    ['business-rule', 'ISS-15', [['10-注文の受付.md', '| AI の提案 | ISS-15 | 足りる分だけ受けると', '| AI の提案 | — | 足りる分だけ受けると']]],
+    ['permission-privacy', 'ISS-19', [
+      ['02-全体に関わること.md', '| NF-18 | セキュリティ |', '| NF-18 | 運用・保守性 |'],
+      ['10-安全と運用.md', '| REQ-18 | セキュリティ |', '| REQ-18 | 機能 |'],
+    ]],
+    ['scope', 'ISS-02', [['10-注文の受付.md', '| REQ-13 | 機能 | 必須 | 1 | 提案 | AI の提案 |', '| REQ-13 | 機能 | 必須 | 1 | 提案 | 依頼 |']]],
+    ['blocks-start', 'ISS-01', [['30-未決.md', '| ISS-01 | 止める（商品の管理） |', '| ISS-01 | 止めない |']]],
+  ];
+  assert.deepEqual(cases.map(([reason]) => reason).sort(), [...ISSUE_WEIGHT_REASONS].sort(), '6 つの条件の全部に試験がある');
+  const model = parseRequirementSet(SOURCES);
+  for (const [reason, id, replacements] of cases) {
+    const before = issueWeight(model, id);
+    assert.ok(before.reasons.includes(reason), `${id} は元の材料で ${reason}`);
+    let sources = SOURCES;
+    for (const [path, from, to] of replacements) sources = broken(path, from, to, sources);
+    const after = issueWeight(parseRequirementSet(sources), id);
+    assert.deepEqual(after.reasons, before.reasons.filter(code => code !== reason), `${id} の ${reason} だけが消える`);
+  }
+});
+
+// 画面からの取り込みの節（取り込みの CLI が回答の記録に足す節の形）と、その取り込みの記録。
+const IMPORT_HEADING = '画面からの取り込み（経理、版 aab16fbe860c、書き出し 0123456789ab）';
+const IMPORT_SECTION = [
+  `## ${IMPORT_HEADING}`, '', '道具が足した節です。', '',
+  '| 質問 | ID | 答え（原文） | 答えた人 | 未決 | 版 | 書き出し | 経路 | 印 | 正本の記号 | 最初の答え | 見立てを見た | 見た後に変えた |',
+  '|---|---|---|---|---|---|---|---|---|---|---|---|---|',
+  '| 売上をいつの月に入れるか | ISS-04 | 分からない | 経理 | — | aab16fbe860c | 0123456789ab | screen（file の控え） | — | — | 分からない | いいえ | いいえ |',
+  '| AI が足したこと: 画面と CSV は同じ決まりで集計する | BR-15 | ○ そのとおり | 経理 | — | aab16fbe860c | 0123456789ab | screen（file の控え） | ○ | — | — | — | — |',
+  '',
+].join('\n');
+const withImport = (sources = SOURCES) => sources.map(source => (source.path === '01-回答の記録.md' ? { ...source, text: `${source.text}\n${IMPORT_SECTION}` } : source));
+const importRecord = (sources, change = entry => entry) => {
+  const [section] = answerImportSections(sources.find(source => source.path === '01-回答の記録.md').text);
+  return JSON.stringify({ schemaVersion: ANSWER_IMPORT_RECORD_SCHEMA_VERSION, sections: [change({
+    document: '01-回答の記録.md', heading: section.heading, exportSha: '0123456789ab', version: 'aab16fbe860c', answerer: '経理', route: 'screen（file の控え）', sectionSha256: section.sha256,
+  })] });
+};
+const importCodes = (sources, recordText) => [...new Set(checkAnswerImports({ files: sources, model: parseRequirementSet(sources), recordText }).errors.map(entry => entry.code))].sort();
+
+test('回答の記録の取り込みの節の照合: 取り込みの点検の code ごとに 1 つずつ誤りを入れると、その code だけが出る', () => {
+  const sources = withImport();
+  const record = importRecord(sources);
+  assert.deepEqual(importCodes(sources, record), [], '記録と節が合えば失敗 0 件');
+  assert.deepEqual(importCodes(SOURCES, null), [], '取り込みが無ければ失敗 0 件');
+  const agreed = broken('10-月次の売上一覧.md', '| BR-15 | REQ-11, REQ-12 | 提案 | AI の提案（Q-04 の「合計が一致する」から） |', '| BR-15 | REQ-11, REQ-12 | 合意 | AI の提案、画面の印 0123456789ab |', sources);
+  // 作る前に決める重い問い ISS-04 を、画面の答えが「分からない」のまま決定にする。
+  const closedIssue04 = broken('30-未決.md', '| 月次の売上一覧の承認の前 | AC-21, AC-22, AC-46 | 未決 |', '| 月次の売上一覧の承認の前 | AC-21, AC-22, AC-46 | 決定 |', sources);
+  const cases = [
+    ['answer-import-changed', broken('01-回答の記録.md', '| ISS-04 | 分からない | 経理 |', '| ISS-04 | B: 発送日の月 | 経理 |', sources), record],
+    ['answer-import-unrecorded', sources, null],
+    ['answer-import-missing', SOURCES, record],
+    ['heavy-mark-not-from-screen', broken('01-回答の記録.md', '| ○ そのとおり | 経理 |', '| ○ そのとおり。 | 経理 |', agreed), importRecord(agreed, entry => entry)],
+    ['heavy-answer-not-from-screen', closedIssue04, importRecord(closedIssue04)],
+  ];
+  assert.deepEqual(cases.map(([code]) => code).sort(), [...ANSWER_IMPORT_ERROR_CODES].sort(), '全部の code に試験がある');
+  for (const [code, input, recordText] of cases.slice(0, 3)) assert.deepEqual(importCodes(input, recordText), [code], code);
+  // heavy-mark-not-from-screen: 照合の通らない節の ○ は数えない（節の書き換えで changed も一緒に出る）。照合が通れば出ない。
+  const [, tampered, tamperedRecord] = cases[3];
+  assert.deepEqual(importCodes(tampered, importRecord(agreed)), ['answer-import-changed', 'heavy-mark-not-from-screen']);
+  assert.deepEqual(importCodes(agreed, tamperedRecord), []);
+  assert.deepEqual(checkRequirements({ files: agreed, model: parseRequirementSet(agreed), tier: 3 }).errors, [], '画面の印の参照と ○ の行があれば ai-proposal-agreed にならない');
+  // heavy-answer-not-from-screen: 決まっていない画面の答え（分からない）では閉じられない。照合の通った節に決まった答えがあれば出ない。
+  assert.deepEqual(importCodes(closedIssue04, importRecord(closedIssue04)), ['heavy-answer-not-from-screen']);
+  assert.deepEqual(importCodes(broken('30-未決.md', '| AC-21, AC-22, AC-46 | 決定 |', '| AC-21, AC-22, AC-46 | 取り下げ |', closedIssue04), importRecord(closedIssue04)), ['heavy-answer-not-from-screen'], '取り下げも人の答えが要る');
+  const decided = broken('01-回答の記録.md', '| ISS-04 | 分からない | 経理 |', '| ISS-04 | B: 発送日の月 | 経理 |', closedIssue04);
+  assert.deepEqual(importCodes(decided, importRecord(decided)), [], '照合の通った節の決まった答えがあれば通る');
+  assert.deepEqual(importCodes(decided, importRecord(closedIssue04)), ['answer-import-changed', 'heavy-answer-not-from-screen'], '照合の通らない節の答えは数えない');
+  assert.deepEqual(importCodes(broken('30-未決.md', '| AC-21, AC-22, AC-46 | 未決 |', '| AC-21, AC-22, AC-46 | 決定 |'), null), ['heavy-answer-not-from-screen'], '取り込みが無いまま閉じても失敗');
+  // 取り込みの記録が読めない時は changed。
+  assert.deepEqual(importCodes(sources, '{'), ['answer-import-changed', 'answer-import-unrecorded']);
+});
+
+test('回答の記録の ID の列は問い Q だけを定義し、取り込んだ答えの行は参照として読む（文書と節も持つ）。前提の印は反映を点検する', () => {
+  const sources = withImport();
+  const model = parseRequirementSet(sources);
+  assert.equal(model.definitions['ISS-04'].document, '30-未決.md', '答えの行が ISS-04 の定義にならない');
+  assert.deepEqual(model.duplicates, []);
+  const row = model.answers.find(answer => answer.id === 'BR-15');
+  assert.deepEqual([row.document, row.section.h2, row.columns['印']], ['01-回答の記録.md', IMPORT_HEADING, '○']);
+  // ○ の印は、行が合意になるまで反映の漏れ。
+  assert.deepEqual(check(sources).errors.map(entry => [entry.code, entry.id]), [['answer-not-reflected', 'BR-15']]);
+  // 前提の印の行の答えは「分からない」でも、版の列で画面からの答えに数える（今の hasScreenAnswer の決まりのまま）。
+  assert.ok(hasScreenAnswer(model, 'ISS-04'));
 });

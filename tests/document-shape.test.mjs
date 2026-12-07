@@ -63,6 +63,33 @@ test('正しい形 2 の文書は全役割で指摘 0（BOM・CRLF も可）', (
   }
 });
 
+test('旧形式の要件定義の警告は、形 2 への作り直しに加えて形 3 へ移す道と手順書を示す（設計書の警告には出さない）', () => {
+  const legacy = '---\nid: x\nstatus: draft\n---\n# 受注\n';
+  const [requirement] = productDocumentShape(legacy, 'requirements');
+  assert.equal(requirement.code, 'legacy');
+  assert.match(requirement.message, /DOCUMENT_REFORMAT\.md。要件定義は、形 2 への作り直しの代わりに形 3 の正本の組へ移す道もある（別の作業として提案する。手順: docs\/harness\/operations\/REQUIREMENTS_MIGRATION\.md）/);
+  assert.doesNotMatch(productDocumentShape(legacy, 'functions')[0].message, /REQUIREMENTS_MIGRATION/);
+  // check の stdout の警告: 旧形式の要件定義がある時だけ、一覧の後ろに 1 行足す（"- " で始めない）。
+  const withRequirement = renderDocumentWarnings({ legacy: ['docs/product/functions/受注-機能設計.md', 'docs/product/requirements/受注-要件定義.md'], warnings: [], skipped: [] }).split('\n');
+  assert.deepEqual(withRequirement, [
+    '警告: 旧形式の設計書 2 件（作り直しの手順: docs/harness/operations/DOCUMENT_REFORMAT.md）',
+    '  docs/product/functions/受注-機能設計.md',
+    '  docs/product/requirements/受注-要件定義.md',
+    '要件定義は、形 2 への作り直しの代わりに形 3 の正本の組へ移す道もある（別の作業として提案する。手順: docs/harness/operations/REQUIREMENTS_MIGRATION.md）。',
+  ]);
+  assert.doesNotMatch(renderDocumentWarnings({ legacy: ['docs/product/functions/受注-機能設計.md'], warnings: [], skipped: [] }), /REQUIREMENTS_MIGRATION/);
+});
+
+test('check の警告: 要件の役割のフォルダーの旧形式がベンチマークだけなら、形 3 への移行の案内の行を付けない', () => {
+  const benchmarkOnly = renderDocumentWarnings({ legacy: ['docs/product/requirements/受注-ベンチマーク.md'], warnings: [], skipped: [] }).split('\n');
+  assert.deepEqual(benchmarkOnly, [
+    '警告: 旧形式の設計書 1 件（作り直しの手順: docs/harness/operations/DOCUMENT_REFORMAT.md）',
+    '  docs/product/requirements/受注-ベンチマーク.md',
+  ]);
+  // ベンチマークと要件定義が両方あれば案内する。
+  assert.match(renderDocumentWarnings({ legacy: ['docs/product/requirements/受注-ベンチマーク.md', 'docs/product/requirements/受注-要件定義.md'], warnings: [], skipped: [] }), /REQUIREMENTS_MIGRATION/);
+});
+
 test('旧形式（doc_format: 2 が無い）は legacy の warning を 1 件だけ返し、ほかの検査をしない', () => {
   for (const text of ['# 旧形式\n\n- 2026-10-01 変更した\n', '---\nid: x\nstatus: proposed\n---\n# 題名\n', '---\ndoc_format: 1\n---\n# 題名\n', '# 題名\n\n```mermaid\n']) {
     const findings = productDocumentShape(text, 'functions');

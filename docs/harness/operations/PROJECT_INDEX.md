@@ -89,6 +89,16 @@ node tools/harness.mjs project impact --id DATA-01 --id FN-01
 
 `impact` の `tracedIds` は登録された逆依存候補です。この単発診断の `reviewScope` は全定義を保持し「影響なし」とは認定しません。新旧baselineと最新工程headを照合する持越し判定には `project review-reuse` を使用します。診断から自動で大規模な再実装・全テストへ進まないでください。
 
+## 形 3 の要件との関係
+
+段 2・3 の依頼（`intake create --tier 2|3`）では、要件は形 3（front matter に `doc_format: 3`）の正本の組として `docs/product/requirements/` に製品で 1 組だけ置きます。形 3 の関係はこの索引ではなく正本で持ちます。
+
+- 関係は、正本の表の下流の側の行に 1 回だけ書きます（受入条件は要求を、機能は要求を、画面は機能を指す）。同じ関係を `work/project.json` の `relations` に写しません（2 か所に書くと食い違うため）。
+- 要求一覧・追跡表（要求 → 機能 → 画面 → 受入条件 → テスト）・まとまりごとの取り出しは、`node tools/harness.mjs requirements views --tier 2|3 --write` が正本から `docs/product/requirements/表示/` に作ります。手で書きません。`node tools/harness.mjs requirements check --tier 2|3` が、表示が正本と一致するかと、追跡の抜け（段 3 は全部、段 2 は重要・高リスク・データ・権限に結ぶ要求から）を確かめます。
+- この索引は形 3 でも任意のままです。`project check`・`project impact` は `<!-- harness:item ... -->` の印のある定義だけを数え、形 3 の正本の表は読みません。形 3 の影響の範囲は、索引の `impact` ではなく表示の取り出しと追跡表で見ます。
+- 要件の承認の後に、承認した取り出しが変わったかは点検が見ます。変わっていれば `requirements check` が `approval-scope-changed`（要確認）で失敗し、設計・審判へ進む前に止まります。
+- 形 2 の要件定義（`doc_format: 2`）と、それを登録した索引の扱いは変わりません。
+
 ## 費用・互換性・未実装
 
 外部API、モデル、Databricksに接続せずローカル読取だけを行います。各ファイル1MiB、全読取32MiB、512ファイル、各集合5000項目を上限にします。安全性を優先し上限超過を明示します。二回読取のIO負担はありますがモデルtokenを使う処理ではありません。

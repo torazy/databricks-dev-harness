@@ -294,3 +294,23 @@ test('雛形から作った組（intake create --tier 2）を読んでも例外�
   assert.ok(model.warnings.every(warning => typeof warning.code === 'string' && typeof warning.missing === 'string'));
   assert.equal(JSON.stringify(await readRequirementSet(join(root, REQUIREMENTS_DIRECTORY))), JSON.stringify(model));
 });
+
+test('未決の仮の答えの先頭の候補の記号（「C。…」）を、記号を外した文と recommendationLabel に分ける。記号の無い書き方・候補に無い記号・書いて答える問いは文のまま', async () => {
+  const sources = await fixtureSources();
+  const issue = (model, id) => model.issues.find(row => row.id === id);
+  const model = parseRequirementSet(sources);
+  assert.equal(issue(model, 'ISS-01').recommendationLabel, 'C');
+  assert.match(issue(model, 'ISS-01').recommendation, /^消さずに「取扱終了」/);
+  assert.equal(issue(model, 'ISS-04').recommendationLabel, 'B');
+  assert.match(issue(model, 'ISS-04').recommendation, /^発送日。/);
+  // 記号の無い今の書き方。
+  assert.equal(issue(model, 'ISS-02').recommendationLabel, null);
+  assert.match(issue(model, 'ISS-02').recommendation, /^管理者と倉庫担当が在庫数を修正でき/);
+  // 書いて答える問い。
+  assert.deepEqual([issue(model, 'ISS-17').recommendationLabel, issue(model, 'ISS-17').recommendation], [null, 'おすすめは置かない（人しか知らないため）']);
+  // 候補に無い記号は外さない。「B: 」の形も読む。
+  const unknown = parseRequirementSet(replaced(sources, '30-未決.md', '| B。発送日。', '| Z。発送日。'));
+  assert.deepEqual([issue(unknown, 'ISS-04').recommendationLabel, issue(unknown, 'ISS-04').recommendation.slice(0, 5)], [null, 'Z。発送日']);
+  const colon = parseRequirementSet(replaced(sources, '30-未決.md', '| B。発送日。', '| B: 発送日。'));
+  assert.deepEqual([issue(colon, 'ISS-04').recommendationLabel, issue(colon, 'ISS-04').recommendation.slice(0, 3)], ['B', '発送日']);
+});

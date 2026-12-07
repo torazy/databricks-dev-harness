@@ -4,9 +4,11 @@ import { basename, dirname, extname, join, posix } from "node:path";
 import { resolveWorkloads } from "./workloads.mjs";
 import { verifyHumanQuote, reverifyHumanQuote } from "./human-route.mjs";
 import { acceptanceIds } from "./acceptance.mjs";
-import { productDocuments, productDocumentLayout, allocateIds, needsInterfaces, requirementsSetDocuments } from "./product-documents.mjs";
+import { productDocuments, productDocumentLayout, allocateIds, needsInterfaces, requirementsSetDocuments, QUESTION_ID_FLOOR } from "./product-documents.mjs";
 import { localizeNewSession } from "./session-state.mjs";
 import { approvedVerdictContract } from "./verdict.mjs";
+import { documentFormat, frontMatterValue } from "./document-format.mjs";
+import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
 import {
   cleanInline,
   compactTimestamp,
@@ -105,6 +107,9 @@ function questionsFor(capabilities, selection) {
 // 人の判断の問いの番号（作成時の分類の規則）。
 const HUMAN_DECISION_IDS = new Set(['Q-01','Q-02','Q-03','Q-04','Q-05','Q-07','Q-11','Q-20','Q-21','Q-31']);
 
+// 後から足した問いの番号か（Q- と、固定の問いの番号の下限より大きい数）。
+const addedQuestionId = (id) => { const match = /^Q-(\d+)$/.exec(id); return Boolean(match) && Number(match[1]) > QUESTION_ID_FLOOR; };
+
 // 問いの分類を、台帳に保存された欄ではなく作成時と同じ規則から決め直す（台帳は hook の保護の外なので書き換えられる）。
 // 保存された欄と食い違う時は強い側（人の判断・重要）を採る。作成時の規則は、番号の固定の集合で人の判断かを決め、
 // 作った問いをすべて重要にする（questionsFor）。返す関数は問いごとに { humanDecision, material } を返す。
@@ -129,7 +134,8 @@ function questionRules(manifest) {
   const rule = (question) => {
     const id = String(question?.id ?? "").toUpperCase();
     const humanDecision = question?.resolutionOwner === "human-decision" || HUMAN_DECISION_IDS.has(id);
-    return { humanDecision, material: question?.material === true || humanDecision || created.has(id) };
+    // 後から足した問い（固定の問いと重ならない Q-501 から）は、足す時にいつも重要にするので、保存された欄を見ずに重要と見る。
+    return { humanDecision, material: question?.material === true || humanDecision || created.has(id) || addedQuestionId(id) };
   };
   // 作成時の規則で必ず作られる人の判断の問いの番号（能力に左右されない物は必ず含む）。台帳から消えていないかを承認で確かめる。
   // 問いの分類（resolutionOwner）も作業の種類の選択（workloadSelection）も持たない古い台帳は、今の規則より前に作られ、
@@ -586,8 +592,82 @@ async function answerIntakeLocked(root, input, verified, { path, manifest }) {
   }
   await updateArtifacts(root, manifest, false);
   await writeJson(path, manifest);
+  await refreshFormThreeViews(root, manifest);
   console.log(JSON.stringify({ id: manifest.id, status: manifest.status, answered: questionId, via: input.via }, null, 2));
   return manifest;
+}
+
+// 形 3（段 2・3）の依頼で、まとまりの文書（台帳）を書いた後に表示/ を作り直す（取り込みと同じ。人が古い表示を見ないため。
+// 承認の前の表示の古さ）。形 2 の依頼は何もしない。requirements-approval.mjs は表示の道具を読むので、ここで初めて読む。
+async function refreshFormThreeViews(root, manifest) {
+  if (manifest.tier !== 2 && manifest.tier !== 3) return;
+  if (!await isUnitRequirementFile(root, manifest.artifacts?.requirementPath)) return;
+  const requirementsApproval = await import("./requirements-approval.mjs");
+  await requirementsApproval.refreshRequirementViews(root, { tier: manifest.tier });
+}
+
+// 後から足す問いの分類の既定（受入条件の解析器が台帳の見出し「### Q-NN category」で認める形）。
+const ADDED_QUESTION_CATEGORY = "follow-up";
+const QUESTION_CATEGORY = /^[a-z]+(?:-[a-z]+)*$/;
+const QUESTION_OWNERS = { human: "human-decision", agent: "agent-investigation" };
+const ISSUE_ID = /^ISS-\d+$/;
+
+/**
+ * 依頼の質問台帳に問いを後から足す。番号は依頼の作成と同じロックの中で、製品の文書の採番（allocateIds の Q。固定の問いと重ならない
+ * Q-501 から）で配る。台帳の形は作成時の問いと同じ（{ id, question, material, category, resolutionOwner, status, answer }）で、
+ * 要件の文書の質問台帳（### Q-NN category）も今の描き直しで足す。答えは今の intake answer の経路のまま記録する。
+ * - owner: human（既定。人の判断の問い。--via chat の人の言葉でなければ承認しない）か agent（AI の調査の問い）。
+ * - issue: 形 3（段 2・3）の依頼だけ。正本の未決の一覧の ISS-NN と結ぶ。
+ * 審判（verdict-contract）が承認済みなら断る。product-intent が承認済みなら、答えを変えた時と同じく受領証を revoked にし、答え待ちに戻す。
+ * @param {string} root
+ * @param {{ id: string, question: string, owner?: 'human'|'agent', issue?: string, category?: string }} options
+ */
+export async function addIntakeQuestion(root, options = {}) {
+  assertNoSecrets(JSON.stringify(options));
+  const question = cleanInline(singleOption(options, "question", "--question"));
+  if (!question) throw new Error("問いを足すには、問いの文（question）が要ります。");
+  const ownerName = cleanInline(singleOption(options, "owner", "--owner")).toLowerCase() || "human";
+  if (!Object.hasOwn(QUESTION_OWNERS, ownerName)) throw new Error(`問いの答える側（owner）は human か agent です（指定: ${ownerName.slice(0, 40)}）。`);
+  const category = cleanInline(singleOption(options, "category", "--category")) || ADDED_QUESTION_CATEGORY;
+  if (!QUESTION_CATEGORY.test(category)) throw new Error(`問いの分類（category）は英小文字とハイフンの語（例: ${ADDED_QUESTION_CATEGORY}）です（指定: ${category.slice(0, 40)}）。`);
+  const issue = cleanInline(singleOption(options, "issue", "--issue")).toUpperCase();
+  if (issue && !ISSUE_ID.test(issue)) throw new Error(`結ぶ未決（issue）は ISS-数字 の形です（指定: ${issue.slice(0, 40)}）。`);
+  await resolveIntake(root, options.id);
+  return withWaitingLock(join(root, "docs/product/intake/.create"),
+    () => withLockedIntake(root, options.id, (record) => addIntakeQuestionLocked(root, { question, ownerName, category, issue }, record)), { label: '依頼の作成' });
+}
+
+async function addIntakeQuestionLocked(root, input, { path, manifest }) {
+  if (await approvedVerdictContract(root, manifest.sessionId)) {
+    throw new Error(`審判（verdict-contract）が承認済みのため、問いを足せません（問いを足すと審判が凍結した要件定義が変わります）。${verdictReviseHint(manifest)}`);
+  }
+  if (input.issue) {
+    if (manifest.tier !== 2 && manifest.tier !== 3) throw new Error("未決（ISS）と結ぶ問いは、形 3（段 2・3）の依頼だけで足せます。");
+    const { readRequirementSet } = await import("./requirements-model.mjs");
+    const model = await readRequirementSet(pathInside(root, "docs/product/requirements"));
+    if (!model.issues.some((item) => item.id === input.issue)) throw new Error(`結ぶ未決 ${input.issue} が、正本の未決の一覧（docs/product/requirements/30-未決.md）にありません。`);
+  }
+  const [id] = (await allocateIds(root, { Q: 1 })).Q;
+  if (manifest.questions.some((item) => String(item.id).toUpperCase() === id)) throw new Error(`配った問いの番号 ${id} が台帳の問いと重なります。台帳と文書の番号を確かめてください。`);
+  const added = {
+    id, question: input.question, material: true, category: input.category, resolutionOwner: QUESTION_OWNERS[input.ownerName],
+    status: "open", answer: null, addedAt: timestamp(), ...(input.issue ? { issue: input.issue } : {}),
+  };
+  manifest.questions.push(added);
+  manifest.updatedAt = timestamp();
+  manifest.status = "needs-answers";
+  if (manifest.approval) {
+    const approvalPath = join(root, "work", "approvals", manifest.sessionId, "product-intent.json");
+    const previous = await readJson(approvalPath);
+    await writeJson(approvalPath, { ...previous, decision: "revoked", revokedAt: manifest.updatedAt, reason: "Intake question added after approval." });
+    manifest.approvalHistory = [...(manifest.approvalHistory ?? []), manifest.approval];
+    delete manifest.approval;
+  }
+  await updateArtifacts(root, manifest, false);
+  await writeJson(path, manifest);
+  await refreshFormThreeViews(root, manifest);
+  console.log(JSON.stringify({ id: manifest.id, status: manifest.status, added: id, owner: input.ownerName, ...(input.issue ? { issue: input.issue } : {}) }, null, 2));
+  return { manifest, question: added };
 }
 
 // intake approve の引数を確かめる。台帳を読む前に断る。
@@ -680,17 +760,92 @@ export async function approveIntake(root, options) {
   return withLockedIntake(root, options.id, (record) => approveIntakeLocked(root, input, record));
 }
 
+// 要件の文書が形 3 のまとまりの文書か（docs/product/requirements/ の直下で、front matter が doc_format: 3 かつ part: まとまり）。
+// 読めない・案件の外のパスは形 3 でないと見る。
+const UNIT_REQUIREMENT_DIRECTORY = "docs/product/requirements/";
+async function isUnitRequirementFile(root, requirementPath) {
+  const path = String(requirementPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
+  if (!path.startsWith(UNIT_REQUIREMENT_DIRECTORY) || path.slice(UNIT_REQUIREMENT_DIRECTORY.length).includes("/") || !/\.md$/i.test(path)) return false;
+  try {
+    const text = await readFile(pathInside(root, path), "utf8");
+    return documentFormat(text) === 3 && frontMatterValue(text, "part") === "まとまり";
+  } catch { return false; }
+}
+
+// 段 2・3 の依頼（要件がまとまりの文書）の時だけ、要件の承認のモジュールを読んで返す（形 2 は null）。
+// 形 3 かは、依頼記録の段（tier）と要件の実ファイルの両方で決め、食い違えば断る（依頼記録の tier を消す・変えるだけで、
+// まとまりの承認の止めと取り出しの固定を抜けない）。
+async function formThreeApproval(root, manifest) {
+  const requirementPath = String(manifest.artifacts?.requirementPath ?? "");
+  const hasTier = manifest.tier !== undefined && manifest.tier !== null;
+  const tierForm3 = manifest.tier === 2 || manifest.tier === 3;
+  if (hasTier && !tierForm3) {
+    throw new Error(`依頼記録（intake.json）の段（tier: ${cleanInline(String(manifest.tier)).slice(0, 20)}）は 2 か 3 だけです。依頼記録の tier を git で戻してください。承認しません。`);
+  }
+  const fileForm3 = await isUnitRequirementFile(root, requirementPath);
+  if (tierForm3 && !fileForm3) {
+    throw new Error(`依頼記録の段は ${manifest.tier}（形 3 の要件）ですが、要件の文書 ${requirementPath || "(無し)"} が形 3 のまとまりの文書（${UNIT_REQUIREMENT_DIRECTORY} の直下で、front matter が doc_format: 3・part: まとまり）ではありません。要件の文書の front matter か依頼記録の要件のパスを git で戻してください。承認しません。`);
+  }
+  if (!tierForm3 && fileForm3) {
+    throw new Error(`要件の文書 ${requirementPath} は形 3 のまとまりの文書ですが、依頼記録（intake.json）に段（tier: 2 か 3）がありません。依頼記録の tier を git で戻してください（段が無いと、まとまりの承認の止めと取り出しの固定を通りません）。承認しません。`);
+  }
+  return tierForm3 ? import("./requirements-approval.mjs") : null;
+}
+
+// 答えが「未定」「分からない」「未確認」（前後の空白と末尾の句点は許す）の問い。承認を止めず、承認の前に数と ID を知らせる。
+// 語は回答の記録の点検・取り込みと共有の定数（requirements-answer-words.mjs。決まっていない答えの文言）。
+const UNDECIDED_ANSWERS = new Set(UNDECIDED_ANSWER_TERMS);
+export function undecidedAnswers(questions) {
+  const normalized = (text) => cleanInline(String(text ?? "")).normalize("NFKC").replace(/[。．.]+$/u, "").trim();
+  return (Array.isArray(questions) ? questions : [])
+    .filter((item) => item?.status === "answered" && UNDECIDED_ANSWERS.has(normalized(item.answer)))
+    .map((item) => item.id);
+}
+
 async function approveIntakeLocked(root, input, { path, manifest }) {
   const { actor } = input;
   // 人の判断の問いか・重要かは、保存された欄ではなく作成時と同じ規則から決め直す（台帳の格下げで止めを抜けない）。
   const rule = questionRules(manifest);
   // 問いを台帳から消す・番号を変えると決め直しの外に出るので、番号の形と、必ず作られる人の判断の問いが揃っているかを先に確かめる。
   assertQuestionLedger(manifest, rule);
+  // 答えが未定の問いは未決として数え、承認の前に知らせる（止めない。stdout は受領証のパスだけのまま）。
+  const undecided = undecidedAnswers(manifest.questions);
+  if (undecided.length) process.stderr.write(`知らせ: 答えが「未定」「分からない」「未確認」の問いが ${undecided.length} 件あります（${undecided.join(", ")}）。未決として残り、承認しても決まりません。決まったら intake answer で答え直してください。\n`);
   const open = manifest.questions.filter((item) => rule(item).material && item.status !== "answered");
   if (open.length) throw new Error(`Cannot approve while material questions are open: ${open.map((item) => item.id).join(", ")}`);
   // 人の判断の問いは、人の経路（chat）の答えでなければ承認しない。AI の案（agent）と経路の無い答え（0.19.0 まで）は人に聞く。
   const unrouted = manifest.questions.filter((item) => rule(item).material && rule(item).humanDecision && item.answeredVia !== "chat");
   if (unrouted.length) throw humanQuestionsError(unrouted);
+  // 段 2・3 の依頼（要件がまとまりの文書）は、まとまりの承認を止める物が残っていれば承認しない（board の受領を使う前に確かめる）。
+  // 形 2 の依頼（tier が無く、要件の文書も形 3 のまとまりでない）は通らない。requirements-approval.mjs は表示の道具を読むので、ここで初めて読む。
+  const requirementsApproval = await formThreeApproval(root, manifest);
+  if (requirementsApproval) {
+    const status = await requirementsApproval.requirementApprovalStatus(root, manifest.artifacts.requirementPath);
+    if (!status.canApprove) {
+      throw new Error([
+        `要件のまとまり「${status.unit}」に、承認を止める物が残っています: ${status.reasons.join("。")}。`,
+        ...status.nextSteps.map((step) => `次の手: ${step}。`),
+        "承認の 1 枚（docs/product/requirements/表示/承認の1枚-*.md）に中身があります。",
+      ].join("\n"));
+    }
+    // 人が見る承認の 1 枚が無いか、今の正本から作った物と違えば断る（人が古い 1 枚を見て承認しない。黙って作り直して通さない）。
+    const freshness = await requirementsApproval.approvalSheetFreshness(root, manifest.artifacts.requirementPath, { tier: manifest.tier });
+    if (freshness.state !== "same") {
+      throw new Error([
+        `要件のまとまり「${freshness.unit}」の承認の 1 枚（${freshness.path}）が${freshness.state === "missing" ? "ありません" : "今の正本から作った物と違います（表示が古い）"}。承認しません。`,
+        `次の手: ${requirementsApproval.NEXT_STEPS.staleSheet}。`,
+      ].join("\n"));
+    }
+    // 前の承認（取り消された物も）が固定した取り出しから変わった ID は、変更の記録の「触れる ID」に書いてから承認を取り直す
+    // （承認を取り直しても、変わった ID の記録が残るようにする）。
+    const previous = await requirementsApproval.previousApprovalScopeStatus(root, manifest.sessionId);
+    if (previous?.unrecorded.length) {
+      throw new Error([
+        `前の承認の後に変わった ID が、変更の記録にありません。変更の記録に触れた ID を書いてから承認を取り直してください: ${previous.unrecorded.join("、")}。`,
+        `次の手: ${requirementsApproval.NEXT_STEPS.unrecorded}。`,
+      ].join("\n"));
+    }
+  }
   // 記録済みの chat の答えを、台帳の識別子と原文で、答えを記録した会話の記録と照らし直す（台帳の書き換えだけでは通らない）。照らし直せなければ断る。
   // 照らす記録は答えの時に残した会話の記録の識別（transcriptSha256）で選ぶので、場所の新しさは問わない（board のボタンは hook を経ない）。
   const failures = [], checked = new Map();
@@ -744,6 +899,10 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
     artifactHashes[relativePath] = sha256(await readFile(pathInside(root, relativePath)));
   }
   manifest.approval.artifactHashes = artifactHashes;
+  // 段 2・3: 共有の正本のうち、まとまりの ID から関係をたどった行の取り出しの指紋と、まとまりの文書の行の指紋（unitRows）
+  // （要件の承認の点検だけが照らし合わせる別の欄）。
+  const requirementScopes = requirementsApproval ? [await requirementsApproval.readRequirementScopeDigest(root, manifest.artifacts.requirementPath)] : null;
+  if (requirementScopes) manifest.approval.requirementScopes = requirementScopes;
   const approvalPath = join(root, "work", "approvals", manifest.sessionId, "product-intent.json");
   await writeJson(approvalPath, {
     schemaVersion: 1,
@@ -758,8 +917,11 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
     // 承認の経路と原文、人の判断の問いごとの経路と照合の結果。本人確認ではない（会話の記録・board の受領との照合の記録）。
     route,
     humanDecisions,
+    ...(requirementScopes ? { requirementScopes } : {}),
   });
   await writeJson(path, manifest);
+  // 承認でまとまりの文書（台帳）を書いたので、表示を作り直す（取り込みと同じ。承認の前の表示の古さ）。
+  if (requirementsApproval) await requirementsApproval.refreshRequirementViews(root, { tier: manifest.tier });
   console.log(repoRelative(root, approvalPath));
   return manifest;
 }
