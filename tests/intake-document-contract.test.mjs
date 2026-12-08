@@ -762,17 +762,38 @@ test('環境設計の表は 7 列で、操作の担当（AI／人）と配備の
   assert.deepEqual(cells(lines[headerIndex + 1]), columns.map(() => '---'));
   const rows = [];
   for (let index = headerIndex + 2; index < lines.length && lines[index].startsWith('|'); index++) rows.push(cells(lines[index]));
-  assert.deepEqual(rows.map(row => row[0]), ['fixture', 'local-persistent', 'databricks-dev', 'production']);
+  assert.deepEqual(rows.map(row => row[0]), ['fixture', 'local-persistent', 'databricks-dev', 'databricks-test', 'production']);
   const column = name => columns.indexOf(name);
   for (const row of rows) {
     assert.equal(row.length, 7, row[0]);
     const owner = row[column('操作の担当（AI／人）')], state = row[column('配備の状態・確認日')];
     if (row[0] === 'production') assert.match(owner, /人/, row[0]);
+    else if (row[0] === 'databricks-test') assert.match(owner, /決め事|人/, row[0]);
     else assert.match(owner, /AI/, row[0]);
-    if (['databricks-dev', 'production'].includes(row[0])) assert.equal(state, '未配備', row[0]);
+    if (['databricks-dev', 'databricks-test', 'production'].includes(row[0])) assert.equal(state, '未配備', row[0]);
     else assert.equal(state, '対象外', row[0]);
   }
   assert.doesNotMatch(text, /実行する主体/);
   assert.match(text, /^> [^\n]*確認日と証拠がある時だけ「dev 配備済み（確認日）」[^\n]*ハーネスの道具は配備の状態を判定しません/m);
   assert.deepEqual(productDocumentShape(text, 'environments'), []);
+});
+
+test('新しい案件の運用手順書に「リリース手順」の節（段・環境・担当・コマンド・期待する確認・戻し方・確認済み）ができ、文書の形の検査に通る', async t => {
+  const root = await fixture(t);
+  const m = await create(root, '売上管理', { workload: ['rich-app'] });
+  assert.equal(m.artifacts.runbooksPath, 'docs/product/runbooks/運用手順.md');
+  const text = await readFile(join(root, m.artifacts.runbooksPath), 'utf8');
+  const lines = text.split('\n');
+  const section = lines.indexOf('## リリース手順'), history = lines.indexOf('## 変更の履歴');
+  assert.ok(section >= 0 && history > section, '「## リリース手順」の節が変更の履歴より前にある');
+  const header = lines.findIndex((line, index) => index > section && line.startsWith('| 段 |'));
+  assert.ok(header > section && header < history, 'リリース手順の表の見出しがある');
+  const cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(cell => cell.trim());
+  assert.deepEqual(cells(lines[header]), ['段', '環境', '担当（AI／人）', 'コマンド（databricks を直接）', '期待する確認', '戻し方', '確認済み（日付・版・配備の記録）']);
+  const rows = [];
+  for (let index = header + 2; index < history && lines[index].startsWith('|'); index++) rows.push(cells(lines[index]));
+  assert.deepEqual(rows.map(row => row[1]), ['databricks-dev', 'databricks-test', 'production']);
+  assert.ok(rows.every(row => row[6] === '未確認'), '新しい案件では全段が未確認');
+  assert.doesNotMatch(text, /\{\{[^}]*\}\}/, '差し込みの残りが無い');
+  assert.deepEqual(productDocumentShape(text, 'runbooks'), []);
 });

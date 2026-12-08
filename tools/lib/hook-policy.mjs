@@ -10,6 +10,7 @@
 //    今までの hook より緩くならないことを構造で保つため、大きさの上限の内でも外でも同じ関数を通す（関門が上限の外で deny の時だけ省く。deny が最も厳しい）。
 //    上限の外は worker_threads で走らせ、締め切り（DETAILED_DEADLINE_MS）を過ぎたら deny（長すぎて判定できない。分けて実行する）。
 // 3. 管理ファイルの直接編集（productEditDenial）と、自律ループの保護対象。
+// 4. 要件の承認の前の製品の編集（editApprovalCheck。対話は ask、無人は deny、作業記録の ID のある drive の子は判定しない）。関門の deny の後、関門の ask の前。
 // 配備の記録は、全部の判定の後で最終が通す時だけ書く。書けなければ止める。
 // 時間の予算: 0〜3 の判定の全体（policyJudgment）を子プロセス（tools/lib/hook-judge.mjs）で走らせ、
 // hook の起動から POLICY_BUDGET_MS を過ぎたら子を kill して deny にする（policyWithinBudget。値と形の理由はその注記）。
@@ -17,7 +18,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { startJudge } from "./hook-judge-spawn.mjs";
-import { isProduct, productEditDenial } from "./edit-records.mjs";
+import { isProduct, productChangeNames, productEditDenial } from "./edit-records.mjs";
 import { recordDeployments } from "./platform.mjs";
 import { gateOfShells } from "./command-gate.mjs";
 import { writesFiles } from "./danger-words.mjs";
@@ -195,8 +196,28 @@ export function toolCallOf(input) {
   return { tool, args, command, targets: [...new Set(targets)] };
 }
 
-// 判定の全体（0〜3）。配備の記録は書かない（none と決まって配備を照合した時は deployment に照合した結果を入れて返す）。
-// input: hook の入力（JSON）。env: HARNESS_LOOP_ID・HARNESS_DRIVE_ID を読む（既定は process.env）。
+// 要件の承認の前の製品の編集の確認の理由（止めないなら null）。編集ツール（EDIT_TOOL）で、書き込み先の 1 つでも製品の変更なら工程を読む。
+// 読み取りに失敗した時は判定しない（null。hook 全体が落ちて全ツールが止まるのを避けるため。安全側ではない）。
+// 工程の部品（project-phase.mjs）は製品の変更の時だけ、この try の中で読み込む（静的に読み込むと、部品が壊れた時に
+// hook-policy.mjs を読み込む hook の全部の動作（開始時・依頼ごと・policy）が読み込みの失敗で落ちるため）。
+// drive の子（driveSession: HARNESS_DRIVE_ID と HARNESS_SESSION_ID がどちらも空でない）では判定しない（null）。
+// drive は起動の前提の検査で、その作業記録の要件の承認の受領証（product-intent）を本線で確かめてから子を起こすので、境目のコマンドが既に止めている。
+// また drive の worktree は work/ の記録を commit する前に切るので、未 commit の受領証が worktree の中で見えず、案件全体を見ると自分のまとまりでも止まる。
+// loop（HARNESS_LOOP_ID だけ）は起動の前提の検査で受領証を確かめていないので、今のまま案件全体を見て止める。
+export async function editApprovalCheck(root, tool, targets, input, unattended, { driveSession = false } = {}) {
+  try {
+    if (driveSession) return null;
+    if (!(await productChangeNames(root, tool, targets, input)).length) return null;
+    const { editApprovalPending, editApprovalReason } = await import("./project-phase.mjs");
+    const { pending, units } = await editApprovalPending(root);
+    return pending ? editApprovalReason(units, { unattended }) : null;
+  } catch {
+    return null;
+  }
+}
+
+// 判定の全体（0〜4）。配備の記録は書かない（none と決まって配備を照合した時は deployment に照合した結果を入れて返す）。
+// input: hook の入力（JSON）。env: HARNESS_LOOP_ID・HARNESS_DRIVE_ID・HARNESS_SESSION_ID を読む（既定は process.env）。
 // deadline: 上限の外で細かい判定を待つ時間（ミリ秒）。null なら worker を使わず同じ process で走らせる（試験で多くの入力を比べる時だけ。判定の関数は同じ）。
 // 返す値: { action: 'deny' | 'ask' | 'none', reason, tool, targets, command, warnings, timedOut, hardLimit, deployment }。hardLimit は硬い上限で止めた時だけ true。tool が null の時は入力の形が壊れている（記録の補助も残さない）。
 export async function policyJudgment(root, input, { env = process.env, deadline = DETAILED_DEADLINE_MS } = {}) {
@@ -259,6 +280,12 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
   if (!denial && SHELL_TOOL.test(tool)) denial = detailed.shellDenial;
   if (denial) return result("deny", denial);
   if (gate?.action === "deny") return result("deny", gate.reason);
+  // 4. 要件の承認の前の製品の編集。対話では ask、無人では deny。届け出は求めない。drive の子（作業記録の ID がある）では判定しない（editApprovalCheck の注記）。
+  // 保護パス・凍結・関門の deny の後に置く（それらの deny が先に効く）。関門の ask より前に置く（無人の deny を ask で弱めない）。
+  // 書き込み先を先に分け、製品の変更（案件の中で docs/・work/ の外）がある時だけ工程を読む（普段の編集・案件でない時は読まない）。
+  const driveSession = Boolean(env.HARNESS_DRIVE_ID && env.HARNESS_SESSION_ID);
+  const pendingEdit = await editApprovalCheck(root, tool, targets, input, unattended, { driveSession });
+  if (pendingEdit) return result(unattended ? "deny" : "ask", pendingEdit);
   if (gate?.action === "ask") return result("ask", gate.reason);
   // 配備の記録は、全部の判定（大きさ・細かい判定・関門・管理ファイル・loop の保護対象）の後で、最終が通す時だけ書く（finishDecision）。
   return result("none", null, { deployment: detailed.deployment });
@@ -380,7 +407,8 @@ function judgeRequestInput(input) {
 // 結果を受けた時も子を kill する（子の中の細かい判定の worker が native の待ちで止まり、子の終わりが遅れる時があるため）。
 // none と決まった時だけ、main の側で配備の記録を書く（予算を過ぎた時は書かない）。返す値は policyDecision と同じ形と、予算を過ぎた時の budgetExceeded: true。
 export async function policyWithinBudget(root, input, { env = process.env, budget = POLICY_BUDGET_MS, now = () => performance.now(), judge = null } = {}) {
-  const unattendedEnv = { HARNESS_LOOP_ID: env.HARNESS_LOOP_ID ?? "", HARNESS_DRIVE_ID: env.HARNESS_DRIVE_ID ?? "" };
+  // 子へ渡す env: 無人の印と、編集の確認で drive の子を見分ける作業記録の ID（HARNESS_SESSION_ID）だけ。
+  const unattendedEnv = { HARNESS_LOOP_ID: env.HARNESS_LOOP_ID ?? "", HARNESS_DRIVE_ID: env.HARNESS_DRIVE_ID ?? "", HARNESS_SESSION_ID: env.HARNESS_SESSION_ID ?? "" };
   const call = toolCallOf(input);
   const shape = call.malformed ? { tool: null, targets: [], command: "" } : { tool: call.tool, targets: call.targets, command: call.command };
   const over = call.malformed ? null : hardLimitDenial(call.tool, call.args, call.command, { root, targets: call.targets });

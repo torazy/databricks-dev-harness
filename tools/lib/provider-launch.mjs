@@ -8,6 +8,7 @@ import process from "node:process";
 import { claudeDisallowedTool, copilotDenyTool, launchAgents, readAgentDefinitions } from "./agent-definitions.mjs";
 import { credentialOverride } from "./databricks.mjs";
 import { DEFAULT_COPILOT_AI_CREDITS, assertCopilotAiCredits } from "./loop-budget.mjs";
+import { MODEL_NAME, PROVIDER_EFFORTS, validEffort } from "./model-routing.mjs";
 
 export const PROVIDERS = Object.freeze(["claude", "copilot", "vscode"]);
 const EXECUTABLE_PROVIDERS = Object.freeze(["claude", "copilot"]);
@@ -60,6 +61,7 @@ export function launchProfiles(directory) {
   const agents = launchAgents(readAgentDefinitions(directory));
   const profiles = Object.freeze(Object.fromEntries(ROLES.map((role) => [role, Object.freeze({
     agent: agents[role].id,
+    modelClass: agents[role].modelClass,
     copilotDenyTools: Object.freeze(agents[role].unattendedDeny.map(copilotDenyTool)),
     claudeDisallowedTools: Object.freeze(agents[role].unattendedDeny.map(claudeDisallowedTool)),
   })])));
@@ -75,7 +77,13 @@ const MAX_AI_CREDITS = Symbol("maxAiCredits");
 const DENY_TOOLS = Symbol("denyTools");
 const DISALLOWED_TOOLS = Symbol("disallowedTools");
 const AGENT = Symbol("agent");
-export const LAUNCH_TABLE_SLOTS = Object.freeze({ AGENT, DENY_TOOLS, DISALLOWED_TOOLS });
+// implementer の行だけにある、モデルと effort の差し込み先。値が無ければ何も入らない（継承）。
+const MODEL_ARGS = Symbol("modelArgs");
+// copilot の 2 行にある、実際のモデルとモデルごとの費用を書かせるファイル（--usage-output-file）。設定の有無にかかわらず付ける。
+const USAGE_FILE = Symbol("usageFile");
+export const LAUNCH_TABLE_SLOTS = Object.freeze({ AGENT, DENY_TOOLS, DISALLOWED_TOOLS, MODEL_ARGS, USAGE_FILE });
+// effort の旗の名前。--fallback-model は使わない（黙って別のモデルに替えない）。
+const EFFORT_FLAG = Object.freeze({ claude: "--effort", copilot: "--reasoning-effort" });
 
 // 起動引数の表。provider × role で 1 行ずつ。cwd は implementer が worktree、reviewer が本線（root）。
 // vscode は起動しない（drive が task と worktree を用意して案内で止まる）ので表に無い。
@@ -83,22 +91,24 @@ export const LAUNCH_TABLE_SLOTS = Object.freeze({ AGENT, DENY_TOOLS, DISALLOWED_
 // implementer には --agent を付けない（道具が絞られる危険を入れない）。
 // 4 行とも canary（2026-11-05、claude 2.1.318 / copilot 1.0.105、Windows）で確かめた形。
 // copilot: `--no-remote` は 1.0.105 で削除済み（"--no-remote was removed."）なので付けない。`--no-remote-export` は通る。
+// MODEL_ARGS（implementer だけ）は案件の設定の段があれば `--model <値>` と effort の旗、無ければ何も入らない。reviewer の行には無い。
+// USAGE_FILE（copilot の 2 行）は `--usage-output-file <file>`。claude は `--output-format json` の結果の modelUsage から読むので付けない。
 export const LAUNCH_TABLE = Object.freeze({
   "claude/implementer": Object.freeze({ cwd: "worktree", argv: Object.freeze([
     "-p", PROMPT, "--permission-mode", "dontAsk", "--allowedTools", ...CLAUDE_ALLOWED_TOOLS.implementer,
-    "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json", "--no-session-persistence", "--max-budget-usd", MAX_USD,
+    "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json", "--no-session-persistence", MODEL_ARGS, "--max-budget-usd", MAX_USD,
   ]) }),
   "claude/reviewer": Object.freeze({ cwd: "root", argv: Object.freeze([
     "-p", PROMPT, "--agent", AGENT, "--permission-mode", "dontAsk", "--allowedTools", ...CLAUDE_ALLOWED_TOOLS.reviewer,
     "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json", "--no-session-persistence", "--max-budget-usd", MAX_USD,
   ]) }),
   "copilot/implementer": Object.freeze({ cwd: "worktree", argv: Object.freeze([
-    "-p", PROMPT, "-C", CWD, "--allow-all-tools", "--deny-tool", DENY_TOOLS, "--autopilot",
-    "--max-ai-credits", MAX_AI_CREDITS, "--output-format", "json", "--no-remote-export",
+    "-p", PROMPT, "-C", CWD, "--allow-all-tools", "--deny-tool", DENY_TOOLS, "--autopilot", MODEL_ARGS,
+    "--max-ai-credits", MAX_AI_CREDITS, "--output-format", "json", "--no-remote-export", "--usage-output-file", USAGE_FILE,
   ]) }),
   "copilot/reviewer": Object.freeze({ cwd: "root", argv: Object.freeze([
     "-p", PROMPT, "-C", CWD, "--agent", AGENT, "--allow-all-tools", "--deny-tool", DENY_TOOLS,
-    "--max-ai-credits", MAX_AI_CREDITS, "--output-format", "json", "--no-remote-export",
+    "--max-ai-credits", MAX_AI_CREDITS, "--output-format", "json", "--no-remote-export", "--usage-output-file", USAGE_FILE,
   ]) }),
 });
 
@@ -220,8 +230,27 @@ function cmdWrapped(executable, args, env) {
 }
 
 // 起動の組み立て。戻り値 { command, args, cwd, env, display, windowsVerbatimArguments }。実行はしない。
+// implementer にだけ付けるモデルと effort の旗。どちらも無ければ []（継承）。reviewer に値を渡すと拒否する（独立レビューは継承のまま）。
+function modelArgs(provider, role, model, effort) {
+  const hasModel = model !== undefined && model !== null;
+  const hasEffort = effort !== undefined && effort !== null;
+  if (!hasModel && !hasEffort) return [];
+  if (role !== "implementer") throw fail("provider-launch-invalid", `役割 ${role} にはモデルも effort も付けません（独立レビューは利用者のモデルと effort のまま）。`);
+  const args = [];
+  if (hasModel) {
+    if (typeof model !== "string" || !MODEL_NAME.test(model)) throw fail("provider-launch-invalid", `モデルは別名か ID の 1 語で指定してください（指定: ${JSON.stringify(model)}）。`);
+    args.push("--model", model);
+  }
+  if (hasEffort) {
+    if (!validEffort(provider, effort)) throw fail("provider-launch-invalid", `${EFFORT_FLAG[provider]} は ${PROVIDER_EFFORTS[provider].join(" / ")} のどれかで指定してください（指定: ${JSON.stringify(effort)}）。`);
+    args.push(EFFORT_FLAG[provider], effort);
+  }
+  return args;
+}
+
 // agentsDirectory は試験用（既定は harness/agents）。
-export function launchArgs({ provider, role, executable, promptPath, cwd, root, maxUsd, maxAiCredits, env = process.env, driveId, sessionId, task, platform = process.platform, agentsDirectory } = {}) {
+// model・effort は implementer だけ（案件の設定の段。無ければ継承）。usageFile は copilot では必須（実際のモデルと費用を書かせる絶対パス）。
+export function launchArgs({ provider, role, executable, promptPath, cwd, root, maxUsd, maxAiCredits, env = process.env, driveId, sessionId, task, platform = process.platform, agentsDirectory, model, effort, usageFile } = {}) {
   if (provider === "vscode") throw fail("vscode-handoff", "vscode は起動しません。task と worktree を用意し、VS Code の Agents window で開くよう案内して止まります。");
   if (!EXECUTABLE_PROVIDERS.includes(provider)) throw fail("provider-invalid", `provider は claude / copilot のどちらかです（指定: ${provider}）。`);
   if (!ROLES.includes(role)) throw fail("provider-launch-invalid", `role は ${ROLES.join(" / ")} のどちらかです（指定: ${role}）。`);
@@ -234,9 +263,10 @@ export function launchArgs({ provider, role, executable, promptPath, cwd, root, 
   let profile;
   try { profile = launchProfiles(agentsDirectory)[role]; } catch (error) { throw fail("provider-launch-invalid", `役割定義（harness/agents）から起動引数を導けません: ${error.message}`); }
   values.set(AGENT, profile.agent);
-  const lists = new Map([[DENY_TOOLS, profile.copilotDenyTools], [DISALLOWED_TOOLS, profile.claudeDisallowedTools]]);
+  if (row.argv.includes(USAGE_FILE)) values.set(USAGE_FILE, singleLine(usageFile, "--usage-output-file のパス"));
+  const lists = new Map([[DENY_TOOLS, profile.copilotDenyTools], [DISALLOWED_TOOLS, profile.claudeDisallowedTools], [MODEL_ARGS, modelArgs(provider, role, model, effort)]]);
   for (const [slot, items] of lists) {
-    if (row.argv.includes(slot) && !items.length) throw fail("provider-launch-invalid", `役割 ${role} の定義 harness/agents/${profile.agent}.md の unattended-deny が空です。無人起動では常に止めるコマンドを書いてください。`);
+    if (slot !== MODEL_ARGS && row.argv.includes(slot) && !items.length) throw fail("provider-launch-invalid", `役割 ${role} の定義 harness/agents/${profile.agent}.md の unattended-deny が空です。無人起動では常に止めるコマンドを書いてください。`);
   }
   const argv = row.argv.flatMap((token) => lists.has(token) ? [...lists.get(token)] : [typeof token === "symbol" ? values.get(token) : token]);
   const childEnv = childEnvironment(env, { driveId, sessionId, task });

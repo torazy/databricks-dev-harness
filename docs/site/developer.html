@@ -15,7 +15,7 @@
   <div class="sidebar-footer"><a href="./index.html">使い始めるためのガイドへ ←</a><a href="../USAGE.md">日常の利用手順 ↗</a></div>
 </aside>
 <main id="main">
-<header><span>設計・保守担当者向けの解説</span><a href="../harness/releases/0.21.0.md">説明の基準：配布版 0.21.0 ↗</a></header>
+<header><span>設計・保守担当者向けの解説</span><a href="../harness/releases/0.22.0.md">説明の基準：配布版 0.22.0 ↗</a></header>
 <section id="overview" class="hero">
   <p class="eyebrow">HOW THE HARNESS WORKS</p>
   <h1>会話を、<br><em>継続できる開発</em>へ。</h1>
@@ -156,12 +156,12 @@
     <tr><th scope="row"><a href="https://github.com/databricks/databricks-agent-skills">Databricks AI Tools / Agent Skills</a></th><td>Databricks公式の専門Skills、plugins・Hooks・commands等と開発tooling。最新の製品技能の供給源。</td><td>固定した公式技能を取り込み、その前後の業務要件・全体task・独立確認・データ統合・案件更新をつなぐ。<a href="#components">専門技能と案件制御の分担</a>。</td><td>競合置換ではなく基盤として利用。公式上流が更新されても同梱版は自動で同等にならない。提供機能・preview・権限はworkspaceで確認。</td></tr>
   </tbody></table></div>
   <h3>比較から残した方針</h3>
-  <p>仕様駆動、変更単位の管理、独立レビュー、依存task、外部記憶、反復制御をそれぞれ参考にし、Databricksの環境・データ・運用境界へ接続しています。一方、全工程の一律再実行、全文の常時投入、専用制御DBの必須化、無制限の反復は採っていません。配布状況は<a href="../harness/releases/0.21.0.md">リリース案内</a>が基準です。</p>
+  <p>仕様駆動、変更単位の管理、独立レビュー、依存task、外部記憶、反復制御をそれぞれ参考にし、Databricksの環境・データ・運用境界へ接続しています。一方、全工程の一律再実行、全文の常時投入、専用制御DBの必須化、無制限の反復は採っていません。配布状況は<a href="../harness/releases/0.22.0.md">リリース案内</a>が基準です。</p>
 </section>
 
 <section id="evidence">
   <div class="section-heading"><span>09 / TRACEABILITY</span><h2>説明を、実装と試験へ辿れるようにする。</h2></div>
-  <p>以下の検査名はリポジトリrootからのパスです。ファイルの存在を成功の根拠にはしません。実行結果と配布状態は<a href="../harness/releases/0.21.0.md">0.21.0のリリース案内</a>と<a href="../harness/operations/VALIDATION_STATUS.md">検証状況</a>を参照してください。配布物は版番号ではなく、<code>harness/base-release.json</code> のstampと内容の一致で識別します。</p>
+  <p>以下の検査名はリポジトリrootからのパスです。ファイルの存在を成功の根拠にはしません。実行結果と配布状態は<a href="../harness/releases/0.22.0.md">0.22.0のリリース案内</a>と<a href="../harness/operations/VALIDATION_STATUS.md">検証状況</a>を参照してください。配布物は版番号ではなく、<code>harness/base-release.json</code> のstampと内容の一致で識別します。</p>
   <div class="table-scroll" tabindex="0" role="region" aria-label="実装と回帰試験の対応"><table class="detail-table"><caption>主な利点を支える実装と、証明しないこと</caption><thead><tr><th scope="col">対象</th><th scope="col">実装・回帰試験</th><th scope="col">検出できる例／残る境界</th></tr></thead><tbody>
     <tr id="proof-project"><th scope="row">全体制御・追加依頼</th><td><code>tools/lib/project-index.mjs</code>、<code>tools/lib/tasks.mjs</code>、<code>tools/lib/edit-records.mjs</code><br><code>tests/project-index.test.mjs</code>、<code>tests/task-visibility.test.mjs</code>、<code>tests/edit-records.test.mjs</code></td><td>案件索引の形と参照の欠け、taskの依存・状態・終了条件、終了時の記録漏れ（記録の無い製品の変更）を検査。編集の前の届け出は0.9.0で廃止し、編集そのものは止めない。自然言語の要件抽出漏れは独立した意味レビューが必要。</td></tr>
     <tr id="proof-review"><th scope="row">工程・完了の鮮度</th><td><code>tools/lib/project-stages.mjs</code>、<code>tools/lib/task-evidence.mjs</code><br><code>tests/project-stages.test.mjs</code>、<code>tests/project-review-impact.test.mjs</code>、<code>tests/task-evidence.test.mjs</code></td><td>変更済み対象の古いpass、同じactor/context、不十分な根拠。文字列やhashは本人認証でも意味的正しさの証明でもない。</td></tr>

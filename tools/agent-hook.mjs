@@ -11,6 +11,23 @@ import { startJudge } from "./lib/hook-judge-spawn.mjs";
 // 下の読み込みと入力の読み取りに重なり、普段の hook の時間の増え方が小さくなる。そのため、ほかの lib は静的な import ではなく
 // ここで読む（静的な import はこの行より前に全部読み込まれる）。
 const judge = process.argv[2] === "policy" ? startJudge() : null;
+// statusLine（会話の長さと推定の費用の表示）。頻繁に呼ばれるので、ほかのモジュールを読む前に分けて終わる。
+// 入力が壊れていても、書けなくても、終了コード 0 で 1 行（空でもよい）を返す。
+if (process.argv[2] === "statusline") {
+  let text = "";
+  try {
+    let raw = "";
+    process.stdin.setEncoding("utf8");
+    for await (const chunk of process.stdin) raw += chunk;
+    const statusArgs = process.argv.slice(3);
+    const named = statusArgs[statusArgs.indexOf("--provider") + 1];
+    const statusProvider = statusArgs.includes("--provider") && /^[a-z]{1,20}$/.test(named ?? "") ? named : "claude";
+    const { statusLine } = await import("./lib/session-usage.mjs");
+    text = await statusLine(resolve(dirname(fileURLToPath(import.meta.url)), ".."), raw, { provider: statusProvider });
+  } catch { text = ""; }
+  await new Promise((done) => process.stdout.write(text ? `${text}\n` : "", done));
+  process.exit(0);
+}
 const [
   { activeAutoLoop },
   { writeJson, timestamp, parseFrontmatter },
@@ -48,6 +65,27 @@ const GATE_HINT = {
   "production-deploy": "本番への反映は人が行う。エージェントは dev 環境までを確かめる。",
   "harness-policy-review": "ハーネス本体の変更は、要件・証拠・独立レビューを揃えてから行う。",
 };
+// 案件の工程の 1 行（依頼ごとの抜き書き）が出る時の product-intent の案内。工程の行が案件の現在地（工程と人の承認待ち）を示すので、
+// 関門の名前の最初の 1 文を除く。要件定義・人の承認待ちのまとまりがあり実装・配備の依頼の時は、工程の行の後ろの文（承認の前に実装を始めない。
+// 表示・文言・設定値の小さな修正は直してよい）と重なる最後の 1 文も除く。工程の行が出ない時は GATE_HINT のまま（今の文を変えない）。
+const PHASE_GATE_HINT = {
+  plain: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work の案で人の判断を待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  pending: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work の案で人の判断を待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。",
+};
+// 実装・配備に当たる経路（要件定義・人の承認待ちのまとまりがある時、工程の 1 行に「承認の前に実装を始めない」を付ける。project-phase.mjs の buildNoticeNeeded）。
+// define（要件の相談）と調査・レビューは含めない。mock-ui（画面の試作）も含めない（試作は要件の承認の後に製品のコードに書いてよい）。
+const BUILD_ROUTES = new Set(["build", "release"]);
+// 案件の工程を読む上限（ミリ秒）。開始時の文・依頼ごとの抜き書きとも、時間切れ・失敗・例外の時は何も足さない。
+const PHASE_TIMEOUT_MS = 2000;
+// 案件の工程（tools/lib/project-phase.mjs）を上限の中で読む。戻り値 { phase: { module, result } | null, timedOut }。
+async function readPhase() {
+  let timer, timedOut = false;
+  const phase = await Promise.race([
+    import("./lib/project-phase.mjs").then(async (module) => ({ module, result: await module.projectPhase(root) })),
+    new Promise((done) => { timer = setTimeout(() => { timedOut = true; done(null); }, PHASE_TIMEOUT_MS); }),
+  ]).catch(() => null).finally(() => clearTimeout(timer));
+  return { phase: phase?.result?.active ? phase : null, timedOut };
+}
 
 async function stdinJson() {
   let raw = "";
@@ -71,19 +109,69 @@ function parseArgs(args) {
   return result;
 }
 
+// 開始時の文の全体の上限（字）。順は 決まりの文（末尾に案件の工程の塊。省かない）→ 作業の状況（注目の作業記録の現在・次・停止理由）→ 判断の台帳 → 未整理の候補・compact の後。
+// 越えたら先に判断の台帳の行を後ろから省き（注目の作業記録の現在・次を先に落とさない）、それでも越えたら作業の状況の後ろ（詳細）から省く。
+// どちらも省いた旨と全文の場所を出す。未整理の候補の件数と compact の後の行は省かない。
+const CONTEXT_LIMIT = 4000;
+const CONTEXT_OMITTED = "…（開始時の文の上限 4,000 字を越えたため、ここから後を省きました。全文: node tools/harness.mjs context、判断の台帳の全件: node tools/harness.mjs decision list）";
+const length = (text) => Array.from(text).length;
+function cutToChars(text, room) {
+  const kept = Array.from(text).slice(0, Math.max(0, room)).join("");
+  const line = kept.lastIndexOf("\n");
+  return line > room / 2 ? kept.slice(0, line) : kept;
+}
+function limitContext(text) {
+  if (length(text) <= CONTEXT_LIMIT) return text;
+  return cutToChars(text, CONTEXT_LIMIT - length(CONTEXT_OMITTED) - 1) + "\n" + CONTEXT_OMITTED;
+}
+// head: 決まりの文の行。work: 作業の状況の文。ledger: 判断の台帳の行（先頭は見出し）。tail: 未整理の候補・compact の後の行。
+function assembleContext(head, work, ledger, tail) {
+  const compose = (workText, ledgerLines) => [...head, workText, ...ledgerLines, ...tail].join("\n");
+  if (length(compose(work, ledger)) <= CONTEXT_LIMIT) return compose(work, ledger);
+  // 台帳の判断の行（見出しの後）を後ろ（古い・優先の低い物）から省き、省いた件数の 1 行を足す。
+  const [heading, ...rows] = ledger;
+  const note = (count) => `- （開始時の文の上限 4,000 字を越えたため、判断の台帳の ${count} 件を省きました。全件: node tools/harness.mjs decision list）`;
+  for (let keep = rows.length - 1; keep > 0; keep -= 1) {
+    const lines = [heading, ...rows.slice(0, keep), note(rows.length - keep)];
+    if (length(compose(work, lines)) <= CONTEXT_LIMIT) return compose(work, lines);
+  }
+  const shortened = rows.length ? [heading, note(rows.length)] : ledger;
+  if (length(compose(work, shortened)) <= CONTEXT_LIMIT) return compose(work, shortened);
+  // 台帳を見出しだけにしても越える時は、作業の状況の後ろ（詳細）から省く。
+  const room = CONTEXT_LIMIT - length(compose("", shortened)) - length(CONTEXT_OMITTED) - 1;
+  if (room < 200) return limitContext(compose(work, shortened));
+  return compose(cutToChars(work, room) + "\n" + CONTEXT_OMITTED, shortened);
+}
+
 async function contextMessage() {
+  // 案件の工程は作業の状況と並べて読む（上限 PHASE_TIMEOUT_MS。時間切れ・失敗の時は塊を足さない）。
+  const phasing = readPhase();
   // additionalContextには上限があるため、状況表示は件数と文字数を絞る。
   const state = await workState(root, { session: options.session || process.env.HARNESS_SESSION_ID, sessionLimit: 5, taskLimit: 5, textLimit: 200 });
-  return [
+  // 判断の台帳（有効な判断）・未整理の候補・compact の後の 1 行。読めない時は足さない（開始を妨げない）。
+  // 前の会話（Stop が来なかった・記録が新しくなかった）の見直しは、持ち時間の上限（1.5 秒か、hook の起動から 6 秒までの短い方）で打ち切る。
+  let decisions = { ledger: [], tail: [] };
+  try {
+    const { decisionContextParts, SWEEP_TIMEOUT_MS } = await import("./lib/decision-ledger.mjs");
+    const deadline = Date.now() + Math.max(0, Math.min(SWEEP_TIMEOUT_MS, 6000 - performance.now()));
+    decisions = await decisionContextParts(root, input, { deadline });
+  } catch { decisions = { ledger: [], tail: [] }; }
+  // 案件の工程の塊（600 字以内）。決まりの文の直後に置き、決まりの文と同じく省かない（上限を越えた時は台帳・作業の状況から省く）。
+  // 依頼の記録の無い案件・ハーネス本体では空で、何も足さない。
+  const { phase, timedOut } = await phasing;
+  let phaseBlock = "";
+  try { phaseBlock = phase ? phase.module.renderPhaseBlock(phase.result) : ""; } catch { phaseBlock = ""; }
+  const message = assembleContext([
     "Databricks開発ハーネス:",
     responseLanguage,
-    "- 変更を伴う依頼では AGENTS.md と harness/skills/orchestrate-work/SKILL.md を読み、修正の大きさ（小・中・大）で進め方と確認量を決める。相談・調査だけなら読むだけでよく、作業記録も不要。",
+    "- 変更を伴う依頼では AGENTS.md と harness/skills/orchestrate-work/SKILL.md を読み、修正の大きさ（小・中・大）で進め方と確認量を決める。相談・調査だけなら作業記録は不要。ただし会話で決まったこと（判断・人の答え・訂正・やらないこと）は判断の台帳に残す（node tools/harness.mjs decision add）。",
     "- 会話は記憶ではない。まとまった作業は work/sessions/ の作業記録に残す。3件以下の小さな変更の作業ログ（work/log/）は終了時にhookが自動で残すため、記録コマンドは不要（説明を足す時だけ log）。3件を超える変更（シェルでの改名・移動・一括置換も数える）は、開いている作業記録があれば終了前にその作業記録へ session checkpoint で残す（log では済まない）。作業記録が無ければ log でよい。記録や確認のコマンドを利用者に頼まない。編集前の届け出は不要。",
     "- サブエージェントへの依頼文は日本語で書き、報告も日本語で求める。利用者への説明は普段使う言葉で書き、内部用語やhashを判断材料にしない。",
     "- ハーネス自体の設計は docs/harness/、開発中アプリの要件・設計は docs/product/。画面は Databricks Apps と実際の部品で作り、見た目だけ似せたHTMLで承認を取らない（詳細: docs/harness/operations/UI_RUNTIME_FIDELITY.md）。",
     await platformStatusLine(root).catch(() => "基盤の決め事: 確認できません"),
-    renderWorkState(state),
-  ].join("\n");
+    ...(phaseBlock ? [phaseBlock] : []),
+  ], renderWorkState(state), decisions.ledger, decisions.tail);
+  return { message, phaseTimedOut: timedOut };
 }
 // policy（ツールを呼ぶ前）の判定は tools/lib/hook-policy.mjs（関門と今の細かい判定の厳しい方）。ここは結果を JSON で返し、記録の補助を残すだけ。
 
@@ -137,35 +225,56 @@ try { input = await stdinJson(); }
 catch (error) { deny(provider, error.message); process.exit(0); }
 
 if (action === "context") {
-  const message = await contextMessage();
-  emitContext("SessionStart", message);
+  const { message, phaseTimedOut } = await contextMessage();
+  // 工程の読み取りが時間切れの時は読み取りが残るので、出力を書き終えてから終わる（書き終えの合図が来なければ 3 秒で終わる）。
+  emitContext("SessionStart", message, phaseTimedOut ? () => process.exit(0) : undefined);
+  if (phaseTimedOut) setTimeout(() => process.exit(0), 3000).unref();
 } else if (action === "route") {
   const prompt = String(input.prompt ?? input.initialPrompt ?? input.initial_prompt ?? "");
   // 言語指定の有無だけを残す（発言本文は保存しない）。失敗しても案内は続ける。
   try { await rememberPromptLanguage(root, input); } catch { /* 補助記録のため無視 */ }
   // 人の言葉の照合のため、会話の記録の場所と時刻だけを残す（本文は残さない。失敗は中で握りつぶす）。
   await recordConversationPointer(root, input);
+  // 案件の工程（上限 PHASE_TIMEOUT_MS。抜き書きと並べて読む）。失敗・時間切れ・例外の時は何も足さない。
+  const phasing = readPhase();
   // 注目する作業記録の抜き書き。上限 2 秒。失敗・時間切れ・例外の時は何も足さない。
   let focusTimer, focusTimedOut = false;
   const focus = await Promise.race([routeFocus(root, { session: options.session || process.env.HARNESS_SESSION_ID }),
     new Promise((resolve) => { focusTimer = setTimeout(() => { focusTimedOut = true; resolve(null); }, 2000); })]).catch(() => null).finally(() => clearTimeout(focusTimer));
   let focusLine = "";
   try { focusLine = renderRouteFocus(focus); } catch { focusLine = ""; }
+  const { phase, timedOut: phaseTimedOut } = await phasing;
+  // 工程の 1 行（120 字以内）。作業記録の選択に依らないので、進行中の作業記録が 2 件以上でも出る。
+  const renderLine = (lineOptions) => { try { return phase ? phase.module.renderPhaseLine(phase.result, lineOptions) : ""; } catch { return ""; } };
+  let phaseLine = renderLine({ buildRequest: false });
   let hint;
   try {
     const selected = await resolveRoute(root, prompt);
-    hint = selected.reason === "no-keyword-default"
+    const hinted = selected.reason !== "no-keyword-default";
+    hint = !hinted
       ? `作業の入口の手がかりはありません。続きの依頼なら該当する作業記録から再開し、新しい依頼なら ${selected.skill} から始める。`
       : `作業の入口の推定: ${selected.id}（skill: ${selected.skill}）。${selected.workload.selectedIds.length ? `対象の種類: ${selected.workload.selectedIds.join(", ")}。` : ""}`;
+    // 実装・配備の依頼（関門の案内を付ける依頼のうち BUILD_ROUTES）で要件定義・人の承認待ちのまとまりがある時は、工程の行に「承認の前に実装を始めない」を付ける。
+    const buildRequest = hinted && BUILD_ROUTES.has(selected.id);
+    if (buildRequest) phaseLine = renderLine({ buildRequest });
     // 最初の関門を明示する（推定だけを渡すと、実装の手順書から入って承認を飛ばす）。手がかりの無い続きの依頼には足さない。
-    if (selected.reason !== "no-keyword-default") hint += GATE_HINT[selected.firstGate] ?? "";
+    if (hinted && phaseLine && selected.firstGate === "product-intent") {
+      // 工程の行が出る時は、行と重なる文を除いた案内にする（PHASE_GATE_HINT）。行の後ろの文を付けるかは renderPhaseLine と同じ判定。
+      let pending = false;
+      try { pending = buildRequest && Boolean(phase.module.buildNoticeNeeded?.(phase.result)); } catch { pending = false; }
+      hint += pending ? PHASE_GATE_HINT.pending : PHASE_GATE_HINT.plain;
+      // 小さな修正の依頼（build の経路）の差し込みの字数を、工程の行が無い時より増やさない（tests/route-focus.test.mjs の上限）。
+      // 工程の行の上限を、案内を詰めて空いた字数（改行の 1 字を除く）にする。要件定義・人の承認待ちのまとまりがある時は実装を止める文が要るので 120 字のまま。
+      if (!pending && selected.id === "build") phaseLine = renderLine({ buildRequest, limit: length(GATE_HINT["product-intent"]) - length(PHASE_GATE_HINT.plain) - 1 });
+    } else if (hinted) hint += GATE_HINT[selected.firstGate] ?? "";
     // 配備に関わる依頼では、基盤の決め事の有無を知らせる。
     if (selected.id === "release") hint += `${await platformStatusLine(root).catch(() => "")}。`;
   } catch { hint = "作業の入口を推定できませんでした。harness/router.json と skill を確認してください。"; }
-  emitContext("UserPromptSubmit", `${responseLanguage}\n${hint}推定は実行の許可ではありません。続きの依頼なら該当する作業記録と今の段階から再開し、やり直さない。確認は修正の大きさに合わせる。${focusLine ? "\n" + focusLine : ""}`,
+  const timedOut = focusTimedOut || phaseTimedOut;
+  emitContext("UserPromptSubmit", `${responseLanguage}\n${hint}推定は実行の許可ではありません。続きの依頼なら該当する作業記録と今の段階から再開し、やり直さない。確認は修正の大きさに合わせる。${phaseLine ? "\n" + phaseLine : ""}${focusLine ? "\n" + focusLine : ""}`,
     // 時間切れの時は読み取りが残るので、出力を書き終えてから終わる（hook の timeout で出力ごと捨てられないように。書き終えの合図が来なければ 3 秒で終わる）。
-    focusTimedOut ? () => process.exit(0) : undefined);
-  if (focusTimedOut) setTimeout(() => process.exit(0), 3000).unref();
+    timedOut ? () => process.exit(0) : undefined);
+  if (timedOut) setTimeout(() => process.exit(0), 3000).unref();
 } else if (action === "policy") {
   // 判定は tools/lib/hook-policy.mjs（関門と今の細かい判定を両方かけて厳しい方。大きさの上限の外は締め切り付き。配備の記録は最終が通す時だけ）。
   // 判定の全体を子プロセスで走らせ、hook の起動から時間の予算（POLICY_BUDGET_MS）を過ぎたら子を kill して deny。
@@ -218,7 +327,26 @@ if (action === "context") {
     const stale = !Number.isFinite(checkpointTime) || (latest && checkpointTime < Date.parse(latest.startedAt));
     if (stale) reasons.push("停止する前に、作業記録（session）へ確認済みの状態・証拠・停止理由・次の作業を記録してください（session checkpoint）。別のproviderを起動したり、人の判断を飛ばしたりしないでください。");
   }
-  console.log(reasons.length && !continuing ? JSON.stringify({ decision: "block", reason: reasons.join("\n\n") }) : "{}");
+  // 会話で決まったことの書き漏れ。印のある人の発言で台帳への書き込みが無ければ候補を残し（止めない）、
+  // 候補が 3 件以上か区切りで 1 件以上の時だけ理由を足す。持ち時間（hook の起動から STOP_HOOK_BUDGET_MS）の残りで読む。失敗しても止めない。
+  // 新しい人の発言が来るまでは同じ会話で再び止めない（2 回目の Stop の欄が無い provider でも止め続けない）。
+  const decisionStats = {};
+  if (!continuing) try {
+    const { decisionStopReason } = await import("./lib/decision-ledger.mjs");
+    const reason = await decisionStopReason(root, input, { deadline: Date.now() + STOP_HOOK_BUDGET_MS - performance.now() - 500, stats: decisionStats });
+    if (reason) reasons.push(reason);
+  } catch { /* 記録の補助。失敗しても停止は妨げない */ }
+  // 区切りで新しい会話を勧める案内。閾値を越えた区切りでだけ、止めずに systemMessage で 2 行を出す。block の時は block を優先する。
+  // 受領の更新と案内の計算は軽く保ち、時間の上限（stop の持ち時間の残り）を渡す。失敗しても停止は妨げない。
+  const blocking = Boolean(reasons.length && !continuing);
+  let guidance = null;
+  try {
+    const { stopGuidance } = await import("./lib/session-usage.mjs");
+    const remaining = STOP_HOOK_BUDGET_MS - performance.now() - 500;
+    guidance = await stopGuidance(root, input, { blocking, provider, decisionStats, deadline: Date.now() + Math.max(0, Math.min(1500, remaining)) });
+  } catch { guidance = null; }
+  console.log(blocking ? JSON.stringify({ decision: "block", reason: reasons.join("\n\n") })
+    : guidance ? JSON.stringify({ systemMessage: guidance }) : "{}");
 } else if (action === "compact" || action === "failure") {
   // Metadata only: never store prompts, tool arguments, tool output, or credentials.
   if (process.env.HARNESS_SESSION_ID) {
@@ -226,6 +354,10 @@ if (action === "context") {
     if (!/^[\p{L}\p{N}_.-]+$/u.test(id)) throw new Error("Invalid session id in hook environment.");
     await writeJson(join(root, "work/hook-events", `${id}-${action}.json`), { schemaVersion: 1, sessionId: id, event: action, observedAt: timestamp(), checkpointRequired: true });
   }
+  // compact の印を会話の ID（入力の session_id / sessionId）ごとに書く。次の開始時の文が読んで消し、台帳を確かめる 1 行を出す。
+  if (action === "compact") try { await (await import("./lib/decision-ledger.mjs")).recordCompactMark(root, input); } catch { /* 印の失敗で要約を妨げない */ }
+  // 会話の長さの計測。要約が起きたことを会話の使用量の記録に残す。失敗しても要約を妨げない。
+  if (action === "compact") try { const { markCompacted } = await import("./lib/session-usage.mjs"); await markCompacted(root, input, { provider }); } catch { /* 計測の補助 */ }
   emitContext(action === "compact" ? "PreCompact" : "PostToolUseFailure", action === "compact"
     ? "要約の前に、作業記録（session）へ確認済みの事実・証拠の場所・停止理由・次の作業だけを日本語で残してください。要約後も回答は日本語で続けます。hookのメタデータは内容の記録ではありません。"
     : "失敗した操作は、原因と次の対応が分かる形で作業記録に残してください。同じ条件での再試行を繰り返さないでください。");

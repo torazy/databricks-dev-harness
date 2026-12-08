@@ -64,7 +64,8 @@ function integratedContract() {
 }
 
 // integration: APP-01 に統合契約を持たせ、APP-02 は APP-01 に依存させない（局面 F の統合契約だけを落とす試験のため）。
-async function fixture(t, { integration = false } = {}) {
+// touches: 各 task の touches を宣言する（明確なタスクの判定に使う）。models: product.config.json の models（implementer の段）。
+async function fixture(t, { integration = false, touches = false, models } = {}) {
   const scratch = await mkdtemp(join(temporaryBase, "harness-drive-"));
   t.after(async () => { assert.ok(scratch.startsWith(`${temporaryBase}${sep}`)); assert.match(scratch.slice(temporaryBase.length + 1), /^harness-drive-/); await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const root = join(scratch, "project");
@@ -82,8 +83,9 @@ async function fixture(t, { integration = false } = {}) {
     await put(root, INTEGRATION_EVIDENCE, INTEGRATION_TEXT);
     await put(root, INTEGRATION_PATH, integratedContract());
   }
-  await createTask(root, { id: "APP-01", title: "保存を実装", session: "S-1", done_when: "AC-01 の保存を確かめる", ...(integration ? { integration_contract: INTEGRATION_PATH } : {}) });
-  await createTask(root, { id: "APP-02", title: "集計を実装", session: "S-1", done_when: "AC-02 の集計を確かめる", ...(integration ? {} : { depends_on: "APP-01" }) });
+  if (models !== undefined) await put(root, "product.config.json", { displayName: "試験の案件", models });
+  await createTask(root, { id: "APP-01", title: "保存を実装", session: "S-1", done_when: "AC-01 の保存を確かめる", ...(integration ? { integration_contract: INTEGRATION_PATH } : {}), ...(touches ? { touches: "app-01.txt" } : {}) });
+  await createTask(root, { id: "APP-02", title: "集計を実装", session: "S-1", done_when: "AC-02 の集計を確かめる", ...(integration ? {} : { depends_on: "APP-01" }), ...(touches ? { touches: "app-02.txt" } : {}) });
   const verdict = (...rest) => runVerdictCommand(root, rest[0], rest.slice(1));
   assert.equal((await verdict("init", "--session", "S-1")).exitCode, 0);
   assert.equal((await verdict("check", "add", "--session", "S-1", "--ac", "AC-01", "--kind", "test", "--file", "tests/ac-01.test.mjs", "--", ...checkArgv("app-01.txt"))).exitCode, 0);
@@ -2523,4 +2525,261 @@ test("copilot の reviewer が平文のエラーで終了 126 になると、exi
   assert.equal(sample, `${plain.slice(0, 300)}\n`, "1 行は 300 文字で切る");
   assert.doesNotMatch(sample, /推論/, "途中で切れた JSON の行は残さない");
   assert.equal(await readFile(join(root, "work/evidence/drive/s-1/APP-01-1-r1/reviewer.stdout.txt"), "utf8"), "", "読める行が残らなければ stdout の保存は空");
+});
+
+// ---- implementer のモデルの段と、要求したモデル・実際のモデルの記録 -----------------------------
+
+const STEPS_CLAUDE = [{ model: "haiku", effort: "medium" }, { model: "haiku", effort: "high" }];
+const MODEL_FLAGS = ["--model", "--effort", "--reasoning-effort", "--fallback-model"];
+const modelFlags = (args) => args.filter((arg, index) => MODEL_FLAGS.includes(arg) || MODEL_FLAGS.includes(args[index - 1]));
+const claudeUsage = (models) => JSON.stringify({ type: "result", total_cost_usd: 0.4, modelUsage: Object.fromEntries(models.map(([name, cost]) => [name, { inputTokens: 1, outputTokens: 1, costUSD: cost }])) });
+const exits = async (root, role) => (await events(root)).filter((entry) => entry.event === "exit" && (!role || entry.role === role));
+
+test("明確な task の implementer は段 1 のモデルと effort で起こし、reviewer には付けない。exit に要求・実際・モデルごとの費用・照合（match と mismatch）が入る", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: STEPS_CLAUDE } } });
+  const mock = mockProvider(root, {
+    implementer: async (call) => {
+      await implementDefault(call);
+      // APP-01 は要求どおり haiku（補助の別のモデルも混ざる）、APP-02 は要求と違う opus で動いた。
+      return { stdout: call.task === "APP-01" ? claudeUsage([["claude-haiku-5-5", 0.3], ["claude-haiku-4-5-20251001", 0.01]]) : claudeUsage([["claude-opus-5-5", 1.5]]) };
+    },
+  });
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  assert.deepEqual(mock.calls.map((call) => `${call.task}/${call.role}`), ["APP-01/implementer", "APP-01/reviewer", "APP-02/implementer", "APP-02/reviewer"]);
+  for (const call of mock.calls) {
+    assert.deepEqual(modelFlags(call.args), call.role === "implementer" ? ["--model", "haiku", "--effort", "medium"] : [], `${call.task}/${call.role}`);
+  }
+  const [first, second] = await exits(root, "implementer");
+  assert.deepEqual({ ...first, at: undefined, durationMs: undefined, outputSha256: undefined }, {
+    at: undefined, event: "exit", task: "APP-01", attempt: 1, role: "implementer", exitCode: 0, durationMs: undefined, outputSha256: undefined, costUsd: 0.4,
+    requestedModel: "haiku", requestedEffort: "medium", step: 1, fallbackToInherit: false,
+    resolvedModels: ["claude-haiku-4-5-20251001", "claude-haiku-5-5"], primaryModel: "claude-haiku-5-5", costByModel: { "claude-haiku-4-5-20251001": { costUsd: 0.01 }, "claude-haiku-5-5": { costUsd: 0.3 } }, modelMatch: "match",
+  });
+  assert.equal(second.modelMatch, "mismatch", "要求と違うモデルで動いた");
+  assert.deepEqual(second.resolvedModels, ["claude-opus-5-5"]);
+  assert.equal(second.primaryModel, "claude-opus-5-5");
+  assert.equal(second.costUsd, 0.4, "今の costOf の値は残る");
+  // mismatch は出来事と報告の数に残る（黙って成功に数えない）。
+  const mismatches = (await events(root)).filter((entry) => entry.event === "model-mismatch");
+  assert.deepEqual(mismatches.map(({ at, event, ...rest }) => rest), [
+    { task: "APP-02", attempt: 1, requestedModel: "haiku", primaryModel: "claude-opus-5-5", resolvedModels: ["claude-opus-5-5"], modelMatch: "mismatch" },
+  ]);
+  assert.deepEqual(result.report.modelWarnings, { mismatch: 1, unknown: 0 });
+  // reviewer は継承。出力に modelUsage が無ければ実際は null。
+  for (const exit of await exits(root, "reviewer")) {
+    assert.equal(exit.requestedModel, null);
+    assert.equal(exit.requestedEffort, null);
+    assert.equal(exit.step, null);
+    assert.equal(exit.resolvedModels, null);
+    assert.equal(exit.costByModel, null);
+    assert.equal(exit.modelMatch, "inherit");
+    assert.equal(exit.costUsd, 0.1);
+  }
+  assert.ok((await events(root)).some((entry) => entry.event === "model-routing" && entry.ok === true && entry.steps.length === 2));
+  // 状態ファイルは今の schema のまま通る。
+  assert.deepEqual(validateSchema(await driveSchema(), await state(root)), []);
+});
+
+test("段の設定があっても明確でない task（touches の宣言なし）は継承で起こし、記録は requestedModel null・inherit", async (t) => {
+  const root = await fixture(t, { models: { economy: { claude: STEPS_CLAUDE } } });
+  const mock = mockProvider(root);
+  const result = await drive(root, mock, { once: true });
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  for (const call of mock.calls) assert.deepEqual(modelFlags(call.args), [], call.role);
+  const [exit] = await exits(root, "implementer");
+  assert.equal(exit.requestedModel, null);
+  assert.equal(exit.step, null);
+  assert.equal(exit.fallbackToInherit, false);
+  assert.equal(exit.modelMatch, "inherit");
+  assert.deepEqual(result.report.modelWarnings, { mismatch: 0, unknown: 0 }, "継承の起動は数えない");
+});
+
+test("段の設定が無い drive の報告には modelWarnings を足さない（今の報告の形のまま）", async (t) => {
+  const root = await fixture(t, { touches: true });
+  const mock = mockProvider(root);
+  const result = await drive(root, mock, { once: true });
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  assert.equal("modelWarnings" in result.report, false);
+  assert.equal((await events(root)).some((entry) => entry.event === "model-mismatch"), false);
+});
+
+test("主モデルが要求と違う（補助の haiku が混ざる主 opus）1 回目は、審判に通っても段の成功に数えず、続けての失敗の数を 0 に戻さない", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: STEPS_CLAUDE } } });
+  // 3 つ目の task（APP-02 の後）。1 回目は phase-f.flag を置いて審判に落ち、2 回目で消して実装する。
+  await createTask(root, { id: "APP-03", title: "表示を実装", session: "S-1", done_when: "AC-02 の表示を確かめる", depends_on: "APP-02", touches: "app-03.txt,phase-f.flag" });
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-q", "-m", "APP-03"]);
+  // APP-01: 段 1 の haiku で動き、審判に落ちる（失敗 1 件目）→ 2 回目は継承で通る。
+  // APP-02: 段 1 を要求したが主は opus（補助で haiku）で、審判に通る。中立なので、APP-01 の失敗の数は 0 に戻らない。
+  // APP-03: 段 1 の haiku で動き、審判に落ちる。APP-01 と続けての 2 件目になり、開始の段が上がる。
+  const tries = {};
+  const mock = mockProvider(root, {
+    implementer: async (call) => {
+      tries[call.task] = (tries[call.task] ?? 0) + 1;
+      if (call.task === "APP-01" && tries[call.task] === 1) return { stdout: claudeUsage([["claude-haiku-5-5", 0.1]]) };
+      if (call.task === "APP-03" && tries[call.task] === 1) {
+        await put(call.options.cwd, "phase-f.flag", "審判を落とす\n");
+        return { stdout: claudeUsage([["claude-haiku-5-5", 0.1]]) };
+      }
+      if (call.task === "APP-03") await rm(join(call.options.cwd, "phase-f.flag"), { force: true });
+      await implementDefault(call);
+      return { stdout: call.task === "APP-02" ? claudeUsage([["claude-opus-5-5", 1.2], ["claude-haiku-4-5-20251001", 0.01]]) : claudeUsage([["claude-opus-5-5", 0.9]]) };
+    },
+  });
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  const records = await exits(root, "implementer");
+  assert.deepEqual(records.map((entry) => [entry.task, entry.attempt, entry.step, entry.primaryModel, entry.modelMatch]), [
+    ["APP-01", 1, 1, "claude-haiku-5-5", "match"], ["APP-01", 2, null, "claude-opus-5-5", "inherit"], ["APP-02", 1, 1, "claude-opus-5-5", "mismatch"],
+    ["APP-03", 1, 1, "claude-haiku-5-5", "match"], ["APP-03", 2, null, "claude-opus-5-5", "inherit"],
+  ]);
+  const mismatches = (await events(root)).filter((entry) => entry.event === "model-mismatch");
+  assert.deepEqual(mismatches.map((entry) => [entry.task, entry.attempt, entry.requestedModel, entry.primaryModel, entry.resolvedModels, entry.modelMatch]), [
+    ["APP-02", 1, "haiku", "claude-opus-5-5", ["claude-haiku-4-5-20251001", "claude-opus-5-5"], "mismatch"],
+  ]);
+  assert.deepEqual(result.report.modelWarnings, { mismatch: 1, unknown: 0 });
+  // APP-02 の合格で数えが 0 に戻っていれば、APP-03 の失敗は 1 件目で上がらない。中立なので APP-01 と APP-03 の 2 件で上がる。
+  const steps = (await events(root)).filter((entry) => entry.event === "model-step");
+  assert.deepEqual(steps.map((entry) => [entry.task, entry.stepPromoted]), [["APP-03", { from: 1, to: 2, failures: 2 }]]);
+});
+
+test("段を要求して実際のモデルが読めない 1 回目は unknown として出来事と報告の数に残り、段の成功に数えない", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: STEPS_CLAUDE } } });
+  const mock = mockProvider(root); // implementer の出力は "{}"（modelUsage が無い）
+  const result = await drive(root, mock, { once: true });
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  const [exit] = await exits(root, "implementer");
+  assert.deepEqual([exit.step, exit.resolvedModels, exit.primaryModel, exit.modelMatch], [1, null, null, "unknown"]);
+  const mismatches = (await events(root)).filter((entry) => entry.event === "model-mismatch");
+  assert.deepEqual(mismatches.map((entry) => [entry.task, entry.attempt, entry.requestedModel, entry.primaryModel, entry.resolvedModels, entry.modelMatch]), [["APP-01", 1, "haiku", null, null, "unknown"]]);
+  assert.deepEqual(result.report.modelWarnings, { mismatch: 0, unknown: 1 });
+});
+
+test("drive をまたぐ: 段 1 の 1 回目が審判に落ちて上限で止まると、次の drive の同じ task は継承（旗なし・fallbackToInherit true）で起こし、段の数えに入れない", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: STEPS_CLAUDE } } });
+  const tries = {};
+  const mock = mockProvider(root, {
+    implementer: async (call) => {
+      tries[call.task] = (tries[call.task] ?? 0) + 1;
+      if (call.task === "APP-01" && tries[call.task] === 1) return { stdout: claudeUsage([["claude-haiku-5-5", 0.1]]) }; // 何も実装しない → 審判に落ちる
+      await implementDefault(call);
+      return { stdout: claudeUsage([["claude-opus-5-5", 0.9]]) };
+    },
+  });
+  const stopped = await drive(root, mock, { maxIterations: 1 });
+  assert.equal(stopped.exitCode, 1);
+  assert.equal(stopped.report.reason.code, "budget-iterations");
+  assert.deepEqual(mock.calls.map((call) => `${call.task}/${call.role}:${modelFlags(call.args).join(" ")}`), ["APP-01/implementer:--model haiku --effort medium"]);
+  // 人が片付けて打ち直す（implementer が何も残さなかった枝は基点のまま）。
+  git(root, ["worktree", "remove", "tmp/worktrees/APP-01"]);
+  git(root, ["branch", "-d", "drive/APP-01"]);
+  // 試運転も同じく、前に起こした task には段を付けない。
+  const dry = await runDrive(root, { session: "S-1", maxUsd: 1, dryRun: true }, { detect });
+  assert.equal(dry.exitCode, 0, JSON.stringify(dry.report));
+  assert.equal(dry.report.next, "APP-01");
+  assert.deepEqual(modelFlags(dry.report.launch), []);
+  assert.deepEqual(dry.report.model, { step: null, requestedModel: null, requestedEffort: null });
+  const resumed = await drive(root, mock, { once: true });
+  assert.equal(resumed.exitCode, 0, JSON.stringify(resumed.report));
+  const implementers = mock.calls.filter((call) => call.role === "implementer");
+  assert.deepEqual(implementers.map((call) => `${call.task}:${modelFlags(call.args).join(" ")}`), ["APP-01:--model haiku --effort medium", "APP-01:"], "次の drive は段 1 で起こし直さない");
+  const records = await exits(root, "implementer");
+  assert.deepEqual(records.map((entry) => [entry.task, entry.attempt, entry.step, entry.requestedModel, entry.fallbackToInherit, entry.modelMatch]), [
+    ["APP-01", 1, 1, "haiku", false, "match"], ["APP-01", 2, null, null, true, "inherit"],
+  ]);
+  assert.deepEqual((await events(root)).filter((entry) => entry.event === "model-step"), []);
+  assert.deepEqual(resumed.report.modelWarnings, { mismatch: 0, unknown: 0 });
+});
+
+test("審判に落ちた後の 2 回目は継承（--model も effort の旗も無し）で起こして fallbackToInherit を残し、段で始めた 1 回目が続けて 2 件落ちると stepPromoted を残す", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: STEPS_CLAUDE } } });
+  const tries = {};
+  const mock = mockProvider(root, {
+    implementer: async (call) => {
+      tries[call.task] = (tries[call.task] ?? 0) + 1;
+      if (tries[call.task] === 1) return { stdout: claudeUsage([["claude-haiku-5-5", 0.1]]) }; // 何も実装しない → 審判に落ちる
+      await implementDefault(call);
+      return { stdout: claudeUsage([["claude-opus-5-5", 0.9]]) };
+    },
+  });
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  const implementers = mock.calls.filter((call) => call.role === "implementer");
+  assert.deepEqual(implementers.map((call) => `${call.task}:${modelFlags(call.args).join(" ")}`), [
+    "APP-01:--model haiku --effort medium", "APP-01:", "APP-02:--model haiku --effort medium", "APP-02:",
+  ]);
+  const records = await exits(root, "implementer");
+  assert.deepEqual(records.map((entry) => [entry.task, entry.attempt, entry.step, entry.requestedModel, entry.fallbackToInherit, entry.modelMatch]), [
+    ["APP-01", 1, 1, "haiku", false, "match"], ["APP-01", 2, null, null, true, "inherit"],
+    ["APP-02", 1, 1, "haiku", false, "match"], ["APP-02", 2, null, null, true, "inherit"],
+  ]);
+  // 2 回目（継承）の合格は数えに入らない: APP-01 の 1 回目と APP-02 の 1 回目が続けて落ちたので上がる。
+  const steps = (await events(root)).filter((entry) => entry.event === "model-step");
+  assert.deepEqual(steps.map((entry) => [entry.task, entry.stepPromoted]), [["APP-02", { from: 1, to: 2, failures: 2 }]]);
+});
+
+test("指定したモデルで起動が失敗し実際のモデルも読めない時は、別のモデルや継承で起こし直さず、理由を残して止まる", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: [{ model: "claude-nonexistent-1" }] } } });
+  const mock = mockProvider(root, { implementer: async () => ({ status: 1, stdout: "", stderr: "model not available" }) });
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.report.reason.code, "provider-exit");
+  assert.match(result.report.reason.text, /段 1（モデル claude-nonexistent-1/);
+  assert.match(result.report.reason.text, /起こし直しません/);
+  assert.match(result.report.reason.text, /この task は次の drive では継承（利用者のモデル）で起こします（前の起動の記録があるため）/, "次の drive での扱いを知らせる");
+  assert.equal(mock.calls.length, 1, "起こし直さない");
+  assert.deepEqual(modelFlags(mock.calls[0].args), ["--model", "claude-nonexistent-1"]);
+  const unavailable = (await events(root)).filter((entry) => entry.event === "model-unavailable");
+  assert.deepEqual(unavailable.map((entry) => [entry.task, entry.step, entry.requestedModel, entry.exitCode]), [["APP-01", 1, "claude-nonexistent-1", 1]]);
+  const [exit] = await exits(root, "implementer");
+  assert.equal(exit.resolvedModels, null);
+  assert.equal(exit.modelMatch, "unknown");
+});
+
+test("copilot は 2 行とも --usage-output-file を付け、usage の JSON から実際のモデルと AI credits を記録する（書かれなければ null）", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { copilot: [{ model: "gpt-5.4-mini", effort: "low" }] } } });
+  const mock = mockProvider(root, {
+    implementer: async (call) => {
+      await implementDefault(call);
+      const file = call.args[call.args.indexOf("--usage-output-file") + 1];
+      await writeFile(file, JSON.stringify({ agents: [{ agent: "main", model: "gpt-5.4-mini", aiCredits: 11 }] }));
+    },
+    reviewer: (call) => reviewOutput(call, "pass", { format: copilotOutput }),
+  });
+  const result = await drive(root, mock, { once: true }, { detect: copilotDetect });
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  const [implementer, reviewer] = mock.calls;
+  assert.deepEqual(modelFlags(implementer.args), ["--model", "gpt-5.4-mini", "--reasoning-effort", "low"]);
+  assert.deepEqual(modelFlags(reviewer.args), []);
+  for (const call of mock.calls) {
+    const file = call.args[call.args.indexOf("--usage-output-file") + 1];
+    assert.equal(file, join(root, "work/evidence/drive/s-1", call.role === "implementer" ? "APP-01-1" : "APP-01-1-r1", `${call.role}.usage.json`), call.role);
+  }
+  const [implementerExit] = await exits(root, "implementer");
+  assert.deepEqual([implementerExit.requestedModel, implementerExit.requestedEffort, implementerExit.resolvedModels, implementerExit.costByModel, implementerExit.modelMatch],
+    ["gpt-5.4-mini", "low", ["gpt-5.4-mini"], { "gpt-5.4-mini": { aiCredits: 11 } }, "match"]);
+  const [reviewerExit] = await exits(root, "reviewer");
+  assert.deepEqual([reviewerExit.requestedModel, reviewerExit.resolvedModels, reviewerExit.costByModel, reviewerExit.modelMatch, reviewerExit.premiumRequests], [null, null, null, "inherit", 0.33]);
+});
+
+test("段の設定の誤りは起こす前に prerequisite で止まり、試運転でも同じく断る（黙って継承にしない）", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: [{ model: "haiku", effort: "high" }, { model: "haiku", effort: "low" }] } } });
+  const mock = mockProvider(root);
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.report.reason.code, "prerequisite");
+  assert.match(result.report.reason.text, /models\.economy\.claude\[1\] の effort が前の段より上がっていません/);
+  assert.equal(mock.calls.length, 0);
+  const dry = await runDrive(root, { session: "S-1", maxUsd: 1, dryRun: true }, { detect });
+  assert.equal(dry.report.ok, false);
+  assert.match(dry.report.reason.text, /effort が前の段より上がっていません/);
+});
+
+test("試運転は次の task の implementer の起動に段のモデルと effort を出す", async (t) => {
+  const root = await fixture(t, { touches: true, models: { economy: { claude: STEPS_CLAUDE } } });
+  const dry = await runDrive(root, { session: "S-1", maxUsd: 1, dryRun: true }, { detect });
+  assert.equal(dry.exitCode, 0, JSON.stringify(dry.report));
+  assert.deepEqual(modelFlags(dry.report.launch), ["--model", "haiku", "--effort", "medium"]);
+  assert.deepEqual(dry.report.model, { step: 1, requestedModel: "haiku", requestedEffort: "medium" });
 });

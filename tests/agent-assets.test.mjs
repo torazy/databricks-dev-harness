@@ -123,6 +123,25 @@ test("表に無い道具の語・id の重複・ファイル名との不一致�
   ]), /launch-role: reviewer が複数の定義にある（a, b）/);
 });
 
+test("model-class は inherit か economy で、省略は inherit。知らない値と独立レビューの役割の economy はエラー。生成物には出さない", () => {
+  const rejects = (fileName, text, pattern) => assert.throws(() => parseAgentDefinition(fileName, text), (error) => error.code === "agent-definition-invalid" && pattern.test(error.message), `${fileName}: ${pattern}`);
+  assert.equal(parseAgentDefinition("a.md", definition("a")).modelClass, "inherit", "省略は inherit");
+  assert.equal(parseAgentDefinition("a.md", definition("a", { "model-class": "inherit" })).modelClass, "inherit");
+  assert.equal(parseAgentDefinition("a.md", definition("a", { "model-class": "economy", "launch-role": "implementer" })).modelClass, "economy");
+  assert.equal(parseAgentDefinition("a.md", definition("a", { "model-class": "economy" })).modelClass, "economy", "launch-role: none も economy を書ける");
+  for (const value of ["cheap", "Economy", "sonnet", "haiku", ""]) rejects("a.md", definition("a", { "model-class": value }), /model-class は inherit \/ economy/);
+  rejects("a.md", definition("a", { "model-class": "economy", "launch-role": "reviewer" }), /launch-role: reviewer の定義の model-class は inherit だけ/);
+  assert.equal(parseAgentDefinition("a.md", definition("a", { "model-class": "inherit", "launch-role": "reviewer" })).modelClass, "inherit");
+  // 生成物の bytes は model-class の有無で変わらない（model: も出さない）。
+  const plain = parseAgentDefinition("a.md", definition("a", { "launch-role": "implementer" }));
+  const economy = parseAgentDefinition("a.md", definition("a", { "launch-role": "implementer", "model-class": "economy" }));
+  assert.deepEqual(agentOutputs(economy), agentOutputs(plain));
+  assert.doesNotMatch(agentOutputs(economy).map(([, content]) => content).join(""), /model/);
+  // 正本: implementer だけが economy、独立レビューと調査は inherit。
+  const byId = Object.fromEntries(readAgentDefinitions().map((item) => [item.id, item.modelClass]));
+  assert.deepEqual(byId, { implementer: "economy", "independent-verifier": "inherit", investigator: "inherit" });
+});
+
 test("sync は 6 ファイルを作り、書き換え・削除は古さ・欠落として指摘し、正本に無い custom は消さず指摘もしない", async (t) => {
   const root = await tempRoot(t);
   await cp(HARNESS_AGENTS_DIRECTORY, join(root, "harness/agents"), { recursive: true });

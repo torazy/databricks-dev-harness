@@ -19,9 +19,11 @@ const COPILOT_DENY_TOOLS = Object.freeze(Object.fromEntries(Object.entries(launc
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const posixLookup = (files) => ({ env: { PATH: "/opt/a:/opt/b" }, platform: "linux", exists: (path) => files.includes(path) });
 const ids = { driveId: "drive-20261104-0001", sessionId: "S-0001", task: "T-01" };
+// usageFile は copilot の 2 行の --usage-output-file（drive が証拠のフォルダーの path を渡す）。claude の行は使わない。
+const USAGE_FILE = "/repo/work/evidence/drive/s/T-01-1/implementer.usage.json";
 const base = (overrides = {}) => ({
   executable: "/opt/bin/claude", promptPath: "/repo/work/evidence/drive/s/T-01-1.implementer.prompt.md",
-  cwd: "/repo/tmp/worktrees/T-01", root: "/repo", maxUsd: 2, env: { PATH: "/usr/bin" }, platform: "linux", ...ids, ...overrides,
+  cwd: "/repo/tmp/worktrees/T-01", root: "/repo", maxUsd: 2, env: { PATH: "/usr/bin" }, platform: "linux", usageFile: USAGE_FILE, ...ids, ...overrides,
 });
 const after = (args, flag) => args[args.indexOf(flag) + 1];
 
@@ -330,6 +332,78 @@ test("vscode・不正な role・cwd の欠落は起動の組み立てを拒否�
   assert.throws(() => launchArgs(base({ provider: "claude", role: "implementer", cwd: undefined })), (error) => error.code === "provider-launch-invalid");
   assert.throws(() => launchArgs(base({ provider: "claude", role: "reviewer", root: "" })), (error) => error.code === "provider-launch-invalid");
   assert.throws(() => launchArgs(base({ provider: "claude", role: "implementer", driveId: undefined })), (error) => error.code === "provider-launch-invalid");
+});
+
+// ---- モデルと effort の差し込み ------------------------------------------------------
+
+const MODEL_FLAGS = ["--model", "--effort", "--reasoning-effort", "--fallback-model"];
+// 段の差し込みが入る前の 4 行の引数（canary で確かめた形）。copilot の 2 行の --usage-output-file だけが足された。
+const BEFORE = {
+  "claude/implementer": ["-p", "P", "--permission-mode", "dontAsk", "--allowedTools", ...CLAUDE_ALLOWED_TOOLS.implementer, "--disallowedTools", "Bash(git push:*)", "Bash(databricks:*)", "Bash(gh:*)", "--output-format", "json", "--no-session-persistence", "--max-budget-usd", "2"],
+  "claude/reviewer": ["-p", "P", "--agent", "independent-verifier", "--permission-mode", "dontAsk", "--allowedTools", ...CLAUDE_ALLOWED_TOOLS.reviewer, "--disallowedTools", "Bash(git push:*)", "Bash(databricks:*)", "Bash(gh:*)", "--output-format", "json", "--no-session-persistence", "--max-budget-usd", "2"],
+  "copilot/implementer": ["-p", "P", "-C", "/repo/tmp/worktrees/T-01", "--allow-all-tools", "--deny-tool", "shell(git push)", "shell(databricks:*)", "shell(gh:*)", "--autopilot", "--max-ai-credits", "30", "--output-format", "json", "--no-remote-export"],
+  "copilot/reviewer": ["-p", "P", "-C", "/repo", "--agent", "independent-verifier", "--allow-all-tools", "--deny-tool", "shell(git push)", "shell(databricks:*)", "shell(gh:*)", "--max-ai-credits", "30", "--output-format", "json", "--no-remote-export"],
+};
+const withoutPrompt = (args) => args.map((arg, index) => args[index - 1] === "-p" ? "P" : arg);
+
+test("段の設定が無い時、4 行ともモデルと effort の旗が付かず、今の引数からの違いは copilot の 2 行の --usage-output-file だけ", () => {
+  for (const provider of ["claude", "copilot"]) {
+    for (const role of ["implementer", "reviewer"]) {
+      const key = `${provider}/${role}`;
+      for (const options of [{}, { model: null, effort: null }, { model: undefined, effort: undefined }]) {
+        const launched = launchArgs(base({ provider, role, executable: `/opt/bin/${provider}`, ...options }));
+        for (const flag of MODEL_FLAGS) assert.ok(!launched.args.includes(flag), `${key}: ${flag} が付かない`);
+        const expected = provider === "copilot" ? [...BEFORE[key], "--usage-output-file", USAGE_FILE] : BEFORE[key];
+        assert.deepEqual(withoutPrompt(launched.args), expected, key);
+      }
+    }
+  }
+  // copilot は usage のファイルが無いと起こさない（実際のモデルを記録できないため）。claude は要らない。
+  for (const role of ["implementer", "reviewer"]) {
+    assert.throws(() => launchArgs(base({ provider: "copilot", role, usageFile: undefined })), (error) => error.code === "provider-launch-invalid", role);
+    assert.doesNotThrow(() => launchArgs(base({ provider: "claude", role, usageFile: undefined })), role);
+  }
+});
+
+test("段の設定がある時、implementer の行だけに --model と effort の旗が設定した分だけ付き、reviewer の行は拒否し、--fallback-model はどこにも付かない", () => {
+  const cases = [
+    [{ model: "haiku", effort: "medium" }, { claude: ["--model", "haiku", "--effort", "medium"], copilot: ["--model", "haiku", "--reasoning-effort", "medium"] }],
+    [{ model: "claude-sonnet-5-5" }, { claude: ["--model", "claude-sonnet-5-5"], copilot: ["--model", "claude-sonnet-5-5"] }],
+    [{ effort: "high" }, { claude: ["--effort", "high"], copilot: ["--reasoning-effort", "high"] }],
+  ];
+  for (const [options, expected] of cases) {
+    for (const provider of ["claude", "copilot"]) {
+      const label = `${provider} ${JSON.stringify(options)}`;
+      const launched = launchArgs(base({ provider, role: "implementer", executable: `/opt/bin/${provider}`, ...options }));
+      const flags = launched.args.filter((arg, index) => MODEL_FLAGS.includes(arg) || MODEL_FLAGS.includes(launched.args[index - 1]));
+      assert.deepEqual(flags, expected[provider], label);
+      assert.ok(!launched.args.includes("--fallback-model"), label);
+      // 差し込みを除けば、設定の無い時と同じ引数。
+      const rest = launched.args.filter((arg, index) => !MODEL_FLAGS.includes(arg) && !MODEL_FLAGS.includes(launched.args[index - 1]));
+      assert.deepEqual(withoutPrompt(rest), provider === "copilot" ? [...BEFORE[`${provider}/implementer`], "--usage-output-file", USAGE_FILE] : BEFORE[`${provider}/implementer`], label);
+      // reviewer に渡すと起こさない（独立レビューは継承のまま）。
+      assert.throws(() => launchArgs(base({ provider, role: "reviewer", executable: `/opt/bin/${provider}`, ...options })), (error) => error.code === "provider-launch-invalid" && /独立レビュー/.test(error.message), label);
+    }
+  }
+  // 表の上でも、モデルの差し込み先は implementer の行だけ。
+  for (const [key, row] of Object.entries(LAUNCH_TABLE)) {
+    assert.equal(row.argv.includes(LAUNCH_TABLE_SLOTS.MODEL_ARGS), key.endsWith("/implementer"), key);
+    assert.equal(row.argv.includes(LAUNCH_TABLE_SLOTS.USAGE_FILE), key.startsWith("copilot/"), key);
+    assert.ok(!row.argv.includes("--fallback-model"), key);
+  }
+});
+
+test("モデルと effort の値は 1 語の名前と provider の旗が受ける値だけを受け、cmd.exe で壊れる文字を通さない", () => {
+  for (const model of ["haiku&calc", "a b", "\"x\"", "100%", "", "-x", "a\nb", 3]) {
+    assert.throws(() => launchArgs(base({ provider: "claude", role: "implementer", model })), (error) => error.code === "provider-launch-invalid", JSON.stringify(model));
+  }
+  assert.throws(() => launchArgs(base({ provider: "claude", role: "implementer", effort: "minimal" })), (error) => error.code === "provider-launch-invalid", "claude は minimal を受けない");
+  assert.doesNotThrow(() => launchArgs(base({ provider: "copilot", role: "implementer", effort: "minimal" })));
+  assert.throws(() => launchArgs(base({ provider: "copilot", role: "implementer", effort: "huge" })), (error) => error.code === "provider-launch-invalid");
+  // .cmd で包んでも通る（モデル名と effort は cmd.exe の検査に当たらない文字だけ）。
+  const wrapped = launchArgs(base({ provider: "claude", role: "implementer", platform: "win32", executable: "C:\\x\\claude.cmd", promptPath: "C:\\repo\\p.md", cwd: "C:\\repo\\tmp\\worktrees\\T-01", model: "claude-haiku-5-5", effort: "high" }));
+  assert.ok(wrapped.args[3].includes(`"--model" "claude-haiku-5-5" "--effort" "high"`), wrapped.args[3]);
+  assert.throws(() => launchArgs(base({ provider: "copilot", role: "implementer", platform: "win32", executable: "C:\\x\\copilot.cmd", usageFile: "C:\\repo\\a%b.json" })), (error) => error.code === "provider-launch-unsafe");
 });
 
 test("env: HARNESS_LOOP_ID などを足し、Databricks とクラウドの資格情報を落とす", () => {

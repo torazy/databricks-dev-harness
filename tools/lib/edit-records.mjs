@@ -259,6 +259,19 @@ export async function productEditDenial(root, tool, targets, input = {}) {
   return null;
 }
 
+// 編集ツールの書き込み先のうち、製品の変更に当たるもの（案件の中で docs/・work/ の外。trackEdits の数え方と同じ）の相対path。
+// 案件の外（一時フォルダーなど）は含めない。編集ツールでない・案件でない時は空（判定は productEditDenial と trackEdits のまま）。
+// 要件の承認の前の製品の編集の確認（hook-policy.mjs）が、工程を読む前に書き込み先を分けるために使う。
+export async function productChangeNames(root, tool, targets, input = {}) {
+  if (!EDIT_TOOL.test(tool) || !targets.length || !await isProduct(root)) return [];
+  const names = [];
+  for (const target of targets) {
+    const { name } = locate(root, cwdOf(root, input), target);
+    if (name && !RECORD_AREA.test(name)) names.push(name);
+  }
+  return names;
+}
+
 // ---- シェルの書込み先の推定 ----
 const verbOf = token => token.replace(/^[&.]$/, '').replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
 const WRITE_VERB = /^(?:cp|copy|copy-item|cpi|tee|tee-object|out-file|set-content|sc|add-content|ac|new-item|ni|clear-content|clc|mv|move|move-item|mi|rm|del|erase|rd|rmdir|remove-item|ri|unlink|rename|ren|rename-item|rni|truncate|touch|ln|install|rsync|xcopy|robocopy|mklink|tar|unzip|expand-archive|compress-archive|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|dd|sed|perl|git)$/;

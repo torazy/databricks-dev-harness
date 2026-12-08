@@ -19,7 +19,10 @@ export const AGENT_TOOL_MAP = Object.freeze({
 
 export const LAUNCH_ROLES = Object.freeze(["implementer", "reviewer", "none"]);
 
-const KEYS = Object.freeze(["id", "description", "tools", "claude-skills", "copilot-name", "launch-role", "unattended-deny"]);
+// モデルの段。inherit（既定。利用者のモデル）か economy（案件の設定に段があれば安い段で起こしてよい役割）。固定のモデル名は書かない。
+export const MODEL_CLASSES = Object.freeze(["inherit", "economy"]);
+
+const KEYS = Object.freeze(["id", "description", "tools", "claude-skills", "copilot-name", "launch-role", "unattended-deny", "model-class"]);
 const REQUIRED = Object.freeze(["id", "description", "tools", "launch-role"]);
 const ID = /^[a-z0-9][a-z0-9-]*$/;
 const DENY_PREFIX = /^[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*$/;
@@ -79,11 +82,15 @@ export function parseAgentDefinition(fileName, text) {
   const unattendedDeny = fields["unattended-deny"] === undefined ? [] : list(fields["unattended-deny"]).map((item) => item.replace(/\s+/g, " "));
   for (const prefix of unattendedDeny) if (!DENY_PREFIX.test(prefix)) throw fail(`${where}: unattended-deny の前置きは英数字と . _ - の語を空白で区切る（指定: ${prefix}）`);
   noDuplicates(unattendedDeny, `${where}: unattended-deny`);
+  const modelClass = fields["model-class"] === undefined ? "inherit" : fields["model-class"];
+  if (!MODEL_CLASSES.includes(modelClass)) throw fail(`${where}: model-class は ${MODEL_CLASSES.join(" / ")} のどれか（指定: ${modelClass}）`);
+  // 独立レビューの役割は利用者のモデルのまま（安いモデルに落とさないことを検査で守る）。
+  if (launchRole === "reviewer" && modelClass !== "inherit") throw fail(`${where}: launch-role: reviewer の定義の model-class は inherit だけ（指定: ${modelClass}）`);
   const body = normalized.slice(end + "\n---\n".length);
   if (!body.trim()) throw fail(`${where}: 本文が空`);
   return Object.freeze({
     id, description: fields.description, tools: Object.freeze(tools), claudeSkills: Object.freeze(claudeSkills),
-    copilotName: fields["copilot-name"] ?? id, launchRole, unattendedDeny: Object.freeze(unattendedDeny), body,
+    copilotName: fields["copilot-name"] ?? id, launchRole, unattendedDeny: Object.freeze(unattendedDeny), modelClass, body,
   });
 }
 

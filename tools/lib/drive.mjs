@@ -26,6 +26,7 @@ import { HISTORY_HEADING, QUESTION_LEDGER_HEADING } from "./document-shape.mjs";
 import { PARALLEL_REASONS, outsideTouches, parallelReady, parallelVerdict } from "./touches.mjs";
 import { isFormat3AcceptanceId } from "./acceptance.mjs";
 import { documentFormat } from "./document-format.mjs";
+import { createStepRouter, isClearTask, modelMatch, modelsUsed, readEconomySteps } from "./model-routing.mjs";
 
 export const DRIVE_USAGE = "drive --session ID [--provider claude|copilot|vscode] [--max-usd N] [--max-ai-credits N] [--max-iterations N] [--max-wall-minutes N] [--max-parallel N] [--once] [--dry-run]";
 export const REASON_CODES = Object.freeze([
@@ -153,6 +154,9 @@ async function driveLocked(ctx) {
   const { root, opts } = ctx;
   ctx.startMs = ctx.now();
   ctx.previous = await readPrevious(ctx);
+  // 前の drive までに implementer を起こした task（モデルの段の 1 回目の判定）と、主モデルが要求と違う・読めない起動の数。
+  ctx.priorLaunches = await priorLaunches(ctx, ctx.previous);
+  ctx.modelWarnings = { mismatch: 0, unknown: 0 };
   const now = timestamp();
   ctx.state = {
     schemaVersion: 1, session: opts.session, id: `drive-${compactTimestamp()}`, provider: null, status: "running", reason: null, branch: null,
@@ -171,6 +175,13 @@ async function driveLocked(ctx) {
       return stop(ctx, pre.code, pre.text, { commit: false });
     }
     await event(ctx, "prerequisite", { ok: true, provider: ctx.provider, source: ctx.providerSource, branch: ctx.state.branch });
+    const routing = await modelRouting(ctx);
+    if (routing.error) {
+      await event(ctx, "model-routing", { ok: false, error: routing.error });
+      return stop(ctx, "prerequisite", routing.error, { commit: false });
+    }
+    ctx.routing = routing.router;
+    if (routing.router.steps.length) await event(ctx, "model-routing", { ok: true, provider: ctx.provider, steps: routing.router.steps });
     return await driveLanes(ctx);
   } catch (error) {
     // 想定外の失敗（git・記録の読み書き）。状態を残してから例外を返す（CLI は終了 2）。
@@ -265,6 +276,21 @@ async function driveLanes(ctx) {
   return stop(ctx, "once", `--once: task ${onceTask} を done にしたので止まります。`);
 }
 
+/**
+ * implementer のモデルの段（案件の設定 product.config.json の models.economy.<provider>）を読み、drive の中の段の選び方を作る。
+ * 役割定義の implementer が model-class: economy でなければ、設定があっても段を使わない（継承）。
+ * 戻り値 { router } か { error }（設定の誤り。黙って継承にせず、前提で止める）。
+ */
+async function modelRouting(ctx) {
+  let steps;
+  try { steps = await readEconomySteps(ctx.root, ctx.provider); } catch (error) {
+    return { error: `${cleanInline(error.message).slice(0, 1000)}。product.config.json の models.economy を直してから起こし直してください。` };
+  }
+  let modelClass = "inherit";
+  try { modelClass = launchProfiles().implementer.modelClass; } catch { /* 正本を読めなければ起動の組み立てで止まる */ }
+  return { router: createStepRouter(modelClass === "economy" ? steps : []) };
+}
+
 /** 1 つずつ通す順番待ち。戻り値の関数に渡した処理は、前に渡した処理が終わって（失敗しても）から始まる。 */
 function serialQueue() {
   let tail = Promise.resolve();
@@ -277,6 +303,34 @@ function serialQueue() {
 
 async function readPrevious(ctx) {
   try { return (await exists(ctx.statePath)) ? JSON.parse(await readFile(ctx.statePath, "utf8")) : null; } catch { return null; }
+}
+
+/**
+ * drive をまたいで残る記録から、implementer を過去に 1 回でも起こした task を集める（モデルの段の「1 回目」の判定に使う）。
+ * 出来事（work/drive/<S>.jsonl）の implementer の launch・exit と、前回の状態の totalAttempts を見る。
+ * 戻り値 Map<task, { step }>。step はその task の最初の implementer の exit の段（1 から。継承・読めなければ null）。
+ */
+async function priorLaunches(ctx, previous) {
+  const prior = new Map();
+  let text = "";
+  try { text = await readFile(ctx.eventsPath, "utf8"); } catch { text = ""; }
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!entry || typeof entry !== "object" || entry.role !== "implementer" || typeof entry.task !== "string" || !entry.task) continue;
+    if (entry.event !== "launch" && entry.event !== "exit") continue;
+    if (!prior.has(entry.task)) prior.set(entry.task, { step: null, exited: false });
+    const record = prior.get(entry.task);
+    if (entry.event === "exit" && !record.exited) {
+      record.exited = true;
+      record.step = Number.isInteger(entry.step) && entry.step >= 1 ? entry.step : null;
+    }
+  }
+  for (const [id, old] of Object.entries(previous?.tasks ?? {})) {
+    if (old && Number.isInteger(old.totalAttempts) && old.totalAttempts > 0 && !prior.has(id)) prior.set(id, { step: null, exited: false });
+  }
+  return new Map([...prior].map(([id, record]) => [id, Object.freeze({ step: record.step })]));
 }
 
 const SHA = /^[a-f0-9]{40,64}$/;
@@ -639,12 +693,23 @@ async function implementAndJudge(ctx, task, entry, loop) {
   // implementer（1 起動 = 1 反復）
   const gate = await budgetGate(ctx, "implementer", id, attempt);
   if (gate.code) return stopped(gate.code, gate.text, { task: id });
+  // モデルの段: task の 1 回目は、明確なタスクだけ今の開始の段で起こす。2 回目以降は継承（利用者のモデル）で起こす。
+  // 1 回目かは drive をまたいで判定する（前の drive で起こした task は、この drive の最初の試行でも 1 回目ではない）。
+  const prior = ctx.priorLaunches?.get(id) ?? null;
+  const first = entry.totalAttempts === 0 && prior === null;
+  const routing = (ctx.routing ?? createStepRouter()).plan(task, { first, clear: isClearTask(task), priorStep: prior?.step ?? null });
   entry.attempts += 1;
   entry.totalAttempts = attempt;
   entry.reviewAttempts = 0;
   entry.reviewRound = 0; // 新しい試行はレビューの回を 1 から（review の path は試行の番号ごと）
   await save(ctx);
-  const launched = await launch(ctx, "implementer", { task: id, attempt, promptPath, cwd: worktree, timeoutMs: gate.timeoutMs, dir, iteration: gate.iteration });
+  const launched = await launch(ctx, "implementer", { task: id, attempt, promptPath, cwd: worktree, timeoutMs: gate.timeoutMs, dir, iteration: gate.iteration, routing });
+  // 段のモデルを要求したのに、主モデルが要求と違う（mismatch）か読めない（unknown）: 黙って成功に数えず、出来事と報告の数に残す。
+  const modelWarning = !launched.code && ["mismatch", "unknown"].includes(launched.modelMatch) ? launched.modelMatch : null;
+  if (modelWarning) {
+    ctx.modelWarnings[modelWarning] += 1;
+    await event(ctx, "model-mismatch", { task: id, attempt, requestedModel: routing.model, primaryModel: launched.primaryModel, resolvedModels: launched.resolvedModels, modelMatch: modelWarning });
+  }
   await collectWorktreeRecords(ctx, worktree, base, dir);
   // deny の記録は worktree の work/ にあるので、枝を整える（work/ を基点に戻す）前に読む。
   const denies = launched.code || launched.exitCode !== 0 ? [] : await denyRecords(ctx, worktree);
@@ -662,6 +727,12 @@ async function implementAndJudge(ctx, task, entry, loop) {
   if (launched.code) return stopped(launched.code, `${launched.text}${unfinalized}`, { task: id });
   if (launched.exitCode !== 0) {
     entry.lastResult = "provider-exit";
+    // 段のモデル・effort で起こして、終了コードが 0 でなく実際のモデルも読めない: 指定が使えなかったとみなす。
+    // 別のモデルや継承で起こし直さず（--fallback-model も使わない）、理由を残して止まる。
+    if (routing.step !== null && launched.resolvedModels === null) {
+      await event(ctx, "model-unavailable", { task: id, attempt, step: routing.step, requestedModel: routing.model, requestedEffort: routing.effort, exitCode: launched.exitCode });
+      return stopped("provider-exit", `implementer を段 ${routing.step}（モデル ${routing.model ?? "継承"}・effort ${routing.effort ?? "継承"}）で起こしましたが、終了コード ${launched.exitCode} で終わり、実際に動いたモデルを読めませんでした${launched.error ? `（${cleanInline(launched.error)}）` : ""}。指定したモデルが使えない（組織の制限・名前の誤り）ことがあります。別のモデルや継承で起こし直しません。product.config.json の models.economy を見直してください。この task は次の drive では継承（利用者のモデル）で起こします（前の起動の記録があるため）。出力: ${dir}${unfinalized}`, { task: id });
+    }
     return stopped("provider-exit", `implementer が終了コード ${launched.exitCode} で終わりました${launched.error ? `（${cleanInline(launched.error)}）` : ""}。出力: ${dir}${unfinalized}`, { task: id });
   }
   if (denies.length) {
@@ -693,6 +764,12 @@ async function implementAndJudge(ctx, task, entry, loop) {
   // 審判と回帰
   const judged = await judge(ctx, task, entry, attempt, loop.doneAtBase);
   if (judged.code) return stopped(judged.code, judged.text, { task: id });
+  // 開始の段で始めた task の 1 回目の審判の結果を数える（続けて落ちたら次の task から開始の段を上げる）。
+  // 主モデルが要求と違う・読めない 1 回目は、段のモデルの結果と言えないので中立（通っても落ちても数えない）。
+  if (first && ctx.routing) {
+    const promoted = ctx.routing.firstResult(task, { failed: Boolean(judged.fail), neutral: modelWarning !== null });
+    if (promoted) await event(ctx, "model-step", { task: id, attempt, stepPromoted: promoted });
+  }
   if (judged.fail) {
     loop.feedback = judged.fail;
     entry.lastResult = "verdict-fail";
@@ -1742,6 +1819,8 @@ function report(ctx) {
   return {
     status: state.status, session: state.session, driveId: state.id, provider: state.provider, branch: state.branch, reason: state.reason,
     iterations: state.iterations.length, tasks: state.tasks, ...(state.stops ? { stops: state.stops } : {}),
+    // モデルの段を使う drive だけ、主モデルが要求と違う（mismatch）・読めない（unknown）implementer の起動の数を出す。
+    ...(ctx.routing?.steps.length ? { modelWarnings: { ...ctx.modelWarnings } } : {}),
     state: repoRelative(ctx.root, ctx.statePath), events: repoRelative(ctx.root, ctx.eventsPath),
   };
 }
@@ -1822,19 +1901,29 @@ async function budgetGateLocked(ctx, role, task, attempt) {
 }
 
 // launchRoot: reviewer の起動の表（LAUNCH_TABLE の cwd: "root"）が cwd にする場所。reviewer は review worktree、既定は本線。
-async function launch(ctx, role, { task, attempt, promptPath, cwd, timeoutMs, dir, iteration = null, extraEnv = {}, launchRoot = ctx.root }) {
+// routing: implementer の段（model-routing の plan の戻り値）。reviewer は渡さない（継承）。
+// copilot は --usage-output-file を証拠のフォルダー（本線の work/evidence/drive/…/<role>.usage.json）に書かせ、実際のモデルと費用を読む。
+async function launch(ctx, role, { task, attempt, promptPath, cwd, timeoutMs, dir, iteration = null, extraEnv = {}, launchRoot = ctx.root, routing = null }) {
   const { root, state } = ctx;
+  const plan = routing ?? { step: null, model: null, effort: null, fallbackToInherit: false };
+  const usageFile = ctx.provider === "copilot" ? join(root, dir, `${role}.usage.json`) : undefined;
   let launched;
   try {
     launched = launchArgs({
       provider: ctx.provider, role, executable: ctx.executable, promptPath, cwd, root: launchRoot,
       maxUsd: state.budgets.maxUsd, maxAiCredits: state.budgets.maxAiCredits,
       env: process.env, driveId: state.id, sessionId: state.session, task, platform: ctx.platform,
+      model: plan.model, effort: plan.effort, usageFile,
     });
   } catch (error) {
     return { code: error.code === "vscode-handoff" ? "vscode-handoff" : "provider-exit", text: `${role} を起こせません: ${cleanInline(error.message)}` };
   }
   Object.assign(launched.env, extraEnv);
+  // 前の起動の usage のファイルを読み違えないよう、起動の前に消す（同じ path は同じ試行・同じ回だけ）。
+  if (usageFile) {
+    await mkdir(dirname(usageFile), { recursive: true });
+    await rm(usageFile, { force: true });
+  }
   // 予約は budgetGate が返したもの（iterations.at(-1) は並行の他の task の予約のことがある）。
   await event(ctx, "launch", { task, attempt, role, argv: launched.display, cwd: repoRelative(root, launched.cwd) || ".", reservation: iteration?.budgetReservation ?? null });
   const started = Date.now();
@@ -1863,8 +1952,27 @@ async function launch(ctx, role, { task, attempt, promptPath, cwd, timeoutMs, di
     }
   }
   const exitCode = Number.isInteger(result?.status) ? result.status : -1;
-  await event(ctx, "exit", { task, attempt, role, exitCode, durationMs, outputSha256: sha256(`${stdout}\n${stderr}`), ...dropped, ...costOf(stdout) });
-  return { exitCode, stdout, error: result?.error ?? (result?.signal ? `signal ${result.signal}` : null) };
+  const used = await modelRecord(ctx.provider, stdout, usageFile, plan);
+  await event(ctx, "exit", { task, attempt, role, exitCode, durationMs, outputSha256: sha256(`${stdout}\n${stderr}`), ...dropped, ...costOf(stdout), ...used });
+  return {
+    exitCode, stdout, resolvedModels: used.resolvedModels, primaryModel: used.primaryModel, modelMatch: used.modelMatch,
+    error: result?.error ?? (result?.signal ? `signal ${result.signal}` : null),
+  };
+}
+
+// exit の記録に足す、要求したモデルと実際に動いたモデル。読めなければ null と unknown（0 や推測で埋めない）。
+// requestedModel・requestedEffort は付けた旗の値（付けなければ null = 継承）。step は使った段（1 から。継承なら null）。
+// primaryModel は主モデル（claude は init の model か費用が最大のモデル、copilot は usage の nano AIU が最大のモデル）。照合は主モデルで行う。
+async function modelRecord(provider, stdout, usageFile, plan) {
+  let usage = null;
+  if (usageFile) {
+    try { usage = await readFile(usageFile, "utf8"); } catch { usage = null; }
+  }
+  const { resolvedModels, primaryModel, costByModel } = modelsUsed(provider, { stdout, usage });
+  return {
+    requestedModel: plan.model ?? null, requestedEffort: plan.effort ?? null, step: plan.step ?? null, fallbackToInherit: plan.fallbackToInherit === true,
+    resolvedModels, primaryModel, costByModel, modelMatch: modelMatch(plan.model ?? null, resolvedModels, primaryModel),
+  };
 }
 
 // provider の stdout から費用を拾う。claude の `--output-format json` は 1 つの JSON（total_cost_usd は USD）。
@@ -2024,14 +2132,22 @@ async function dryRun(ctx) {
     status: "dry-run", session: opts.session, ok: true, provider: ctx.provider, branch: ctx.branch, next: task ? task.id : null, phase: task ? "task" : "phase-f",
     maxParallel: opts.maxParallel, parallel: picked.start.map((record) => record.id), holds: picked.holds,
   };
+  // モデルの段の設定は試運転でも検査する（誤りは本番と同じく前提で止まる）。
+  const routing = await modelRouting(ctx);
+  if (routing.error) return { exitCode: 1, report: { status: "dry-run", session: opts.session, ok: false, reason: { code: "prerequisite", text: routing.error } } };
   if (task && ctx.provider !== "vscode") {
     const worktree = join(root, worktreeOf(task.id));
+    // 1 回目かは本番と同じく drive をまたいで判定する（前に起こした task は継承）。
+    const prior = (await priorLaunches(ctx, await readPrevious(ctx))).get(task.id) ?? null;
+    const plan = routing.router.plan(task, { first: prior === null, clear: isClearTask(task), priorStep: prior?.step ?? null });
     const launched = launchArgs({
       provider: ctx.provider, role: "implementer", executable: ctx.executable,
       promptPath: join(worktree, ".harness", "runtime", "drive", `${task.id}-1.implementer.prompt.md`), cwd: worktree, root,
       maxUsd: opts.maxUsd, maxAiCredits: opts.maxAiCredits, env: process.env, driveId: "drive-dry-run", sessionId: opts.session, task: task.id, platform: ctx.platform,
+      model: plan.model, effort: plan.effort, usageFile: ctx.provider === "copilot" ? join(root, evidenceDir(ctx, task.id, 1), "implementer.usage.json") : undefined,
     });
     Object.assign(out, { worktree: worktreeOf(task.id), launch: launched.display, cwd: repoRelative(root, launched.cwd) });
+    if (routing.router.steps.length) out.model = { step: plan.step, requestedModel: plan.model, requestedEffort: plan.effort };
   }
   return { exitCode: 0, report: out };
 }

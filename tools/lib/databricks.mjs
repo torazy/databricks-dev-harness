@@ -186,6 +186,25 @@ function addCheck(checks, id, status, detail, remediation = null) {
   checks.push({ id, status, detail: redact(cleanInline(detail)), ...(remediation ? { remediation } : {}) });
 }
 
+// 会話の長さと推定の費用を測る statusLine が案件の Claude Code の設定にあるか。無くても失敗にはせず、案内（warn）だけを出す。
+// 案件の .claude/settings.local.json に別の statusLine があると、そちらが優先されて測れないので、それも知らせる。
+const HARNESS_STATUSLINE = /agent-hook\.mjs["']?\s+statusline\b/;
+async function statusLineCheck(checks, root) {
+  const read = async (path) => {
+    try { return JSON.parse(await readFile(join(root, path), "utf8")); } catch { return null; }
+  };
+  const command = (settings) => (typeof settings?.statusLine?.command === "string" ? settings.statusLine.command : null);
+  const shared = command(await read(".claude/settings.json"));
+  const local = command(await read(".claude/settings.local.json"));
+  const chainHint = "自分の statusLine を使い続ける時は、そのコマンドを .harness/local.json の session.statusLineChain（または環境変数 HARNESS_STATUSLINE_CHAIN）に書くと、表示をつなげます。";
+  if (local && !HARNESS_STATUSLINE.test(local)) {
+    addCheck(checks, "session-statusline", "warn", ".claude/settings.local.json の statusLine がハーネスの statusLine より優先され、会話の長さと推定の費用を測れません。", chainHint);
+  } else if (!(shared && HARNESS_STATUSLINE.test(shared)) && !(local && HARNESS_STATUSLINE.test(local))) {
+    addCheck(checks, "session-statusline", "warn", "statusLine が設定されていません。会話の長さと推定の費用は会話の記録の大きさからの推定だけになります。",
+      `.claude/settings.json に "statusLine": { "type": "command", "command": "node tools/agent-hook.mjs statusline --provider claude" } を足してください。${chainHint}`);
+  } else addCheck(checks, "session-statusline", "pass", "statusLine で会話の長さと推定の費用を測ります。");
+}
+
 function commandVersionCheck(checks, id, command, args, minimum, run, root, optional = false, maximumExclusive = null) {
   const result = run(command, args, { cwd: root, timeout: 30_000 });
   if (!result.ok) {
@@ -359,6 +378,7 @@ export async function doctorDatabricks(root, options = {}, dependencies = {}) {
   const copilot = commandVersionCheck(checks, "copilot-cli", "copilot", ["--version"], null, run, root, true);
   if (!claude && !copilot) addCheck(checks, "agent-provider", "warn", "No headless agent CLI found. Verify the intended VS Code extension and sign-in in VS Code.");
   else addCheck(checks, "agent-provider", "pass", "At least one local agent provider is available.");
+  await statusLineCheck(checks, root);
 
   const vendorLock = join(root, "vendor", "databricks-skills.lock.json");
   addCheck(

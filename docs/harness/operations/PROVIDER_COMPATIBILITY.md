@@ -96,12 +96,14 @@ Claude Code の auto mode の分類器は、hook の deny の代わりになり�
 
 | provider / 役割 | 引数 | cwd | 費用の引数 |
 |---|---|---|---|
-| claude / implementer | `claude -p "<1 行>" --permission-mode dontAsk --allowedTools <implementer の許可> --disallowedTools <常時 deny> --output-format json --no-session-persistence --max-budget-usd N` | worktree（`tmp/worktrees/<TASK>`） | `--max-budget-usd`（drive の `--max-usd`。必須） |
+| claude / implementer | `claude -p "<1 行>" --permission-mode dontAsk --allowedTools <implementer の許可> --disallowedTools <常時 deny> --output-format json --no-session-persistence [--model <段のモデル>] [--effort <段の effort>] --max-budget-usd N` | worktree（`tmp/worktrees/<TASK>`） | `--max-budget-usd`（drive の `--max-usd`。必須） |
 | claude / reviewer | `claude -p "<1 行>" --agent independent-verifier --permission-mode dontAsk --allowedTools <reviewer の許可> --disallowedTools <常時 deny> --output-format json --no-session-persistence --max-budget-usd N` | 本線（案件の root） | 同上 |
-| copilot / implementer | `copilot -p "<1 行>" -C <worktree> --allow-all-tools --deny-tool <常時 deny> --autopilot --max-ai-credits N --output-format json --no-remote-export` | worktree（`-C` でも渡す） | `--max-ai-credits`（drive の `--max-ai-credits`。既定 30 = Copilot CLI の最小値。30 未満は起動の前に拒む。1 応答あたりの soft な上限） |
-| copilot / reviewer | `copilot -p "<1 行>" -C <本線> --agent independent-verifier --allow-all-tools --deny-tool <常時 deny> --max-ai-credits N --output-format json --no-remote-export` | 本線（`-C` でも渡す） | 同上 |
+| copilot / implementer | `copilot -p "<1 行>" -C <worktree> --allow-all-tools --deny-tool <常時 deny> --autopilot [--model <段のモデル>] [--reasoning-effort <段の effort>] --max-ai-credits N --output-format json --no-remote-export --usage-output-file <file>` | worktree（`-C` でも渡す） | `--max-ai-credits`（drive の `--max-ai-credits`。既定 30 = Copilot CLI の最小値。30 未満は起動の前に拒む。1 応答あたりの soft な上限） |
+| copilot / reviewer | `copilot -p "<1 行>" -C <本線> --agent independent-verifier --allow-all-tools --deny-tool <常時 deny> --max-ai-credits N --output-format json --no-remote-export --usage-output-file <file>` | 本線（`-C` でも渡す） | 同上 |
 | vscode | 起こさない。task と worktree を用意し、「VS Code の Agents window で `tmp/worktrees/<TASK>` を開く」と案内して止まるだけ（`vscode-handoff`） | — | — |
 
+- `[--model …]`・`[--effort …]`・`[--reasoning-effort …]` は implementer の行だけで、案件の `product.config.json` の `models.economy.<provider>` に段があり、task が明確な時（下の「モデル方針: 固定名ではなく実測で選ぶ」）だけ付く。段が無い・明確でない・task の中のやり直しの時は付かない（利用者の設定を継承）。reviewer の行には付けられない（表の検査で拒む）。`--fallback-model` は使わない。
+- `--usage-output-file <file>` は copilot の 2 行に常に付く。`<file>` は本線の `work/evidence/drive/<session>/<task>-<n>[-r<k>]/<役割>.usage.json`。実際に動いたモデルとモデルごとの使用量をここから読む（claude は `--output-format json` の結果の `modelUsage` から読むので付けない）。
 - provider の決め方: `--provider` → 作業記録の `provider`（`claude` / `copilot` のとき）→ PATH の `claude`、次に `copilot`。見つからなければ止まる（`provider-missing`）。Windows は `PATHEXT` で `.exe` / `.cmd` を解決する。
 - prompt は長い日本語なので argv に入れない。implementer の分は worktree の中の `.harness/runtime/drive/`（provider が cwd の外を読めないことがあるため）、reviewer の分は本線の `work/evidence/drive/` の下のファイルに書き（implementer の分の写しも `work/evidence/drive/` に置く）、argv の `<1 行>` は「そのファイルの指示を読んで従う」という path を指す 1 行だけにする（`.cmd` 経由の引用と長さの問題を避ける）。
 - `.cmd` / `.bat` に解決した時は `cmd.exe /d /s /c` で包んで起こす。
@@ -114,7 +116,7 @@ Claude Code の auto mode の分類器は、hook の deny の代わりになり�
   - reviewer: `Read` `Glob` `Grep` `Bash(node:*)` `Bash(git status:*)` `Bash(git diff:*)` `Bash(git log:*)` `Bash(git show:*)`
 - node・npm の許可と隔離: drive の無人起動は、上の「案件の実利用で `shell(node:*)` の許可を既定にしない」の例外で、Claude でも `Bash(node:*)`（implementer は `Bash(npm:*)` も）を許す。Bash の前置きの deny（`Bash(git push:*)` など）と hook の command-policy は、書かれたコマンドを分解して見るだけ（hook は区切り・入れ子のシェルの中の `git push` なども止める。上の drive の子の項）で、`node -e` の中の子プロセス、変数・`eval` に入れたコマンドは止まらない。drive の子では、hook が前置き・ランナー（`npm exec`・`npx`・`uv run`・`sudo`・`ionice` など）の後ろの `gh`・`databricks`・`git push` も止める。表に無いランナーや文字列をシェルで実行させる旗（`npx -c "…"`・`env -S "…"`）の中の危険な語の組は、細かい判定では読まないが、関門の読み切れない書き方（前置き・別のシェルへの受け渡し、規則 1・2）に当たるので、無人では deny、会話では ask になる。危険な語が文字列に出ない形（難読化、変数・`eval` で組み立てるコマンド、`node -e` の中の子プロセスで組み立てた文字列）は関門でも見えない（要件「hook の判定の読み切れない形は承認に回す」の既知の限界）。copilot は従来から `--allow-all-tools`。そのため安全は起動引数ではなく外側の隔離（worktree、資格情報を環境から除く、本番の資格情報を置かない）で保つ。
 - 環境変数: `HARNESS_LOOP_ID`（hook が自律ループとして方針・承認の仕組みの編集を止める目印。関門の無人の印でもあり、ask の代わりに deny を返す）・`HARNESS_DRIVE_ID`（hook が deny を `work/hook-events/<driveId>-deny-<時刻>-<pid>.json` に残す目印。会話の中では書かない。関門の無人の印でもある）・`HARNESS_SESSION_ID`・`HARNESS_DRIVE_TASK`（reviewer には `HARNESS_DRIVE_REVIEW`（review JSON の path。読むだけで、書き戻すのは drive）と `HARNESS_DRIVE_REVIEWER_CONTEXT` も）を足し、Databricks とクラウドの資格情報の環境変数は落とす。copilot の時だけ `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS=true` も足す（claude には足さない。大文字小文字違いの既存の値は置き換える）。自律ループ（`tools/lib/loop.mjs`）の copilot の子にも同じ変数を同じ扱いで足す（claude の loop には足さない）。
-- 費用の記録: drive は provider の出力から費用を拾って jsonl の `exit` に入れるだけ（上限は起動引数と予算台帳で決める）。claude は 1 つの JSON の `total_cost_usd` を `costUsd`（USD）に、copilot は JSONL（1 行 1 JSON）の最後の `type: "result"` 行の `usage.premiumRequests` を `premiumRequests` に入れる。premiumRequests は USD でも AI credits でもないので、`costUsd`・`credits` と混ぜない（`tools/lib/copilot-probe.mjs` の扱いと同じ）。Copilot の課金の単位は 2026-06-01 から AI credits（1 credit = 0.01 ドル）で、premium requests は古い年額の契約の呼び名。出力の欄の名前が `premiumRequests` なので、ここではその名前のまま記録する。
+- 費用の記録: drive は provider の出力から費用を拾って jsonl の `exit` に入れるだけ（上限は起動引数と予算台帳で決める）。claude は 1 つの JSON の `total_cost_usd` を `costUsd`（USD）に、copilot は JSONL（1 行 1 JSON）の最後の `type: "result"` 行の `usage.premiumRequests` を `premiumRequests` に入れる。premiumRequests は USD でも AI credits でもないので、`costUsd`・`credits` と混ぜない（`tools/lib/copilot-probe.mjs` の扱いと同じ）。Copilot の課金の単位は 2026-06-01 から AI credits（1 credit = 0.01 ドル）で、premium requests は古い年額の契約の呼び名。出力の欄の名前が `premiumRequests` なので、ここではその名前のまま記録する。 あわせて起動ごとに、要求したモデルと effort（`requestedModel`・`requestedEffort`。付けなければ `null`）、使った段（`step`）、継承へ戻したか（`fallbackToInherit`）、実際に動いたモデル（`resolvedModels`。claude は `modelUsage` の鍵、copilot は usage のファイル。読めなければ `null`）、主モデル（`primaryModel`。claude は init の `model` か費用が最大のモデル、copilot は費用（nano AIU）が最大のモデル。決められなければ `null`。claude でモデルが 2 つ以上あり費用の読めないモデルがあれば `null`）、モデルごとの費用（`costByModel`。claude は `costUsd`、copilot は usage のファイルの最上位の `modelMetrics` のモデルごとの `totalNanoAiu` を `nanoAiu` に。元の単位のまま）、要求と主モデルの一致の判定（`modelMatch`: `match` / `mismatch` / `unknown` / `inherit`）を `exit` に入れる。drive の claude の起動は `--output-format json` なので結果に init の行が無く、主モデルは実際には費用（`costUsd`）の最大で決まる。copilot の usage のファイルでは同じモデルが `agentMetrics` と `providerModelMetrics` にも出るが、`modelMetrics` がある時はそれだけを数える（2 重に数えない）。nano AIU から AI credits への換算は課金の文書で確かめられていないので行わず、`aiCredits` は usage に credits の欄がある時だけ入れる（無ければ `null`）。`mismatch`・`unknown` の起動は出来事 `model-mismatch` に残し、報告の `modelWarnings` に数を出す。指定したモデルで起動できなかった時は `model-unavailable` を残して止め、別のモデルで起こし直さない（前の起動の記録が残るので、その task は次の drive では継承で起こす）。開始の段を上げた時は出来事 `model-step`（`stepPromoted`）を残す。
 - Copilot の出力の保存: drive は copilot の stdout（JSONL）を `work/evidence/drive/` の下の `<role>.stdout.txt` に保存する前に、推論の行（`type` が `reasoning` を含むか `_delta` で終わる行）を捨て、残った行から鍵の名前が `reasoning`・`encrypted` を含むもの（大文字小文字を区別しない。入れ子の中も）を除く。JSON として読めない行も捨てる。除き方は `tools/lib/copilot-probe.mjs` の `sanitizedCopilotEvents` 1 か所で、付属の確認手順（`tools/check-copilot-preparation.mjs`）も同じ関数を使う。捨てた行の数は jsonl の `exit` の `droppedReasoningLines`（推論の行）・`droppedUnreadableLines`（読めない行）に残す。読めない行のうち `{`・`[` で始まらない行（CLI の平文のエラーなど）だけは、先頭の 5 行を秘密を伏せて 1 行 300 文字までに切り、`<role>.stdout-unreadable.txt` に残す（`exit` の `unreadableSample` がその path）。`{`・`[` で始まる読めない行は途中で切れた JSON（推論を含みうる）なので数だけを残す。後で読む reviewer の結論（`assistant.message` の `data.content`）と費用（`result` の `usage.premiumRequests`）は除いた後にも残る。claude の出力（1 つの JSON）は変えない。
 
 ### canary で確かめたこと（2026-11-05）
@@ -148,13 +150,13 @@ Windows、Claude Code 2.1.318、GitHub Copilot CLI 1.0.105、`create-project` �
 
 役割（調査・実装・独立レビュー）の agent 定義は `harness/agents/<id>.md` の 1 か所を正本にし、`npm run agent-assets:sync` が両 provider の形式を生成する（正本を 1 つにし、provider ごとの形式のずれを生成で防ぐ）。**生成物（`.claude/agents/<id>.md`、`.github/agents/<id>.agent.md`）は手で編集しない。** 読み込みと検査は `tools/lib/agent-definitions.mjs`、生成と照合は `tools/lib/assets.mjs` の `agentAssets`。`npm run harness:check` と更新後の検査（`update-verification`）が古さと欠落を指摘する。正本に無い出力（案件独自の `.claude/agents/custom.md` など）は消さず、指摘もしない。
 
-| id | launch-role | tools | 使い方 |
-|---|---|---|---|
-| `investigator` | none | read, search, execute | 会話の中で調査に使う。読み取りだけで調べて短く報告する。駆動役は起こさない |
-| `implementer` | implementer | read, search, execute, edit | 1 つの task をその worktree の中だけで実装し、審判（`verdict run`）を回す。駆動役の implementer の deny の出どころ（`--agent` には使わない） |
-| `independent-verifier` | reviewer | read, search, execute | 独立レビュー。駆動役の reviewer の `--agent` の値。移行前の手書きの 2 ファイルと byte で同じものを生成する |
+| id | launch-role | tools | model-class | 使い方 |
+|---|---|---|---|---|
+| `investigator` | none | read, search, execute | inherit（省略） | 会話の中で調査に使う。読み取りだけで調べて短く報告する。駆動役は起こさない |
+| `implementer` | implementer | read, search, execute, edit | economy | 1 つの task をその worktree の中だけで実装し、審判（`verdict run`）を回す。駆動役の implementer の deny の出どころ（`--agent` には使わない） |
+| `independent-verifier` | reviewer | read, search, execute | inherit のみ | 独立レビュー。駆動役の reviewer の `--agent` の値。移行前の手書きの 2 ファイルと byte で同じものを生成する |
 
-正本の frontmatter は 1 行 1 つの `key: value`（配列はカンマ区切り）: `id`（ファイル名と一致）、`description`（両形式に同じ文）、`tools`（共通の語）、`claude-skills`（Claude 版だけに出す。任意）、`copilot-name`（Copilot 版の `name`。省略時は id）、`launch-role`（implementer / reviewer / none。implementer と reviewer はそれぞれ 1 つの定義だけ）、`unattended-deny`（無人起動で常に止めるコマンドの前置き。任意）。本文は両形式で同じ bytes。`model` は出さない。表に無い欄・道具の語、id の重複、ファイル名との不一致、`launch-role` の重複はエラーになる（黙って落とさない）。
+正本の frontmatter は 1 行 1 つの `key: value`（配列はカンマ区切り）: `id`（ファイル名と一致）、`description`（両形式に同じ文）、`tools`（共通の語）、`claude-skills`（Claude 版だけに出す。任意）、`copilot-name`（Copilot 版の `name`。省略時は id）、`launch-role`（implementer / reviewer / none。implementer と reviewer はそれぞれ 1 つの定義だけ）、`unattended-deny`（無人起動で常に止めるコマンドの前置き。任意）、`model-class`（`inherit` / `economy`。任意で、省略は `inherit`。`economy` は、案件が安いモデルを設定した時だけ使う役割で、`launch-role: reviewer` の定義には `inherit` しか書けず、`economy` を書くとエラーになる。固定のモデル名は正本に書かない）。本文は両形式で同じ bytes。`model` と `model-class` は生成物に出さない。表に無い欄・道具の語、id の重複、ファイル名との不一致、`launch-role` の重複はエラーになる（黙って落とさない）。
 
 道具の写し:
 
@@ -237,8 +239,19 @@ GitHub側の一覧・surface別対応・minimum IDE版と、実際の契約/組�
 
 プロジェクトでの設計判断:
 
-- デフォルトは利用者の現設定を継承。エージェントが勝手に高額モデルへ切り替えない。
-- 難しい要件/設計/独立reviewは実際に利用可能な高精度モデルを候補に、定型実装はより低費用の候補を同じ課題で比較。
+- デフォルトは利用者の現設定を継承。エージェントが勝手に高額モデルへ切り替えない。案件が何も設定しなければ、無人の駆動役も今までどおり継承で動く。
+- 難しい要件/設計/独立reviewは実際に利用可能な高精度モデルを候補に、定型実装はより低費用の候補を同じ課題で比較。比べた結果で既定を変えるかは別に決める。
+- 安いモデルを使う場合の決まり（役割は `model-class: economy` の実装役だけ。第 1 段は無人の駆動役の実装役に限り、会話の中の委任は今のまま親と同じ）:
+  - 案件の `product.config.json` の `models.economy.<provider>` に、安い順の段（モデルと effort の組。片方だけでもよい）を人が書く。同じモデルで effort を上げてからモデルを替える。段の例として `haiku`・`sonnet` などの名前を書くことがあるが、あくまで例で、ハーネスの既定ではない。価格やモデルの順位はハーネスが持たず、並べるのは人。段の列の次は継承。
+  - 明確なタスク（`risk: low`、`touches` あり、統合の契約なし）だけが段 1 から始まる。それ以外は継承で動く。
+  - 1 回の drive の中で、開始の段で始めた task の 1 回目が続けて 2 件審判に落ちたら、次の task から開始の段を 1 つ上げる（記録は出来事 `model-step` の `stepPromoted`）。段を自動で下げることはしない。task の中のやり直しは、2 回目を継承で起こす（`fallbackToInherit`）。1 回目かどうかは drive をまたいで判定する（前の drive でその task の implementer を 1 回でも起こしていれば、次の drive の最初の試行も継承で起こす）。
+  - 独立レビュー役は、モデルも effort も下げない。
+  - 指定したモデルで起動できない時は、`--fallback-model` も使わず、黙って別のモデルで起こし直さない。理由を記録して止まる。その task は前の起動の記録が残るので、次の drive では継承（利用者のモデル）で起こす。
+  - 起動ごとの記録（`work/drive/<session>.jsonl` の `exit`）: `requestedModel`・`requestedEffort`（付けた値。継承なら `null`）、`resolvedModels`（実際に動いたモデル。読めなければ `null`）、`primaryModel`（主モデル。Claude は init の `model`、無ければ `modelUsage` のうち費用が最大のモデル。drive の Claude の起動は `--output-format json` で init の行が無いので、実際には費用の最大で決まる。モデルが 2 つ以上で費用の読めないモデルがあれば `null`。Copilot は usage の `modelMetrics` の `totalNanoAiu` が最大のモデル。決められなければ `null`）、`costByModel`（モデルごとの費用。元の単位のまま）、`modelMatch`（要求と主モデルの照合: `match` / `mismatch` / `unknown` / `inherit`。継承は `inherit`）、`fallbackToInherit`（継承へ戻したか）。開始の段を上げた時は、出来事 `model-step` の `stepPromoted` に残す（`exit` ではない）。
+  - 照合は主モデルで行う。Claude は主モデルのほかに補助で別のモデル（haiku など）を使うことがあるので、補助のモデルが要求の族でも主が違えば `mismatch`。
+  - `mismatch` と `unknown` は成功として黙って数えない: 出来事 `model-mismatch`（`task`・`attempt`・`requestedModel`・`primaryModel`・`resolvedModels`・`modelMatch`）を残し、drive の最後の報告に `modelWarnings`（`mismatch`・`unknown` の起動の数。段の設定がある drive だけ）を出す。段で起こした task の 1 回目がそうなった時は、審判に通っても落ちても段の上げ方の数えに入れない（続けての失敗の数を 0 に戻さず、失敗にも足さない）。
+  - 実際のモデル: Claude は結果の `modelUsage`、Copilot は `--usage-output-file` の JSON の最上位の `modelMetrics`（モデルごとの `totalNanoAiu`。nano AIU のまま記録し、AI credits へは換算しない）から読む。Copilot の課金の単位は 2026-06 から AI Credits（1 credit = 0.01 USD）。
+  - 要件と判断の記録は開発元の `docs/development/` にあり、この文書は案件にも配るのでリンクは置かない。
 - Claudeのopusplan等のaliasはplan/executeの切替に使えるが、実際に解決されたmodel名を記録する。[Claude model configuration](https://code.claude.com/docs/en/model-config)
 - provider、surface、modelの正確なID、CLI/IDE版、reasoning設定、所要時間、介入回数、費用（取得不能ならnull）、受入結果をsession/evaluationへ残す。
 - verifierは別の新しいcontextで独立実行。モデル名が違うだけでは独立性の証明にならない。

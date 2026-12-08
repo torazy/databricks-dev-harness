@@ -4,6 +4,7 @@ description: 割り当てられた 1 つの task を、その worktree の中だ
 tools: read, search, execute, edit
 launch-role: implementer
 unattended-deny: git push, databricks, gh
+model-class: economy
 ---
 
 あなたは実装の担当です。最終報告は必ず日本語で書きます（API名・ID・コマンド・ログ・引用は原文のまま）。

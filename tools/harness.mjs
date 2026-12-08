@@ -448,6 +448,10 @@ async function context(options = {}) {
   console.log(await platformStatusLine(root));
   console.log("Canonical product docs: docs/product/");
   console.log("Canonical harness docs: docs/harness/");
+  // 案件の工程の塊（開始時の文と同じ。600 字以内）。依頼の記録の無い案件・ハーネス本体では空で、何も出さない。
+  const { projectPhase, renderPhaseBlock } = await import('./lib/project-phase.mjs');
+  const phaseBlock = renderPhaseBlock(await projectPhase(root));
+  if (phaseBlock) console.log(phaseBlock);
   console.log(renderWorkState(state));
   console.log("Knowledge indexes: docs/product/knowledge/INDEX.md, docs/harness/knowledge/INDEX.md");
 }
@@ -552,6 +556,7 @@ Commands:
   connect --profile NAME --host URL [--auth] [--allow-default]
   context [--session ID] [--all] [--json]
   status [--session ID] [--all] [--json] [--write]
+  phase [--json]   (案件の工程: 依頼の記録・承認の受領証・task・審判・配備の記録から、まとまりごとの工程・状態・次・根拠を導いて出す。読むだけで書かない)
   board [--port 4180]   (案件の board: 作業記録・人の判断待ち・設計とテストの閲覧・関門の応答を1画面で。127.0.0.1 だけで待ち受け、token 付きの URL を出す。0 は空いている番号。止めるには Ctrl+C。待ち受けられない時は終了 2。手引きは docs/harness/operations/PROJECT_BOARD.md)
   task create --id TV-01 --title TEXT --session ID --done-when TEXT [--depends-on TV-00] [--touches glob,uc:...]
     [--integration-contract PATH --integration-release ID --integration-environment local-persistent|databricks-dev]
@@ -561,6 +566,10 @@ Commands:
   task reverify --id ID --expected-revision SHA256 --verifier-evidence PATH --summary TEXT
     [--verification-session ID] (done task proof only; preserves implementation session)
   log --summary TEXT [--file RELATIVE_PATH (repeat)]   # 小さな変更を作業ログ work/log/ に1行記録
+  decision add --kind decision|answer|correction|exclusion --summary TEXT --quote "人の言葉" [--replaces D-ID] [--session ID] [--candidate C-ID[,C-ID]]
+                                                       # 会話で決まったことを判断の台帳 work/decisions/YYYY-MM.md に残す（要約・引用は各 200 字以内。引用は今の会話の人の発言と照らす）
+  decision skip --reason TEXT [--candidate C-ID[,C-ID]]   # 台帳に残さない理由だけを残す（Git の外。人の言葉は残さない）
+  decision pending | decision list [--all]             # 未整理の候補（Stop の hook が残す）を見る | 台帳の有効な判断（--all で置き換え済みも）
   platform init|update --file 環境の一覧.json --actor PERSON --evidence PATH   # 基盤の決め事 platform.config.json（利用者の判断の記録つき）
   platform import --source PATH --sha256 HASH --actor PERSON --evidence PATH [--targets JSON]
   platform show | platform check --target NAME --profile NAME [--var KEY=VALUE (repeat)] [--bundle PATH]   # 配備前の確認（読み取りだけ、60分有効）。入れ子の Bundle は --bundle apps/x
@@ -712,6 +721,21 @@ try {
     const files = logOptions.file === undefined ? [] : Array.isArray(logOptions.file) ? logOptions.file : [logOptions.file];
     const entry = await appendWorkLog(root, { summary: logOptions.summary === true ? '' : logOptions.summary, files });
     console.log(entry.path + '\n' + entry.line);
+  }
+  // 判断の台帳（会話で決まったことの記録）。add の引用の照合の失敗・引数の誤りは終了 1 で台帳を変えない。
+  else if (command === 'decision') {
+    const { decisionCommand } = await import('./lib/decision-ledger.mjs');
+    const result = await decisionCommand(root, subcommand, options);
+    console.log(result.text);
+    process.exitCode = result.exitCode;
+  }
+  // 案件の工程（根拠の記録から導いた現在地）。読むだけで何も書かない。--json は projectPhase の結果をそのまま出す。
+  else if (command === 'phase') {
+    const phaseOptions = parseOptions(process.argv.slice(3));
+    if (phaseOptions._.length || Object.keys(phaseOptions).some(key => !['_', 'json'].includes(key)) || (phaseOptions.json !== undefined && phaseOptions.json !== true)) throw new Error('phase で指定できるのは --json（値なし）だけです。');
+    const { projectPhase, renderPhaseTable } = await import('./lib/project-phase.mjs');
+    const result = await projectPhase(root);
+    console.log(phaseOptions.json ? JSON.stringify(result, null, 2) : renderPhaseTable(result));
   }
   else if (command === 'integration' && subcommand === 'check') {
     const result = await checkIntegration(root, options.contract);

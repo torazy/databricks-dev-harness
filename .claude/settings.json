@@ -1,4 +1,5 @@
 {
+  "statusLine": { "type": "command", "command": "node tools/agent-hook.mjs statusline --provider claude" },
   "hooks": {
     "SessionStart": [
       {

@@ -500,7 +500,11 @@ test("駆動役（drive）の手引き・コマンド一覧・skill に drive �
   assert.match(providers, /### canary で確かめたこと（2026-11-05）[\s\S]*Claude Code 2\.1\.318[\s\S]*GitHub Copilot CLI 1\.0\.105/);
   assert.match(providers, /### まだ確かめていないこと[\s\S]*reviewer の結論の受け渡し[\s\S]*event log[\s\S]*VS Code/);
   for (const row of ["claude / implementer", "claude / reviewer"]) assert.match(providers, new RegExp(`^\\| ${row} \\| [^\\n]*--permission-mode dontAsk --allowedTools `, "m"), row);
-  for (const row of ["copilot / implementer", "copilot / reviewer"]) assert.match(providers, new RegExp(`^\\| ${row} \\| [^\\n]*--no-remote-export\` \\|`, "m"), row);
+  // copilot の 2 行は実際のモデルを読むための --usage-output-file で終わる。段のモデルと effort の旗は implementer の行だけ。
+  for (const row of ["copilot / implementer", "copilot / reviewer"]) assert.match(providers, new RegExp(`^\\| ${row} \\| [^\\n]*--no-remote-export --usage-output-file <file>\` \\|`, "m"), row);
+  assert.match(providers, /^\| claude \/ implementer \| [^\n]*\[--model <段のモデル>\] \[--effort <段の effort>\]/m);
+  assert.match(providers, /^\| copilot \/ implementer \| [^\n]*\[--model <段のモデル>\] \[--reasoning-effort <段の effort>\]/m);
+  assert.doesNotMatch(providers, /^\| (?:claude|copilot) \/ reviewer \| [^\n]*(?:--model|--effort|--reasoning-effort|--fallback-model)/m, "独立レビューの行にモデルと effort の旗を書かない");
   assert.doesNotMatch(providers, /^\| (?:claude|copilot) \/ [^\n]*(?:--permission-mode default|--no-remote )/m, "表に default・--no-remote を残さない");
   assert.match(providers, /既定 30/);
   assert.match(providers, /GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS=true/);

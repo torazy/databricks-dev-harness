@@ -183,6 +183,13 @@ npm run scaffold -- apply --plan work/scaffolds/PLAN_ID.json --yes
 
 タスク一覧・現在地・focus付き再開は[TASK_VISIBILITY](TASK_VISIBILITY.md)を参照。通常はagentが`task create/update`を操作し、`status`の同じ記録からチャットの一覧を返す。`context --session ID`は読み取りのみ、`status --write`だけが`work/STATUS.md`を生成する。
 
+案件の工程: `node tools/harness.mjs phase` は、案件全体の工程（要件定義・設計・実装・試験・リリース）と、まとまり（依頼の記録 `docs/product/intake/<id>/` と、それに結び付く作業記録・task・審判）ごとの工程と状態（進行中・人の承認待ち・済み）、今やっていることと次を、人が読む表で出す。`phase --json` は同じ結果を JSON で出す。どちらも読み取りだけで何も書かない。工程は人の承認の受領証（`work/approvals/`）・依頼の記録・task・審判・配備の記録から導き、`intake.json` の状態の欄や作業記録の `phase` の欄は使わない（工程は根拠が増えると進み、手で書いて進めるものではない）。依頼の記録の無い案件では工程は「無し」。同じ工程は会話の開始時の文と依頼ごとの抜き書きにも出る。要件の承認（`product-intent` の受領証）がまだのまとまり（その作業記録が閉じていないもの。進行中・承認待ちの両方。受領証の取り消しを含む）がある間、編集ツールで `docs/`・`work/` の外の製品のファイルを書こうとすると、対話では確認が出て人が決め、無人の実行（`loop`・`drive`）では止まる。ただし drive が起こす子（作業記録の ID がある）では止めない（drive は起動の前に、その作業記録の要件の承認を確かめている）。画面の試作の承認（`ui-mock`）待ちの間は止めない（試作は製品のコードに書いてから `approval create --gate ui-mock` で承認を受ける）。取りやめた依頼は、人が決めて `node tools/harness.mjs session close --id <作業記録> --outcome superseded --summary "取りやめ"` で作業記録を閉じると確認から外れる（要件の関門が保留のままでも閉じられる）。
+
+```text
+node tools/harness.mjs phase
+node tools/harness.mjs phase --json
+```
+
 `task coverage --session ID` は読み取りだけで、要件の受入条件ごとに task の無い ID（`withoutTasks`）と cancelled の task だけの ID（`onlyCancelled`）を JSON で返す。session をまたいで同じ要件の task を数える（[タスクと現在地の運用](TASK_VISIBILITY.md)の「受入条件ごとの task の網羅」）。
 
 `task create --touches apps/sales/**,uc:main.sales.orders,screen:UI-01` は、その task が触る範囲（ファイルの glob・`uc:catalog.schema.table`・`screen:UI-NN`。触らない時は `uc:none`・`screen:none`）を宣言する。1 回で渡しても `--touches` を繰り返して渡しても、カンマはブレース `{}` の外だけで割る（`src/{a,b}/**` は 1 件）。変更は `planned` / `blocked` の間だけ（`task update --touches`）。欄の無い旧 task は `[]`（宣言なし）として読む。形の検査はしない。駆動役は 3 種類を全部宣言して交わらない task だけを同時に起こし、宣言が欠ける・判定できない形の task は 1 本だけで走らせる（書き方と判定できない形は[タスクと現在地の運用](TASK_VISIBILITY.md)）。
@@ -193,6 +200,32 @@ npm run knowledge:add -- --scope product --title "営業日境界" --body "業�
 ```
 
 通常はintake createが作ったsessionを使います。既存のaccepted requirementから別sessionを開始する場合はsession:startでリンクし、人の決定を示す証拠をapproval create --gate product-intentで記録してください（intakeを持つrequirementはintake approveを使います）。checkpointはsummaryとnextが必須。pending gateを飛ばしてimplementへ移せません。1 回の checkpoint の上限は `--summary`・`--next`・`--decision`・`--blocker` が各 500 字、`--evidence` が 1000 字です（空白を詰めた後の、Unicode の文字（コードポイント）単位の数。ふつうの日本語 1 字は 1。濁点が分かれた仮名や結合する絵文字は見た目より多く数えます）。超えると作業記録を書かずに拒み、欄・字数・上限を表示します（黙って切りません）。詳しい内容は task・`work/evidence/`・実行計画に置き、作業記録には参照（task の ID・ファイルのパス）だけを書いてください。上限は 1 回分だけで、作業記録の合計は抑えません。`context` と会話の開始時の表示に「記録の大きさ」が出て、64KB を超えると短くする案内が出ます（駆動役 `drive` が自分で書く停止の記録には上限を掛けません）。knowledgeはsource/confidence/適用範囲必須、既定90日後再確認。ファイル名は題から付けた `docs/product/knowledge/<題>.md`（例: `営業日境界.md`。日時は付けず、登録時刻は `recorded_at` に残る）で、同じ名前があれば `-2`、`-3` …を付けます。`--supersedes docs/product/knowledge/<旧い知見の題>.md`で旧項目をsupersededにしINDEXにも記録します。
+
+## 判断の台帳（decision）と会話の長さ・費用
+
+会話で決まったこと（判断・人の答え・訂正・やらないこと）を、案件の判断の台帳 `work/decisions/YYYY-MM.md`（Git で追跡）に 1 件ずつ残す道具です。エージェントが決まったターンのうちに使い、利用者には打たせません。作業記録の無い相談の会話でも使います。台帳の有効な判断（置き換え済みを除く新しい物から、やらないことと訂正を先に）と未整理の候補の件数は、次の会話の開始時の文に渡ります。
+
+```text
+node tools/harness.mjs decision add --kind decision|answer|correction|exclusion --summary "200 字以内の要約" --quote "人の言葉そのまま" [--replaces <判断の番号>] [--session <作業記録 ID>] [--candidate <候補の番号>[,<番号>]]
+node tools/harness.mjs decision skip --reason "記録が要らない理由" [--candidate <候補の番号>[,<番号>]]
+node tools/harness.mjs decision pending
+node tools/harness.mjs decision list [--all]
+```
+
+- `decision add`: 種類（`decision` 判断・方針、`answer` 問いへの人の答え、`correction` 訂正、`exclusion` やらないこと・範囲外）・要約・人の言葉を必ず渡します。人の言葉は、今の会話の記録の人の発言と字面で照らし、照らせない時（合わない・会話の記録が読めない）と要約が 200 字を越える時は失敗して台帳を変えません。前の判断を取り消す時は `--replaces` にその番号を渡します（古い判断は消さず「置き換え済み」になります）。開いている作業記録があれば `--session` でその ID を添えます。`--candidate` を付けた時は、人の言葉を今の会話ではなく、候補の元の発言（候補が持つ会話の記録の場所と発言の識別子）と照らすので、前の会話の候補も次の会話から台帳へ移せます。複数の候補を渡した時は候補ごとに照らし、1 つでも引用が合わない（照らせない）候補があれば全体を断って台帳も候補も変えません。断る文に照らせなかった候補の番号が出るので、その候補は `--candidate` から外し、別の引用で `decision add --candidate` するか `decision skip --candidate` で片付けます。元の会話の記録がもう無い時は断られるので、`decision skip --candidate` で理由を残して片付けます。
+- `decision skip`: 印のある発言だったが記録が要らないと判断した時に、理由だけを残します。人の言葉は残しません。
+- `decision pending`: 未整理の候補（書き漏れを hook が見つけたが書かれなかった物）を見ます。候補には人の言葉が入っていないので、会話の記録が残っていれば該当の発言を読んで見せ、無ければ元の会話の記録が無いことを示します。1 件ずつ `decision add` か `decision skip` で片付けます。
+- `decision list`: 有効な判断を一覧にします。`--all` で置き換え済みも出します。
+
+書き漏れの検出: 終了時の hook（Stop）が、そのターンの人の発言に 4 種類の印（訂正・やらないこと・判断・答え）を見つけ、`decision add` も `decision skip` も無ければ、止めずに人の言葉を含まない候補（番号・種類・発言の識別子・時刻・会話の ID・会話の記録の場所）を残します。未整理の候補が 3 件以上になった時と、区切り（作業記録の checkpoint）で候補がある時だけ 1 回止め、まとめて片付けを求めます（`decision add … --candidate <番号>`・`decision skip --candidate <番号> --reason "..."`）。止めるのは終了時だけで、道具を使う前・編集の前には止めません。前に止めた時から人の新しい発言が無ければ、同じ会話で再び止めません（2 回目の終了の合図を持たない provider でも止め続けない）。相づち・礼だけの短い発言（「はい」「ありがとう」「了解」「OK」「助かります」など）と、指示・了承の形を含まない状況の報告の短文（「エラーが出ました」「動いた」「画面が真っ白です」「500 が返る」など。「〜です」で終わる物は状態や不具合を表す語を含む時だけ）は判断の印にしません（直前の AI の文が問いなら答えの印になります）。「それでいいです」「大丈夫です」のような了承と、「いいね」「よろしく」「正しくは B です」「今回は見送りです」のような了承・短い宣言・訂正は判断の印になります。台帳への書き込みの有無は会話ごとに見ます。終了時の hook が来ないまま終わった会話（許可待ちの中断・閉じた）と、最後のターンで会話の記録が新しくなかった会話の分は、次の会話の開始時の hook が、残っている会話の記録の場所から同じ検出をかけて候補にし、開始時の文の件数に含めます（持ち時間に上限があり、越えたら打ち切ります）。見直すのは、会話の記録の場所と会話の記録がどちらも 10 分以上更新されていない会話（動いている別の会話のターンの途中の発言は、その会話の終了時の hook に任せる）で、場所の時刻が 7 日より古い会話は見ません（許可待ちのまま閉じた会話を翌日以降の開始でも拾います）。場所の記録はファイルの時刻が新しい物から 50 件だけ読みます。7 日以内でも、見直しが読む場所の記録は新しい物から 50 件までで、それより古い会話は見直しません。前に見た所から大きさの変わっていない会話は、中身を読まずに飛ばします。ハーネスを更新して初めて見直す時は、前から残っている会話を候補にせず、今の大きさを見た所として記録するだけにします。見直しの候補が別の会話で片付けられても、元の会話の終了時の hook は、その会話に台帳への書き込みが無ければ自分の発言を候補にします。
+
+会話の長さと費用: Claude Code では `.claude/settings.json` の statusLine が次のコマンドを動かします。
+
+```text
+node tools/agent-hook.mjs statusline --provider claude
+```
+
+入力の文脈の量と推定の費用（list 価格からの推定で、請求とは一致しない）を `.harness/runtime/usage/<会話の ID>.json`（Git の外）に残し、1 行の表示を返します。入力が壊れていても 0 で終わります。利用者が自分の statusLine を持つ時は、`.harness/local.json`（Git の外の人ごとの設定）か `product.config.json` の `session.statusLineChain` にそのコマンド（文字列か `[実行するもの, 引数...]` の配列）を書くと、その表示の後ろにつなげて出します（環境変数 `HARNESS_STATUSLINE_CHAIN` が先）。案件の `.claude/settings.json` の statusLine は利用者の `~/.claude/settings.json` の statusLine より優先されるので、更新の後に自分の表示が消えた時はここに書きます。閾値は同じ節の `session.thresholds`（`contextTokens` 既定 150000、`costIncreaseUsd` 既定 2、`humanTurns` 既定 20）で変えられます。statusLine の値が無い時（VS Code の Copilot など）は、会話の記録の大きさからの推定になります。値が閾値を越え、区切り（作業記録の checkpoint）で、未整理の候補が無い時だけ、終了時の hook が止めずに新しい会話を勧める 2 行を出します（区切りは、そのターンの人の発言より後に作業記録の checkpoint が書かれた時です。2 行目に台帳の有効な判断の件数を出し、0 件の時は `decision add` で残すよう促します）。受領には、止めた回数・残した候補の数・その時の未整理の候補の数も残します。エージェントは勧めが出る前に台帳と作業記録を書き終えておきます。
 
 ## Bounded loop
 

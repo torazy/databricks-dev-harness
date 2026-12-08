@@ -11,7 +11,8 @@ description: 自然言語の依頼を、このリポジトリのDatabricks開発
 
 1. `AGENTS.md` を読み、`node tools/harness.mjs context` で進行中の作業記録（session）を見る。依頼に合う記録を選ぶ。最新というだけで選ばない。
 2. 依頼の種類を推定する: `node tools/harness.mjs route --prompt "依頼の要約"`。対象の種類: `node tools/harness.mjs workload resolve --prompt "依頼の要約"`。推定は手がかりであり、明示された意図とリポジトリの事実を優先する。誤っていれば `--workload` / `--without` で直す。
-3. 相談・調査・状況確認だけなら、読んで答える。作業記録・task・承認は不要。拒否された複合シェルは調査の禁止ではない（読み取り専用ツールを使う）。
+3. 相談・調査・状況確認だけなら、読んで答える。作業記録・task・承認は不要。ただし会話で決まったこと（判断・人の答え・訂正・やらないこと）は判断の台帳に残す（5 節）。拒否された複合シェルは調査の禁止ではない（読み取り専用ツールを使う）。
+4. 開始時の文に台帳の判断や未整理の候補が出ていたら、それを前提に進め、候補は先に片付ける（`decision pending` で見て、`decision add` か `decision skip`）。
 
 ## 2. 修正の大きさを決める
 
@@ -37,6 +38,7 @@ description: 自然言語の依頼を、このリポジトリのDatabricks開発
 - 新しい製品・機能のざっくりした依頼: `define-work`。`node tools/harness.mjs intake create --title "..." --summary "..."` で要件・設計・計画・作業記録のたたき台を作る。確認した対象の種類は `--workload` で渡し、APIだけなら `--without rich-app`。添付資料は `--source` で登録し、中身は自分で読む。
 - 画面: `mock-ui`。Databricks Apps と実際の部品で作る。見た目だけ似せたHTMLで承認を取らない。
 - 実装: `build-work`。調査・障害: `investigate-work`。レビュー: `review-work`。配備: `release-work`（本番は人が実行する）。
+- 案件の工程（要件定義・設計・実装・試験・リリース）は開始時の文と `node tools/harness.mjs phase` で見る。工程は承認の受領証・task・審判・配備の記録から自動で進むので、手で書かない。要件の承認（`product-intent` の受領証）がまだのまとまりがある間に `docs/`・`work/` の外の製品のファイルを編集すると確認が出る。通すかは人が決める（要件の承認を求めるか、小さな修正として通してもらう）。画面の試作の承認待ちの間は確認が出ないので、試作は製品のコードに書いてよい（本番のデータにはつながない）。取りやめると人が決めた依頼は `node tools/harness.mjs session close --id <作業記録> --outcome superseded --summary "取りやめ"` で閉じると確認から外れる（AI が自分で取りやめと決めない）。
 - 続きの依頼: 既存の要件・設計・計画・作業記録を読み、今の段階から続ける。最初からやり直さない。1つの依頼に複数の項目があれば、全部を task か実行計画（`work/plans/`）に残し、未着手の項目を落とさない。作業記録の「次の作業」には参照（task の ID・計画のパス）だけを書く（作業記録は checkpoint のたびに増え、膨らむと読み込みが重くなる）。別件の質問に答えた後は、元の作業に戻る。
 - まとまった作業（中・大）: taskで進みを管理する（`docs/harness/operations/TASK_VISIBILITY.md`）。区切りでは「task・今やっていること・次・待ち」を短く伝える。記録上の `running` は実行中の証明ではない。
 - task を依存順に無人で回す（駆動役）: 要件（`product-intent`）と審判（`verdict-contract`）が承認済みで、`verdict status --session S` が stale でなく、作業ツリーが `main` / `master` 以外の依頼の枝で `work/` の外に未 commit が無く、task の `done_when` に審判の AC があれば、`node tools/harness.mjs drive --session S` で回せる。task ごとに `tmp/worktrees/<TASK>` で implementer を起こし、審判に合格した実装だけを依頼の枝へ入れ、別プロセスの独立 reviewer で done にし、全部終われば全件の審判と統合契約を確かめて人の確認待ちで止まる。利用者に頼まれた時だけ使う。まず `--dry-run` で前提と「次に起こす task」「起動引数」を見せる。`--once` は task を 1 つ done にして止まる。touches に 3 種類（ファイル・`uc:`・`screen:`。触らない種類は `uc:none`・`screen:none`）を全部書き、交わらず依存の無い task は、`--max-parallel N`（1〜4、既定 2）まで同時に実装させる（同時に進むのは実装と worktree での審判だけで、依頼の枝への merge から done までは 1 本ずつ）。1 種類でも欠けた task は 1 本ずつ走る（task の作り方は `build-work`）。1 本ずつにしたい時は `--max-parallel 1`（`--once` も 1 本ずつ）。`--dry-run` は次に同時に起こす組と、起こせない task の理由も出す。上限は `harness.config.json` の `loop`（反復・壁時計・1 プロセスの時間。同時の起動もそれぞれ 1 回の反復と数える）と `--max-usd` / `--max-ai-credits`、予算台帳があればそれも使う。`--max-usd` / `--max-ai-credits` は 1 回の起動あたりなので、並行の時は同じ時間に使う額が最大で N 倍になる（台帳の総額の上限は変わらない）。費用を抑えたい時は N を下げる。provider の起動引数は canary（Claude Code 2.1.318 / Copilot CLI 1.0.105、Windows）で実 CLI に合わせた形（残りは `docs/harness/operations/PROVIDER_COMPATIBILITY.md`）。
@@ -47,7 +49,9 @@ description: 自然言語の依頼を、このリポジトリのDatabricks開発
 
 ## 5. 記録を残す
 
-- 会話は記憶ではない。区切り・引継ぎ・終了の前に、作業記録へ「確認した事実・判断・証拠の場所・止まっている理由・次の作業」を短く残す: `node tools/harness.mjs session checkpoint --id 作業記録ID --summary "..." --next "..."`。1 回の上限は要約・次・判断・停止理由が各 500 字、証拠が 1000 字で、超えると書かれずに拒まれる。詳しい内容は task・`work/evidence/`・実行計画に置き、作業記録には参照だけを書く。
+- 会話は記憶ではない。区切り・引継ぎ・終了の前に、作業記録へ「確認した事実・判断・証拠の場所・止まっている理由・次の作業」を短く残す: `node tools/harness.mjs session checkpoint --id 作業記録ID --summary "..." --next "..."`（工程は書かない。4 節）。1 回の上限は要約・次・判断・停止理由が各 500 字、証拠が 1000 字で、超えると書かれずに拒まれる。詳しい内容は task・`work/evidence/`・実行計画に置き、作業記録には参照だけを書く。
+- 会話で決まったこと（判断・人の答え・訂正・やらないこと）は、作業記録の有無にかかわらず、決まったターンのうちに判断の台帳へ 1 件ずつ残す: `node tools/harness.mjs decision add --kind decision|answer|correction|exclusion --summary "200 字以内の要約" --quote "人の言葉そのまま"`。前の判断を取り消す時は `--replaces` を添える。記録が要らないと判断した時は `decision skip --reason "..."`。人の言葉は会話の中の人の発言と字面で照らされ、合わなければ拒まれる。書き漏れがあると、終了時に hook が人の言葉を含まない候補を自動で残す（その時は止めない）。候補が 3 件たまった時と区切り（作業記録の checkpoint）の時に 1 回だけ止めて、まとめて片付けを求める（`decision add … --candidate <番号>` か `decision skip --candidate <番号> --reason "..."`）。`--candidate` を付けた add は、人の言葉を候補の元の発言と照らすので、前の会話の候補も片付けられる。残った候補と、終了時の hook が来なかった前の会話の分は、次の会話の始めに片付けを求められる。
+- 会話が長くなると、区切り（そのターンの作業記録の checkpoint）の時に hook が新しい会話を勧める 2 行を出す。人が新しい会話へ移れば、台帳の判断と作業記録の現在地が開始時に渡る。勧めに合わせて、区切りの前に台帳と作業記録を書き終えておく。
 - 作業記録が無い変更は `node tools/harness.mjs log --summary "..." --file 主なファイル`（3件以下は自動で残るので説明を足したい時だけ。3件を超える時は終了前に書く）。開いている作業記録がある時の3件を超える変更は、その作業記録へ checkpoint で残す（`log` では済まない）。記録のためだけに作業記録を作らない。
 - 文書の書き方は `docs/harness/operations/DOCUMENTATION_STANDARD.md`。推測・会話の生ログ・秘密情報は残さない。再利用できる確かな知見だけを knowledge へ昇格する。
 - 長い自律実行（loop・headless）は明示的に頼まれた時だけ使い、`docs/harness/operations/CLI_REFERENCE.md` の上限と停止条件に従う。

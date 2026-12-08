@@ -120,6 +120,14 @@ function quoteMatch(quote, text) {
   return quoted && (compact(full).includes(quoted) || joined.includes(quoted)) ? 'partial' : null;
 }
 const ACCEPTED_KINDS = new Set(['full', 'line', 'sentence']);
+// 決まった 1 つの人の発言 text に、引用 quote があるか（照合の決まりは verifyHumanQuote と同じ）。
+// 戻り値: 通る形なら 'full'|'line'|'sentence'、一部だけなら 'partial'、無ければ null。判断の台帳が、候補の発言で引用を照らす時に使う。
+export function humanQuoteKind(quote, text) {
+  const normalized = normalizeText(quote);
+  if (typeof quote !== 'string' || !stripEnd(normalized)) return null;
+  return quoteMatch(normalized, text);
+}
+export const ACCEPTED_QUOTE_KINDS = Object.freeze([...ACCEPTED_KINDS]);
 
 // ---- 会話の記録の行の読み方 ----
 
