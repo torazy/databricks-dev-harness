@@ -221,6 +221,14 @@ test("形 3 の要件の正本の組がある案件でも、小さな修正の�
   await cp(join(repository, "tests/fixtures/requirements-v3"), dir, { recursive: true });
   await writeRequirementViews(dir, { tier: 2 });
   await put(root, "docs/product/intake/R-001/intake.json", { id: "R-001", tier: 2, createdAt: "2026-12-01T00:00:00Z" });
+  // 承認された要件の無い案件では、小さな修正の依頼も要件定義へ回る（言い方によらない）。
+  for (const provider of ["claude", "copilot"]) {
+    const { message } = route(root, provider, SMALL_FIX_PROMPT);
+    assert.match(message, /作業の入口の推定: define（skill: define-work）/, provider);
+    for (const word of [/正本/, /点検/, /回答の画面/, /承認の\s*1\s*枚/, /requirements (?:check|views|import)/, /doc_format/, /形\s*3/]) assert.doesNotMatch(message, word, provider);
+  }
+  // 承認された要件のある案件（依頼の記録を経ない承認の受領証）では、小さな修正の依頼は build のまま。
+  await put(root, "work/approvals/R-000-direct/product-intent.json", { schemaVersion: 1, sessionId: "R-000-direct", gate: "product-intent", decision: "approved", actor: "user", evidence: "試験", decidedAt: "2026-12-01T00:00:00Z", artifactHashes: {} });
   for (const provider of ["claude", "copilot"]) {
     const { message, focus } = route(root, provider, SMALL_FIX_PROMPT);
     assert.equal(focus.length, 0, message);
@@ -228,6 +236,21 @@ test("形 3 の要件の正本の組がある案件でも、小さな修正の�
     assert.match(message, /小さな修正は要件が無くても直してよい/);
     assert.ok(message.length <= SMALL_FIX_CONTEXT_LIMIT, `${provider}: ${message.length} 字`);
     for (const word of [/正本/, /点検/, /回答の画面/, /承認の\s*1\s*枚/, /requirements (?:check|views|import)/, /doc_format/, /形\s*3/]) assert.doesNotMatch(message, word, provider);
+  }
+});
+
+// 新しい製品を作る依頼は、両 provider で要件定義（define-work）の入口と、問いを出して答えを待つ案内を受け取る。小さな修正の依頼は build のまま。
+test("新しい製品を作る依頼の差し込みは define-work を推定し、問いを出して答えを待つ案内を出す。小さな修正は build のまま", async t => {
+  const root = await fixture(t);
+  for (const provider of ["claude", "copilot"]) {
+    for (const prompt of ["地域別の売り上げ分析アプリを作りたい", "売り上げ分析のアプリを作って"]) {
+      const { message } = route(root, provider, prompt);
+      assert.match(message, /作業の入口の推定: define（skill: define-work）/, `${provider}: ${prompt}`);
+      assert.match(message, GATE, `${provider}: ${prompt}`);
+      assert.match(message, /define-work で問い、答えを待つ/, `${provider}: ${prompt}`);
+      assert.doesNotMatch(message, /define-work の案で人の判断を待つ/, `${provider}: ${prompt}`);
+    }
+    assert.match(route(root, provider, SMALL_FIX_PROMPT).message, /作業の入口の推定: build（skill: build-work）/, provider);
   }
 });
 

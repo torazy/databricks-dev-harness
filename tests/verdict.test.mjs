@@ -10,7 +10,7 @@ import process from "node:process";
 import { parseFrontmatter, readJson, exists } from "../tools/lib/shared.mjs";
 import { runVerdictCommand, runVerdictWithoutRecord, readVerdict, verdictFile, verdictAcStatus, verdictArtifacts, approvedVerdictContract, checksSha256, contractDrift, frozenVerdictArtifacts, _internal } from "../tools/lib/verdict.mjs";
 import { validateSchema, validateDurableArtifacts } from "../tools/lib/schema.mjs";
-import { createApproval } from "../tools/lib/approval.mjs";
+import { approveViaBoard } from "./helpers/approval-route.mjs";
 import { createTask } from "../tools/lib/tasks.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -50,7 +50,7 @@ async function fixture(t, { tools = false } = {}) {
 const verdict = (root, sub, ...rest) => runVerdictCommand(root, sub, rest);
 const add = (root, ac, kind, argv, extra = []) => verdict(root, "check", "add", "--session", "S-1", "--ac", ac, "--kind", kind, ...extra, "--", ...argv);
 const withFile = (name) => ["--file", `tests/${name}.test.mjs`]; // test / e2e / benchmark は files が空だと --expect-fail と承認を通らない
-const approve = (root) => createApproval(root, { session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
+const approve = (root) => approveViaBoard(root,{ session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
 async function readyForApproval(root) {
   await verdict(root, "init", "--session", "S-1");
   await add(root, "AC-01", "test", fail, withFile("ac-01"));
@@ -834,4 +834,102 @@ test("CLI: node tools/harness.mjs verdict は JSON を標準出力に返し、fa
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /審判: 既に審判の記録があります/);
   assert.equal(cli("nonsense").status, 2);
+});
+
+// ---- 形 3 の要求ごとのテスト仕様（まとまりに属する物だけを読み、承認でファイルごと凍結する） ----
+// 材料は tests/fixtures/requirements-v3 の写し。まとまり「発送の登録」の REQ-10（AC-20）と、まとまり「注文の受付」の REQ-14（AC-90）を
+// 要求の文書へ移し、要求ごとのテスト仕様を 1 本ずつ置く。旧い名前の仕様書（requirement が「発送の登録」を指す）も置く。
+const SET = "docs/product/requirements";
+const UNIT_DOC = `${SET}/10-発送の登録.md`;
+const REQ10_DOC = `${SET}/要求/REQ-10-発送されていない注文が目立つ.md`;
+const REQ14_DOC = `${SET}/要求/REQ-14-取引先を登録できる.md`;
+const SPEC_REQ10 = "docs/product/tests/REQ-10-発送されていない注文が目立つ-テスト仕様.md";
+const SPEC_REQ14 = "docs/product/tests/REQ-14-取引先を登録できる-テスト仕様.md";
+const SPEC_OLD = "docs/product/tests/発送-テスト仕様.md";
+const DESIGN_FN05 = "docs/product/functions/FN-05-発送待ちの一覧.md";
+const REQ10_ROW = "| 受付から日数がたっても発送されていない注文が目立つ | REQ-10 | 機能 | 重要 | 1 | 提案 | AI の提案 | G-02 | ISS-48 | 発送漏れに気づけるようにする |\n";
+const REQ14_ROW = "| 取引先（名前・住所）を登録・変更できる | REQ-14 | 機能 | 必須 | 1 | 提案 | AI の提案 | — | ISS-03 | 注文に取引先が要るが、登録する手段が依頼に無い |\n";
+const requirementDocument = ({ id, unit, title, ac }) => [
+  "---", "doc_format: 3", "part: 要求", `id: ${id}`, `まとまり: ${unit}`, "種類: 機能", "目標: G-02", "出どころ: AI の提案", "状態: 提案", "優先度: 重要", "未決: ISS-48", "答える人: 倉庫担当", "---", "",
+  `# ${title}`, "", "## 説明", "", "試験の要求。", "", "## 受入条件", "", ac, "",
+].join("\n");
+const requirementSpec = ({ id, title, rows, requirement }) => [
+  "---", "doc_format: 2", `id: ${id}`, `title: ${title}`, ...(requirement ? [`requirement: ${requirement}`] : []), "status: draft", "updated: 2026-12-10", "---", "", `# ${title} — テスト仕様書`, "",
+  "## 対象と層", "", "| 層 | 確かめること | 適用 | 理由 |", "|---|---|---|---|", "| 2 | 単体 | 適用する | - |", "",
+  "## テスト一覧", "", "| テストID | 層 | 対象ID | 環境 | 前提 | 手順 | 期待する結果 | 自動化 | 状態 |", "|---|---|---|---|---|---|---|---|---|", ...rows, "",
+].join("\n");
+async function replaceOnce(root, path, from, to) {
+  const text = await readFile(join(root, path), "utf8");
+  assert.equal(text.split(from).length - 1, 1, `${path} に置き換える所がちょうど 1 か所ある`);
+  await put(root, path, text.replace(from, to));
+}
+async function unitFixture(t) {
+  const root = await fixture(t);
+  await rm(join(root, "docs/product/requirements"), { recursive: true });
+  await rm(join(root, "docs/product/tests"), { recursive: true });
+  await cp(join(repository, "tests/fixtures/requirements-v3"), join(root, SET), { recursive: true });
+  const unitText = await readFile(join(root, UNIT_DOC), "utf8");
+  const ac20 = unitText.split("\n").find((line) => line.startsWith("- AC-20: "));
+  await replaceOnce(root, UNIT_DOC, "status: draft", "status: accepted");
+  await replaceOnce(root, UNIT_DOC, REQ10_ROW, "");
+  await replaceOnce(root, UNIT_DOC, `${ac20}\n`, "");
+  await replaceOnce(root, `${SET}/10-注文の受付.md`, REQ14_ROW, "");
+  await put(root, REQ10_DOC, requirementDocument({ id: "REQ-10", unit: "発送の登録", title: "受付から日数がたっても発送されていない注文が目立つ", ac: ac20 }));
+  await put(root, REQ14_DOC, requirementDocument({ id: "REQ-14", unit: "注文の受付", title: "取引先を登録できる", ac: "- AC-90: 取引先を登録すると一覧に出る。確かめ方: 自動。（要求: REQ-14）" }));
+  const row = (tc, ac, file) => `| ${tc} | 2 | ${ac} | local | なし | 動かす | 一致する | ${file} | 作成済み |`;
+  await put(root, SPEC_REQ10, requirementSpec({ id: "REQ-10", title: "発送されていない注文が目立つ", rows: [row("TC-50", "AC-20, FN-05", "tests/ac-20.test.mjs")] }));
+  // 別のまとまりの要求のテスト仕様。「発送の登録」の AC-18 を書いても、まとまりが違うので審判の候補（hints）に混ざらない。
+  await put(root, SPEC_REQ14, requirementSpec({ id: "REQ-14", title: "取引先を登録できる", rows: [row("TC-51", "AC-90", "tests/ac-90.test.mjs"), row("TC-53", "AC-18", "tests/other.test.mjs")] }));
+  await put(root, SPEC_OLD, requirementSpec({ id: "発送-tests", title: "発送", requirement: UNIT_DOC, rows: [row("TC-52", "AC-17", "tests/ac-17.test.mjs")] }));
+  await put(root, DESIGN_FN05, "---\ndoc_format: 2\nid: FN-05\ntitle: 発送待ちの一覧\n---\n\n# 発送待ちの一覧\n");
+  for (const name of ["ac-17", "ac-20", "ac-90", "other"]) await put(root, `tests/${name}.test.mjs`, `// 案件のテスト ${name}\n`);
+  await put(root, "work/sessions/S-1.md", (await readFile(join(root, "work/sessions/S-1.md"), "utf8")).replace("requirement: docs/product/requirements/demo.md", `requirement: ${UNIT_DOC}`));
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+  return root;
+}
+
+test("形 3: 審判はまとまりに属する要求のテスト仕様と旧い名前の仕様書を読み、別のまとまりの要求のテスト仕様を混ぜない。承認はそのまとまりの物だけをファイルごと凍結する", async (t) => {
+  const root = await unitFixture(t);
+  const init = await verdict(root, "init", "--session", "S-1");
+  assert.equal(init.exitCode, 0, init.text);
+  const json = await readVerdict(root, "S-1");
+  assert.deepEqual(json.items.map((item) => item.ac), ["AC-17", "AC-18", "AC-19", "AC-20"], "要求の文書の AC-20 も審判の項目になる");
+  assert.deepEqual(json.testSpecs, [SPEC_REQ10, SPEC_OLD].sort((a, b) => a.localeCompare(b, "en")), "まとまりの要求のテスト仕様と旧い名前の仕様書。REQ-14 の仕様書は入らない");
+  assert.deepEqual(json.hints, [
+    { ac: "AC-17", files: ["tests/ac-17.test.mjs"], source: SPEC_OLD },
+    { ac: "AC-20", files: ["tests/ac-20.test.mjs"], source: SPEC_REQ10 },
+  ].sort((a, b) => json.testSpecs.indexOf(a.source) - json.testSpecs.indexOf(b.source)), "別のまとまりの仕様書の行（AC-18）は候補に入らない");
+  assert.ok(json.requirementDocuments.includes(REQ10_DOC) && !json.requirementDocuments.includes(REQ14_DOC));
+
+  // 承認まで進める。
+  await add(root, "AC-17", "test", fail, withFile("ac-17"));
+  await add(root, "AC-18", "bundle-validate", fail);
+  await add(root, "AC-19", "bundle-validate", fail);
+  await add(root, "AC-20", "test", fail, withFile("ac-20"));
+  const baseline = await verdict(root, "run", "--session", "S-1", "--expect-fail");
+  assert.equal(baseline.exitCode, 0, baseline.text);
+  const receipt = await approve(root);
+  assert.equal(receipt.decision, "approved");
+  assert.ok(SPEC_REQ10 in receipt.artifactHashes && SPEC_OLD in receipt.artifactHashes, "受領証がまとまりの要求のテスト仕様の hash を固定する");
+  assert.ok(!(SPEC_REQ14 in receipt.artifactHashes), "別のまとまりの要求のテスト仕様は固定しない");
+
+  // hook と drive（frozen-changed）が読む凍結の一覧: まとまりの要求のテスト仕様は入り、別のまとまりの物と設計の文書は入らない。
+  const frozen = await frozenVerdictArtifacts(root);
+  assert.deepEqual(frozen.unreadable, []);
+  for (const path of [SPEC_REQ10, SPEC_OLD, REQ10_DOC, UNIT_DOC]) assert.ok(frozen.paths.includes(path), path);
+  for (const path of [SPEC_REQ14, REQ14_DOC, DESIGN_FN05]) assert.ok(!frozen.paths.includes(path), path);
+  // hook: 凍結したテスト仕様の直接編集とシェルからの書き込みを止め、別のまとまりのテスト仕様と設計の文書は止めない。
+  const { productEditDenial, productShellDenial } = await import("../tools/lib/edit-records.mjs");
+  assert.match(await productEditDenial(root, "write", [SPEC_REQ10]) ?? "", /承認済みの審判です/);
+  assert.match(await productShellDenial(root, `sed -i s/a/b/ ${SPEC_REQ10}`) ?? "", /承認済みの審判です/);
+  assert.equal(await productEditDenial(root, "write", [SPEC_REQ14]), null);
+  assert.equal(await productShellDenial(root, `sed -i s/a/b/ ${SPEC_REQ14}`), null);
+  assert.equal(await productEditDenial(root, "write", [DESIGN_FN05]), null, "設計の文書は審判の凍結の対象に入れない");
+  // 承認の後に（hook を通らず）まとまりの要求のテスト仕様が変わると、status は drift で止める。別のまとまりの物が変わっても止まらない。
+  await put(root, SPEC_REQ14, (await readFile(join(root, SPEC_REQ14), "utf8")).replace("一致する", "一致する（直した）"));
+  assert.equal((await verdict(root, "status", "--session", "S-1")).report.stale, false, "別のまとまりのテスト仕様の変更では止まらない");
+  await put(root, SPEC_REQ10, (await readFile(join(root, SPEC_REQ10), "utf8")).replace("一致する", "一致する（直した）"));
+  const status = await verdict(root, "status", "--session", "S-1");
+  assert.equal(status.report.stale, true);
+  assert.ok(status.report.drift.some((entry) => (entry.path ?? entry) === SPEC_REQ10), JSON.stringify(status.report.drift));
 });

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { installWorkloadCatalog } from "./helpers/workloads.mjs";
+import { fillRequirementTemplate } from "./helpers/intake-human.mjs";
 import { createIntake } from "../tools/lib/intake.mjs";
 import { createHash } from "node:crypto";
 import { verifyHumanQuote } from "../tools/lib/human-route.mjs";
@@ -1182,12 +1183,23 @@ test("intake create --tier 2 の直後（雛形のまま・表示がまだ無い
   const blocked = stopWith(root, provider);
   assert.equal(blocked.status, 0, blocked.stderr);
   assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
-  assert.match(blocked.output.reason, /要件の正本の組（docs\/product\/requirements）がこの応答で変わり、点検に失敗が \d+ 件あります（views-differ）/);
-  assert.match(blocked.output.reason, /表示が無い/);
-  assert.match(blocked.output.reason, /node tools\/harness\.mjs requirements views --tier 2 --write で表示を作り/);
+  // 雛形のままの組は、表示の無さ（views-differ）に加えて、雛形の行の残りと覆っていない非機能の観点でも点検に失敗する。
+  assert.match(blocked.output.reason, /要件の正本の組（docs\/product\/requirements）がこの応答で変わり、点検に失敗が \d+ 件あります（template-row-left、non-functional-aspect-uncovered、views-differ）/);
+  // 失敗が表示の無さだけでないので、案内は正本を直すことと、表示だけが古い時の作り直しの両方（requirements-stop.mjs の一般の文）。
+  assert.match(blocked.output.reason, /- template-row-left（00-製品\.md \d+ 行）/);
+  assert.match(blocked.output.reason, /表示だけが古い時は requirements views --tier 2 --write で作り直す/);
   assert.match(blocked.output.reason, /node tools\/harness\.mjs requirements check --tier 2/);
-  // 表示を作れば、作ったばかりの雛形は点検に通る（次の停止で止めない）。
+  // AI が埋める物の次の手（requirements check の stderr と同じ文）と「回答の画面はまだ渡さない」。
+  assert.match(blocked.output.reason, /次の手（template-row-left・non-functional-aspect-uncovered）: AI が雛形の「未確定」の行・節を中身で埋める[^\n]*requirements views --tier 2 --write/);
+  assert.match(blocked.output.reason, /回答の画面はまだ人に渡さない[^\n]*承認を止める重い問い（人に聞く問い）は残ってよく/);
+  // 表示を作っても、雛形のままなら点検は通らない（表示の無さは消え、雛形の止めだけが残る）。
   await writeRequirementViews(join(root, REQUIREMENTS_DIR), { tier: 2 });
+  const templateOnly = await requirementsStopReason(root, { deadline: 30_000 });
+  assert.match(templateOnly ?? "", /template-row-left/);
+  assert.doesNotMatch(templateOnly ?? "", /views-differ/);
+  assert.match(templateOnly ?? "", /回答の画面はまだ人に渡さない/);
+  // AI が雛形を埋め（要求の文書を含む）表示を作り直せば、点検に通る（次の停止で止めない）。
+  await fillRequirementTemplate(root, { tier: 2 });
   assert.equal(await requirementsStopReason(root, { deadline: 30_000 }), null);
   const policyAgain = invoke(root, provider, "policy", hostInput(provider, commandPayload(provider, "node tools/harness.mjs requirements views --tier 2 --write")));
   assert.equal(policyAgain.status, 0, policyAgain.stderr);
@@ -1361,4 +1373,167 @@ test("hook が残した場所で、照合のモジュールが今の会話の人
   const result = await verifyHumanQuote(root, { quote: "はい、その案で進めてください。", answer: "目的は売上の確認", questionId: "Q-01", env: {} });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.entryId, human.uuid);
+});
+
+// ---- Copilot が読んだ .claude/settings.json の側（2 つの置き場の hook が両方走る時の後の置き場） ----
+// Copilot（CLI・VS Code）は .github/hooks/harness.json（--provider copilot）とリポジトリの .claude/settings.json（--provider claude）の
+// hook を両方走らせる。後の置き場は、環境の COPILOT_CLI・入力の timestamp・transcript_path が無いか events.jsonl・
+// .github/hooks/harness.json に同じ動きの hook がある、の 4 つが揃う時に見分け、記録・文脈・停止時の確認をしない（道具の前の判定は返す）。
+const MIRROR_SESSION = "c0b1a2d3-0000-4000-8000-000000000001";
+const MIRROR_ENV = { COPILOT_CLI: "1" };
+const MIRROR_EVENTS = { context: "SessionStart", route: "UserPromptSubmit", policy: "PreToolUse", stop: "Stop", compact: "PreCompact", failure: "PostToolUseFailure" };
+
+async function mirrorFixture(t, base) {
+  const root = base ?? await fixture(t);
+  await put(root, ".github/hooks/harness.json", await readFile(join(repository, ".github/hooks/harness.json"), "utf8"));
+  return root;
+}
+// Copilot が .claude/settings.json の hook に渡す入力の形（2026-12-05 の実測の欄。本文は架空）。
+function mirrorInput(root, action, extra = {}) {
+  const byAction = {
+    context: { initial_prompt: "売上の画面を直して", source: "new" },
+    route: { prompt: "売上の画面を直して" },
+    policy: {},
+    stop: { stop_hook_active: false, stop_reason: "end_turn" },
+    compact: {},
+    failure: { tool_name: "Bash" },
+  };
+  return { cwd: root, hook_event_name: MIRROR_EVENTS[action], session_id: MIRROR_SESSION, timestamp: 1_765_000_000_000, ...byAction[action], ...extra };
+}
+const copilotTranscript = (root) => join(root, "copilot-state", MIRROR_SESSION, "events.jsonl");
+// 案件の中のファイルの一覧（tools/ を除く）。見分けた hook が何も書かないことを確かめる。
+async function projectFiles(root) {
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  return entries.filter((entry) => entry.isFile())
+    .map((entry) => relative(root, join(entry.parentPath, entry.name)).split(sep).join("/"))
+    .filter((path) => !path.startsWith("tools/")).sort();
+}
+function assertEmptyObject(result, message) {
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "{}\n", message);
+}
+const usageReceipt = (root, session = MIRROR_SESSION) => join(root, ".harness/runtime/usage", `${session}.json`);
+
+test("Copilot の .claude 側の停止は、block の理由がある場面でも {} を返し、会話の長さの受領・作業の記録を書かない", async (t) => {
+  const root = await mirrorFixture(t, await requirementsProject(t));
+  // 先の置き場（.github 側）の道具の前を通して、要件の正本と製品のファイルを直す（停止で block と作業ログになる状態）。
+  await editThroughHook(root, "copilot", REQUIREMENT_SOURCE, "\n追記した一文。\n");
+  await editThroughHook(root, "copilot", "apps/sales/src/table.tsx", "export const width = 160;\n");
+  const before = await projectFiles(root);
+  const transcript = copilotTranscript(root);
+  for (const extra of [{ transcript_path: transcript }, {}]) {
+    const result = invoke(root, "claude", "stop", mirrorInput(root, "stop", { session_id: "host-req", ...extra }), MIRROR_ENV);
+    assertEmptyObject(result, `transcript_path: ${extra.transcript_path ? "events.jsonl" : "なし"}`);
+    assert.deepEqual(await projectFiles(root), before, "受領・作業ログ・印を書かず、記録も消さない");
+  }
+  await assert.rejects(readFile(usageReceipt(root, "host-req")), /ENOENT/);
+  // 先の置き場の停止は、今のとおり block の理由を返す（後の置き場が状態を使い切っていない）。
+  const blocked = invoke(root, "copilot", "stop", { sessionId: "host-req", timestamp: 1_765_000_000_000, stopReason: "end_turn", stop_hook_active: false, transcriptPath: transcript, cwd: root });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(blocked.output.decision, "block");
+  assert.match(blocked.output.reason, /views-differ/);
+  assert.ok(JSON.parse(await readFile(usageReceipt(root, "host-req"), "utf8")), "先の置き場は受領を書く");
+});
+
+test("Copilot の .claude 側の起動・依頼は {} を返し、文脈を足さず、会話の記録の場所・言語を書かない。要約の前・失敗の後は見分けず今のとおり動く", async (t) => {
+  const root = await mirrorFixture(t);
+  // 要約の前・失敗の後は、HARNESS_SESSION_ID がある時に work/hook-events/ へ印を書く（起動の時は作業記録の選択に使うので付けない）。
+  const envOf = (action, extra = {}) => ({ ...MIRROR_ENV, ...(["compact", "failure"].includes(action) ? { HARNESS_SESSION_ID: "S-mirror" } : {}), ...extra });
+  const transcript = copilotTranscript(root);
+  for (const action of ["context", "route"]) {
+    for (const extra of [{}, { transcript_path: transcript }]) {
+      const label = `${action}（transcript_path: ${extra.transcript_path ? "events.jsonl" : "なし"}）`;
+      const before = await projectFiles(root);
+      const result = invoke(root, "claude", action, mirrorInput(root, action, extra), envOf(action));
+      assertEmptyObject(result, label);
+      assert.deepEqual(await projectFiles(root), before, `${label}: 何も書かない`);
+    }
+  }
+  // 比べるため、同じ入力で COPILOT_CLI だけを外すと、今のとおり文脈を足し、場所・言語を書く。
+  const context = invoke(root, "claude", "context", mirrorInput(root, "context"), envOf("context", { COPILOT_CLI: "" }));
+  assert.match(context.output.additionalContext, /orchestrate-work/);
+  for (const action of ["route"]) {
+    const result = invoke(root, "claude", action, mirrorInput(root, action, { transcript_path: transcript }), envOf(action, { COPILOT_CLI: "" }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.output.additionalContext, action);
+  }
+  // 要約の前・失敗の後は、両方の置き場から走るかを確かめていないので見分けない。Copilot の .claude 側の形のままでも、今のとおり文脈を返し印と記録を書く（compact の印は次の起動の時の hook が読んで消すので、起動の後に呼ぶ）。
+  for (const action of ["compact", "failure"]) {
+    const result = invoke(root, "claude", action, mirrorInput(root, action, { transcript_path: transcript }), envOf(action));
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.output.additionalContext, action);
+  }
+  const files = await projectFiles(root);
+  for (const [label, found] of [
+    ["会話の記録の場所", files.some((path) => path.startsWith(".harness/runtime/conversation/"))],
+    ["言語", files.some((path) => path.startsWith(".harness/runtime/language/"))],
+    ["compact の印", files.some((path) => path.endsWith(`/compact/${MIRROR_SESSION}.json`))],
+    ["compact の hook-events", files.includes("work/hook-events/S-mirror-compact.json")],
+    ["失敗の hook-events", files.includes("work/hook-events/S-mirror-failure.json")],
+  ]) assert.ok(found, `${label}: ${files.join(", ")}`);
+});
+
+test("Copilot の .claude 側の道具の前は、deny と ask を今のとおり返し、会話の記録の場所・コマンドの記録は書かない", async (t) => {
+  const root = await mirrorFixture(t);
+  const transcript = copilotTranscript(root);
+  const cases = [
+    ["git push --force origin main", (result) => assertDenied(result)],
+    [askedVariants[0], (result) => assertAsked(result)],
+    ["git status", (result) => assertAllowed(result)],
+  ];
+  for (const [command, check] of cases) {
+    const input = mirrorInput(root, "policy", { ...commandPayload("claude", command), tool_use_id: "toolu_mirror", transcript_path: transcript });
+    const before = await projectFiles(root);
+    const mirrored = invoke(root, "claude", "policy", input, MIRROR_ENV);
+    check(mirrored);
+    assert.deepEqual(await projectFiles(root), before, `${command}: 記録の補助を書かない`);
+    // 判定は見分けない時と同じ（止める力を変えない）。見分けない時は場所を書く。
+    const plain = invoke(root, "claude", "policy", input, { COPILOT_CLI: "" });
+    assert.deepEqual(mirrored.output, plain.output, command);
+    assert.ok((await projectFiles(root)).some((path) => path.startsWith(".harness/runtime/conversation/")), `${command}: 見分けない時は場所を書く`);
+    await rm(join(root, ".harness"), { recursive: true, force: true });
+    await rm(join(root, "work"), { recursive: true, force: true });
+  }
+});
+
+test("4 つの条件のどれかが欠ける時と --provider copilot の時は、Copilot の .claude 側と見なさず今のとおり動く", async (t) => {
+  const transcript = (root) => copilotTranscript(root);
+  const variants = [
+    ["COPILOT_CLI が無い", { env: { COPILOT_CLI: "" } }],
+    ["timestamp が無い", { drop: "timestamp" }],
+    ["transcript_path が <会話の ID>.jsonl", { transcriptName: `${MIRROR_SESSION}.jsonl` }],
+    [".github/hooks/harness.json が無い", { hooks: null }],
+    [".github/hooks/harness.json が壊れている", { hooks: "{" }],
+    ["同じ動きの hook が無い（別の動きと --provider の無い hook）", { hooks: JSON.stringify({ version: 1, hooks: Object.fromEntries(
+      ["sessionStart", "userPromptSubmitted", "preToolUse", "agentStop"].map((event, index) => [event, [
+        { type: "command", bash: `node tools/agent-hook.mjs ${["stop", "context", "route", "policy"][index]} --provider copilot`, powershell: `node tools/agent-hook.mjs ${["context", "route", "policy", "stop"][index]}` },
+      ]])) }) }],
+    ["--provider copilot", { provider: "copilot" }],
+  ];
+  for (const [label, variant] of variants) {
+    const root = await fixture(t);
+    if (variant.hooks === undefined) await mirrorFixture(t, root);
+    else if (variant.hooks !== null) await put(root, ".github/hooks/harness.json", variant.hooks);
+    const provider = variant.provider ?? "claude";
+    const env = { ...MIRROR_ENV, ...variant.env };
+    const path = variant.transcriptName ? join(root, "claude-state", variant.transcriptName) : transcript(root);
+    const shape = (action, extra = {}) => {
+      const input = mirrorInput(root, action, { transcript_path: path, ...extra });
+      if (variant.drop) delete input[variant.drop];
+      return input;
+    };
+    const context = invoke(root, provider, "context", shape("context"), env);
+    assert.equal(context.status, 0, context.stderr);
+    assert.match(context.output.additionalContext ?? "", /orchestrate-work/, `${label}: 起動の時の文脈`);
+    const route = invoke(root, provider, "route", shape("route"), env);
+    assert.match(route.output.additionalContext ?? "", /実行の許可ではありません/, `${label}: 依頼の時の文脈`);
+    assert.ok((await projectFiles(root)).some((file) => file.startsWith(".harness/runtime/conversation/")), `${label}: 依頼の時に場所を書く`);
+    await rm(join(root, ".harness/runtime/conversation"), { recursive: true, force: true });
+    assertDenied(invoke(root, provider, "policy", shape("policy", commandPayload("claude", "git push --force origin main")), env), `${label}: deny`);
+    assert.ok((await projectFiles(root)).some((file) => file.startsWith(".harness/runtime/conversation/")), `${label}: 道具の前に場所を書く`);
+    const stop = invoke(root, provider, "stop", shape("stop"), env);
+    assert.equal(stop.status, 0, stop.stderr);
+    const receipt = JSON.parse(await readFile(usageReceipt(root), "utf8"));
+    assert.equal(receipt.sessionId, MIRROR_SESSION, `${label}: 停止で受領を書く`);
+  }
 });

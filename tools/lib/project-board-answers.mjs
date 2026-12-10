@@ -132,7 +132,7 @@ export function createRequirementAnswers(root) {
     const hiddenRows = found.list.reduce((sum, entry) => sum + entry.hidden, 0);
     return {
       available: true, tier: found.tier, hiddenRows,
-      people: found.list.map(({ person, version, questions, heavyQuestions, figures, hidden }) => ({ person, version, questions, heavyQuestions, figures, hidden })),
+      people: found.list.map(({ person, version, questions, heavyQuestions, figures, hidden, preparing }) => ({ person, version, questions, heavyQuestions, figures, hidden, preparing })),
       approvals: found.approvals.map(({ unit, md, canApprove, screenAnswers }) => ({ unit, md: `${VIEW_DIRECTORY}/${md}`, canApprove, screenAnswers })),
     };
   }

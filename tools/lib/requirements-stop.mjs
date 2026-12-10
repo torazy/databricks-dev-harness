@@ -10,6 +10,8 @@ import { join } from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { cleanInline, exists, pathInside } from './shared.mjs';
 import { FORMAT_READ_BATCH, FORMAT_READ_LIMIT, STOP_HOOK_BUDGET_MS, isFormat3File } from './document-format.mjs';
+// 次の手の文（依存の無い小さなモジュール。hook の stop の普段の時間を延ばさない）。
+import { AI_FILL_CODES, requirementsNextSteps } from './requirements-next-steps.mjs';
 
 const REQUIREMENTS_SET = 'docs/product/requirements';
 // 点検の締め切り（worker の起動を含む）。stop の hook の timeout は Claude Code・Copilot とも 10 秒で、
@@ -103,6 +105,8 @@ export function requirementsStopMessage(errors, tier) {
     `要件の正本の組（${REQUIREMENTS_SET}）がこの応答で変わり、点検に失敗が ${errors.length} 件あります（${codes.join('、')}）。`,
     ...shown,
     ...(errors.length > SHOWN_ERRORS ? [`- ほか ${errors.length - SHOWN_ERRORS} 件`] : []),
+    // AI が埋める物が残る時は、requirements check の stderr と同じ次の手（雛形を埋める・回答の画面はまだ渡さない）。
+    ...(codes.some(code => AI_FILL_CODES.includes(code)) ? requirementsNextSteps(codes.filter(code => AI_FILL_CODES.includes(code)), tier) : []),
     viewsOnly
       ? `失敗は表示が無いか正本と違うことだけです。表示は正本から道具が作る物なので、終了する前に node tools/harness.mjs requirements views --tier ${tier} --write で表示を作り、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示を手で直さない）。利用者にコマンドの実行を頼まないでください。`
       : `終了する前に正本か表示を直し、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示だけが古い時は requirements views --tier ${tier} --write で作り直す）。利用者にコマンドの実行を頼まないでください。`,

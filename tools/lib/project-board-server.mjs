@@ -1,6 +1,7 @@
 // 案件の board の待ち受けと画面。
-// 読むのは部分 A（readProjectBoardState・readProductDocument）と部分 C（readActivity）、関門の応答は部分 B（gateActions・answerGate）。
-// この部品はファイルを書かない。書くのは answerGate（証拠のファイル、依頼の承認の時の人の押下ごとの使い捨ての受領、既存の CLI が作る受領証）だけで、守りをすべて通った POST の時だけ呼ぶ。
+// 読むのは部分 A（readProjectBoardState・readProductDocument）と部分 C（readActivity）、関門の応答は部分 B（gateActions・decisionPageData・answerGate）。
+// この部品はファイルを書かない。書くのは answerGate（証拠のファイル、承認の押下ごとの使い捨ての受領、既存の CLI が作る受領証）だけで、守りをすべて通った POST の時だけ呼ぶ。
+// 関門の判断の頁（/decision と /api/gates/page・/api/gates/answer）も、要件の回答の頁と同じ守り（token・Host・Origin・JSON・64 KiB・書き込み口 1 本ずつ）と同じ CSP の中に置く。
 // 待ち受けは 127.0.0.1 だけ。/api/* は起動ごとの token（X-Board-Token）・Host・Origin を確かめる。画面は外部の資源を読まず、
 // インラインの script・style・on 属性を使わない（CSP が default-src 'self'）。import は node: と相対パスだけ。
 // 要件の回答の頁（/answer と /api/requirements/*）は形 3 の要件の正本の組がある時だけ中身を返す。処理は project-board-answers.mjs。
@@ -13,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { redact } from './shared.mjs';
 import { readProductDocument, readProjectBoardState, REQUIREMENT_VIEWS_WITHHELD_NOTE } from './project-board-state.mjs';
-import { answerGate, gateActions } from './project-board-gates.mjs';
+import { answerGate, decisionPageData, gateActions } from './project-board-gates.mjs';
 import { readActivity } from './project-board-activity.mjs';
 import { BoardAnswerError, createRequirementAnswers } from './project-board-answers.mjs';
 import { ANSWER_PAGE_ASSETS } from './requirements-views.mjs';
@@ -35,13 +36,14 @@ const SECURITY_HEADERS = Object.freeze({
 });
 const ROUTES = Object.freeze({
   '/': ['GET'], '/board.js': ['GET'], '/board.css': ['GET'],
-  '/api/state': ['GET'], '/api/document': ['GET'], '/api/gates/answer': ['POST'],
+  '/api/state': ['GET'], '/api/document': ['GET'], '/api/gates/page': ['GET'], '/api/gates/answer': ['POST'],
+  '/decision': ['GET'], '/decision.js': ['GET'], '/decision.css': ['GET'],
   '/answer': ['GET'], '/answer.js': ['GET'], '/answer.css': ['GET'], '/answer-board.js': ['GET'],
   '/api/requirements': ['GET'], '/api/requirements/sheet': ['GET'], '/api/requirements/figure': ['GET'],
   '/api/requirements/reveal': ['POST'], '/api/requirements/answer': ['POST'], '/api/requirements/prototypes': ['GET'],
 });
 // token なしで返す静的な画面の資源（Host は確かめる）。
-const STATIC_ROUTES = new Set(['/', '/board.js', '/board.css', '/answer', '/answer.js', '/answer.css', '/answer-board.js']);
+const STATIC_ROUTES = new Set(['/', '/board.js', '/board.css', '/answer', '/answer.js', '/answer.css', '/answer-board.js', '/decision', '/decision.js', '/decision.css']);
 
 /** --port の値を番号にする。既定 4180、0 は空いている番号。数でない・範囲の外は日本語の例外。 */
 export function parseBoardPort(value) {
@@ -171,14 +173,25 @@ export async function startProjectBoard(root, { port = DEFAULT_BOARD_PORT, host 
     if (!body) return undefined;
     let input;
     try { input = JSON.parse(body.toString('utf8')); } catch { return refuse(response, 400, '本文を JSON として読めません。'); }
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return refuse(response, 400, '本文は { session, gate, actor, statement } の形で送ってください。');
-    for (const key of ['session', 'gate', 'actor', 'statement']) if (typeof input[key] !== 'string') return refuse(response, 400, `${key} を文字で送ってください。`);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return refuse(response, 400, '本文は { session, gate, actor, ... } の形で送ってください。');
+    for (const key of ['session', 'gate', 'actor']) if (typeof input[key] !== 'string') return refuse(response, 400, `${key} を文字で送ってください。`);
     if (answering) return refuse(response, 409, '別の関門の記録の途中です。終わってからやり直してください。');
     answering = true;
     try {
-      const result = await answerGate(root, { session: input.session, gate: input.gate, actor: input.actor, statement: input.statement, now: new Date() });
+      // 判断の頁の答え（version・gitHead・checks・note・decision）と、依頼の承認のボタンの判断の文（statement）。形の検査は answerGate がする。
+      // gitHead は頁を開いた時に受け取った出す版の HEAD。渡さないと、Git 管理の案件の本番への反映は必ず「見た後に変わった」で断られる。
+      const result = await answerGate(root, { session: input.session, gate: input.gate, actor: input.actor, statement: input.statement,
+        version: input.version, gitHead: input.gitHead, checks: input.checks, note: input.note, decision: input.decision, now: new Date() });
       return sendJson(response, result.ok ? 200 : 422, result);
     } finally { answering = false; }
+  }
+
+  // 判断の頁のデータ（控えの頁と同じ中身）。開けない時は 422 と日本語の理由・次の手。
+  async function pageRoute(response, url) {
+    const session = url.searchParams.get('session'), gate = url.searchParams.get('gate');
+    if (!session || !gate) return refuse(response, 400, '作業記録（session）と関門（gate）を指定してください。');
+    const result = await decisionPageData(root, session, gate);
+    return sendJson(response, result.ok ? 200 : 422, result);
   }
 
   // 要件の回答の頁の API。断りは BoardAnswerError（番号と日本語の理由）。
@@ -223,6 +236,9 @@ export async function startProjectBoard(root, { port = DEFAULT_BOARD_PORT, host 
     if (url.pathname === '/answer.js') return send(response, 200, ANSWER_PAGE_ASSETS.script, 'text/javascript; charset=utf-8');
     if (url.pathname === '/answer.css') return send(response, 200, ANSWER_PAGE_ASSETS.style, 'text/css; charset=utf-8');
     if (url.pathname === '/answer-board.js') return send(response, 200, ANSWER_BOARD_JS, 'text/javascript; charset=utf-8');
+    if (url.pathname === '/decision') return send(response, 200, DECISION_HTML, 'text/html; charset=utf-8');
+    if (url.pathname === '/decision.js') return send(response, 200, DECISION_JS, 'text/javascript; charset=utf-8');
+    if (url.pathname === '/decision.css') return send(response, 200, DECISION_CSS, 'text/css; charset=utf-8');
     if (STATIC_ROUTES.has(url.pathname)) { request.resume(); return refuse(response, 404, '見つかりません。'); }
     // ここから /api/*。Origin があれば自分の origin だけ。token が合わなければ 403。
     const origin = request.headers.origin;
@@ -230,6 +246,7 @@ export async function startProjectBoard(root, { port = DEFAULT_BOARD_PORT, host 
     if (!tokenMatches(request.headers['x-board-token'], secret)) { request.resume(); return refuse(response, 403, 'token が無いか違います。端末に出た URL で開いてください。'); }
     if (url.pathname === '/api/state') return sendJson(response, 200, await state());
     if (url.pathname === '/api/document') return documentRoute(response, url);
+    if (url.pathname === '/api/gates/page') return pageRoute(response, url);
     if (url.pathname === '/api/requirements' || url.pathname.startsWith('/api/requirements/')) return requirementsRoute(request, response, url);
     return answerRoute(request, response);
   }
@@ -349,6 +366,11 @@ const ANSWER_HTML = `<!doctype html>
 </html>
 `;
 const ANSWER_BOARD_JS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'requirements-answer-board.js'), 'utf8').replaceAll('\r\n', '\n');
+// 関門の判断の頁の殻・JS・見た目。中身は /api/gates/page のデータ（控えの頁と同じ buildDecisionPage の結果）を JS が textContent で描く。
+const libraryFile = name => readFileSync(join(dirname(fileURLToPath(import.meta.url)), name), 'utf8').replaceAll('\r\n', '\n');
+const DECISION_HTML = libraryFile('decision-page-board.html');
+const DECISION_JS = libraryFile('decision-page-board.js');
+const DECISION_CSS = libraryFile('decision-page-board.css');
 
 const BOARD_CSS = `
 :root { color-scheme: light; --line: #d0d7de; --muted: #57606a; --accent: #0969da; --warn: #9a6700; --bad: #cf222e; --good: #1a7f37; --band: #fff8c5; }
@@ -387,6 +409,7 @@ button.primary { background: var(--good); color: #fff; border-color: var(--good)
 button:disabled { cursor: not-allowed; opacity: 0.6; }
 button.link { border: 0; background: none; color: var(--accent); padding: 0; text-align: left; }
 button.link.selected { font-weight: 700; }
+a.decision-link { display: inline-block; padding: 4px 12px; border-radius: 6px; background: var(--good); color: #fff; text-decoration: none; }
 .answer-form { margin-top: 8px; display: grid; gap: 6px; max-width: 760px; }
 .answer-form textarea, .answer-form input { font: inherit; width: 100%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; }
 .answer-form .actions { display: flex; gap: 8px; }
@@ -527,7 +550,7 @@ function boardClient() {
     if (!people.length) box.append(empty('答える人がいません（正本の答える人の表を確かめてください）。'));
     else box.append(el('ul', null, people.map(entry => el('li', null, [
       el('a', { href: '/answer#' + new URLSearchParams({ token, person: entry.person }).toString(), text: '回答の頁を開く: ' + entry.person }),
-      ' （問い ' + entry.questions + ' 件、うち重い問い ' + entry.heavyQuestions + ' 件、絵 ' + entry.figures + ' 枚）',
+      entry.preparing ? ' （準備中: AI が雛形を埋めて回答の画面を作り直すまで答えられません）' : ' （問い ' + entry.questions + ' 件、うち重い問い ' + entry.heavyQuestions + ' 件、絵 ' + entry.figures + ' 枚）',
     ]))));
     box.append(el('p', { className: 'muted', text: 'AI の見立ては、頁で答えを選んで board が受けた後にだけ出ます。答えは頁の「書き出す」から board に送り、取り込みの道具が回答の記録に足します。' }));
     const approvals = requirements.approvals || [];
@@ -548,18 +571,27 @@ function boardClient() {
     for (const item of actions.buttons || []) {
       const key = session + '\n' + item.gate;
       const row = el('div', { className: 'gate-row' });
-      const push = button(item.label + 'を記録する', () => openForm(session, item), { className: 'primary', disabled: !item.available });
-      row.append(push);
+      if (item.route === 'intake approve') {
+        // 依頼の要件の作るものの決定は、今までどおりボタンと判断の文で intake approve を呼ぶ。
+        row.append(button(item.label + 'を記録する', () => openForm(session, item), { className: 'primary', disabled: !item.available }));
+      } else if (item.available) {
+        // 判断の頁（/decision）へのリンク。token・作業記録・関門は fragment に置く（クエリにしない）。
+        row.append(el('a', { className: 'decision-link', href: '/decision#' + new URLSearchParams({ token, session, gate: item.gate }).toString(), text: '確かめて答える: ' + item.label }));
+        row.append(el('p', { className: 'muted', text: '頁で見せる物と項目を確かめ、項目ごとに ○・×・？ を付けて、承認か差し戻しを記録します。承認の受領証は既存の CLI が作ります。' }));
+      } else {
+        row.append(el('span', { className: 'badge bad', text: '確かめて答える: ' + item.label + '（開けない）' }));
+      }
       if (item.note) row.append(el('p', { className: 'note', text: item.note }));
       if (!item.available) {
-        row.append(el('p', { className: 'reason', text: '押せない理由: ' + (item.reason || '不明') }));
-        row.append(el('p', { className: 'muted', text: '条件が整わない時は、CLI で記録します:' }), cli(item.command));
+        row.append(el('p', { className: 'reason', text: (item.route === 'intake approve' ? '押せない理由: ' : '開けない理由: ') + (item.reason || '不明') }));
+        if (item.next) row.append(el('p', { className: 'reason', text: '次の手: ' + item.next }));
+        row.append(el('p', { className: 'muted', text: item.route === 'intake approve' ? '条件が整わない時は、CLI で記録します:' : 'board を開けない時は、控えの頁を人に見せてから、人の承認の言葉で記録します:' }), cli(item.command));
       }
       if (ui.form && ui.form.key === key) row.append(formNode(ui.form));
       panel.append(row);
     }
     if ((actions.commands || []).length) {
-      panel.append(el('p', { className: 'muted', text: 'ほかの関門はボタンを出しません。CLI の行を写して使います:' }));
+      panel.append(el('p', { className: 'muted', text: 'ほかの関門は判断の頁を出しません。CLI の行を写して使います:' }));
       for (const command of actions.commands) panel.append(el('div', null, [el('div', { text: command.label + '（' + command.gate + '）' }), cli(command.command)]));
     }
     return panel;
@@ -751,7 +783,8 @@ function boardClient() {
     const specs = tests.specs || [];
     if (!specs.length) nodes.push(empty('テスト仕様（docs/product/tests/）はまだありません。'));
     for (const spec of specs) {
-      nodes.push(el('h4', { text: spec.feature + '（' + spec.path + '）' + (spec.problems ? '・形の問題 ' + spec.problems + ' 件' : '') }));
+      const unit = spec.requirement ? '・まとまり ' + (spec.unit || '不明（requirements check で直す）') : '';
+      nodes.push(el('h4', { text: spec.feature + '（' + spec.path + unit + '）' + (spec.problems ? '・形の問題 ' + spec.problems + ' 件' : '') }));
       nodes.push(table(['テスト', '層', '水準', '対象', '期待する結果', '自動化', '状態'], (spec.cases || []).map(c => [c.id, c.layer, c.level, c.targets, c.expected, c.automation, c.status])));
     }
     nodes.push(el('h3', { text: 'テストの計画' }));
@@ -798,3 +831,5 @@ const BOARD_JS = `// 案件の board の画面（node tools/harness.mjs board �
 export const BOARD_ASSETS = Object.freeze({ html: BOARD_HTML, css: BOARD_CSS, js: BOARD_JS });
 /** 試験と確かめのための、要件の回答の頁の殻と出す側の JS の文字列（中身の JS・CSS は requirements-views.mjs の ANSWER_PAGE_ASSETS）。 */
 export const ANSWER_BOARD_ASSETS = Object.freeze({ html: ANSWER_HTML, js: ANSWER_BOARD_JS });
+/** 試験と確かめのための、関門の判断の頁の殻・JS・見た目の文字列。 */
+export const DECISION_BOARD_ASSETS = Object.freeze({ html: DECISION_HTML, js: DECISION_JS, css: DECISION_CSS });

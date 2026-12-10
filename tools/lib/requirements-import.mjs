@@ -32,6 +32,7 @@ import {
 import { parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
 import { answerPageData, readAnswerImportRecordText, writeRequirementViews } from './requirements-views.mjs';
 import { atomicWrite, exists, pathInside, withWaitingLock } from './shared.mjs';
+import { requirementsNextSteps } from './requirements-next-steps.mjs';
 
 export const ANSWER_EXPORT_FORMAT = 'requirements-answer/1';
 export const ANSWER_EXPORT_LIMIT_BYTES = 64 * 1024;
@@ -200,6 +201,21 @@ function receiptPath(root, file) {
 // ---- 用紙との照合 ----
 
 const allowedChoices = question => [...question.cands.map(choice => choice.label), ...(!question.heavy && question.rec ? ['rec'] : []), 'free', 'unknown', 'ask'];
+
+// 回答の画面の止め（requirements-views.mjs）: 答える人の画面が準備中か、取り込む答えの問いが止まったまとまりに属する時は断る
+// （何も書かない）。次の手は requirements check と同じ文（requirements-next-steps.mjs）。
+function refuseHeldAnswers(exported, sheet, tier) {
+  const held = sheet.held;
+  if (!held) return;
+  const next = requirementsNextSteps(Object.keys(held.reasons), tier).join(' ');
+  if (held.preparing) {
+    refuse(`${sheet.answerer} の回答の画面は準備中です（AI が埋める物 ${held.total} 件が残り、問い ${held.questions} 件を止めている）。取り込みません。${next}`);
+  }
+  const ids = (Array.isArray(exported.questions) ? exported.questions : []).map(question => question?.id).filter(id => held.ids.includes(id));
+  if (ids.length) {
+    refuse(`書き出しの問い ${ids.join('、')} は、AI が埋める物が残るまとまり（${held.units.join('、')}）の問いで、回答の画面に出していない。取り込みません。${next}`);
+  }
+}
 
 function matchSheet(exported, sheet, data) {
   if (exported.version !== sheet.version) {
@@ -420,6 +436,7 @@ export async function importAnswerExport(root, { file, tier, road = 'file', rece
     // （会話だけの重い例は、画面の答えが入ると問いから外れる）ので、渡さないと版がずれて正しい書き出しを断る。
     const found = answerPageData(sources, { tier, person: exported.person, answerImportRecord: await readAnswerImportRecordText(dir) });
     if (!found) refuse(`書き出しの答える人「${exported.person}」が、正本の答える人の表に無い。`);
+    refuseHeldAnswers(exported, found.sheet, tier);
     const markable = matchSheet(exported, found.sheet, found.data);
     // 受領の最初の答えも、用紙の記号（候補の記号か free・unknown・ask。重い問いに rec は無い）であることを確かめる。
     for (const [id, choice] of Object.entries(boardFirst ?? {})) {

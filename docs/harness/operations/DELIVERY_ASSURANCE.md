@@ -6,8 +6,8 @@
 
 以下は本実装に向けた品質契約と正式な検証の手順。初期の配置相談・隔離した小さな技術検証へ完成版の契約を先取りして要求しない。その段階では既存設計/計画へ目的・未決・確認範囲を残す。本実装開始/受入時の要件対応・独立確認・承認は省略しない。
 
-1. [文書標準](DOCUMENTATION_STANDARD.md)に沿って要件・設計を具体化する。新規/振る舞い変更は `harness/templates/delivery-contract.json` を参考に `work/quality/<feature>.json` を作る。人は自然言語で依頼し、確認用の日本語一覧を見る。`testCases` は手で書かず、機能のテスト仕様書（`docs/product/tests/<機能名>-テスト仕様.md`）から `node tools/harness.mjs testspec contract --spec SPEC --contract work/quality/<feature>.json` で生成する（[テスト仕様の手引き](TEST_SPECIFICATION.md)）。
-2. 原本の受入ID、実装/テスト/設計のartifact、主要リスク、外部契約、正常/異常/境界のケース、運用の適用判断を対応付ける。初期テンプレートの例や未確定をそのまま通さない。設計段階のartifactsは実在する設計・試験定義を含め、実装後は実装/設定/依存も対象へ加える。仕様書を直したら `testspec contract` で再生成し、`result` が null に戻ったTCを再実行する。
+1. [文書標準](DOCUMENTATION_STANDARD.md)に沿って要件・設計を具体化する。新規/振る舞い変更は `harness/templates/delivery-contract.json` を参考に `work/quality/<feature>.json` を作る。人は自然言語で依頼し、確認用の日本語一覧を見る。`testCases` は手で書かず、テスト仕様書（形 2 は機能ごとの `docs/product/tests/<機能名>-テスト仕様.md`、形 3 は要求ごとの `docs/product/tests/REQ-NN-<題>-テスト仕様.md`。形 3 では依頼のまとまりの要求の物だけを使う）から `node tools/harness.mjs testspec contract --spec SPEC --contract work/quality/<feature>.json` で生成する（[テスト仕様の手引き](TEST_SPECIFICATION.md)）。
+2. 原本の受入ID、実装/テスト/設計のartifact、主要リスク、外部契約、正常/異常/境界のケース、運用の適用判断を対応付ける。初期テンプレートの例や未確定をそのまま通さない。設計段階のartifactsは実在する設計・試験定義を含め、実装後は実装/設定/依存も対象へ加える。仕様書を直したら `testspec contract` で再生成し、`result` が null に戻ったTCを再実行する。形 3 の案件では、設計のartifactsに依頼で触れた ID ごとの設計の文書（`docs/product/functions/FN-NN-<題>.md`、`docs/product/ui/UI-NN-<題>.md`、`docs/product/interfaces/IF-NN-<題>.md` など）と要求ごとのテスト仕様を書く。
 3. 実装前に別contextで設計・観点を確認し、design診断を行う。既知の欠落を未解決のまま実装準備完了としない。
 4. 許可された環境で実際にテストする。結果と版・環境・証拠を記録し、verify診断後に別contextの独立検証を行う。レビューの結果を更新したら再診断する。
 5. 既存のevidence seal/完了判定に正本・品質JSON・診断結果も含める。診断だけでsessionを閉じない。実装・契約変更後はbasisと証拠を取り直す。

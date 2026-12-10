@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join,resolve,sep } from 'node:path';
 import { atomicWrite,writeJson,sha256 } from '../tools/lib/shared.mjs';
 import { validateUiContract,validateUiApproval,uiCommand } from '../tools/lib/ui-contract.mjs';
-import { createApproval } from '../tools/lib/approval.mjs';
+import { approveViaBoard } from './helpers/approval-route.mjs';
 import { uiFixture } from './helpers/ui-fidelity.mjs';
 
 async function setup(t){
@@ -28,7 +28,7 @@ test('日本語の作業記録IDと0.9.0の文書名（要件定義・機能設�
   const sessionId='20260928-000000-000-在庫管理-delivery';
   const {path}=await uiFixture(root,{sessionId,requirement:'docs/product/requirements/在庫管理-要件定義.md',architecture:'docs/product/functions/在庫管理-機能設計.md'});
   for(const phase of ['preview','mock'])await validateUiContract(root,path,{phase});
-  const approval=await createApproval(root,{...opts,session:sessionId});
+  const approval=await approveViaBoard(root,{...opts,session:sessionId});
   assert.equal((await validateUiApproval(root,approval,{sessionId,appRoot:'apps/demo',appkitVersion:'v0.69.1'})).identityAuthenticated,false);
   await uiCommand(root,'ui-init',['--contract','docs/product/ui/在庫管理-下書き.json','--session',sessionId,'--app-root','apps/demo']);
   // 区切り文字・上位への移動は引き続き拒否する。
@@ -38,12 +38,12 @@ test('日本語の作業記録IDと0.9.0の文書名（要件定義・機能設�
 test('runtime correspondence supports preview and mock without certifying pixels',async t=>{
   const {root,path}=await setup(t);
   for(const phase of ['preview','mock'])assert.equal((await validateUiContract(root,path,{phase})).certifiesAppearance,false);
-  const approval=await createApproval(root,opts);
+  const approval=await approveViaBoard(root,opts);
   assert.equal((await validateUiApproval(root,approval,{sessionId:'session',appRoot:'apps/demo',appkitVersion:'v0.69.1'})).identityAuthenticated,false);
   for(const expected of [{sessionId:'another'},{appRoot:'apps/another'},{appkitVersion:'v0.70.0'}])await assert.rejects(validateUiApproval(root,approval,expected),/mismatch|different|differs/);
 });
 for(const field of ['mock.tsx','style.css','fixtures.json','package.json','package-lock.json'])test('approval rejects changed '+field,async t=>{
-  const {root}=await setup(t);const approval=await createApproval(root,opts);
+  const {root}=await setup(t);const approval=await approveViaBoard(root,opts);
   await atomicWrite(join(root,'apps/demo',field),'changed');
   await assert.rejects(validateUiApproval(root,approval),/changed artifact/);
 });
@@ -60,7 +60,7 @@ test('runtime-generated static HTML is visual-only, never behavioral approval',a
   c.screens[0].previews[0].mode='runtime-html';c.screens[0].previews[0].source=await ref('docs/product/ui/render.html');c.screens[0].behavior=[];await save();
   await validateUiContract(root,path,{phase:'preview'});
   await assert.rejects(validateUiContract(root,path,{phase:'mock'}),/behavior/);
-  await assert.rejects(createApproval(root,opts),/behavior/);
+  await assert.rejects(approveViaBoard(root,opts),/behavior/);
 });
 test('external hosting requires a decision tied to this target and requirement',async t=>{
   const {root,c,path,save,ref}=await setup(t);
@@ -69,7 +69,7 @@ test('external hosting requires a decision tied to this target and requirement',
   c.target.exception.requirementSha256='0'.repeat(64);await save();await assert.rejects(validateUiContract(root,path),/exception/);
 });
 test('stale review and unbound or legacy approvals fail without rewriting records',async t=>{
-  const {root,c,path,save}=await setup(t);const approval=await createApproval(root,opts);
+  const {root,c,path,save}=await setup(t);const approval=await approveViaBoard(root,opts);
   c.producer.actor='changed';await save(false);await assert.rejects(validateUiContract(root,path),/stale review/);
   delete approval.uiContract;await assert.rejects(validateUiApproval(root,approval),/legacy/);
   const disk=JSON.parse(await readFile(join(root,'work/approvals/session/ui-mock.json')));assert.equal(disk.uiContract,path);
@@ -84,7 +84,7 @@ test('UI draft defaults to Apps, cannot overwrite and cannot be approved as comp
 });
 
 test('public delivery CLI validates the actual approval and refuses stale/different app records',async t=>{
-  const {root}=await setup(t);await createApproval(root,opts);
+  const {root}=await setup(t);await approveViaBoard(root,opts);
   await cp(resolve('tools'),join(root,'tools'),{recursive:true});
   const cli=join(root,'tools/harness.mjs');
   const run=(app='apps/demo')=>spawnSync(process.execPath,[cli,'delivery','ui-approval-check','--approval','work/approvals/session/ui-mock.json','--session','session','--app-root',app],{cwd:root,encoding:'utf8'});

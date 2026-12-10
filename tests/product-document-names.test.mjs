@@ -136,7 +136,7 @@ test('新しい案件の docs/product/README.md に文書の名前の決まり�
   try { await readFile(join(repository, 'product.config.json')); t.skip('案件では新しい案件の bootstrap を確かめない'); return; }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   const built = (await buildProjectBootstrap(repository)).files['docs/product/README.md'];
-  for (const phrase of ['`<役割>/<機能名>-<種類>.md`', '`ui/売上訂正-画面設計.md`', '`<種類>.md`', '`architecture/全体設計.md`', '日本語の業務名', '日時・ID・英字の略称を付けません', '`intake/` の日時付きのフォルダーは道具の依頼記録で、設計書ではありません']) {
+  for (const phrase of ['`<役割>/<ID>-<題>.md`', '`tests/REQ-NN-<題>-テスト仕様.md`', '依頼のたびには作らず', '`<役割>/<機能名>-<種類>.md`','`ui/売上訂正-画面設計.md`', '`<種類>.md`', '`architecture/全体設計.md`', '日本語の業務名', '日時・ID・英字の略称を付けません', '`intake/` の日時付きのフォルダーは道具の依頼記録で、設計書ではありません']) {
     assert.ok(built.includes(phrase), phrase);
   }
   const shipped = JSON.parse(await readFile(join(repository, BOOTSTRAP_PATH), 'utf8')).files['docs/product/README.md'];

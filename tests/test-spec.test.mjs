@@ -482,3 +482,81 @@ test('CLI: harness.mjs の testspec 分岐は 0 / 1 / 2 を返し、JSON と Mar
   assert.equal(output.status, 0, output.stderr);
   assert.ok(existsSync(join(root, 'docs/product/tests/出荷-テスト仕様.md')));
 });
+
+// ---- 形 3 の要求ごとのテスト仕様（contract・plan はまとまりの要求のテスト仕様だけを使う） ----
+// 材料は tests/fixtures/requirements-v3 の写し。まとまり「発送の登録」の REQ-09（AC-18。AC-19 はまとまりの文書に残す）と REQ-10（AC-20）、
+// まとまり「注文の受付」の REQ-14（AC-90）を要求の文書へ移す。
+const SET3 = 'docs/product/requirements';
+const SHIPPING = `${SET3}/10-発送の登録.md`;
+const SPEC09 = 'docs/product/tests/REQ-09-発送を登録できる-テスト仕様.md';
+const SPEC10 = 'docs/product/tests/REQ-10-発送されていない注文が目立つ-テスト仕様.md';
+const SPEC14 = 'docs/product/tests/REQ-14-取引先を登録できる-テスト仕様.md';
+const SPEC99 = 'docs/product/tests/REQ-99-無い要求-テスト仕様.md';
+const requirementDoc = (id, unit, title, ac) => ['---', 'doc_format: 3', 'part: 要求', `id: ${id}`, `まとまり: ${unit}`, '種類: 機能', '目標: G-02', '出どころ: AI の提案', '状態: 提案', '優先度: 重要', '未決: ISS-48', '答える人: 倉庫担当', '---', '',
+  `# ${title}`, '', '## 説明', '', '試験の要求。', '', '## 受入条件', '', ac, ''].join('\n');
+const requirementSpecText = (id, title, rows) => ['---', 'doc_format: 2', `id: ${id}`, `title: ${title}`, 'status: draft', 'updated: 2026-12-10', '---', '', `# ${title} — テスト仕様書`, '',
+  '## 対象と層', '', ...table(LAYER_COLUMNS, [['2', 'unit', '適用する', '主要な処理']]), '', '## テスト一覧', '', ...table(TEST_COLUMNS, rows), ''].join('\n');
+const tcRow = (id, targets, file) => [id, '2', targets, 'local', 'なし', '動かす', '一致する', file, '作成済み'];
+async function moveOut(root, path, line) {
+  const text = await read(root, path);
+  assert.equal(text.split(line).length - 1, 1, `${path} に ${line.slice(0, 20)} がちょうど 1 か所ある`);
+  await writeFile(join(root, path), text.replace(line, ''));
+}
+async function form3Fixture(t) {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'harness-test-spec-form3-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp(join(repository, 'tests/fixtures/requirements-v3'), join(root, SET3), { recursive: true });
+  const lines = (await read(root, SHIPPING)).split('\n');
+  const line = prefix => lines.find(item => item.startsWith(prefix));
+  const [ac18, ac20] = [line('- AC-18: '), line('- AC-20: ')];
+  for (const value of [`${line('| 倉庫担当が発送を登録でき')}\n`, `${line('| 受付から日数がたっても')}\n`, `${ac18}\n`, `${ac20}\n`]) await moveOut(root, SHIPPING, value);
+  await moveOut(root, `${SET3}/10-注文の受付.md`, `${(await read(root, `${SET3}/10-注文の受付.md`)).split('\n').find(item => item.includes('| REQ-14 |'))}\n`);
+  await put(root, `${SET3}/要求/REQ-09-発送を登録できる.md`, requirementDoc('REQ-09', '発送の登録', '倉庫担当が発送を登録でき、注文が発送済みになる', ac18));
+  await put(root, `${SET3}/要求/REQ-10-発送されていない注文が目立つ.md`, requirementDoc('REQ-10', '発送の登録', '受付から日数がたっても発送されていない注文が目立つ', ac20));
+  await put(root, `${SET3}/要求/REQ-14-取引先を登録できる.md`, requirementDoc('REQ-14', '注文の受付', '取引先を登録できる', '- AC-90: 取引先を登録すると一覧に出る。確かめ方: 自動。（要求: REQ-14）'));
+  await put(root, SPEC10, requirementSpecText('REQ-10', '発送されていない注文が目立つ', [tcRow('TC-60', 'AC-20, FN-05', 'tests/ac-20.test.mjs')]));
+  // 別のまとまりの要求のテスト仕様。「発送の登録」の AC-18 を確かめる行を書いても、まとまりが違うので混ざらない。
+  await put(root, SPEC14, requirementSpecText('REQ-14', '取引先を登録できる', [tcRow('TC-61', 'AC-90', 'tests/ac-90.test.mjs'), tcRow('TC-62', 'AC-18', 'tests/other.test.mjs')]));
+  await put(root, CONTRACT_PATH, await readFile(join(repository, 'harness/templates/delivery-contract.json'), 'utf8'));
+  for (const name of ['ac-18', 'ac-20', 'ac-90', 'other']) await put(root, `tests/${name}.test.mjs`, `// 案件のテスト ${name}\n`);
+  return root;
+}
+
+test('形 3: check は要求ごとのテスト仕様をその要求の受入条件で見る。contract・plan はまとまりの要求のテスト仕様だけを使い、別のまとまりの仕様書を混ぜない', async t => {
+  const root = await form3Fixture(t);
+  // check: requirement の欄が無くても要求の文書から受入条件が決まる。別のまとまりの受入条件を対象ID にしても UNKNOWN にならない。
+  assert.deepEqual((await checkTestSpec(root, SPEC10)).findings, []);
+  assert.deepEqual((await checkTestSpec(root, SPEC14)).findings, []);
+  // contract: まとまり「発送の登録」の要求のテスト仕様だけ（REQ-14 の TC-61・TC-62 は入らない）。
+  let contract = await generateContract(root, { spec: SPEC10, contract: CONTRACT_PATH });
+  assert.deepEqual([contract.unit, contract.specs], ['発送の登録', [SPEC10]]);
+  assert.deepEqual((await readJson(root, CONTRACT_PATH)).testCases.map(tc => tc.id), ['TC-60']);
+  // plan 大: 要求 REQ-09 のテスト仕様が無いことと、AC-18・AC-19 の TC が無いことを空きにする（別のまとまりの TC-62 は数えない）。
+  let plan = await planTests(root, { spec: SPEC10, size: '大', out: 'work/quality/発送-計画.json' });
+  assert.equal(plan.exitCode, 1);
+  assert.deepEqual(plan.selected.map(item => item.id), ['TC-60']);
+  assert.deepEqual(plan.gaps.map(gap => `${gap.kind}:${gap.id ?? gap.layer}`), ['requirement:REQ-09', 'acceptance:AC-18', 'acceptance:AC-19']);
+  assert.deepEqual([plan.unit, plan.specs.map(item => item.path)], ['発送の登録', [SPEC10]]);
+  await assert.rejects(planTests(root, { spec: SPEC10, size: '小', ids: ['TC-61'] }), /まとまり「発送の登録」の要求のテスト仕様にありません/);
+
+  // 同じまとまりに REQ-09 のテスト仕様を足すと、REQ-10 の仕様書から作っても両方を使う（片方だけで差し替えて消さない）。
+  await put(root, SPEC09, requirementSpecText('REQ-09', '発送を登録できる', [tcRow('TC-63', 'AC-18, AC-19', 'tests/ac-18.test.mjs')]));
+  contract = await generateContract(root, { spec: SPEC10, contract: CONTRACT_PATH });
+  assert.deepEqual([contract.specs, contract.removed], [[SPEC09, SPEC10], []]);
+  assert.deepEqual((await readJson(root, CONTRACT_PATH)).testCases.map(tc => tc.id), ['TC-63', 'TC-60']);
+  plan = await planTests(root, { spec: SPEC10, size: '大', out: 'work/quality/発送-計画.json' });
+  assert.deepEqual([plan.exitCode, plan.gaps, plan.selected.map(item => item.id)], [0, [], ['TC-63', 'TC-60']]);
+  assert.match(await read(root, 'work/quality/発送-計画.md'), /まとまり「発送の登録」の要求のテスト仕様/);
+  // report: 計画の後に同じまとまりの別の仕様書が変わっても、計画の後の変更として出す。
+  await put(root, 'work/quality/結果.json', JSON.stringify([{ id: 'TC-63', status: 'pass' }, { id: 'TC-60', status: 'pass' }]));
+  await put(root, SPEC09, (await read(root, SPEC09)).replace('一致する', '一致する（直した）'));
+  const report = await reportTests(root, { plan: 'work/quality/発送-計画.json', results: 'work/quality/結果.json', out: 'work/evidence/発送-結果.md' });
+  assert.equal(report.specChanged, true);
+  assert.ok(report.risks.some(risk => risk.includes(SPEC09)), report.risks.join('\n'));
+
+  // 要求の文書の無い要求ごとのテスト仕様は、まとまりが決まらないので作らない（check は評価できないと指摘する）。
+  await put(root, SPEC99, requirementSpecText('REQ-99', '無い要求', [tcRow('TC-64', 'AC-20', 'tests/ac-20.test.mjs')]));
+  await assert.rejects(generateContract(root, { spec: SPEC99, contract: CONTRACT_PATH }), /属するまとまりが決まりません/);
+  await assert.rejects(planTests(root, { spec: SPEC99, size: '中' }), /属するまとまりが決まりません/);
+  assert.deepEqual(codes(await checkTestSpec(root, SPEC99)), ['UNREADABLE_REQUIREMENT']);
+});

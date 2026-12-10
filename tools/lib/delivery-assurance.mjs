@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, open } from 'node:fs/promises';
 import { resolve, dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { acceptanceIds } from './acceptance.mjs';
+import { readRequirementAcceptance } from './requirement-acceptance.mjs';
 
 // Adopted read-only diagnostic. Never a completion receipt or execution authority.
 export const CONCERNS = Object.freeze(['authentication','authorization','validation','errors','idempotency','concurrency','compatibility','limits']);
@@ -113,7 +113,12 @@ export async function checkDelivery(root,c,{phase='design'}={}) {
   try{read=await reader(root);}catch(e){add('UNSAFE_ARTIFACT',e.message);return report();}
   const checkRef=async r=>{try{const bytes=await read(r.path);if(digest(bytes)!==r.sha256)add('ARTIFACT_MISMATCH','changed artifact: '+r.path);return bytes;}catch{add('UNSAFE_ARTIFACT','unreadable or unsafe artifact: '+r.path);return null;}};
   const requirement=await checkRef(c.requirement);
-  if(requirement)try{if(!equal(c.requirements,acceptanceIds(requirement.toString('utf8'))))add('REQUIREMENT_MISMATCH','contract must cover exactly the source requirement IDs');}catch(e){add('REQUIREMENT_MISMATCH',e.message);}
+  // 形 3 のまとまりの文書なら、結ぶ要求の文書の受入条件も照らす。結ぶ要求の文書は artifacts に sha256 つきで載せて固定させる。
+  if(requirement)try{
+    const {definitions,documents}=await readRequirementAcceptance(root,c.requirement.path,{text:requirement.toString('utf8'),read:async path=>(await read(path)).toString('utf8')});
+    if(!equal(c.requirements,definitions.map(entry=>entry.id)))add('REQUIREMENT_MISMATCH','contract must cover exactly the source requirement IDs');
+    for(const path of documents)if(!c.artifacts.some(a=>a.path===path))add('REQUIREMENT_MISMATCH','declare the linked requirement document in artifacts with sha256: '+path);
+  }catch(e){add('REQUIREMENT_MISMATCH',e.message);}
   unique(c.artifacts.map(a=>a.path),'artifact paths');for(const a of c.artifacts)await checkRef(a);
   for(const tc of c.testCases)links(tc.requirements,req,tc.id);
   for(const id of req)if(!c.testCases.some(tc=>tc.requirements.includes(id)))add('UNCOVERED_REQUIREMENT','no test case for '+id);

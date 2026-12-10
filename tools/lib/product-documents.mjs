@@ -3,6 +3,8 @@ import { posix } from 'node:path';
 import { atomicWrite, exists, pathInside, withWaitingLock } from './shared.mjs';
 import { sessionRecords } from './session-state.mjs';
 import { FORMAT3_VIEW_DIRECTORY } from './document-shape.mjs';
+import { ID_DOCUMENT_KINDS, idDocumentFileName } from './id-documents.mjs';
+import { documentFormat, frontMatterValue } from './document-format.mjs';
 
 // 製品に1つの文書（最初の依頼で作り、以後は既存を使う）と、機能（依頼）ごとの文書に分ける。
 const SHARED = [
@@ -20,6 +22,15 @@ const FEATURE = [
   ['interfaces', 'interfaces', '外部インターフェース設計'],
   ['tests', 'tests', 'テスト仕様'],
 ];
+// 形 3 では依頼ごとに作らない役割（ID ごとの設計の文書と要求ごとのテスト仕様に置き換わる）。
+const PER_ID_ROLES = new Set(['functions', 'ui', 'interfaces', 'tests']);
+// 依頼の記録の設計の参照の形。per-id: 設計の参照を持たず、作業記録の designs: の組で結ぶ（形 3 の新しい依頼）。
+export const PER_ID_LAYOUT = 'per-id';
+/** 依頼の記録が持つ設計の参照（旧い依頼の designPath、さらに旧い依頼の artifacts.architecturePath）。per-id の依頼は null（全体設計へ後退しない）。 */
+export function manifestDesignPath(manifest) {
+  if (manifest?.documentLayout === PER_ID_LAYOUT) return null;
+  return manifest?.designPath ?? manifest?.artifacts?.architecturePath ?? null;
+}
 // 外部との境界を持つ種類。これらを含む機能だけ外部インターフェース設計を作る。
 const BOUNDARY_WORKLOADS = new Set(['api', 'ingestion', 'model-serving', 'sharing', 'automation', 'agent', 'rag']);
 export const needsInterfaces = selectedIds => selectedIds.some(id => BOUNDARY_WORKLOADS.has(id));
@@ -54,7 +65,8 @@ async function featureBindings(root) {
   for (const entry of entries.filter(entry => entry.isDirectory())) {
     let manifest;
     try { manifest = JSON.parse(await readFile(pathInside(root, `docs/product/intake/${entry.name}/intake.json`), 'utf8')); } catch { continue; }
-    const design = manifest.designPath ?? manifest.artifacts?.architecturePath;
+    // per-id の依頼は設計の参照を持たない（artifacts.architecturePath は製品に 1 つの全体設計で、機能の設計ではない）。
+    const design = manifestDesignPath(manifest);
     if (typeof design !== 'string') continue;
     bound.add(key(design));
     if (!manifest.designPath && typeof manifest.artifacts?.requirementPath === 'string') {
@@ -108,7 +120,10 @@ export async function productDocumentLayout(root, name, { ui, interfaces, format
   const bindings = await featureBindings(root);
   for (const [role, key, label] of FEATURE) {
     if ((role === 'ui' && !ui) || (role === 'interfaces' && !interfaces)) continue;
-    // 形 3 では要件の文書だけを、まとまりの文書に置き換える（ほかの依頼ごとの設計書は形 2 のまま作る）。
+    // 形 3 では依頼ごとの設計書（機能設計・画面設計・外部インターフェース設計・テスト仕様）を作らない。
+    // 設計の文書は要件の承認の後に ID ごとに作る（design new・testspec draft --id）。
+    if (format === 3 && PER_ID_ROLES.has(role)) continue;
+    // 形 3 では要件の文書を、まとまりの文書に置き換える。
     artifacts[`${key}Path`] = format === 3 && key === 'requirement' ? unitDocumentPath(name) : `docs/product/${role}/${name}-${label}.md`;
     // 全体の索引（work/project.json）の役割に tests はまだ無いため、documentRoles には載せない（既存案件の索引の検査を止めない）。
     // ベンチマークも載せない（役割 requirements は要件定義のまま。上書きしない）。
@@ -143,13 +158,13 @@ export async function productDocumentLayout(root, name, { ui, interfaces, format
 // IDは製品内の連番（REQ-01、AC-03、FN-02 …）。既存の文書に書かれた番号（目印の行・表・本文）をすべて読み、
 // 最大の次の番号を割り当てる。番号が飛ぶことはあっても、重なることはない。
 // 形 3 の種類（目標 G・業務の決まり BR・非機能 NF・例 EX・未決 ISS・問い Q）も同じ規則で数える。
-const ID_PREFIXES = ['REQ', 'AC', 'FN', 'TC', 'UI', 'IF', 'DATA', 'ARC', 'ENV', 'OPS', 'PLAN', 'G', 'BR', 'NF', 'EX', 'ISS', 'Q'];
+const ID_PREFIXES = ['REQ', 'AC', 'FN', 'TC', 'UI', 'RP', 'BT', 'IF', 'DATA', 'ARC', 'ENV', 'OPS', 'PLAN', 'G', 'BR', 'NF', 'EX', 'ISS', 'Q'];
 const ID_PATTERN = new RegExp(`\\b(${ID_PREFIXES.join('|')})-(\\d+)\\b`, 'g');
 // 問い Q は、依頼の記録の固定の質問（Q-00〜）や種類ごとの質問（harness/workloads.json。今は Q-160 まで）と同じ名前の空間。
 // 正本の問いとして配る番号は、この下限より大きい番号だけにする（Q-501 から）。固定の質問はこの下限より小さい番号に置く。
 export const QUESTION_ID_FLOOR = 500;
-// AI が正本に行を足す時に `requirements id` で採番できる種類。
-export const REQUIREMENT_ID_KINDS = Object.freeze(['G', 'REQ', 'BR', 'NF', 'FN', 'UI', 'DATA', 'EX', 'ISS', 'Q', 'AC']);
+// AI が正本に行を足す時に `requirements id` で採番できる種類（帳票 RP・処理 BT・連携 IF は 21 の画面の表の行）。
+export const REQUIREMENT_ID_KINDS = Object.freeze(['G', 'REQ', 'BR', 'NF', 'FN', 'UI', 'RP', 'BT', 'IF', 'DATA', 'EX', 'ISS', 'Q', 'AC']);
 export const ID_RECORD_LIMIT = 1_000_000;
 
 // 採番の記録（種類ごとの配った最大の番号）。消した最大の番号を採り直さないために、正本の組がある時だけ持つ。
@@ -346,4 +361,56 @@ export async function requirementsSetDocuments(manifest, layout, { product }) {
   const documents = {};
   for (const { path, template: name } of layout.requirementsSet ?? []) documents[path] = await template(`requirements-v3/${name}`, values);
   return documents;
+}
+
+// ---- 要求の 1 件 1 文書（要求/REQ-NN-<題>.md） ----
+const REQUIREMENT_SET_DIRECTORY = 'docs/product/requirements';
+// 要求の文書の題（# 見出し）に使う 1 行（改行・表の区切り・front matter を壊す文字を詰め、長さを抑える）。
+const requirementTitle = text => [...String(text ?? '').replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim()].slice(0, 80).join('');
+// front matter の 1 行に置く値（改行を詰める）。
+const frontMatterLine = text => String(text ?? '').replace(/[\r\n]+/g, ' ').trim();
+
+/**
+ * 要求の文書の中身とパス（書かない）。unit はまとまりの題、title は要求の文、summary は説明の節の文。
+ * 種類の決まり（ID_DOCUMENT_KINDS）を引数で替えれば、ほかの 1 件 1 文書（FN など）も同じ形で作れる。
+ */
+export async function idDocument({ spec = ID_DOCUMENT_KINDS.REQ, id, acId, unit, title, summary, created, updated }) {
+  const name = requirementTitle(title);
+  if (!name) throw new Error(`${spec.part}の文書の題が空です。`);
+  const content = await template(`requirements-v3/${spec.template.replace(/\.md$/, '')}`, {
+    reqId: id, acId, unit: frontMatterLine(unit), title: name, summary: String(summary ?? '').trim() || name, created, updated,
+  });
+  return { path: `${REQUIREMENT_SET_DIRECTORY}/${spec.directory}/${idDocumentFileName(spec, id, name)}`, text: content, id, acId };
+}
+
+// intake create（段 2・3）の最初の要求の文書。依頼の要約から 1 件作る（形 2 の依頼は null）。番号は依頼の作成が配った REQ と AC。
+export async function firstRequirementDocument(manifest, layout, ids) {
+  if (layout.format !== 3) return null;
+  const summary = String(manifest.summary ?? '').trim();
+  return idDocument({ id: ids.REQ[0], acId: ids.AC[0], unit: manifest.title, title: summary.split(/[。\n]/)[0] || manifest.title, summary, created: manifest.createdAt, updated: manifest.updatedAt });
+}
+
+// requirements new: まとまり（題）の文書があることを確かめ、REQ と AC を採番の記録で採り、要求の文書を作る。既にあるファイルは上書きしない。
+export async function createRequirementDocument(root, { unit, title } = {}) {
+  if (typeof unit !== 'string' || !unit.trim()) throw new Error('requirements new には --unit <まとまり> を指定してください。');
+  if (typeof title !== 'string' || !requirementTitle(title)) throw new Error('requirements new には --title "<要求の文>" を指定してください。');
+  let entries;
+  try { entries = await readdir(pathInside(root, REQUIREMENT_SET_DIRECTORY), { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') entries = []; else throw error; }
+  const units = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
+    const text = await readFile(pathInside(root, `${REQUIREMENT_SET_DIRECTORY}/${entry.name}`), 'utf8');
+    if (documentFormat(text) !== 3 || frontMatterValue(text, 'part') !== 'まとまり') continue;
+    const heading = /^#[ \t]+(.+?)[ \t]*$/m.exec(text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ''))?.[1]?.trim();
+    if (heading) units.push(heading);
+  }
+  if (!units.includes(unit.trim())) throw new Error(`まとまり「${unit}」の文書（part: まとまり、題: ${unit}）がありません。ある物: ${units.join('、') || 'なし'}`);
+  const [id] = (await allocateRequirementIds(root, { kind: 'REQ' })).ids;
+  const [acId] = (await allocateRequirementIds(root, { kind: 'AC' })).ids;
+  const now = new Date().toISOString();
+  const document = await idDocument({ id, acId, unit: unit.trim(), title, summary: title, created: now, updated: now });
+  if (await exists(pathInside(root, document.path))) throw new Error(`同じ名前の文書が既にあるため、上書きせずに止めました: ${document.path}`);
+  await atomicWrite(pathInside(root, document.path), document.text);
+  return { id, acceptance: acId, path: document.path, unit: unit.trim() };
 }

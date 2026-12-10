@@ -12,7 +12,8 @@
     "sources": { "type": "array", "items": { "type": "object", "required": ["path", "sha256"] } },
     "questions": { "type": "array", "items": { "type": "object", "required": ["id", "question", "material", "status"] } },
     "createdAt": { "type": "string", "format": "date-time" },
-    "updatedAt": { "type": "string", "format": "date-time" }
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "documentLayout": { "enum": ["per-id"], "description": "per-id: 依頼の記録は設計の参照を持たず、作業記録の designs: の組で ID ごとの設計の文書に結ぶ（形 3 の新しい依頼）" }
   },
   "additionalProperties": true
 }

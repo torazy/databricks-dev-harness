@@ -30,7 +30,7 @@ export async function buildProjectBootstrap(root) {
   const files={};
   for(const path of inputs) files[path]=(await boundedRead(join(root,path))).replaceAll('\r\n','\n');
   files['README.md']='# 開発案件\n\nClaude CodeまたはGitHub Copilotでこのフォルダーを作業対象にし、やりたいことを日本語で伝えてください。要件・設計はdocs/product、全体計画・タスク・証拠はworkに残します。\n\n導入手順はdocs/harness/operations/NEW_PROJECT.md、日常利用はdocs/USAGE.md、更新はdocs/harness/operations/SAFE_LOCAL_UPDATE.mdを参照してください。\n';
-  files['docs/product/README.md']='# 案件の要件・設計\n\nまだ製品要件・設計は確定していません。要件、全体設計、機能、画面、データ、API、環境、運用を意味別の正本として保存します。ハーネス自体の設計はdocs/harnessで管理します。\n\n## 文書の名前\n\n- 機能ごとの文書は `<役割>/<機能名>-<種類>.md`（例: `ui/売上訂正-画面設計.md`）、製品に1つの文書は `<種類>.md`（例: `architecture/全体設計.md`）にします。\n- 機能名は日本語の業務名にし、日時・ID・英字の略称を付けません。\n- `intake/` の日時付きのフォルダーは道具の依頼記録で、設計書ではありません。\n';
+  files['docs/product/README.md']='# 案件の要件・設計\n\nまだ製品要件・設計は確定していません。要件、全体設計、機能、画面、データ、API、環境、運用を意味別の正本として保存します。ハーネス自体の設計はdocs/harnessで管理します。\n\n## 文書の名前\n\n- 形 3 の要件の組（新しい製品・機能の依頼）では、設計の文書を ID ごとに `<役割>/<ID>-<題>.md`（例: `functions/FN-01-売上の訂正.md`、`ui/UI-02-訂正の入力.md`）、テスト仕様を要求ごとに `tests/REQ-NN-<題>-テスト仕様.md` にします。依頼のたびには作らず、同じ機能を変える依頼は同じ文書を書き換えます。\n- 形 2 の要件の機能ごとの文書は `<役割>/<機能名>-<種類>.md`（例: `ui/売上訂正-画面設計.md`）、製品に1つの文書は `<種類>.md`（例: `architecture/全体設計.md`）にします。\n- 機能名は日本語の業務名にし、日時・ID・英字の略称を付けません。\n- `intake/` の日時付きのフォルダーは道具の依頼記録で、設計書ではありません。\n';
   return {schemaVersion:1, files};
 }
 export function validateProjectBootstrap(value) {

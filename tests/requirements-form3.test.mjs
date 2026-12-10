@@ -9,12 +9,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acceptanceDefinitions } from '../tools/lib/acceptance.mjs';
+import { readRequirementAcceptance } from '../tools/lib/requirement-acceptance.mjs';
 import { FORMAT3_SECTIONS, inspectProductDocuments, isCurrentDocumentFormat, productDocumentFiles, productDocumentShape } from '../tools/lib/document-shape.mjs';
 import { planReformat } from '../tools/lib/document-reformat.mjs';
 import { createIntake } from '../tools/lib/intake.mjs';
 import { AUTONOMOUS_ENV_KEYS } from '../tools/lib/human-route.mjs';
-import { answerAsHuman, appendHumanTurn, approveAsHuman } from './helpers/intake-human.mjs';
-import { ID_RECORD_PATH, QUESTION_ID_FLOOR, REQUIREMENTS_SET_FILES, allocateRequirementIds } from '../tools/lib/product-documents.mjs';
+import { answerAsHuman, appendHumanTurn, approveAsHuman, fillRequirementTemplate } from './helpers/intake-human.mjs';
+import { ID_RECORD_PATH, QUESTION_ID_FLOOR, REQUIREMENTS_SET_FILES, allocateRequirementIds, createRequirementDocument } from '../tools/lib/product-documents.mjs';
 import { verifyUpdate } from '../tools/lib/update-verification.mjs';
 import { harnessManagedPath } from '../tools/lib/distribution.mjs';
 import { installWorkloadCatalog } from './helpers/workloads.mjs';
@@ -263,8 +264,12 @@ test('intake create --tier 2: 正本の組と採番の記録ができ、要件�
   const first = await create(root, '商品の管理', { tier: '2' });
   assert.equal(first.tier, 2);
   assert.equal(first.artifacts.requirementPath, 'docs/product/requirements/10-商品の管理.md');
-  // 要件以外の依頼ごとの設計書・実行計画・作業記録は今のまま作る。
-  assert.equal(first.artifacts.functionsPath, 'docs/product/functions/商品の管理-機能設計.md');
+  // 依頼ごとの設計書（機能設計・画面設計・外部インターフェース設計・テスト仕様）は作らない（設計の文書は承認の後に ID ごとに作る）。
+  // 依頼の記録は設計の参照を持たず per-id の印を持つ。実行計画・作業記録は作る。
+  for (const key of ['functionsPath', 'uiPath', 'interfacesPath', 'testsPath']) assert.equal(Object.hasOwn(first.artifacts, key), false, key);
+  for (const path of ['docs/product/functions/商品の管理-機能設計.md', 'docs/product/tests/商品の管理-テスト仕様.md', 'docs/product/interfaces/商品の管理-外部インターフェース設計.md']) assert.ok(!existsSync(join(root, path)), path);
+  assert.equal(first.documentLayout, 'per-id');
+  assert.equal(Object.hasOwn(first, 'designPath'), false);
   assert.equal(first.artifacts.planPath, 'work/plans/商品の管理-実行計画.md');
   assert.ok(!existsSync(join(root, 'docs/product/requirements/商品の管理-要件定義.md')));
   for (const path of [...REQUIREMENTS_SET_FILES, ID_RECORD_PATH, first.artifacts.requirementPath]) assert.ok(existsSync(join(root, path)), path);
@@ -277,7 +282,18 @@ test('intake create --tier 2: 正本の組と採番の記録ができ、要件�
   assert.match(unit, /^doc_format: 3$/m);
   assert.match(unit, /^part: まとまり$/m);
   assert.match(unit, /^status: draft$/m);
-  assert.deepEqual(acceptanceDefinitions(unit), [{ id: 'AC-01', body: '未確定（要求: REQ-01）' }]);
+  // 新しく作る組は要求を 1 件 1 文書にする: まとまりの文書は要求の表と受入条件の節を持たず、最初の要求は 要求/REQ-01-<題>.md。
+  assert.doesNotMatch(unit, /^## 要求$/m);
+  assert.doesNotMatch(unit, /^## 受入条件$/m);
+  const firstRequirement = 'docs/product/requirements/要求/REQ-01-合成の依頼.md';
+  assert.ok(first.createdDocuments.includes(firstRequirement), JSON.stringify(first.createdDocuments));
+  const requirementText = await readFile(join(root, firstRequirement), 'utf8');
+  assert.match(requirementText, /^part: 要求$/m);
+  assert.match(requirementText, /^id: REQ-01$/m);
+  assert.match(requirementText, /^まとまり: 商品の管理$/m);
+  assert.match(requirementText, /^# 合成の依頼$/m);
+  assert.deepEqual(acceptanceDefinitions(requirementText), [{ id: 'AC-01', body: '未確定（要求: REQ-01）' }]);
+  assert.deepEqual((await readRequirementAcceptance(root, first.artifacts.requirementPath)).definitions.map(entry => [entry.id, entry.document]), [['AC-01', firstRequirement]]);
   for (const path of REQUIREMENTS_SET_FILES) {
     const text = await readFile(join(root, path), 'utf8');
     assert.match(text, /^doc_format: 3$/m, path);
@@ -299,15 +315,41 @@ test('intake create --tier 2: 正本の組と採番の記録ができ、要件�
   assert.equal(second.tier, 3);
   assert.equal(await readFile(productPath, 'utf8'), edited);
   assert.ok(!second.createdDocuments.some(path => REQUIREMENTS_SET_FILES.includes(path)));
-  assert.match(await readFile(join(root, second.artifacts.requirementPath), 'utf8'), /- AC-02: 未確定（要求: REQ-02）/);
+  assert.match(await readFile(join(root, 'docs/product/requirements/要求/REQ-02-合成の依頼.md'), 'utf8'), /- AC-02: 未確定（要求: REQ-02）/);
+  assert.match(await readFile(join(root, 'docs/product/requirements/要求/REQ-02-合成の依頼.md'), 'utf8'), /^まとまり: 注文の受付$/m);
   await assert.rejects(create(root, '別の題名', { tier: '2', name: '商品の管理' }), /上書き/);
 
   // 回答と承認まで流しても、形の検査は指摘 0（質問台帳の節は形 3 の文法の検査から外す）。答えと承認は人が会話で了承した形（経路 chat）で記録する。
   for (const question of first.questions) await answerAsHuman(root, { id: first.id, question: question.id, answer: '合成の回答', actor: 'test-user' });
+  // 雛形のままでは承認しない。AI が雛形を埋めた後に承認する。
+  await assert.rejects(approveAsHuman(root, { id: first.id, actor: 'test-user', evidence: '合成の承認' }), /雛形の「未確定」のままの行・節/);
+  await fillRequirementTemplate(root, { tier: 2 });
   await approveAsHuman(root, { id: first.id, actor: 'test-user', evidence: '合成の承認' });
   assert.match(await readFile(join(root, first.artifacts.requirementPath), 'utf8'), /^status: accepted$/m);
   report = await inspectProductDocuments(root);
   assert.deepEqual(report.errors, []);
+});
+
+test('requirements new（AC-03）: まとまりに結ぶ要求の文書を次の番号で作り、ファイル名の ID と front matter の id が合う。無いまとまり・空の題は断り、点検はファイル名と id の違いで失敗する', async t => {
+  const root = await project(t);
+  quiet(t);
+  await create(root, '商品の管理', { tier: '2' });
+  const made = await createRequirementDocument(root, { unit: '商品の管理', title: '在庫の数を一覧で見られる' });
+  assert.deepEqual(made, { id: 'REQ-02', acceptance: 'AC-02', path: 'docs/product/requirements/要求/REQ-02-在庫の数を一覧で見られる.md', unit: '商品の管理' });
+  const text = await readFile(join(root, made.path), 'utf8');
+  assert.match(text, /^id: REQ-02$/m);
+  assert.match(text, /^まとまり: 商品の管理$/m);
+  assert.deepEqual(acceptanceDefinitions(text), [{ id: 'AC-02', body: '未確定（要求: REQ-02）' }]);
+  const record = JSON.parse(await readFile(join(root, ID_RECORD_PATH), 'utf8'));
+  assert.deepEqual([record.highest.REQ, record.highest.AC], [2, 2]);
+  // requirements id と同じ番号の記録: 次の requirements id は REQ-03 を配る。
+  assert.deepEqual((await allocateRequirementIds(root, { kind: 'REQ' })).ids, ['REQ-03']);
+  await assert.rejects(createRequirementDocument(root, { unit: '無いまとまり', title: '題' }), /まとまり「無いまとまり」の文書/);
+  await assert.rejects(createRequirementDocument(root, { unit: '商品の管理', title: '  ' }), /--title/);
+  // 作った文書は形の検査の指摘 0。ファイル名の ID を変えると id-document-name-mismatch で失敗する。
+  assert.deepEqual((await inspectProductDocuments(root)).errors, []);
+  await writeFile(join(root, 'docs/product/requirements/要求/REQ-09-在庫の数を一覧で見られる.md'), text);
+  assert.ok((await inspectProductDocuments(root)).errors.some(error => error.code === 'id-document-name-mismatch'));
 });
 
 test('intake create: --tier を省くと今の形（形 2）のままで、採番の記録も正本の組も作らない', async t => {
@@ -406,7 +448,8 @@ test('CLI: intake create --tier の誤りは終了コード 0 でない。--tier
   const env = { ...Object.fromEntries(inherited), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(scratchRoot, 'gitconfig'), GIT_CEILING_DIRECTORIES: scratchRoot, HARNESS_SESSION_ID: '', ...Object.fromEntries(AUTONOMOUS_ENV_KEYS.map(key => [key, ''])) };
   const run = (...args) => spawnSync(process.execPath, [join(root, 'tools/harness.mjs'), ...args], { cwd: root, encoding: 'utf8', shell: false, timeout: 120_000, env });
   const base = ['intake', 'create', '--title', '商品の管理', '--summary', '合成の依頼。実資源へのアクセスはしない。', '--workload', 'api'];
-  for (const extra of [['--tier'], ['--tier', '1'], ['--tier', 'x'], ['--tier', '2', '--tier', '3']]) {
+  // --tier 1 は形 2 の依頼として受ける（intake-document-contract の試験）ので、誤りの例から外し、別の誤りの値（4）を入れる。
+  for (const extra of [['--tier'], ['--tier', '4'], ['--tier', 'x'], ['--tier', '2', '--tier', '3']]) {
     const result = run(...base, ...extra);
     assert.notEqual(result.status, 0, `${extra.join(' ')}: ${result.stdout}`);
     assert.match(result.stderr, /--tier/, extra.join(' '));
@@ -429,6 +472,8 @@ test('CLI: intake create --tier の誤りは終了コード 0 でない。--tier
     const answered = run('intake', 'answer', '--id', manifest.id, '--question', question.id, '--answer', '合成の回答', '--via', 'chat', '--quote', quote, '--actor', 'test-user');
     assert.equal(answered.status, 0, answered.stderr);
   }
+  // 雛形のままでは承認しない。AI が雛形を埋めた後に承認する。
+  await fillRequirementTemplate(root, { tier: 2 });
   const approveQuote = 'この内容で承認します（CLI）。';
   await appendHumanTurn(root, { quote: approveQuote });
   const approved = run('intake', 'approve', '--id', manifest.id, '--via', 'chat', '--quote', approveQuote, '--actor', 'test-user', '--evidence', '合成の承認');
@@ -437,9 +482,12 @@ test('CLI: intake create --tier の誤りは終了コード 0 でない。--tier
   assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
   assert.match(checked.stdout, /Harness check passed\./);
 
+  // intake create（段 2）が依頼の問いと重い非機能の観点の未決を採番するので、次の番号は番号の記録の ISS の後ろ。
+  const highest = JSON.parse(await readFile(join(root, ID_RECORD_PATH), 'utf8')).highest.ISS;
+  assert.ok(highest >= 8, `依頼の作成で採った未決の番号: ${highest}`);
   const issued = run('requirements', 'id', '--kind', 'ISS', '--count', '2');
   assert.equal(issued.status, 0, issued.stderr);
-  assert.deepEqual(JSON.parse(issued.stdout).ids, ['ISS-01', 'ISS-02']);
+  assert.deepEqual(JSON.parse(issued.stdout).ids, [highest + 1, highest + 2].map(n => `ISS-${String(n).padStart(2, '0')}`));
   const wrong = run('requirements', 'id', '--kind', 'REQ', '--extra', 'x');
   assert.notEqual(wrong.status, 0);
 });
@@ -452,7 +500,10 @@ test('採番: 表示/ の md に大きな番号の ID が出ても、番号は�
   await put(root, 'docs/product/requirements/表示/下の階層/絵.md', '# 絵\n\nREQ-91\n');
   assert.deepEqual((await allocateRequirementIds(root, { kind: 'REQ' })).ids, ['REQ-02']);
   assert.deepEqual((await allocateRequirementIds(root, { kind: 'AC' })).ids, ['AC-02']);
-  assert.deepEqual((await allocateRequirementIds(root, { kind: 'ISS' })).ids, ['ISS-01']);
+  // intake create（段 2）が依頼の問いと重い非機能の観点の未決を採番するので、次の番号はその後ろ。表示/ の ISS-80 は数えない。
+  const issued = JSON.parse(await readFile(join(root, ID_RECORD_PATH), 'utf8')).highest.ISS;
+  assert.ok(issued >= 8 && issued < 80, `依頼の作成で採った未決の番号: ${issued}`);
+  assert.deepEqual((await allocateRequirementIds(root, { kind: 'ISS' })).ids, [`ISS-${String(issued + 1).padStart(2, '0')}`]);
   // 表示/ の外（正本の組の中）に書いた番号は今までどおり数える。
   await put(root, 'docs/product/requirements/変更/0001-例.md', '# 変更\n\nREQ-40\n');
   assert.deepEqual((await allocateRequirementIds(root, { kind: 'REQ' })).ids, ['REQ-41']);

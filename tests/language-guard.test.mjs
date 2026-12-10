@@ -179,8 +179,20 @@ test('依頼ごとの案内に、依頼の種類の最初の関門（人の判�
   // 承認の基準は intake approve（会話の「いいよ」を承認と読まない）。資料・推測は --via agent で示す。
   assert.match(feature, /intake approve まで/);
   assert.match(feature, /--via agent/);
-  const small = hook(root, 'claude', 'route', { prompt: '売上表の「商品名」の列幅を少し広げてください。今は120pxで、160pxにしたいです。' }).additionalContext;
+  // 承認された要件の無い案件では、小さな修正の依頼も要件定義（define）に推定し、要件の決定の関門と小さな修正の文を添える。
+  const smallPrompt = '売上表の「商品名」の列幅を少し広げてください。今は120pxで、160pxにしたいです。';
+  const unapproved = hook(root, 'claude', 'route', { prompt: smallPrompt }).additionalContext;
+  assert.match(unapproved, /作業の入口の推定: define（skill: define-work）/);
+  assert.match(unapproved, /最初の関門は「作るもの（要件）の決定」/);
+  assert.match(unapproved, /intake approve まで/);
+  assert.match(unapproved, /小さな修正は要件が無くても直してよい/);
+  // 要件の承認の受領証（approval create と同じ場所と欄）を置いた案件では、build に推定し、同じ関門と小さな修正の文を添える。
+  await mkdir(join(root, 'work/approvals/S-BASE'), { recursive: true });
+  await writeFile(join(root, 'work/approvals/S-BASE/product-intent.json'), JSON.stringify({ schemaVersion: 1, sessionId: 'S-BASE', gate: 'product-intent', decision: 'approved', actor: 'user', evidence: '試験', decidedAt: '2026-12-01T00:00:00Z', artifactHashes: {} }));
+  const small = hook(root, 'claude', 'route', { prompt: smallPrompt }).additionalContext;
   assert.match(small, /作業の入口の推定: build（skill: build-work）/);
+  assert.match(small, /最初の関門は「作るもの（要件）の決定」/);
+  assert.match(small, /intake approve まで/);
   assert.match(small, /小さな修正は要件が無くても直してよい/);
   const followup = hook(root, 'claude', 'route', { prompt: 'もう少し広くして' }).additionalContext;
   assert.match(followup, /手がかりはありません/);

@@ -17,7 +17,23 @@ Claude/Copilot間の基本指示はcanonical `harness/skills` とpinned vendor�
 
 VS Code の Copilot harness は `.github/hooks/*.json` とリポジトリの `.claude/settings.json` の両方を読み、自動の形の変換はしません（`.github/hooks` の側には Copilot CLI の形（camelCase）の入力、`.claude/settings.json` の側には Claude Code の形の入力が来る。2026-12-05 の実測）。旧来の Local harness は Local の形（snake_case）で送っていました。CLIもClaude設定を読み込むため、設定ファイルのprovider名だけで実行surfaceを判定できません。このハーネスは拒否（deny）・承認の要求（ask）・追加contextを一つのJSONのCLI形式とhookSpecificOutput形式に同じ内容で返します。複数ファイル編集のfilePathも検査します。これは同じ意味のadapterでありallowの自動付与ではありません（allow は返しません。下の「hook が返す判定」）。
 
-Copilot（CLI と VS Code の Copilot harness）は、`.github/hooks/harness.json` と `.claude/settings.json` の hook を両方走らせます（2026-12-05 に CLI 1.0.121 と VS Code で確かめた）。起動の時・依頼の時・停止の時の hook は置き場ごとに 1 回ずつ走り、文脈は同じ文が 2 回入ります。preToolUse は `.github/hooks` の側が先に走り、そこが deny・ask・失敗を返すと `.claude/settings.json` の側は呼ばれません。ただし VS Code の対話で先の側の ask に人が許可すると後の側が呼ばれ、同じ確認がもう一度出ます。`.claude/settings.json` の側に渡る入力は Claude Code の形（`hook_event_name`・`tool_name`・`tool_input`）で、実際の道具が PowerShell でも `tool_name` は `Bash` です。hook の環境には `COPILOT_CLI` があります。二重を避ける直しは今後の版で行います。拒否検査とsanitized metadata書込は冪等な処理ですが、contextの重複も診断で確認してください。rootを開いて起動するのがサポートする基本経路です。相対commandを使うため、任意のnested cwdからの起動は未保証です。複数repositoryでは対象を取り違えないようにします。
+Copilot（CLI と VS Code の Copilot harness）は、`.github/hooks/harness.json` と `.claude/settings.json` の hook を両方走らせます（2026-12-05 に CLI 1.0.121 と VS Code で確かめた）。起動の時・依頼の時・停止の時の hook は置き場ごとに 1 回ずつ走ります（見分けの無かった版では、文脈は同じ文が 2 回入りました。今の扱いは下の見分け）。preToolUse は `.github/hooks` の側が先に走り、そこが deny・ask・失敗を返すと `.claude/settings.json` の側は呼ばれません。ただし VS Code の対話で先の側の ask に人が許可すると後の側が呼ばれ、同じ確認がもう一度出ます。`.claude/settings.json` の側に渡る入力は Claude Code の形（`hook_event_name`・`tool_name`・`tool_input`）で、実際の道具が PowerShell でも `tool_name` は `Bash` です。hook の環境には `COPILOT_CLI` があります。
+
+二重を避けるため、`tools/agent-hook.mjs` は `--provider claude` で呼ばれた hook が次の 4 つを全部満たす時、Copilot が読んだ `.claude/settings.json` の側（後の置き場）とみなします（見分けは `tools/lib/session-usage.mjs` の `copilotMirroredHook`）。
+
+- 環境に `COPILOT_CLI`（空でない）がある。
+- 入力に `timestamp` がある（Claude Code の入力には無い）。
+- 入力に `transcript_path` が無いか、ファイル名が `events.jsonl`（Copilot の会話の記録）である。Claude Code は `<会話の ID>.jsonl` を渡す。
+- 案件の `.github/hooks/harness.json` の同じ出来事の欄に、同じ動きの hook（`agent-hook.mjs <動き> --provider copilot`）がある。読めない・壊れた・無い時はみなしません。
+
+環境の `COPILOT_CLI` だけで見分けないのは、Copilot の中から起こした `claude -p` の子にも環境が継がれうるためです。みなした時、起動の時・依頼の時・停止の hook は何もせず `{}` を返します。文脈を足さず、会話の記録の場所・言語・作業の記録・停止時の確認・会話の長さの受領も書きません（先の置き場が同じ入力で済ませている）。要約の前（preCompact）・失敗の後（postToolUseFailure）は、両方の置き場から走るかを確かめていないので見分けず、今のとおり両方で動きます（両方が走る時は、compact の印・失敗の記録が 2 回書かれ、文脈が 2 回入ることがあります）。道具の前の hook は、判定（deny・ask）を今のとおり返し、会話の記録の場所・差分の基準・編集とコマンドの記録だけを書きません。版が変わって入力の形が見分けに当たらなくなった時は、今のとおり両方が走ります（止める力は落ちません）。
+
+次の 2 つは、まだ直していません（どちらも安全装置の判定を変えることになるため、人の了承と VS Code の実機の試験を要する別の項目にしています）。
+
+- `.claude/settings.json` の側の道具の前の判定は、今も両方の置き場で走ります。Copilot は PowerShell のコマンドも `tool_name: Bash` で渡すので、後の置き場は bash として読んで止めすぎることがあります。
+- VS Code の対話で先の置き場の ask に人が許可すると、後の置き場の同じ ask がもう一度人に出ます。
+
+拒否検査とsanitized metadata書込は冪等な処理ですが、contextの重複も診断で確認してください。rootを開いて起動するのがサポートする基本経路です。相対commandを使うため、任意のnested cwdからの起動は未保証です。複数repositoryでは対象を取り違えないようにします。
 
 VS Code の hook は組織設定で無効化されることがあり、ファイルが存在しても発火の証明にはなりません。matcher/tool名と入力propertyはClaudeと異なります。VS Code の新しいセッションの既定は 1.143 から Copilot harness で、旧来の Local harness（以前の「Agentモード」）は 1.146（2026-11-11）で非推奨になり、2027-02 に削除されます。[VS Code hooks](https://code.visualstudio.com/docs/copilot/customization/hooks)
 

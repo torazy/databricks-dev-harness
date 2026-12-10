@@ -61,9 +61,21 @@ export function isMigrationSource(source) {
   return text !== null && MIGRATION_SOURCE_PREFIX.test(text) && isAiAdded(text);
 }
 
+// 非機能の観点。雛形（harness/templates/requirements-v3/overall.md の非機能の表の「観点」の列）と
+// 点検（requirements-checks.mjs の templateGaps）が同じ一覧を使う。製品に要らない観点も行を消さず「該当なし（理由）」と書く。
+export const NON_FUNCTIONAL_ASPECTS = Object.freeze([
+  '量', '利用者の数', '応答', '鮮度', '可用性', '運用と障害の知らせ', '権限', '機密と出力', '監査・法規', '保持と削除', '費用', '配備先と実行の権限',
+]);
+// 重い観点（仮の答えを置かず、未決にして答える人の画面で聞く。AI が足した行は承認の前に画面の印 ○ が要る）。
+export const HEAVY_NON_FUNCTIONAL_ASPECTS = Object.freeze(['権限', '機密と出力', '監査・法規', '保持と削除', '費用', '配備先と実行の権限']);
+/** 非機能の行の観点（「観点」の列。無ければ null）。 */
+export const nonFunctionalAspect = definition => textOf(definition?.columns?.['観点']);
+
 // 要求の種類（列が無ければ null）と、非機能の大項目（無ければ種類）。
 export const requirementKind = definition => textOf(definition?.columns?.['種類']);
 const nonFunctionalKind = definition => textOf(definition?.columns?.['大項目']) ?? textOf(definition?.columns?.['種類']);
+// 非機能の行が重い観点か（権限・セキュリティ・個人情報と同じ permission-privacy の理由で重くする）。
+const heavyAspect = definition => HEAVY_NON_FUNCTIONAL_ASPECTS.includes(nonFunctionalAspect(definition) ?? '');
 /** 機能の要求か（種類の列が無い時は機能として扱う。「非機能」は機能でない）。 */
 export const isFunctionalRequirement = definition => { const kind = requirementKind(definition); return kind === null || /^機能/.test(kind); };
 
@@ -163,7 +175,8 @@ export function issueWeight(model, issueId) {
  * 要求・業務の決まり・非機能・例の行の重さ（前提の台帳と承認の 1 枚で、AI が足した行を重い・軽いに分ける）。
  * 業務の決まりはいつも重い。要求は種類が範囲・権限（セキュリティ・個人情報）・移行なら重く、AI が足した機能の要求も重い（範囲）。
  * 出どころが移行の機能の要求は、範囲ではなく移行（migration）の理由で重い。出どころが移行の業務の決まりは、業務の決まりに移行の理由を添える。
- * 非機能は大項目がセキュリティ（権限・個人情報）か移行なら重い（出どころが移行でも、それだけでは重くしない）。
+ * 非機能は大項目がセキュリティ（権限・個人情報）か移行なら重い（出どころが移行でも、それだけでは重くしない）。観点が重い観点
+ * （HEAVY_NON_FUNCTIONAL_ASPECTS）の非機能も permission-privacy の理由で重い。
  * 例は業務の決まりに結ぶか、開いている重い未決に結べば重い。ほかの種類の ID は軽い（理由 0）。
  * @param {import('./requirements-model.mjs').RequirementModel} model
  * @param {string} id
@@ -187,7 +200,7 @@ export function rowWeight(model, id) {
   }
   if (definition.kind === 'NF') {
     const kind = nonFunctionalKind(definition) ?? '';
-    if (PERMISSION_KIND.test(kind)) reasons.add('permission-privacy');
+    if (PERMISSION_KIND.test(kind) || heavyAspect(definition)) reasons.add('permission-privacy');
     if (MIGRATION_KIND.test(kind)) reasons.add('irreversible');
   }
   if (definition.kind === 'EX') {

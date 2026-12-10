@@ -22,14 +22,14 @@
   <p class="lead">要件を伝えたら、AIが設計・モック・実装・検証を進める。<br>人は、業務の意味と重要な決定に集中する。</p>
   <div class="hero-actions"><a class="button" href="#setup">セットアップを始める <span aria-hidden="true">→</span></a><a class="text-link" href="#workflow">普段の使い方を見る</a></div>
   <div class="summary-strip"><div><span class="small-label">TARGET</span><strong>Databricks</strong></div><div><span class="small-label">AGENTS</span><strong>Claude Code / GitHub Copilot</strong></div><div><span class="small-label">DISTRIBUTION</span><strong>固定版から案件生成・差分更新</strong></div></div>
-  <div class="note"><strong>人が判断するところを残して、自動化します。</strong> 通常作業は進め、重要な未回答・画面承認・機密権限・破壊的変更・本番反映で止まります。エディターは固定しません。利用するCLI・IDE等でinstructions・Skills・Hooksの読込確認が必要です。</div>
+  <div class="note"><strong>人が判断するところを残して、自動化します。</strong> 通常作業は進め、作る前に決める要件の問い（回答の画面で聞く）・画面承認・機密権限・破壊的変更・本番反映で止まります。エディターは固定しません。利用するCLI・IDE等でinstructions・Skills・Hooksの読込確認が必要です。</div>
   <p class="setup-intro">仕組みを詳しく知りたい方へ：<a href="./developer.html">ハーネスの構造と開発運用</a>。エージェント・Skills・Hooks、工程ごとの文書、テスト結果、知識の蓄積、他のハーネスとの比較を別ページにまとめています。</p>
 </section>
 <section id="setup">
   <div class="section-heading"><span>02 / START</span><h2>案件フォルダーを用意してから、setup。</h2></div>
   <div class="note"><strong>生成元と案件を分けます。</strong><p>ハーネスのフォルダーでは開発しません。検証済みハーネスのclone/ZIPから、まだ存在しない案件フォルダーへ生成し、その中でsetupします。元ハーネスの作業履歴・接続設定はコピーしません。アプリやDatabricksリソースは後の工程です。</p></div>
   <p>詳しい生成・中断復旧は<a href="../harness/operations/NEW_PROJECT.md">新規案件の作成</a>へ。既存案件は作り直さず<a href="../harness/operations/SAFE_LOCAL_UPDATE.md">更新手順</a>を使います。</p>
-  <ol class="steps"><li><strong>1. ハーネスを取得</strong><p><code>git clone https://github.com/torazy/databricks-dev-harness.git &lt;ハーネスを置くフォルダー&gt;</code>。PCに1つでよく、更新は<code>git pull</code>で行えます。</p></li><li><strong>2. 案件を作る</strong><p><code>tools/new-project.mjs</code>の1行で、案件のファイルの作成・生成した案件のルートでのsetup・<code>npm ci</code>まで済みます。同じ製品のアプリ・処理・Genieを一緒に管理できます。</p></li><li><strong>3. 要件を伝える</strong><p>案件のフォルダーをClaude CodeかGitHub Copilotで開きます。接続前に要件・設計を開始できます。必要時にprofile/hostを指定し、本人がOAuth承認します。</p></li></ol>
+  <ol class="steps"><li><strong>1. ハーネスを取得</strong><p><code>git clone &lt;配布用のリポジトリの URL&gt; &lt;ハーネスを置くフォルダー&gt;</code>。URLは配布の案内で受け取ったものを使います。PCに1つでよく、更新は<code>git pull</code>で行えます。</p></li><li><strong>2. 案件を作る</strong><p><code>tools/new-project.mjs</code>の1行で、案件のファイルの作成・生成した案件のルートでのsetup・<code>npm ci</code>まで済みます。同じ製品のアプリ・処理・Genieを一緒に管理できます。</p></li><li><strong>3. 要件を伝える</strong><p>案件のフォルダーをClaude CodeかGitHub Copilotで開きます。接続前に要件・設計を開始できます。必要時にprofile/hostを指定し、本人がOAuth承認します。</p></li></ol>
 
   <h3>利用するworkspaceの値を、ここに指定します</h3>
   <table class="setup-table"><caption>workspace画面とローカル設定の対応</caption><thead><tr><th scope="col">取り出すもの</th><th scope="col">設定例</th><th scope="col">指定先</th></tr></thead><tbody>

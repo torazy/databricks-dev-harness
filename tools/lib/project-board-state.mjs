@@ -226,9 +226,10 @@ async function readDocuments(root, errors, options) {
   return documents;
 }
 
-// 形 3 の要件の表示のうち、人が読む物（承認の 1 枚・要求一覧・追跡表・前提の台帳・点検の結果）。表示/ の直下の .md だけ。
+// 形 3 の要件の表示のうち、人が読む物（承認の 1 枚・要求一覧・追跡表・設計一覧・前提の台帳・点検の結果）。表示/ の直下の .md だけ。
+// 設計一覧は答え待ちの間も出す（下の WITHHELD_VIEW に入れない）。
 export const REQUIREMENT_VIEW_ROLE = '要件の表示（形 3）';
-const HUMAN_VIEW = /^(?:承認の1枚-.+|要求一覧|追跡表|前提の台帳|点検の結果)\.md$/;
+const HUMAN_VIEW = /^(?:承認の1枚-.+|要求一覧|追跡表|設計一覧|前提の台帳|点検の結果)\.md$/;
 // 回答用紙に答え待ちで伏せた行がある間、一覧に出さない表示（AI の案がそのまま読める物。引き継ぐ人・設計の担当が読むので、表示そのものは伏せない）。
 const WITHHELD_VIEW = /^(?:要求一覧|追跡表|前提の台帳)\.md$/;
 /** 伏せた表示を一覧に出さない間に、一覧に出す 1 行。 */
@@ -248,18 +249,40 @@ async function readRequirementViewDocuments(root, errors, { withhold = false } =
 
 const newestFirst = (a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || b.path.localeCompare(a.path);
 
+// 形 3 の要求ごとのテスト仕様（REQ-NN-<題>-テスト仕様.md）に、要求の ID と、要求の属するまとまり（審判・testspec contract・plan と同じ規則）を添える。
+// まとまりごとに分けて見せ、別のまとまりの試験を混ぜないため。まとまりが決まらない仕様書は unit: null（requirements check が失敗にする）。
+async function markRequirementSpecs(root, specs, errors) {
+  const { designSource, unitRequirementTestSpecs } = await import('./design-documents.mjs');
+  const sources = specs.map(spec => designSource(spec.path, spec.text)).filter(source => source?.role === 'test');
+  if (!sources.length) return;
+  const unitOf = new Map();
+  try {
+    const { parseRequirementSet, readRequirementSources } = await import('./requirements-model.mjs');
+    const model = parseRequirementSet(await readRequirementSources(pathInside(root, FORMAT3_DIRECTORY)));
+    for (const unit of model.units) for (const entry of unitRequirementTestSpecs(model, unit.name, sources)) unitOf.set(entry.path, unit.name);
+  } catch (error) { errors.push({ path: FORMAT3_DIRECTORY, reason: `要求ごとのテスト仕様のまとまりを決められない: ${message(error)}` }); }
+  for (const source of sources) {
+    const spec = specs.find(item => item.path === source.path);
+    spec.requirement = source.fileId ?? source.id;
+    spec.unit = unitOf.get(source.path) ?? null;
+  }
+}
+
 async function readTests(root, errors) {
   const specs = [];
   for (const name of await regularFiles(root, 'docs/product/tests', name => name.endsWith('-テスト仕様.md'), errors)) {
     const path = `docs/product/tests/${name}`;
     try {
-      const spec = parseTestSpec(await readText(root, path), path);
+      const text = await readText(root, path);
+      const spec = parseTestSpec(text, path);
       specs.push({
-        path, feature: spec.feature, problems: spec.problems.length,
+        path, feature: spec.feature, problems: spec.problems.length, text,
         cases: spec.cases.map(tc => ({ id: tc.id, layer: tc.layer, level: tc.level, targets: tc.targets, environment: tc.environment, expected: tc.expected, automation: tc.automation, status: tc.status })),
       });
     } catch (error) { errors.push({ path, reason: message(error) }); }
   }
+  await markRequirementSpecs(root, specs, errors);
+  for (const spec of specs) delete spec.text;
   const plans = [];
   for (const name of await regularFiles(root, 'work/quality', name => /-テスト計画-.+\.json$/.test(name), errors)) {
     const path = `work/quality/${name}`;

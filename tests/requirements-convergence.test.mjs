@@ -17,6 +17,7 @@ import { requirementApprovalStatus } from '../tools/lib/requirements-approval.mj
 import { renderImportSection } from '../tools/lib/requirements-import.mjs';
 import { undecidedAnswers } from '../tools/lib/intake.mjs';
 import { repository } from './helpers/workloads.mjs';
+import { NON_FUNCTIONAL_ASPECTS } from '../tools/lib/requirements-weight.mjs';
 import { withMarkPrints } from './helpers/mark-prints.mjs';
 
 const front = part => `---\ndoc_format: 3\npart: ${part}\nstatus: draft\n---\n\n`;
@@ -27,8 +28,12 @@ const deferredIssue = ({ when = '試作を見て', status = '未決', approval =
   `| 取消の在庫を戻すか | ISS-02 | ${approval} | 戻せる | 依頼者 | ${when} | 在庫がずれる | A: 戻す B: 戻さない | 依頼者 | A | 試作の前 | BR-01 | ${status} |`;
 const MARK_COLUMNS = '| 質問 | ID | 答え（原文） | 答えた人 | 未決 | 版 | 書き出し | 経路 | 印 | 正本の記号 |\n|---|---|---|---|---|---|---|---|---|---|\n';
 
+// 非機能の 12 の観点を覆う行（観点を覆わない組は承認を止めるので、合成の組は観点ごとに「該当なし（理由）」を人の答えで持つ）。
+const ASPECT_TABLE = `| 決めること | 非機能ID | 観点 | 値 | 答える人 | 状態 | 出どころ | 要求 | 未決 |\n|---|---|---|---|---|---|---|---|---|\n${NON_FUNCTIONAL_ASPECTS
+  .map((aspect, index) => `| ${aspect}の扱い | NF-${81 + index} | ${aspect} | 該当なし（合成の試験の材料） | 依頼者 | 合意 | 依頼 | — | — |`).join('\n')}\n`;
 function baseFiles({ issues = [LIGHT_ISSUE, deferredIssue()], unitExtra = '' } = {}) {
   return {
+    '02-全体に関わること.md': `${front('全体')}# 全体に関わること\n\n## 非機能\n\n${ASPECT_TABLE}`,
     '00-製品.md': `${front('製品')}# 試験の製品 — 製品\n\n## 答える人\n\n| 呼び名 | 誰か | 主に読むまとまり |\n|---|---|---|\n| 依頼者 | 社長 | 在庫 |\n| 受注担当 | 注文を受ける人 | 在庫、出荷 |\n\n## まとまりと順番\n\n| 順番 | まとまり | 先に要るもの | 担当 | 未決 |\n|---|---|---|---|---|\n| 1 | 在庫 | — | 受注担当 | — |\n| 2 | 出荷 | 在庫 | 受注担当 | — |\n`,
     '01-回答の記録.md': `${front('回答の記録')}# 回答の記録\n\n## 答えの原文\n\n| 質問 | ID | 答え（原文） | 答えた人 | 未決 |\n|---|---|---|---|---|\n| 何を作るか | Q-01 | 在庫の引き当て | 依頼者 | — |\n`,
     '10-在庫.md': `${front('まとまり')}# 在庫\n\n## 要求\n\n| 要求 | 要求ID | 種類 | 優先度 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|---|\n| 在庫を引き当てる | REQ-01 | 機能 | 必須 | 合意 | 依頼 | — |\n${unitExtra}\n## 業務の決まり\n\n| 決まり | 決まりID | 要求 | 出どころ | 状態 | 未決 |\n|---|---|---|---|---|---|\n| 在庫が足りなければ受け付けない | BR-01 | REQ-01 | 依頼 | 合意 | — |\n\n## 受入条件\n\n- AC-01: 在庫が足りない注文を断る（要求: REQ-01）（決まり: BR-01）\n`,

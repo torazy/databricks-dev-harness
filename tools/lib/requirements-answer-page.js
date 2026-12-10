@@ -33,6 +33,15 @@ if (window[NAME]) begin(window[NAME]);
 else document.addEventListener('DOMContentLoaded', function () { if (window[NAME]) begin(window[NAME]); });
 
 function run(AD, D) {
+// 準備中の画面（AI が埋める物が残る間。requirements-views.mjs の止め）: 問い・書き出しの口を出さず、件数と人が AI に伝える 1 文だけを出す
+if (D.preparing) {
+  document.getElementById('h1').textContent = D.title + '（準備中）';
+  document.title = D.title + '（準備中）';
+  var intro = document.getElementById('s-intro');
+  intro.classList.add('on');
+  intro.appendChild(el('div', { cls: 'card' }, (D.preparing.lines || []).map(function (line) { return el('p', { text: line }); })));
+  return;
+}
 var KEY = 'answer:' + D.person + ':' + D.version;
 // 答え。未回答は null のまま（お任せにしない）
 var A = { qs: {}, marks: {}, figs: {}, walks: [], walkNote: '', figNote: '', other: '' };

@@ -782,3 +782,121 @@ test('取り込みの版の照合は表示と同じく取り込みの記録を�
   const two = await importAnswerExport(root, { file: await putExport(root, exportOf({ sheet, data }), 'two.json'), tier: 3 });
   assert.equal(two.status, 'imported', '表示/ の用紙の書き出しは取り込める');
 });
+
+// ---- 回答の画面の止め: AI が埋める物が残るまとまりの問いを、回答の画面・board の回答の頁・取り込みで止める ----
+const HOLD_UNIT_DOCUMENT = '10-発送の登録.md';
+const HOLD_SHARED_DOCUMENT = '21-機能と画面.md';
+// 文書の、ID を持つ行の直後に、同じ列の数の雛形の行（全部の列が「未確定」）を足す。
+function withTemplateRowText(text, id) {
+  const line = text.split('\n').find(entry => entry.includes(`| ${id} |`) && entry.startsWith('| '));
+  assert.ok(line, `${id} の行がある`);
+  const columns = line.split('|').length - 2;
+  return text.replace(line, `${line}\n| ${Array(columns).fill('未確定').join(' | ')} |`);
+}
+const withTemplateRow = (sources, path, id) => sources.map(source => (source.path === path ? { ...source, text: withTemplateRowText(source.text, id) } : source));
+const holdRecordOf = files => JSON.parse(renderRequirementViews(files, { tier: 3 }).get(VIEW_RECORD_NAME));
+
+test('回答の画面の止め: AI が埋める物が 1 つのまとまりにだけ残る時はそのまとまりの問いだけを止め、ほかのまとまりの問いは出る。共有の文書に残る時は全部止まる', async () => {
+  const { issueUnits, unitsOf } = await import('../tools/lib/requirements-weight.mjs');
+  const sources = await readRequirementSources(FIXTURES);
+  const model = parseRequirementSet(sources);
+  const unitName = model.units.find(unit => unit.path === HOLD_UNIT_DOCUMENT)?.name;
+  assert.ok(unitName, 'まとまりの文書');
+  const base = holdRecordOf(sources);
+  assert.ok(base.answerSheets.every(sheet => sheet.held === undefined), '材料の組は止めない');
+  const touches = id => { const units = id.startsWith('ISS-') ? issueUnits(model, id) : unitsOf(model, id); return units.includes(unitName); };
+  // まとまりを持たない問い（どのまとまりにも及ぶ未決）は、1 つのまとまりだけが止まる時は止めない。
+  const unitless = id => !(id.startsWith('ISS-') ? issueUnits(model, id) : unitsOf(model, id)).length;
+  const held = holdRecordOf(withTemplateRow(sources, HOLD_UNIT_DOCUMENT, 'REQ-08'));
+  const views = renderRequirementViews(withTemplateRow(sources, HOLD_UNIT_DOCUMENT, 'REQ-08'), { tier: 3 });
+  let mixed = 0;
+  for (const before of base.answerSheets) {
+    const after = held.answerSheets.find(entry => entry.answerer === before.answerer);
+    const remaining = [...after.questions, ...after.next];
+    for (const id of remaining) assert.equal(touches(id), false, `${before.answerer} の画面に残る ${id} は止まったまとまりに及ばない`);
+    // 例の問いに「あわせて答えてください」で入れた未決も、画面に出ている問いに数える。
+    const dataOf = page => JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(page)?.[1] ?? '{"qs":[]}');
+    remaining.push(...dataOf(views.get(after.page)).qs.flatMap(question => question.alsoIds ?? []));
+    if (!after.held) { assert.equal([...before.questions, ...before.next].some(touches), false, `${before.answerer} に止まる問いが無い`); continue; }
+    for (const id of after.held.ids) assert.equal(touches(id), true, `${before.answerer} の止めた ${id} は止まったまとまりに及ぶ`);
+    for (const id of [...before.questions, ...before.next]) assert.ok(remaining.includes(id) || after.held.ids.includes(id), `${id} は出るか止めたかのどちらか`);
+    assert.equal(after.held.questions, after.held.ids.length);
+    assert.deepEqual(after.held.units, [unitName]);
+    assert.deepEqual(Object.keys(after.held.reasons), ['template-row-left']);
+    if (remaining.length) {
+      mixed += 1;
+      assert.equal(after.held.preparing, false);
+      const page = views.get(after.page);
+      assert.match(page, /<script id="data"/, '一部だけ止まる画面は答えられる');
+      assert.ok(page.includes(`準備中のまとまり: ${unitName}`), '止まったまとまりの案内');
+      assert.ok(views.get(after.sheet).includes('雛形を埋めて回答の画面を作り直してください'), '人が AI に伝える 1 文');
+      assert.ok(views.get(after.sheet).includes(`このまとまりの問い ${after.held.questions} 件をまだ出していません`), '案内の件数は止めた問いの数');
+    } else {
+      assert.equal(after.held.preparing, true);
+    }
+  }
+  assert.ok(mixed > 0, '止まったまとまりの問いだけを止め、ほかのまとまりの問いは出る答える人がいる');
+  // まとまりを持たない重い問い（止める（全部）の問いを含む）は、1 つのまとまりだけが止まる時も出る。
+  const shownAfter = new Set(held.answerSheets.flatMap(sheet => [...sheet.questions, ...sheet.next]));
+  const unitlessBefore = base.answerSheets.flatMap(sheet => [...sheet.questions, ...sheet.next]).filter(unitless);
+  assert.ok(unitlessBefore.length > 0, '材料にまとまりを持たない問いがある');
+  for (const id of ['ISS-16', 'ISS-17', 'ISS-57', 'ISS-62']) assert.ok(unitlessBefore.includes(id), `${id} はまとまりを持たない問い`);
+  for (const id of unitlessBefore) assert.ok(shownAfter.has(id), `まとまりを持たない ${id} は止めない`);
+  assert.ok(held.answerSheets.every(sheet => !sheet.held || sheet.held.ids.every(id => !unitless(id))), '止めた問いにまとまりを持たない物が無い');
+  // 共有の文書（まとまりを持たない 21-機能と画面）に残る時は、全部のまとまりが止まり、どの答える人の画面も準備中。
+  const shared = holdRecordOf(withTemplateRow(sources, HOLD_SHARED_DOCUMENT, 'FN-01'));
+  for (const sheet of shared.answerSheets) {
+    assert.equal(sheet.held?.preparing, true, `${sheet.answerer} は準備中`);
+    assert.deepEqual([sheet.questions, sheet.next], [[], []]);
+    assert.deepEqual(sheet.held.units, model.units.map(unit => unit.name));
+  }
+});
+
+test('回答の画面の止め: board の回答の頁（answerPageData・renderAnswerPageData）が同じ止め方をし、requirements import が止まったまとまりの問いの答えを断り、何も書かない', async t => {
+  const { answerPageData, renderAnswerPageData, listAnswerPages } = await import('../tools/lib/requirements-views.mjs');
+  const sources = await readRequirementSources(FIXTURES);
+  const unitHeld = withTemplateRow(sources, HOLD_UNIT_DOCUMENT, 'REQ-08');
+  const sharedHeld = withTemplateRow(sources, HOLD_SHARED_DOCUMENT, 'FN-01');
+  const record = holdRecordOf(unitHeld);
+  // 一部だけ止まり、止まる前の画面で止めた問いを聞いていた答える人（その書き出しは止めた問いの答えを含む）。
+  const baseRecord = holdRecordOf(sources);
+  const person = record.answerSheets.find(sheet => sheet.held && !sheet.held.preparing
+    && baseRecord.answerSheets.find(entry => entry.answerer === sheet.answerer).questions.some(id => sheet.held.ids.includes(id)))?.answerer;
+  assert.ok(person, '一部だけ止まる答える人');
+  const entry = record.answerSheets.find(sheet => sheet.answerer === person);
+  // 一部だけ止まる: board の頁の問いは作った記録の問いと同じで、止めた問いを含まない。
+  const partial = renderAnswerPageData(unitHeld, { tier: 3, person });
+  assert.deepEqual(partial.data.qs.map(question => question.id), entry.questions);
+  assert.ok(!partial.data.qs.some(question => entry.held.ids.includes(question.id)));
+  assert.equal(partial.version, entry.version);
+  assert.ok(partial.data.head.some(line => line.startsWith('準備中のまとまり: ')), 'board の頁にも止まったまとまりの案内');
+  assert.deepEqual(answerPageData(unitHeld, { tier: 3, person }).sheet, entry);
+  // 全部止まる: board の頁は準備中（問い・印の行・絵を持たず、件数と人が AI に伝える 1 文）。
+  const preparing = renderAnswerPageData(sharedHeld, { tier: 3, person });
+  assert.deepEqual([preparing.data.qs, preparing.data.ai, preparing.data.figs], [[], [], []]);
+  assert.equal(preparing.data.preparing.request, '雛形を埋めて回答の画面を作り直してください');
+  assert.ok(preparing.data.preparing.questions > 0);
+  assert.ok(listAnswerPages(sharedHeld, { tier: 3 }).every(page => page.questions === 0));
+
+  // 取り込み: 止まる前の画面の書き出しは、雛形の行が残る間は断り、正本・取り込みの記録・表示を変えない。
+  const { root, dir } = await project(t);
+  const exported = exportOf(await sheetFor(dir, person));
+  const file = await putExport(root, exported);
+  await writeFile(join(dir, HOLD_UNIT_DOCUMENT), withTemplateRowText(await readFile(join(dir, HOLD_UNIT_DOCUMENT), 'utf8'), 'REQ-08'));
+  await writeRequirementViews(dir, { tier: 3 });
+  const before = await snapshot(dir);
+  const viewsBefore = await snapshot(join(dir, '表示'));
+  await assert.rejects(importAnswerExport(root, { file, tier: 3 }), error => {
+    assert.match(error.message, /AI が埋める物が残るまとまり（発送の登録）の問いで、回答の画面に出していない。取り込みません。/);
+    assert.match(error.message, /次の手（template-row-left）: AI が雛形の「未確定」の行・節を中身で埋める/);
+    return true;
+  });
+  assert.deepEqual(await snapshot(dir), before, '正本と取り込みの記録を書かない');
+  assert.deepEqual(await snapshot(join(dir, '表示')), viewsBefore, '表示を書かない');
+  // 共有の文書に残る時（準備中）も断る。
+  await writeFile(join(dir, HOLD_SHARED_DOCUMENT), withTemplateRowText(await readFile(join(dir, HOLD_SHARED_DOCUMENT), 'utf8'), 'FN-01'));
+  await writeRequirementViews(dir, { tier: 3 });
+  const sharedBefore = await snapshot(dir);
+  await assert.rejects(importAnswerExport(root, { file, tier: 3 }), /回答の画面は準備中です（AI が埋める物 \d+ 件が残り、問い \d+ 件を止めている）。取り込みません。/);
+  assert.deepEqual(await snapshot(dir), sharedBefore, '準備中の時も何も書かない');
+});

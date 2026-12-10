@@ -3,12 +3,13 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, extname, join, posix } from "node:path";
 import { resolveWorkloads } from "./workloads.mjs";
 import { verifyHumanQuote, reverifyHumanQuote } from "./human-route.mjs";
-import { acceptanceIds } from "./acceptance.mjs";
-import { productDocuments, productDocumentLayout, allocateIds, needsInterfaces, requirementsSetDocuments, QUESTION_ID_FLOOR } from "./product-documents.mjs";
+import { collectAcceptance, linkedRequirementDocuments, readRequirementAcceptance } from "./requirement-acceptance.mjs";
+import { firstRequirementDocument, productDocuments, productDocumentLayout, allocateIds, needsInterfaces, requirementsSetDocuments, QUESTION_ID_FLOOR, manifestDesignPath, PER_ID_LAYOUT } from "./product-documents.mjs";
 import { localizeNewSession } from "./session-state.mjs";
 import { approvedVerdictContract } from "./verdict.mjs";
 import { documentFormat, frontMatterValue } from "./document-format.mjs";
 import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
+import { intakeNextStep } from "./requirements-next-steps.mjs";
 import {
   cleanInline,
   compactTimestamp,
@@ -48,6 +49,8 @@ export const BOARD_DECISIONS_DIRECTORY = ".harness/runtime/board-decisions";
 const BOARD_DECISION_MAX_AGE_MS = 10 * 60 * 1000;
 const BOARD_DECISION_SKEW_MS = 60 * 1000;
 const BOARD_DECISION_ID = /^[a-f0-9]{32}$/;
+// 関門の受領の出す版の HEAD（approval.mjs の GIT_HEAD と同じ形。intake.mjs は approval.mjs を読まないので写す）。
+const BOARD_GIT_HEAD = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ANSWER_USAGE = '使い方: intake answer --id ID --question Q-01 --answer "答え" --via chat --quote "人の言葉そのまま" [--actor 表示の名]（人が会話で答えた時）、または --via agent（AI が資料・推測で埋めた案）。';
 const APPROVE_USAGE = '使い方: intake approve --id ID --via chat --quote "人の承認の言葉そのまま" [--actor 表示の名] [--evidence 補足]。--via board は board のボタンだけが使います。';
 
@@ -191,7 +194,7 @@ export function intakeWork(manifest) {
     humanDecisionTopics:open.filter(q=>rule(q).humanDecision),
     // 人の判断の問いなのに、人の経路（chat）で答えていない物（AI の案・経路の無い答え）。承認の前に人に見せて答え直す。
     humanRouteReanswers:manifest.questions.filter(q=>q.status==='answered' && rule(q).humanDecision && rule(q).material && q.answeredVia!=='chat'),
-    instruction:`agentが資料・既存の回答・許可された読取で先に解決する。humanDecisionTopicsも未回答と断定せず原要求を照合する。残る業務/権限/費用の判断だけ、推奨案と影響を日本語で質問する。CLI・hash・JSON記入を人へ要求しない。${HUMAN_ANSWER_RULE}人が会話で答えた言葉は intake answer --via chat --quote "人の言葉そのまま" で記録する。`,
+    instruction:`agentInvestigationsはagentが資料・既存の回答・許可された読取で解決し、人に回さない。humanDecisionTopicsは原要求を照合したうえで、作る前に決めることを落とさず人に聞く（問いを減らさない。人の負荷は、軽い問いに仮の答え（おすすめ）を置く・重い順に並べる・回を分ける、で下げる。目的・範囲などの重い問いには仮の答えを置かない）。形 3（段 2・3）の依頼は回答の画面で聞き、問いを渡したらそのターンを終える。CLI・hash・JSON記入を人へ要求しない。${HUMAN_ANSWER_RULE}人が会話で答えた言葉は intake answer --via chat --quote "人の言葉そのまま" で記録する。`,
     executionAuthorized:false,
   };
 }
@@ -251,8 +254,7 @@ function executionPlan(manifest, layout, name, planId) {
 id: ${manifest.id}-plan
 status: blocked-on-intent
 requirement: ${paths.requirementPath}
-architecture: ${manifest.designPath}
-updated: ${manifest.updatedAt}
+${manifest.designPath ? `architecture: ${manifest.designPath}\n` : ''}updated: ${manifest.updatedAt}
 ---
 
 # ${manifest.title} — 実行計画
@@ -279,6 +281,8 @@ updated: ${manifest.updatedAt}
 }
 
 function sessionDocument(manifest, requirementPath, architecturePath, planPath) {
+  // per-id の依頼の作業記録は、設計の参照の 1 本（architecture:）を持たず、設計の文書の組（designs:、初めは空）を持つ。
+  const design = manifest.documentLayout === PER_ID_LAYOUT ? 'designs: []' : `architecture: ${architecturePath}`;
   return `---
 id: ${manifest.sessionId}
 title: ${manifest.title}
@@ -293,7 +297,7 @@ started: ${manifest.createdAt}
 updated: ${manifest.updatedAt}
 last_checkpoint: ${manifest.updatedAt}
 requirement: ${requirementPath}
-architecture: ${architecturePath}
+${design}
 plan: ${planPath}
 worktree: unassigned
 branch: unassigned
@@ -329,7 +333,8 @@ async function resolveIntake(root, id) {
 }
 
 // 作業記録・承認・taskが結び付ける設計の参照。0.9.0以降は機能ごとの機能設計、旧版は機能ごとの設計書。
-const designPath = manifest => manifest.designPath ?? manifest.artifacts.architecturePath;
+// per-id の依頼（documentLayout: "per-id"）は設計の参照を持たず null（全体設計へ後退しない）。
+const designPath = manifest => manifestDesignPath(manifest);
 
 async function withLockedIntake(root, id, action) {
   const { path } = await resolveIntake(root, id);
@@ -467,12 +472,14 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
   for (const candidate of [...createdPaths, paths.planPath, sessionPath, ...legacyPaths]) {
     if (await existsIgnoringCase(root, candidate)) throw new Error(`同じ名前の文書が既にあるため、上書きせずに止めました: ${candidate}。続きの依頼なら既存の作業記録から再開し、別の機能なら --name で別の名前を指定してください。`);
   }
-  // この機能の作業記録・承認・taskは、機能ごとの機能設計を設計の参照にする（全体設計の変更がほかの機能の承認を古くしない）。
-  manifest.designPath = paths.functionsPath;
+  // 形 2: この機能の作業記録・承認・taskは、機能ごとの機能設計を設計の参照にする（全体設計の変更がほかの機能の承認を古くしない）。
+  // 形 3: 依頼は設計の文書を作らず、設計の参照を持たない。作業記録の designs: の組で ID ごとの設計の文書に結ぶ。
+  if (format === 3) manifest.documentLayout = PER_ID_LAYOUT;
+  else manifest.designPath = paths.functionsPath;
   const created = new Set(layout.created);
   // 形 3 では採番の記録（番号の記録.json）を作り、以後の採番は記録の最大も見る。まとまりの文書の受入条件は 1 行で始める。
   const ids = await allocateIds(root, {
-    REQ: 1, AC: format === 3 ? 1 : 2, FN: 1, TC: 1, PLAN: 1, UI: paths.uiPath ? 1 : 0, IF: paths.interfacesPath ? 1 : 0,
+    REQ: 1, AC: format === 3 ? 1 : 2, FN: format === 3 ? 0 : 1, TC: format === 3 ? 0 : 1, PLAN: 1, UI: paths.uiPath ? 1 : 0, IF: paths.interfacesPath ? 1 : 0,
     ARC: created.has('architecture') ? 1 : 0, DATA: created.has('data') ? 1 : 0, ENV: created.has('environments') ? 1 : 0, OPS: created.has('runbooks') ? 1 : 0,
   }, { createRecord: format === 3 });
   manifest.documentIds = Object.fromEntries(Object.entries(ids).filter(([, values]) => values.length));
@@ -484,10 +491,14 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
   manifest.sources = await collectSources(root, id, optionList(options.source));
   const product = await productName(root, title);
   const documents = await productDocuments(manifest, layout, { name, product, ids });
-  acceptanceIds(documents.requirement);
+  const firstRequirement = await firstRequirementDocument(manifest, layout, ids); // 段 2・3: 最初の要求の文書（要求/REQ-NN-<題>.md）
+  if (firstRequirement) manifest.createdDocuments.push(firstRequirement.path);
+  collectAcceptance({ path: paths.requirementPath, text: documents.requirement }, firstRequirement ? [firstRequirement] : []);
   // 共有の正本は無い物だけを作る（既にある正本は上書きしない）。
   for (const [path, content] of Object.entries(await requirementsSetDocuments(manifest, layout, { product }))) await atomicWrite(join(root, path), content);
+  if (format === 3) await (await import("./intake-issues.mjs")).writeIntakeIssues(root, manifest, intakeWork(manifest).humanDecisionTopics);
   for (const [key, content] of Object.entries(documents)) await atomicWrite(join(root, paths[`${key}Path`]), content);
+  if (firstRequirement) await atomicWrite(join(root, firstRequirement.path), firstRequirement.text);
   await atomicWrite(join(root, paths.planPath), executionPlan(manifest, layout, name, ids.PLAN[0]));
   await atomicWrite(join(root, sessionPath), localizeNewSession(sessionDocument(manifest, paths.requirementPath, manifest.designPath, paths.planPath)));
   // Publish the manifest last. Its presence is the durable intake commit marker.
@@ -500,7 +511,8 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
     ...Object.entries(layout.featureDocs).map(([role, docs]) => `旧版の機能ごとの設計書（${docs.join('、')}）はその機能の設計として変更せずに残し、製品全体の${SHARED_LABELS[role]}を新しく作りました。`),
     ...layout.omitted.map(role => `${SHARED_LABELS[role]}は全体の索引で対象外のため作りませんでした。`),
   ];
-  console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, ...manifest.artifacts, design: manifest.designPath, created: manifest.createdDocuments, ...(notes.length ? { notes } : {}) }, null, 2));
+  // 形 3 は、回答の画面を渡す前に雛形を埋める次の手（requirements-next-steps.mjs）。
+  console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, ...manifest.artifacts, ...(manifest.designPath ? { design: manifest.designPath } : {}), created: manifest.createdDocuments, ...(notes.length ? { notes } : {}), ...(format === 3 ? { next: intakeNextStep(tier) } : {}) }, null, 2));
   return manifest;
 }
 
@@ -687,11 +699,59 @@ function approveInput(options) {
 }
 
 // board のサーバーが人のボタンの押下ごとに書く使い捨ての受領。推測できない id のファイル名で、10 分で失効し、使ったら消す。
-export async function writeBoardDecision(root, { intakeId, session, now = new Date() }) {
+// 依頼の承認（intake approve）は gate が product-intent で intakeId を持つ。関門の承認（approval create --via board）は
+// intakeId を持たず、頁の版（pageVersion）と項目ごとの答え（checks）を持つ。本番への反映は、頁を作った時の HEAD（gitHead。読めなければ null）も持つ。
+export async function writeBoardDecision(root, { gate = "product-intent", intakeId, session, pageVersion, checks, gitHead, now = new Date() }) {
   const id = randomBytes(16).toString("hex");
   await writeJson(pathInside(root, `${BOARD_DECISIONS_DIRECTORY}/${id}.json`, "board decision"),
-    { schemaVersion: 1, gate: "product-intent", intakeId, session, createdAt: now.toISOString() });
+    { schemaVersion: 1, gate, intakeId, session, pageVersion, checks, gitHead, createdAt: now.toISOString() });
   return id;
+}
+
+// 関門の承認（approval create --via board）の受領を確かめる（消さない）。在る・形が合う・依頼の受領でない・gate と作業記録が合う・
+// 頁の版と項目の答えがある・（本番への反映は）出す版の HEAD の欄がある・10 分以内の時だけ通り、{ createdAt, pageVersion, checks, gitHead } を返す。
+// gitHead は 40 桁か 64 桁の commit か null（git が読めない案件）。本番への反映の時は欄そのものが要る。期限切れの受領は消してから断る。
+// 消すのは承認を書く直前（removeGateBoardDecision）。途中の検査で断った時に受領を使い切らない。
+export async function readGateBoardDecision(root, id, { gate, session, now = new Date() }) {
+  const fail = (reason) => new Error(`board の受領を使えません: ${reason}次の手: board の判断の頁で確かめ直し、承認のボタンを押し直してください（--via board は board のボタンの押下だけが使います）。`);
+  if (!BOARD_DECISION_ID.test(String(id ?? ""))) throw fail("受領の形が正しくありません。");
+  const file = pathInside(root, `${BOARD_DECISIONS_DIRECTORY}/${id}.json`, "board decision");
+  let value;
+  try { value = JSON.parse(await readFile(file, "utf8")); } catch { throw fail("受領が見つからないか読めません（使い済み・期限切れで消えた物を含む）。"); }
+  if (value?.schemaVersion !== 1 || value.intakeId !== undefined || value.gate !== gate || value.session !== session) {
+    throw fail(`受領がこの作業記録（${session}）の関門（${gate}）の物ではありません。`);
+  }
+  if (typeof value.pageVersion !== "string" || !/^[a-f0-9]{64}$/.test(value.pageVersion)) throw fail("受領に頁の版がありません。");
+  const checks = gateChecks(value.checks);
+  if (!checks) throw fail("受領の項目ごとの答え（checks）の形が正しくありません。");
+  if (value.gitHead !== undefined && value.gitHead !== null && !(typeof value.gitHead === "string" && BOARD_GIT_HEAD.test(value.gitHead))) throw fail("受領の出す版の HEAD（gitHead）の形が正しくありません。");
+  if (gate === "production-deploy" && value.gitHead === undefined) throw fail("受領に出す版の HEAD（gitHead）がありません。");
+  const createdAt = Date.parse(value.createdAt);
+  if (!Number.isFinite(createdAt) || createdAt > now.getTime() + BOARD_DECISION_SKEW_MS || now.getTime() - createdAt > BOARD_DECISION_MAX_AGE_MS) {
+    await unlink(file).catch(() => {});
+    throw fail("受領の期限（10 分）が切れています。");
+  }
+  return { createdAt: value.createdAt, pageVersion: value.pageVersion, checks, gitHead: value.gitHead ?? null };
+}
+
+// 受領を消す。消せなければ（先に使われた）失敗。
+export async function removeGateBoardDecision(root, id) {
+  const file = pathInside(root, `${BOARD_DECISIONS_DIRECTORY}/${id}.json`, "board decision");
+  try { await unlink(file); } catch { throw new Error("board の受領を使えません: 受領は既に使われました。次の手: board の判断の頁で確かめ直し、承認のボタンを押し直してください。"); }
+}
+
+// 項目ごとの答え。[{ id, answer, note? }] の形だけを写す（ほかの欄は捨てる）。形が違えば null。
+function gateChecks(value) {
+  if (!Array.isArray(value) || value.length > 500) return null;
+  const checks = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    if (typeof item.id !== "string" || !item.id.trim() || item.id.length > 200) return null;
+    if (typeof item.answer !== "string" || !item.answer.trim() || item.answer.length > 200) return null;
+    if (item.note !== undefined && (typeof item.note !== "string" || item.note.length > 4000)) return null;
+    checks.push({ id: item.id, answer: item.answer, ...(item.note !== undefined ? { note: item.note } : {}) });
+  }
+  return checks;
 }
 
 // 受領を確かめて消す。在る・形が合う・gate と依頼と作業記録が合う・10 分以内の時だけ通る。消せなければ（先に使われた）失敗。
@@ -811,10 +871,14 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   // 答えが未定の問いは未決として数え、承認の前に知らせる（止めない。stdout は受領証のパスだけのまま）。
   const undecided = undecidedAnswers(manifest.questions);
   if (undecided.length) process.stderr.write(`知らせ: 答えが「未定」「分からない」「未確認」の問いが ${undecided.length} 件あります（${undecided.join(", ")}）。未決として残り、承認しても決まりません。決まったら intake answer で答え直してください。\n`);
-  const open = manifest.questions.filter((item) => rule(item).material && item.status !== "answered");
+  // 形 3 の依頼の人の問いは、照合の通った画面からの取り込みに、その問いの未決への答える人の決まった答えがあれば答えたと数える
+  // （intake answer は要らない。未決の行の状態だけを「決定」に書き換えても数えない）。
+  const screen = await (await import("./intake-issues.mjs")).screenAnsweredQuestions(root, manifest);
+  const onScreen = (item) => rule(item).humanDecision && item.status !== "answered" && screen.has(item.id);
+  const open = manifest.questions.filter((item) => rule(item).material && item.status !== "answered" && !onScreen(item));
   if (open.length) throw new Error(`Cannot approve while material questions are open: ${open.map((item) => item.id).join(", ")}`);
-  // 人の判断の問いは、人の経路（chat）の答えでなければ承認しない。AI の案（agent）と経路の無い答え（0.19.0 まで）は人に聞く。
-  const unrouted = manifest.questions.filter((item) => rule(item).material && rule(item).humanDecision && item.answeredVia !== "chat");
+  // 人の判断の問いは、人の経路（chat か画面の取り込み）の答えでなければ承認しない。AI の案（agent）と経路の無い答え（0.19.0 まで）は人に聞く。
+  const unrouted = manifest.questions.filter((item) => rule(item).material && rule(item).humanDecision && item.answeredVia !== "chat" && !onScreen(item));
   if (unrouted.length) throw humanQuestionsError(unrouted);
   // 段 2・3 の依頼（要件がまとまりの文書）は、まとまりの承認を止める物が残っていれば承認しない（board の受領を使う前に確かめる）。
   // 形 2 の依頼（tier が無く、要件の文書も形 3 のまとまりでない）は通らない。requirements-approval.mjs は表示の道具を読むので、ここで初めて読む。
@@ -869,7 +933,8 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
     const consumed = await consumeBoardDecision(root, input.receipt, manifest);
     route = { via: "board", boardReceipt: input.receipt, boardReceiptCreatedAt: consumed.createdAt };
   }
-  const humanDecisions = manifest.questions.filter((item) => rule(item).humanDecision && item.status === "answered").map((item) => {
+  const humanDecisions = manifest.questions.filter((item) => rule(item).humanDecision && (item.status === "answered" || onScreen(item))).map((item) => {
+    if (onScreen(item)) return { question: item.id, via: "screen" };
     const check = checked.get(item.id);
     // answerSource: human は人が言った言葉、assistant は AI が見せた案への人の了承。
     return check ? { question: item.id, via: "chat", entryId: check.entryId, quoteSha256: check.quoteSha256, ...(typeof check.answerSource === "string" ? { answerSource: check.answerSource } : {}), verifiedAt: check.verifiedAt }
@@ -878,7 +943,7 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   // 受領証の evidence は空にしない。--evidence が無ければ、chat は人の承認の言葉、board は受領の id を書く。
   const evidence = input.evidence || (input.via === "chat" ? `会話の人の言葉: ${cleanInline(input.quote)}` : `board のボタンの受領: ${input.receipt}`);
   // 台帳は道具が依頼記録から描き直す部分なので、描き直した台帳で検査する。本文は書かれたとおりに検査する。
-  acceptanceIds(withAnswerLedger(await readFile(pathInside(root, manifest.artifacts.requirementPath), "utf8"), manifest.questions));
+  await readRequirementAcceptance(root, manifest.artifacts.requirementPath, { text: withAnswerLedger(await readFile(pathInside(root, manifest.artifacts.requirementPath), "utf8"), manifest.questions) });
   // 審判（verdict-contract）が承認済みなら、session の gate を保ち、審判が凍結した要件・ベンチマークを変える approve は拒否する。
   const verdictReceipt = await approvedVerdictContract(root, manifest.sessionId);
   manifest.status = "accepted";
@@ -895,7 +960,9 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   const artifactHashes = {};
   // 承認は、この機能の要件と設計の参照（機能設計、旧版は機能ごとの設計書）に結び付ける。製品に1つの全体設計は含めない。
   // 依頼記録にベンチマーク（要件定義の一部）があれば、それも固定する。旧形式の依頼は 2 件のまま。表の中身はここでは検査しない。
-  for (const relativePath of [manifest.artifacts.requirementPath, designPath(manifest), manifest.artifacts.benchmarkPath].filter(Boolean)) {
+  // 形 3 のまとまりの文書に結ぶ要求の文書（受入条件を持つ）も固定する（承認の後に書き換える・足すと承認が古くなる）。
+  const linkedDocuments = await linkedRequirementDocuments(root, manifest.artifacts.requirementPath);
+  for (const relativePath of [manifest.artifacts.requirementPath, ...linkedDocuments, designPath(manifest), manifest.artifacts.benchmarkPath].filter(Boolean)) {
     artifactHashes[relativePath] = sha256(await readFile(pathInside(root, relativePath)));
   }
   manifest.approval.artifactHashes = artifactHashes;
@@ -972,7 +1039,7 @@ async function renderArtifacts(root, manifest, approved, { keepGate = false } = 
     }
     const changed = content !== original;
     if (changed) content = replaceFrontmatterField(content, "updated", manifest.updatedAt);
-    if (approved && relativePath === manifest.artifacts.requirementPath) acceptanceIds(content);
+    if (approved && relativePath === manifest.artifacts.requirementPath) await readRequirementAcceptance(root, relativePath, { text: content });
     pending.push({ relativePath, artifact, content, changed });
   }
   return pending;

@@ -2,6 +2,16 @@ import { reader, digest } from './delivery-assurance.mjs';
 import { lstat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parseFrontmatter, pathInside, exists, writeJson, withFileLock, SESSION_ID } from './shared.mjs';
+import { sessionDesignSet } from './session-designs.mjs';
+
+// 作業記録の組（designs:）の画面の文書（docs/product/ui/UI-NN-<題>.md）か。
+const SCREEN_DIRECTORY = 'docs/product/ui/';
+const screenDocumentOf = (path, id) => {
+  if (typeof path !== 'string' || !path.startsWith(SCREEN_DIRECTORY)) return false;
+  const name = path.slice(SCREEN_DIRECTORY.length);
+  return !name.includes('/') && name.endsWith('.md') && (name === `${id}.md` || name.startsWith(`${id}-`));
+};
+function designSetOf(session) { try { return sessionDesignSet(session); } catch (error) { fail('session design set is invalid: ' + error.message); } }
 
 // This verifies recorded correspondence and integrity, not pixels or human identity.
 const HASH = /^[a-f0-9]{64}$/;
@@ -48,7 +58,9 @@ export async function validateUiContract(root, contractPath, { phase = 'mock', s
   const contractBytes = await read(contractPath);
   if(contractBytes.length>LIMIT)fail('contract exceeds 1 MiB');
   const c = JSON.parse(contractBytes.toString('utf8'));
-  object(c,['schemaVersion','sessionId','producer','requirement','architecture','target','runtime','screens','unresolved','review'],'contract');
+  // 設計の文書の組（designs:）を持つ作業記録の契約は、architecture の代わりに designs（組のパスと hash の一覧）を持つ。
+  const perId = Boolean(c) && typeof c === 'object' && Object.hasOwn(c,'designs');
+  object(c,['schemaVersion','sessionId','producer','requirement',perId?'designs':'architecture','target','runtime','screens','unresolved','review'],'contract');
   if(c.schemaVersion!==1)fail('unsupported schemaVersion');
   if(typeof c.sessionId!=='string'||!SESSION_ID.test(c.sessionId))fail('invalid sessionId');
   if(sessionId&&c.sessionId!==sessionId)fail('session mismatch');
@@ -63,8 +75,17 @@ export async function validateUiContract(root, contractPath, { phase = 'mock', s
   const refs = async (list,label) => { array(list,label); for(const r of list)await ref(r); };
   const sessionBytes=await read('work/sessions/'+c.sessionId+'.md');
   const session=parseFrontmatter(sessionBytes.toString('utf8'));
-  if(session.id!==c.sessionId||session.requirement!==c.requirement?.path||session.architecture!==c.architecture?.path)fail('session requirement/design mismatch');
-  await ref(c.requirement); await ref(c.architecture);
+  const sessionSet=designSetOf(session);
+  if(sessionSet.perId!==perId)fail(perId?'session has no design set (designs:); use architecture for legacy sessions':'session has a design set (designs:); bind designs instead of architecture');
+  if(perId){
+    array(c.designs,'designs');
+    const paths=c.designs.map(r=>r?.path);
+    if(session.id!==c.sessionId||session.requirement!==c.requirement?.path||new Set(paths).size!==paths.length||JSON.stringify([...paths].sort())!==JSON.stringify([...sessionSet.paths].sort()))fail('session requirement/design mismatch');
+    await ref(c.requirement); for(const r of c.designs)await ref(r);
+  } else {
+    if(session.id!==c.sessionId||session.requirement!==c.requirement?.path||session.architecture!==c.architecture?.path)fail('session requirement/design mismatch');
+    await ref(c.requirement); await ref(c.architecture);
+  }
   object(c.target,['hosting','framework','appRoot','exception'],'target');
   if(!['databricks-apps','external'].includes(c.target.hosting))fail('select hosting explicitly');
   text(c.target.framework,'framework');relative(c.target.appRoot,'appRoot');
@@ -95,6 +116,9 @@ export async function validateUiContract(root, contractPath, { phase = 'mock', s
   array(c.screens,'screens'); const ids=new Set();
   for(const s of c.screens) {
     object(s,['id','source','components','states','previews','behavior'],'screen');text(s.id,'screen id');if(ids.has(s.id))fail('duplicate screen id');ids.add(s.id);
+    // 組を持つ作業記録では画面 ID（UI-NN）にし、その画面の文書が組にあることを確かめる（画面の文書の hash は契約の designs で固定する）。
+    if(perId&&!/^UI-\d+$/.test(s.id))fail('screen id must be a screen ID (UI-NN) for a session with designs: '+s.id);
+    if(perId&&!c.designs.some(r=>screenDocumentOf(r.path,s.id)))fail('screen document for '+s.id+' is not in the session designs (design new --id '+s.id+' --session)');
     if(!s.source?.path||!within(c.target.appRoot,s.source.path))fail('screen source must belong to the reviewed appRoot');
     if(c.target.framework==='databricks-appkit'&&!/\.[jt]sx$/.test(s.source.path))fail('AppKit screen requires runtime React source, not standalone HTML');
     if(!c.runtime.sources.some(r=>r.path===s.source.path&&r.sha256===s.source.sha256))fail('screen source must be included in runtime sources');
@@ -125,7 +149,21 @@ export async function validateUiContract(root, contractPath, { phase = 'mock', s
   return { contract:c,artifactHashes:hashes,contractPath,phase,certifiesAppearance:false,identityAuthenticated:false };
 }
 
+// 承認の後に要件か設計の文書（作業記録の designs: の組の画面・機能の文書を含む）が変わった時の取り直しの手順。止めの判定は変えず、文を足すだけ。
+const CHANGED_DOCUMENT = /(?:^|: )(?:approved artifact changed|changed artifact): (docs\/product\/.+\.md)$/;
+export const UI_APPROVAL_RETAKE = '画面の承認の後に、固定した要件か設計の文書（作業記録の designs: の組の画面・機能の文書を含む）が変わったため、承認が古くなりました。後の依頼が同じ機能の文書を変えた時もこうなります。'
+  + '変わった所（git log -p <文書>）を読んで画面への影響を確かめ、画面の契約（docs/product/ui/*.json）の requirement・designs の sha256 を今の文書に直して独立レビューを取り直し、'
+  + '人の画面の承認を取り直してください（mock-ui の「操作の確認と正式な承認」: approval page --gate ui-mock で頁を作り、人の答えの後に approval create --gate ui-mock）。古い承認は消さずに残します。';
+function withRetakeGuide(error) {
+  if (error instanceof Error && CHANGED_DOCUMENT.test(error.message)) error.message += '\n' + UI_APPROVAL_RETAKE;
+  return error;
+}
+
 export async function validateUiApproval(root, record, expected = {}) {
+  try { return await checkUiApproval(root, record, expected); } catch (error) { throw withRetakeGuide(error); }
+}
+
+async function checkUiApproval(root, record, expected) {
   if(record?.gate!=='ui-mock'||record.decision!=='approved'||!record.actor||!record.sessionId)fail('matching human UI approval required');
   if(expected.sessionId&&record.sessionId!==expected.sessionId)fail('approval session mismatch');
   if(!record.uiContract||!record.artifactHashes?.[record.uiContract])fail('legacy approval lacks a bound ui-contract; retain it and review/reapprove the current app');
@@ -155,7 +193,9 @@ export async function uiCommand(root, action, args) {
     const read=await reader(root);const s=parseFrontmatter((await read('work/sessions/'+opts['--session']+'.md')).toString('utf8'));
     if(s.id!==opts['--session']||s.status!=='active')fail('active matching session required');
     const r=async p=>({path:p,sha256:digest(await read(p))});
-    const c={schemaVersion:1,sessionId:s.id,producer:{actor:'未確定',context:'未確定'},requirement:await r(s.requirement),architecture:await r(s.architecture),
+    const set=designSetOf(s);
+    const designRef=set.perId?{designs:await Promise.all([...set.paths].sort().map(r))}:{architecture:await r(s.architecture)};
+    const c={schemaVersion:1,sessionId:s.id,producer:{actor:'未確定',context:'未確定'},requirement:await r(s.requirement),...designRef,
       target:{hosting:'databricks-apps',framework:'databricks-appkit',appRoot:opts['--app-root'],exception:null},
       runtime:{version:'未確定',manifest:null,lockfile:null,sources:[],styles:[],fixtures:[]},screens:[],unresolved:['既存appの部品・版・描画・状態と独立レビューを記録する'],review:null};
     const output=pathInside(root,path);await safeOutput(output);

@@ -33,9 +33,15 @@ description: 自然言語の依頼を、このリポジトリのDatabricks開発
 
 作るものの決定（product-intent）、画面の正式な承認（ui-mock）、機密データ・権限の変更、データの削除や戻せない移行、本番への反映。1つの承認を別の判断へ広げない。判断を求める時は、選択肢・業務への影響・おすすめを普段の言葉で示す。ライブラリや設定値などの技術的な選択はAIが根拠を示して決め、利用者に丸投げしない。判断の前に必要な読み取り・調査は自分で済ませる（`docs/harness/operations/DATABRICKS_DECISION_ADAPTER.md`）。
 
+承認の記録が要る関門（依頼の無い要件の product-intent・ui-mock・審判の verdict-contract・機密データ・権限の変更・戻せない移行・本番への反映）は、人が判断の頁で、承認が固定する物と確かめる項目を見て答える。依頼のある要件の承認は今までどおり `intake approve`（`define-work`）。
+- board の頁（主の道）: 人に「board の関門の『確かめて答える』を開いて項目に答えて承認してください」と頼む。`approval create --via board` は board が打つ。AI は `approval create` を打たない。
+- 会話（控えの道。board を開けない時・別の PC の人）: `node tools/harness.mjs approval page --session ID --gate 関門 [--artifact 見せる物 ...] [--ui-contract パス] --write` で控えの頁を作って人に開いてもらい、項目ごとの答えと人の承認の言葉をもらってから `node tools/harness.mjs approval create --session ID --gate 関門 --via chat --quote "人の承認の言葉そのまま" --check 項目ID=答え ... [--artifact ...] [--ui-contract ...]` で記録する。`--check` は頁の項目ごとに 1 つ（確かめた項目は `ok`、選ぶ項目は選んだ値）。× か ？ の項目があれば記録せず、直して見せ直す。人に見せていない版と、頁を作る前の人の言葉は記録できない（同じ発言で 2 度は記録できない）。駆動役・ループの中では会話の経路は使えない（人の関門で止まる）。
+- 機密データ・権限の変更、戻せない移行、本番への反映は、見せる物（変わる権限・データ、消える・変わるデータと事前の写し、出す版と差分、戻し方を書いた `work/evidence/` の証拠のファイルなど）を AI が `--artifact` にして、先に `approval page --write` を打つ（board の頁もこの指定を読み、打つまで開けない）。
+- 人が見た後に物が変わると承認は断られる。頁を作り直して見てもらい直す。`--actor` に人の名を AI が名乗って書かない。
+
 ## 4. 依頼の種類ごとの進め方
 
-- 新しい製品・機能のざっくりした依頼: `define-work`。`node tools/harness.mjs intake create --title "..." --summary "..."` で要件・設計・計画・作業記録のたたき台を作る。確認した対象の種類は `--workload` で渡し、APIだけなら `--without rich-app`。添付資料は `--source` で登録し、中身は自分で読む。
+- 新しい製品・機能のざっくりした依頼: `define-work`。`node tools/harness.mjs intake create --title "..." --summary "..."` で要件の問いを出して答えを待つ。問いを出したらそのターンを終え、答えの前に機能設計・画面設計・テスト仕様・審判の中身を書かない（機能設計・画面設計・テスト仕様の雛形はそのまま。要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋め、`requirements check` の AI が埋める物を 0 件にする）。確認した対象の種類は `--workload` で渡し、APIだけなら `--without rich-app`。添付資料は `--source` で登録し、中身は自分で読む。
 - 画面: `mock-ui`。Databricks Apps と実際の部品で作る。見た目だけ似せたHTMLで承認を取らない。
 - 実装: `build-work`。調査・障害: `investigate-work`。レビュー: `review-work`。配備: `release-work`（本番は人が実行する）。
 - 案件の工程（要件定義・設計・実装・試験・リリース）は開始時の文と `node tools/harness.mjs phase` で見る。工程は承認の受領証・task・審判・配備の記録から自動で進むので、手で書かない。要件の承認（`product-intent` の受領証）がまだのまとまりがある間に `docs/`・`work/` の外の製品のファイルを編集すると確認が出る。通すかは人が決める（要件の承認を求めるか、小さな修正として通してもらう）。画面の試作の承認待ちの間は確認が出ないので、試作は製品のコードに書いてよい（本番のデータにはつながない）。取りやめると人が決めた依頼は `node tools/harness.mjs session close --id <作業記録> --outcome superseded --summary "取りやめ"` で閉じると確認から外れる（AI が自分で取りやめと決めない）。

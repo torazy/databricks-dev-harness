@@ -284,10 +284,13 @@ test('雛形から作った組（intake create --tier 2）を読んでも例外�
   t.mock.method(console, 'log', () => {});
   await createIntake(root, { title: '商品の管理', summary: '合成の依頼。実資源へのアクセスはしない。', workload: ['api'], tier: '2' });
   const model = await readRequirementSet(join(root, REQUIREMENTS_DIRECTORY));
-  assert.equal(model.documents.length, 10);
-  assert.ok(model.units.some(unit => unit.name === '商品の管理' && unit.path === '10-商品の管理.md'));
+  // 新しく作る組は、まとまりの文書のほかに最初の要求の文書（要求/REQ-01-<題>.md）を持つ。
+  assert.equal(model.documents.length, 11);
+  assert.ok(model.units.some(unit => unit.name === '商品の管理' && unit.path === '10-商品の管理.md' && unit.documents.includes('要求/REQ-01-合成の依頼.md')));
   assert.deepEqual(model.definitions['AC-01'].requirements, ['REQ-01']);
+  assert.equal(model.definitions['AC-01'].document, '要求/REQ-01-合成の依頼.md');
   assert.equal(model.definitions['REQ-01'].unit, '商品の管理');
+  assert.equal(model.definitions['REQ-01'].document, '要求/REQ-01-合成の依頼.md');
   assert.deepEqual(model.duplicates, []);
   // 雛形の表は「未確定」の行なので、定義は少なく、足りない表は warnings に出る（例外にはしない）。
   assert.ok(Array.isArray(model.warnings));

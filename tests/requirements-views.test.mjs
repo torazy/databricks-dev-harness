@@ -142,12 +142,15 @@ test('表示を手で直す・正本だけを直す・余計なファイルを�
 test('回答の画面と承認の 1 枚の HTML は外の資源を読まない（CSP があり、外への参照・読み込みが 0）', () => {
   const views = renderRequirementViews(SOURCES, { tier: 3 });
   const pages = [...views].filter(([path]) => path.endsWith('.html'));
-  assert.equal(pages.length, MODEL.answerers.length + MODEL.units.length);
+  // 回答の画面（答える人ごと）、承認の 1 枚（まとまりごと）、要求一覧（1 枚）、設計一覧（1 枚）。
+  assert.equal(pages.length, MODEL.answerers.length + MODEL.units.length + 2);
+  assert.ok(views.has('要求一覧.html'));
+  assert.ok(views.has('設計一覧.html'));
   for (const [path, page] of pages) {
     const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(page);
     assert.ok(csp, `${path} に CSP の meta がある`);
     assert.match(csp[1], /default-src 'none'/, path);
-    if (path.startsWith('承認の1枚-')) {
+    if (path.startsWith('承認の1枚-') || path === '要求一覧.html' || path === '設計一覧.html') {
       assert.ok(!/script-src/.test(csp[1]), `${path} は script を許さない`);
       assert.ok(!/<script/i.test(page), `${path} は script を持たない`);
     }

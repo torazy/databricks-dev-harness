@@ -16,7 +16,7 @@ import {
 } from './document-reformat.mjs';
 import { DOCUMENT_ROLES, FORMAT3_DIRECTORY, FORMAT3_UNIT_PART, REQUIREMENTS_MIGRATION_GUIDE, documentShapeRole, markdownLines, markdownTableCells, normalizeText, productDocumentFiles } from './document-shape.mjs';
 import { intakeWork } from './intake.mjs';
-import { ID_RECORD_LIMIT, ID_RECORD_PATH, REQUIREMENT_ID_KINDS, REQUIREMENTS_SET_FILES, REQUIREMENTS_SET_TEMPLATES, requirementsSetDocuments } from './product-documents.mjs';
+import { ID_RECORD_LIMIT, ID_RECORD_PATH, REQUIREMENT_ID_KINDS, REQUIREMENTS_SET_FILES, REQUIREMENTS_SET_TEMPLATES, requirementsSetDocuments, manifestDesignPath } from './product-documents.mjs';
 import { ANSWER_IMPORT_RECORD_NAME, approvalReadable, checkAnswerImports, checkRequirements } from './requirements-checks.mjs';
 import { parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
 import { isOpenIssue, issueLinks, unitsOf } from './requirements-weight.mjs';
@@ -37,6 +37,9 @@ export const MIGRATE_GUIDE = REQUIREMENTS_MIGRATION_GUIDE;
 export const MIGRATION_SOURCE = /^移行[（(]\s*第\s*(\d+)\s*回の\s*(\d+)\s*行目\s*[）)]$/;
 // 点検の失敗のうち、移行で書いた穴（承認を止める未決）が指していれば許す追跡の失敗（要件「照合」）。
 export const ALLOWED_HOLE_CODES = Object.freeze(['requirement-without-function', 'function-without-requirement', 'screen-without-function', 'data-without-function']);
+// 移行の照合では数えない点検の code。移した組の雛形の残り・非機能の観点の被覆は、移行の後、まとまりの承認の前に AI が埋め、
+// それまでは承認の止め（approvalBlockers の templateRows・uncoveredAspects・heavyAspectProvisional）が承認を止める。
+export const APPROVAL_TIME_CODES = Object.freeze(['template-row-left', 'non-functional-aspect-uncovered', 'heavy-aspect-provisional']);
 // 決まった理由で削除する旧の項目（計画が対応表に先に書く。書き手が変えてもよい）。
 const FIXED_DELETIONS = Object.freeze({
   'item-marker': '旧の目印（<!-- harness:item … -->）は形 3 の文法に合わない。中身は計画のフォルダーの写しに残る',
@@ -103,7 +106,8 @@ export function latestTier(intakes) {
 }
 
 const SUGGESTED_DESIGN_ROLES = new Set(['functions', 'ui', 'interfaces', 'data']);
-const designPathOf = manifest => manifest.designPath ?? manifest.artifacts?.architecturePath ?? null;
+// per-id の依頼（documentLayout: "per-id"）は設計の参照を持たないので null（全体設計へ後退しない）。
+const designPathOf = manifest => manifestDesignPath(manifest);
 
 // 文書の ID（旧の目印・「文書ID:」の行にある REQ-NN）。
 function documentIds(text) {
@@ -177,11 +181,15 @@ export function migrationWeightEstimate(text) {
   return { heavy, light, acceptance };
 }
 
+// 承認した範囲の確かめの受領証の名前（requirements-approval.mjs の SCOPE_CONFIRMATION_FILE と同じ形。表示の道具を読まないよう写す）。
+const SCOPE_CONFIRMATION_FILE = /^requirement-scope-[0-9]{8}-[0-9]{6}-[0-9]{3}(?:-[0-9]+)?\.json$/;
+
 async function approvalsOf(root, session) {
   const list = [];
   let names = [];
   try { names = await readdir(pathInside(root, `work/approvals/${session}`)); } catch { names = []; }
-  for (const name of names.filter(name => name.endsWith('.json')).sort()) {
+  // 承認した範囲の確かめの受領証（requirement-scope-*.json）は作るものの決定に従う記録なので、移行の計画に並べない。
+  for (const name of names.filter(name => name.endsWith('.json') && !SCOPE_CONFIRMATION_FILE.test(name)).sort()) {
     const path = `work/approvals/${session}/${name}`;
     try {
       const receipt = await readJson(pathInside(root, path));
@@ -812,6 +820,8 @@ export async function checkMigration(root, { plan, tier: tierOption } = {}) {
     const { errors } = checkRequirements({ files: sources, model, tier, answerImportRecord: recordText });
     for (const error of errors) {
       if (ALLOWED_HOLE_CODES.includes(error.code) && error.id && holeLinked.has(error.id)) continue;
+      // 雛形の残りと非機能の観点は、移した文書の写しの忠実さではなく、承認の前に埋めること（承認の止め approvalBlockers が止める）。
+      if (APPROVAL_TIME_CODES.includes(error.code)) continue;
       const allowedHint = ALLOWED_HOLE_CODES.includes(error.code) ? '（移行で書いた穴の未決が指していない）' : '';
       problems.push(`点検 ${error.code}: ${error.document ?? ''}${error.line ? ` の ${error.line} 行目` : ''} ${error.detail ?? ''}${allowedHint}`.replace(/\s+/g, ' ').trim());
     }

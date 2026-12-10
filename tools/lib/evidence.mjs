@@ -2,7 +2,8 @@ import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { cleanInline, optionList, pathInside, repoRelative, readJson, sha256, timestamp, writeJson, parseFrontmatter, exists } from "./shared.mjs";
 import { policyHash } from "./policy.mjs";
-import { acceptanceIds, assertAcceptanceCoverage } from "./acceptance.mjs";
+import { assertAcceptanceCoverage } from "./acceptance.mjs";
+import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
 export { acceptanceIds } from "./acceptance.mjs";
 
 async function evidenceBytes(root, relativePath) {
@@ -15,6 +16,15 @@ async function evidenceBytes(root, relativePath) {
 }
 export async function fileHash(root, relativePath) {
   return sha256(await evidenceBytes(root, relativePath));
+}
+
+// 要件の文書（text はその固定した bytes の文）の受入条件の ID と、結ぶ要求の文書の { パス: 読んだ bytes の sha256 }。
+// 受入条件は、結ぶ文書の読んだ bytes そのものから読む（hash を取った物と読んだ物を分けない）。形 2 などは結ぶ文書が無く空。
+async function requirementAcceptance(root, requirementPath, text) {
+  const hashes = new Map();
+  const read = async (path) => { const bytes = await readFile(pathInside(root, path, "requirement")); hashes.set(path, sha256(bytes)); return bytes.toString("utf8"); };
+  const { definitions, documents } = await readRequirementAcceptance(root, requirementPath, { text, read });
+  return { ids: definitions.map((entry) => entry.id), documents: Object.fromEntries(documents.map((path) => [path, hashes.get(path)])) };
 }
 
 // A seal establishes snapshot integrity, not identity. Independent CI/review authenticates the reviewer.
@@ -31,15 +41,16 @@ export async function sealEvidence(root, options) {
   const requirementBytes = await evidenceBytes(root, options.requirement);
   const requirement = requirementBytes.toString("utf8");
   if (parseFrontmatter(requirement).status !== "accepted") throw new Error("Verification requires an accepted requirement, not a draft.");
-  const ids = acceptanceIds(requirement);
+  const { ids, documents } = await requirementAcceptance(root, options.requirement, requirement);
   assertAcceptanceCoverage(ids, review.acceptance);
-  const files = new Set([options.review, options.requirement, ...optionList(options.artifact)]);
+  const files = new Set([options.review, options.requirement, ...Object.keys(documents), ...optionList(options.artifact)]);
   for (const ac of review.acceptance) {
     if (!["pass", "fail", "not-run"].includes(ac.status) || !Array.isArray(ac.evidence) || (ac.status === "pass" && !ac.evidence.length)) throw new Error(`Invalid acceptance evidence: ${ac.id}`);
     for (const path of ac.evidence) files.add(path);
   }
   const artifactHashes = {};
-  const validatedHashes = { [options.review]: sha256(reviewBytes), [options.requirement]: sha256(requirementBytes) };
+  // 結ぶ要求の文書も、受入条件を読んだ bytes の hash で固定する（後で書き換えると受領証が失効する）。
+  const validatedHashes = { ...documents, [options.review]: sha256(reviewBytes), [options.requirement]: sha256(requirementBytes) };
   for (const path of files) artifactHashes[path] = validatedHashes[path] ?? await fileHash(root, path);
   const receipt = {
     schemaVersion: 1, sessionId: cleanInline(options.session), requirement: options.requirement,
@@ -84,7 +95,13 @@ export async function validateReceipt(root, receiptPath, { sessionId, requiremen
   // unbound contents for status or coverage decisions.
   const requirementText = requirementBytes.toString("utf8");
   if (parseFrontmatter(requirementText).status !== "accepted") throw new Error("Verification requires an accepted requirement.");
-  const ids = acceptanceIds(requirementText);
+  // 形 3 のまとまりの文書なら、今まとまりに結ぶ要求の文書の受入条件も網羅に入れる。結ぶ文書は全部、受領証が固定した bytes と
+  // 同じでなければならない（読んだ bytes の hash を受領証の値と比べる。封の後に足した・書き換えた要求の文書は止める）。
+  const { ids, documents } = await requirementAcceptance(root, requirementPath, requirementText);
+  for (const [path, hash] of Object.entries(documents)) {
+    if (!receipt.artifactHashes[path]) throw new Error(`Verification must bind the linked requirement document: ${path}`);
+    if (receipt.artifactHashes[path] !== hash) throw new Error(`Verified artifact changed: ${path}`);
+  }
   assertAcceptanceCoverage(ids, receipt.acceptance);
   for (const ac of receipt.acceptance) for (const path of ac.evidence ?? []) if (!receipt.artifactHashes[path]) throw new Error(`Acceptance evidence is not hashed: ${path}`);
   return receipt;

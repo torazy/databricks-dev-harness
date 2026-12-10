@@ -8,10 +8,11 @@ import { join, posix } from "node:path";
 import { atomicWrite, cleanInline, commandResult, compactTimestamp, exists, optionList, parseFrontmatter, parseOptions, pathInside, readJson, redact, replaceFrontmatterField, repoRelative, sha256, timestamp, withFileLock, withWaitingLock, writeJson, SESSION_ID } from "./shared.mjs";
 import { validateSchema } from "./schema.mjs";
 import { fileHash } from "./evidence.mjs";
-import { acceptanceDefinitions } from "./acceptance.mjs";
 import { parseTestSpec } from "./test-spec.mjs";
 import { taskRecords } from "./tasks.mjs";
 import { documentFormat, frontMatterValue } from "./document-format.mjs";
+import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
+import { idDocumentKind } from "./id-documents.mjs";
 
 export const CHECK_KINDS = Object.freeze(["test", "e2e", "benchmark", "expect", "bundle-validate", "manual"]);
 const GATE = "verdict-contract";
@@ -120,9 +121,9 @@ export function verdictOutsideMainline(verdict, acIds) {
   return (verdict?.items ?? []).filter((item) => ids.includes(item.ac) && item.result?.status === "pass" && outsideMainline(item.result)).map((item) => ({ ac: item.ac, cwd: item.result.cwd }));
 }
 
-/** 凍結・固定の対象: 要件、テスト仕様、ベンチマーク（任意の欄 benchmarks。旧い記録には無い）、全 checks[].files（check add で argv 中の案件内ファイルも files に加えてある）。重複なし。 */
+/** 凍結・固定の対象: 要件、要件のまとまりに結ぶ要求の文書（任意の欄 requirementDocuments。旧い記録には無い）、テスト仕様、ベンチマーク（任意の欄 benchmarks。旧い記録には無い）、全 checks[].files（check add で argv 中の案件内ファイルも files に加えてある）。重複なし。 */
 export function verdictArtifacts(verdict) {
-  const paths = [verdict.requirement, ...verdict.testSpecs, ...(verdict.benchmarks ?? [])];
+  const paths = [verdict.requirement, ...(verdict.requirementDocuments ?? []), ...verdict.testSpecs, ...(verdict.benchmarks ?? [])];
   for (const item of verdict.items) for (const check of item.checks) paths.push(...check.files);
   return [...new Set(paths.filter((path) => typeof path === "string" && path))];
 }
@@ -270,7 +271,11 @@ export async function requirementScopeReview(root, session) {
   const fromDocument = documentIds.length ? `（そのうちまとまりの文書の行: ${documentIds.join("、")}）` : "";
   const downstream = needsReview.length ? ` 下流の要確認: ${needsReview.join("、")}。` : "";
   const missingRecord = unrecorded.length ? ` 変更の記録に触れた ID が書かれていません: ${unrecorded.join("、")}（docs/product/requirements/変更/ の記録の「触れる ID」の表に書いてください）。` : "";
-  const message = `承認した要件の範囲が変わっています: ${ids.length ? ids.join("、") : (status.error ?? "取り出しの指紋が違う")}${fromDocument}。${downstream}${missingRecord}変わった行を人に見せ、要件の承認を取り直してください（node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で）。`;
+  // まとまりの文書の行の差か読めない時は作るものの決定の取り直し、共有の正本の行だけの差なら承認した範囲の確かめを案内する。
+  const next = documentIds.length || status.error || !ids.length
+    ? "変わった行を人に見せ、要件の承認を取り直してください（node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で）。"
+    : `共有の正本の行だけが変わったので、差の行を人に見せて承認した範囲を確かめてください（node tools/harness.mjs approval page --session ${session} --gate requirement-scope --write で頁を作って人に見せ、人の承認の言葉で approval create --session ${session} --gate requirement-scope --via chat）。`;
+  const message = `承認した要件の範囲が変わっています: ${ids.length ? ids.join("、") : (status.error ?? "取り出しの指紋が違う")}${fromDocument}。${downstream}${missingRecord}${next}`;
   return { state: status.state, changed: status.changed, added: status.added, removed: status.removed, needsReview, unrecorded, unitDocument, message };
 }
 
@@ -323,7 +328,7 @@ export async function frozenVerdictArtifacts(root) {
 }
 
 // 審判の承認の後でも凍結しない、形 3 の要件の正本: docs/product/requirements/ の下の 表示/（道具が作る物）と、
-// front matter が doc_format: 3 で part が まとまり でない共有の正本。共有の正本は、まとまりの要件の承認が固定した取り出しの
+// front matter が doc_format: 3 で part が まとまり でも 1 件 1 文書（要求 など）でもない共有の正本。共有の正本は、まとまりの要件の承認が固定した取り出しの
 // 変化を、次の工程（verdict init・run・承認・status）の前で止める（requirementScopeReview）。まとまりの文書と形 2 の文書は凍結のまま。
 // 読めない・大きすぎるファイルは凍結のままにする。
 const REQUIREMENT_SET_PREFIX = "docs/product/requirements/";
@@ -337,7 +342,9 @@ async function sharedRequirementDocument(root, path) {
     const full = pathInside(root, normalized);
     if ((await stat(full)).size > FROZEN_READ_LIMIT) return false;
     const text = await readFile(full, "utf8");
-    return documentFormat(text) === 3 && frontMatterValue(text, "part") !== UNIT_PART;
+    // 1 件 1 文書（要求の文書など）は、まとまりの文書と同じく凍結のまま（共有の正本に数えない）。
+    const part = frontMatterValue(text, "part");
+    return documentFormat(text) === 3 && part !== UNIT_PART && !idDocumentKind(part);
   } catch { return false; }
 }
 
@@ -521,11 +528,11 @@ async function initVerdict(root, options) {
   const requirement = insideRelative(root, fields.requirement, "requirement");
   const { text, sha256: requirementSha256 } = await requirementHash(root, requirement);
   if (parseFrontmatter(text).status !== "accepted") throw new Error(`要件が accepted ではありません: ${requirement}`);
-  let definitions;
-  try { definitions = acceptanceDefinitions(text); }
+  let definitions, requirementDocuments;
+  try { ({ definitions, documents: requirementDocuments } = await readRequirementAcceptance(root, requirement, { text })); }
   catch (error) { throw new Error(`要件の受入条件を読めません: ${error.message}`); }
   if (!definitions.length) throw new Error("要件に受入条件がありません。");
-  const specs = await relatedTestSpecs(root, requirement);
+  const specs = await relatedTestSpecs(root, requirement, text);
   const benchmarks = await relatedBenchmarks(root, requirement);
   const tasks = (await taskRecords(root)).filter((task) => task.session === session);
   const items = definitions.map(({ id }) => {
@@ -545,7 +552,7 @@ async function initVerdict(root, options) {
   const now = timestamp();
   // baseline は消さない。無くなった AC の記録だけ捨てる。全体の checksSha256 は今と合わなくなれば承認が通らず、--expect-fail のやり直しが要る。
   const baseline = previous?.baseline ? { ...structuredClone(previous.baseline), ...(Array.isArray(previous.baseline.items) ? { items: previous.baseline.items.filter((record) => definitions.some((definition) => definition.id === record.ac)) } : {}) } : null;
-  const verdict = { schemaVersion: 1, session, requirement, requirementSha256, testSpecs: specs.map((spec) => spec.path), benchmarks, hints, items, baseline, createdAt: previous?.createdAt ?? now, updatedAt: now };
+  const verdict = { schemaVersion: 1, session, requirement, requirementSha256, ...(requirementDocuments.length ? { requirementDocuments } : {}), testSpecs: specs.map((spec) => spec.path), benchmarks, hints, items, baseline, createdAt: previous?.createdAt ?? now, updatedAt: now };
   const errors = validateSchema(await readJson(join(root, "harness/schemas/verdict.schema.json")), verdict);
   if (errors.length) throw new Error(`審判の雛形が schema に合いません: ${errors.slice(0, 3).join("; ")}`);
   await withWaitingLock(path, async () => {
@@ -558,8 +565,11 @@ async function initVerdict(root, options) {
   return summary;
 }
 
-// frontmatter の requirement がこの要件を指すテスト仕様（docs/product/tests/*.md）。
-async function relatedTestSpecs(root, requirement) {
+// この要件のテスト仕様（docs/product/tests/*.md。パスの順）。
+// - frontmatter の requirement がこの要件を指す物（形 2 の機能ごとの仕様書と、旧い形 3 の依頼ごとの仕様書）
+// - 要件が形 3 のまとまりの文書なら、そのまとまりに属する要求の要求ごとのテスト仕様（REQ-NN-<題>-テスト仕様.md。ファイル名の ID の
+//   要求の文書の まとまり がこのまとまりの題の物）。別のまとまりの要求のテスト仕様は入れない。
+async function relatedTestSpecs(root, requirement, requirementText) {
   const directory = pathInside(root, SPEC_DIRECTORY);
   if (!(await exists(directory))) return [];
   const specs = [];
@@ -571,7 +581,26 @@ async function relatedTestSpecs(root, requirement) {
     if (!declared || declared.replace(/^\.\//, "").replaceAll("\\", "/") !== requirement) continue;
     specs.push(parseTestSpec(text, path));
   }
-  return specs;
+  for (const spec of await unitRequirementSpecs(root, requirement, requirementText)) if (!specs.some((entry) => entry.path === spec.path)) specs.push(spec);
+  return specs.sort((a, b) => a.path.localeCompare(b.path, "en"));
+}
+
+// 形 3 のまとまりの文書に属する要求ごとのテスト仕様（読んだ仕様書）。まとまりの文書でなければ空。
+// 要件の正本の組を読めなければ止める（読めないまま凍結の対象を減らさない）。表示の道具は hook から読まないよう、関数の中で読む。
+async function unitRequirementSpecs(root, requirement, text) {
+  if (documentFormat(text) !== 3 || frontMatterValue(text, "part") !== UNIT_PART) return [];
+  const { parseRequirementSet, readRequirementSources } = await import("./requirements-model.mjs");
+  const { readDesignSources, unitRequirementTestSpecs } = await import("./design-documents.mjs");
+  const setDirectory = posix.dirname(requirement);
+  let model, testSpecs;
+  try {
+    model = parseRequirementSet(await readRequirementSources(pathInside(root, setDirectory, "requirement")));
+    ({ testSpecs } = await readDesignSources(root));
+  } catch (error) { throw new Error(`要件の正本の組（${setDirectory}）か要求ごとのテスト仕様を読めません: ${error.message}`); }
+  const unit = model.units.find((entry) => entry.path !== null && `${setDirectory}/${entry.path}` === requirement);
+  if (!unit) return [];
+  const byPath = new Map(testSpecs.map((source) => [source.path, source]));
+  return unitRequirementTestSpecs(model, unit.name, testSpecs).map(({ path }) => parseTestSpec(byPath.get(path).text, path));
 }
 
 // frontmatter の requirement がこの要件を指すベンチマーク（docs/product/requirements/*-ベンチマーク.md）。テスト仕様と同じ規則。

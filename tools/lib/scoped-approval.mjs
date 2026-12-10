@@ -1,7 +1,8 @@
 import { lstat, mkdir, open, realpath, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { assertNoSecrets, parseFrontmatter, sha256, withFileLock, SESSION_ID } from "./shared.mjs";
-import { acceptanceIds } from "./acceptance.mjs";
+import { isRequirementDocumentPath, readRequirementAcceptance } from "./requirement-acceptance.mjs";
+import { sessionDesignSet } from "./session-designs.mjs";
 
 const LIMIT = 1024 * 1024, WINDOW = 30 * 24 * 3600 * 1000;
 const CONTROL = ["tools/lib/scoped-approval.mjs", "tools/lib/shared.mjs", "tools/lib/acceptance.mjs", "tools/harness.mjs", "harness.config.json"];
@@ -123,16 +124,23 @@ async function context(root, selected, scope, snapshots, active = true) {
   const fields = parseFrontmatter((await bytes(root, `work/sessions/${selected}.md`, snapshots)).decoded);
   if (fields.id !== selected || !["active", "completed", "blocked", "superseded"].includes(fields.status) || active && fields.status !== "active") stop("invalid-session-state");
   // 設計の参照は、その機能の機能設計（0.9.0以降）か、旧版の機能ごとの設計書（docs/product/architecture/）。
-  if (!fields.requirement?.startsWith("docs/product/requirements/") || !/^docs\/product\/(?:architecture|functions)\//.test(fields.architecture ?? "")) stop("invalid-product-context");
+  // 設計の文書の組（designs:）を持つ作業記録では組の全部（ID ごとの機能・画面・連携の文書。空の組も可）で、全体設計へ後退しない。
+  let designs;
+  try { designs = sessionDesignSet(fields); } catch { stop("invalid-product-context"); }
+  if (!fields.requirement?.startsWith("docs/product/requirements/")) stop("invalid-product-context");
+  if (designs.perId ? designs.paths.some(path => !/^docs\/product\/(?:functions|ui|interfaces)\//.test(path)) : !/^docs\/product\/(?:architecture|functions)\//.test(fields.architecture ?? "")) stop("invalid-product-context");
+  const designPaths = designs.perId ? [...designs.paths].sort() : [fields.architecture];
   const requirement = await bytes(root, fields.requirement, snapshots);
   if (parseFrontmatter(requirement.decoded).status !== "accepted") stop("unaccepted-requirement");
-  acceptanceIds(requirement.decoded); await bytes(root, fields.architecture, snapshots);
+  // 形 3 のまとまりの文書なら、結ぶ要求の文書の受入条件も読み、その文書の bytes も固定の組（binding）に入れる。
+  const { documents } = await readRequirementAcceptance(root, fields.requirement, { text: requirement.decoded, read: async path => (await bytes(root, path, snapshots)).decoded });
+  for (const path of designPaths) await bytes(root, path, snapshots);
   if (!(await lstat(await safePath(root, scope.component))).isDirectory()) stop("invalid-component");
   for (const path of CONTROL) await bytes(root, path, snapshots);
-  const binding = Object.fromEntries(["product.config.json", fields.requirement, fields.architecture, ...CONTROL].map(path => [path, snapshots.get(path)]));
+  const binding = Object.fromEntries(["product.config.json", fields.requirement, ...designPaths, ...documents, ...CONTROL].map(path => [path, snapshots.get(path)]));
   if (!["pending", "approved", "not-applicable"].includes(fields.gate_status)) stop("invalid-session-gate");
   text(fields.gate, 80);
-  return { binding, requirement: fields.requirement, architecture: fields.architecture, pendingGate: fields.gate_status === "pending" ? fields.gate : null };
+  return { binding, requirement: fields.requirement, ...(designs.perId ? { designs: designPaths } : { architecture: fields.architecture }), pendingGate: fields.gate_status === "pending" ? fields.gate : null };
 }
 async function unchanged(root, snapshots) {
   for (const [path, expected] of snapshots) if (sha256((await bytes(root, path)).buffer) !== expected) stop("input-changed");
@@ -150,16 +158,29 @@ function verifySeal(value, names) {
 }
 function evidence(value) { keys(value, ["path", "sha256"]); relativePath(value.path); digest(value.sha256); }
 function approval(value, expected) {
-  const body = verifySeal(value, ["schemaVersion", "kind", "id", "issuedBySession", "issuer", "issuedAt", "expiresAt", "request", "binding", "requirement", "architecture", "decisionEvidence"]);
+  // 組を持つ作業記録の記録は architecture の代わりに designs（組のパスの並び）を持つ。
+  const perId = Boolean(value) && typeof value === "object" && Object.hasOwn(value, "designs");
+  const body = verifySeal(value, ["schemaVersion", "kind", "id", "issuedBySession", "issuer", "issuedAt", "expiresAt", "request", "binding", "requirement", perId ? "designs" : "architecture", "decisionEvidence"]);
   if (body.schemaVersion !== 1 || body.kind !== "scoped-operation-decision" || id(body.id) !== expected) stop("invalid-record");
   sessionId(body.issuedBySession); text(body.issuer); request(body.request); evidence(body.decisionEvidence);
   const issued = date(body.issuedAt), expires = date(body.expiresAt);
   if (expires <= issued || expires - issued > WINDOW) stop("invalid-window");
-  relativePath(body.requirement); relativePath(body.architecture);
-  const names = ["product.config.json", body.requirement, body.architecture, ...CONTROL];
-  keys(body.binding, names); for (const value of Object.values(body.binding)) digest(value);
+  relativePath(body.requirement);
+  const designPaths = perId ? designList(body.designs) : [body.architecture];
+  for (const path of designPaths) relativePath(path);
+  const names = ["product.config.json", body.requirement, ...designPaths, ...CONTROL];
+  // 固定の組の残りの名前は、要件のまとまりの文書に結ぶ要求の文書（まとまりの隣の置き場とファイル名の形）だけ。前の記録には無い。
+  const documents = body.binding && typeof body.binding === "object" && !Array.isArray(body.binding) ? Object.keys(body.binding).filter(path => !names.includes(path)) : [];
+  for (const path of documents) { relativePath(path); if (!isRequirementDocumentPath(body.requirement, path)) stop("invalid-schema"); }
+  keys(body.binding, [...names, ...documents]); for (const value of Object.values(body.binding)) digest(value);
   return body;
 }
+function designList(value) {
+  if (!Array.isArray(value) || value.length > 200 || value.some(path => typeof path !== "string") || new Set(value).size !== value.length || [...value].sort().join("\n") !== value.join("\n")) stop("invalid-schema");
+  return value;
+}
+// 記録・今の作業記録の設計の参照（旧い形は architecture の 1 本、組を持つ形は designs の並び）を比べる形。
+const designReference = value => canonical(value.designs !== undefined ? { designs: value.designs } : { architecture: value.architecture });
 async function exclusive(root, path, value) {
   const target = await safePath(root, path); await mkdir(dirname(target), { recursive: true });
   await safePath(root, path);
@@ -180,7 +201,7 @@ export async function recordScope(root, options, { now = Date.now } = {}) {
   if (!proof.decoded.trim()) stop("empty-evidence");
   const body = { schemaVersion: 1, kind: "scoped-operation-decision", id: name, issuedBySession: selected,
     issuer: options.actor, issuedAt: new Date(current).toISOString(), expiresAt: options.expires_at,
-    request: scope, binding: ctx.binding, requirement: ctx.requirement, architecture: ctx.architecture,
+    request: scope, binding: ctx.binding, requirement: ctx.requirement, ...(ctx.designs ? { designs: ctx.designs } : { architecture: ctx.architecture }),
     decisionEvidence: { path: options.evidence, sha256: sha256(proof.buffer) } };
   const record = sealed(body); approval(record, name);
   return lock(root, name, async () => {
@@ -203,7 +224,7 @@ export async function checkScope(root, options, { now = Date.now } = {}) {
     if (canonical(scope) !== canonical(request(record.request))) stop("scope-mismatch");
     const ctx = await context(root, selected, scope, snapshots);
     const origin = await context(root, record.issuedBySession, scope, snapshots, false);
-    if (ctx.requirement !== record.requirement || ctx.architecture !== record.architecture || origin.requirement !== record.requirement || origin.architecture !== record.architecture || canonical(ctx.binding) !== canonical(record.binding) || canonical(origin.binding) !== canonical(record.binding)) stop("context-changed");
+    if (ctx.requirement !== record.requirement || designReference(ctx) !== designReference(record) || origin.requirement !== record.requirement || designReference(origin) !== designReference(record) || canonical(ctx.binding) !== canonical(record.binding) || canonical(origin.binding) !== canonical(record.binding)) stop("context-changed");
     if (sha256((await bytes(root, record.decisionEvidence.path, snapshots)).buffer) !== record.decisionEvidence.sha256) stop("evidence-changed");
     const revocationPath = pathFor(name, true);
     if (await present(root, revocationPath)) {
@@ -220,6 +241,8 @@ export async function checkScope(root, options, { now = Date.now } = {}) {
   } catch (error) {
     const code = error.code;
     result.reason = typeof code === "string" && /^[a-z]+(?:-[a-z]+)*$/.test(code) ? code : "invalid-input";
+    // 固定した文書（要件・設計の文書の組）が承認の後に変わった・組に文書が足された時の取り直しの手順。止めは緩めない。
+    if (["context-changed", "input-changed"].includes(result.reason)) result.next = "範囲の承認の後に、固定した要件か設計の文書（作業記録の designs: の組の文書を含む）が変わったか、組に文書が足されました。後の依頼が同じ機能の文書を変えた時もこうなります。変わった所（git log -p <文書>）を読んで影響を確かめ、人の判断で範囲の承認を新しい id で取り直してください（approval-scope record）。";
     return result;
   }
 }

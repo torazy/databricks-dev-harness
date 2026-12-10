@@ -301,3 +301,36 @@ test('board の出す側の JS は、HTML の文字として入れる書き方�
     assert.doesNotMatch(text, pattern, String(pattern));
   }
 });
+
+// 回答の画面の止め: AI が埋める物が共有の文書に残る時、答える人の一覧（listAnswerPages）は準備中を持ち、board の頁の一覧は
+// 「問い 0 件」ではなく「準備中」と出す。
+test('board の出す側: 答える人の一覧は、準備中の人を「準備中」と出し、問いの数を出さない', async () => {
+  const { listAnswerPages } = await import('../tools/lib/requirements-views.mjs');
+  const shared = SOURCES.map(source => {
+    if (source.path !== '21-機能と画面.md') return source;
+    const line = source.text.split('\n').find(entry => entry.startsWith('| ') && entry.includes('| FN-01 |'));
+    return { ...source, text: source.text.replace(line, `${line}\n| ${Array(line.split('|').length - 2).fill('未確定').join(' | ')} |`) };
+  });
+  assert.ok(listAnswerPages(SOURCES, { tier: 3 }).every(entry => entry.preparing === false), '埋めた組は準備中でない');
+  const people = listAnswerPages(shared, { tier: 3 });
+  assert.ok(people.length > 0 && people.every(entry => entry.preparing === true && entry.questions === 0), '共有の文書に残る時は全員が準備中');
+  const reply = body => Promise.resolve({ status: 200, headers: { get: () => 'application/json' }, json: () => Promise.resolve(body), text: () => Promise.resolve(body) });
+  const dom = runAnswerScript({
+    script: ANSWER_PAGE_ASSETS.script,
+    before: [ANSWER_BOARD_ASSETS.js],
+    globals: () => ({
+      fetch: path => (new URL(path, 'http://127.0.0.1').pathname === '/api/requirements'
+        ? reply({ available: true, tier: 3, hiddenRows: 0, people: people.map(({ person, version, questions, heavyQuestions, figures, hidden, preparing }) => ({ person, version, questions, heavyQuestions, figures, hidden, preparing })), approvals: [] })
+        : reply({})),
+      URLSearchParams, URL,
+      location: { hash: `#${new URLSearchParams({ token: TOKEN })}`, reload() {} },
+    }),
+  });
+  await settleAll();
+  const items = dom.findAll(dom.document.getElementById('s-intro'), node => node.tagName === 'li');
+  assert.equal(items.length, people.length);
+  for (const item of items) {
+    assert.match(item.textContent, /準備中: AI が雛形を埋めて回答の画面を作り直すまで答えられません/);
+    assert.doesNotMatch(item.textContent, /問い 0 件/);
+  }
+});

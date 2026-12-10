@@ -9,6 +9,7 @@ import { acceptanceDefinitions } from './acceptance.mjs';
 import { documentFormat, frontMatterValue } from './document-format.mjs';
 import { DOCUMENT_TREE_LIMIT, FORMAT3_CHANGE_PART, FORMAT3_UNIT_PART, QUESTION_LEDGER_HEADING, markdownLines, markdownTableCells } from './document-shape.mjs';
 import { REQUIREMENT_ID_KINDS } from './product-documents.mjs';
+import { idDocumentKind, readIdDocument } from './id-documents.mjs';
 
 /**
  * @typedef {{ path: string, text: string }} SourceFile  正本の組のフォルダーからの相対パス（/ 区切り）と中身。
@@ -36,8 +37,10 @@ import { REQUIREMENT_ID_KINDS } from './product-documents.mjs';
  * @property {string[]} [requirements]  受入条件だけ: 本文の「（要求: …）」の ID。
  * @property {string[]} [rules]  受入条件だけ: 本文の「（決まり: …）」の ID。
  *
- * @typedef {{ path: string, part: string, title: string|null, unit: string|null }} ModelDocument
+ * @typedef {{ path: string, part: string, title: string|null, unit: string|null, id?: string|null, owner?: string|null, fieldLines?: Record<string, number> }} ModelDocument
  *   unit は、まとまりの文書（front matter の part: まとまり）なら題（# 見出し）、それ以外は null。
+ *   1 件 1 文書（要求の文書 part: 要求 など。id-documents.mjs）は id（front matter の id）と owner（属する先。要求はまとまりの名前）と
+ *   fieldLines（front matter の欄 → 行の番号）を持つ。
  *
  * @typedef {object} Unit  まとまり。並びは 00-製品 の「まとまりと順番」の表の順（表に無い文書はその後ろにパスの順）。
  * @property {string} name
@@ -161,6 +164,9 @@ import { REQUIREMENT_ID_KINDS } from './product-documents.mjs';
  * @property {Change[]} changes
  * @property {Table[]} tables
  * @property {Warning[]} warnings
+ * @property {Record<string, { document: string[], table: string[], documentPath: string|null, line: number|null }>} functionLinks
+ *   要求 → 結ぶ機能の組の出どころ。document は要求の文書の front matter の 機能、table は 21 の機能の行の 要求 の列（旧い組）。
+ *   モデルは両方を 機能 → 要求 の参照（列 要求）に揃えて relations・incoming に入れる。
  */
 
 export const MODEL_SCHEMA_VERSION = 1;
@@ -234,6 +240,11 @@ const rowColumns = (header, cells) => {
   header.forEach((name, index) => { if (!Object.hasOwn(columns, name)) columns[name] = cells[index] ?? ''; });
   return columns;
 };
+
+// 文書に受入条件の節（深さ 2）があるか。
+function hasAcceptanceSection(body) {
+  return body.prose.some(entry => entry.section.h2 !== null && entry.section.h3 === null && /^(?:acceptance criteria|受入条件|受け入れ条件)$/i.test(entry.section.h2) && entry.text === entry.section.h2);
+}
 
 // 文書を行・表・見出しに分ける。質問台帳の節（intake が書く部分）は読まない。
 function readDocument(text) {
@@ -384,6 +395,17 @@ export function parseRequirementSet(files) {
     const part = frontMatterValue(source.text, 'part');
     if (!part) { warn(source.path, 'part-missing', 'front matter の part'); ignored.push(source.path); continue; }
     const body = readDocument(source.text);
+    const idKind = idDocumentKind(part);
+    if (idKind) {
+      // 1 件 1 文書: front matter の欄を表の行と同じ列にして読む。定義は属する先（要求はまとまり）のものとして扱う。
+      const record = readIdDocument(idKind, source.path, source.text, body.title);
+      if (!record.id || !ID_CELL.test(record.id) || kindOf(record.id) !== idKind.kind) warn(source.path, 'id-document-id-missing', `front matter の id（${idKind.kind}-NN）`);
+      else if (record.fileId !== record.id) warn(source.path, 'id-document-name-mismatch', `ファイル名の ID（${record.fileId ?? '無し'}）と同じ front matter の id（${record.id}）`);
+      if (idKind.owner && !record.owner) warn(source.path, 'id-document-owner-missing', `front matter の ${idKind.owner}`);
+      documents.push({ path: source.path, part, title: body.title, unit: null, id: record.id, owner: record.owner, fieldLines: record.fieldLines });
+      parsed.push({ ...source, part, unit: record.owner, body, idKind, record });
+      continue;
+    }
     const unit = part === FORMAT3_UNIT_PART ? body.title : null;
     if (part === FORMAT3_UNIT_PART && !body.title) warn(source.path, 'unit-title-missing', 'まとまりの文書の題（# 見出し）');
     documents.push({ path: source.path, part, title: body.title, unit });
@@ -408,6 +430,19 @@ export function parseRequirementSet(files) {
   const all = [];
   const tables = [];
   for (const document of canonical) {
+    if (document.idKind && document.record.id && ID_CELL.test(document.record.id) && kindOf(document.record.id) === document.idKind.kind) {
+      const { record, idKind } = document;
+      const references = [];
+      for (const [name, text] of Object.entries(record.columns)) {
+        // 逆向きに読む欄（要求の文書の 機能）は、この文書の参照にせず、下で指された側（機能）の参照に揃える。
+        if (name === 'ID' || Object.hasOwn(idKind.reverse ?? {}, name)) continue;
+        for (const reference of parseRelationCell(text, kinds)) if (reference.id !== record.id) references.push({ id: reference.id, column: name, note: reference.note });
+      }
+      all.push({
+        id: record.id, kind: idKind.kind, document: document.path, line: record.idLine, unit: document.unit, section: { h2: idKind.heading, h3: null },
+        columns: record.columns, name: record.name, source: textOrNull(record.fields['出どころ']), status: textOrNull(record.fields['状態']), references,
+      });
+    }
     for (const table of document.body.tables) {
       tables.push({ document: document.path, line: table.line, section: table.section, header: table.header, rows: table.rows });
       const idColumn = idColumnOf(table.header);
@@ -434,7 +469,9 @@ export function parseRequirementSet(files) {
         });
       }
     }
-    if (document.part !== FORMAT3_UNIT_PART) continue;
+    if (document.part !== FORMAT3_UNIT_PART && !document.idKind?.acceptance) continue;
+    // 受入条件の節の無いまとまりの文書（要求を 要求/ の文書に書く組）は、まとまりの文書からは受入条件を読まない。
+    if (document.part === FORMAT3_UNIT_PART && !hasAcceptanceSection(document.body)) continue;
     let criteria;
     try { criteria = acceptanceDefinitions(document.text); }
     catch (error) { warn(document.path, 'acceptance-unreadable', `受入条件（読めない: ${error.message}）`); continue; }
@@ -462,6 +499,33 @@ export function parseRequirementSet(files) {
     if (!duplicate) { duplicate = { id: definition.id, places: [{ document: definitions[definition.id].document, line: definitions[definition.id].line }] }; duplicates.push(duplicate); }
     duplicate.places.push({ document: definition.document, line: definition.line });
   }
+
+  // 要求の文書の 機能 の欄（逆向きに読む欄）を、21 の機能の行の 要求 の列と同じ向き（機能 → 要求）の参照に揃える。
+  // functionLinks は要求ごとの機能の組の出どころ（document: 要求の文書の欄、table: 21 の表の行が指す物）。両方にある要求だけを点検が比べる。
+  const functionLinks = {};
+  const linkOf = id => (functionLinks[id] ??= { document: [], table: [], documentPath: null, line: null });
+  for (const definition of Object.values(definitions)) {
+    if (definition.kind !== 'FN') continue;
+    for (const reference of definition.references) if (kindOf(reference.id) === 'REQ' && reference.column === '要求') linkOf(reference.id).table.push(definition.id);
+  }
+  const reverseUndefined = [];
+  for (const document of canonical) {
+    const { idKind, record } = document;
+    if (!idKind || !record?.id || definitions[record.id]?.document !== document.path) continue;
+    for (const [field, column] of Object.entries(idKind.reverse ?? {})) {
+      const listed = uniqueIds(parseRelationCell(record.fields[field], ['FN']));
+      if (!listed.length) continue;
+      const link = linkOf(record.id);
+      link.documentPath = document.path; link.line = record.fieldLines[field] ?? record.idLine;
+      for (const id of listed) {
+        link.document.push(id);
+        if (!Object.hasOwn(definitions, id)) { reverseUndefined.push({ id, document: document.path, line: link.line, column: field }); continue; }
+        const target = definitions[id];
+        if (!target.references.some(reference => reference.id === record.id && reference.column === column)) target.references.push({ id: record.id, column, note: null });
+      }
+    }
+  }
+  for (const link of Object.values(functionLinks)) { link.document = [...new Set(link.document)].sort(compareIds); link.table = [...new Set(link.table)].sort(compareIds); }
 
   // 関係と逆向き。
   const relations = [], incomingLists = new Map();
@@ -505,6 +569,7 @@ export function parseRequirementSet(files) {
     }
     for (const line of document.body.prose) for (const reference of parseRelationCell(line.text, kinds)) noteUndefined(reference.id, document.path, line.line, null);
   }
+  for (const reference of reverseUndefined) noteUndefined(reference.id, reference.document, reference.line, reference.column);
   undefinedReferences.sort((a, b) => placeOrder(a, b) || compareIds(a.id, b.id) || compareCodePoints(a.column ?? '', b.column ?? ''));
 
   // まとまりと順番、答える人（00-製品）。
@@ -532,7 +597,8 @@ export function parseRequirementSet(files) {
       for (const row of respondents.rows) {
         const columns = rowColumns(respondents.header, row.cells);
         const name = textOrNull(columns['呼び名']);
-        if (name === null) continue;
+        // 雛形の空欄の印（未確定・—）は人でない（回答の画面を作らない）。
+        if (name === null || EMPTY_CELL.test(name)) continue;
         const unitsText = pick(columns, respondents.header, { names: ['主に読むまとまり'] });
         let note = null, names = [];
         if (unitsText !== null) {
@@ -549,16 +615,25 @@ export function parseRequirementSet(files) {
     if (productDocument) warn(document.path, 'unit-not-ordered', `00-製品 の「まとまりと順番」の表に、まとまり「${document.unit}」の行`);
     units.push({ name: document.unit, path: document.path, order: null, columns: {} });
   }
+  // まとまりに結ぶ 1 件 1 文書（front matter の まとまり がまとまりの名前の物）。パスの順。
+  const linkedDocuments = name => parsed.filter(document => document.idKind && document.part !== FORMAT3_CHANGE_PART && document.unit === name);
+  for (const document of parsed) {
+    if (document.idKind && document.unit !== null && !units.some(unit => unit.name === document.unit)) warn(document.path, 'id-document-unit-unknown', `${document.idKind.owner}「${document.unit}」のまとまりの文書`);
+  }
   for (const unit of units) {
-    const own = Object.values(definitions).filter(definition => unit.path !== null && definition.document === unit.path)
-      .sort((a, b) => a.line - b.line || compareIds(a.id, b.id)).map(definition => definition.id);
+    const linked = linkedDocuments(unit.name).map(document => document.path);
+    const order = path => path === unit.path ? -1 : linked.indexOf(path);
+    const own = Object.values(definitions).filter(definition => (unit.path !== null && definition.document === unit.path) || linked.includes(definition.document))
+      .sort((a, b) => order(a.document) - order(b.document) || a.line - b.line || compareIds(a.id, b.id)).map(definition => definition.id);
     unit.definitions = own;
     unit.requirements = own.filter(id => kindOf(id) === 'REQ');
     unit.acceptance = own.filter(id => kindOf(id) === 'AC');
+    unit.documents = linked;
     const document = unit.path === null ? null : unitDocuments.find(candidate => candidate.path === unit.path);
-    if (document && !document.body.tables.some(table => table.section.h2 === '要求' && idColumnOf(table.header) !== null)) {
-      warn(unit.path, 'requirements-table-missing', '「要求」の表（ID の列）');
+    if (document && !linked.length && !document.body.tables.some(table => table.section.h2 === '要求' && idColumnOf(table.header) !== null)) {
+      warn(unit.path, 'requirements-table-missing', '「要求」の表（ID の列）か、要求/ の文書');
     }
+    if (document && !unit.acceptance.length) warn(unit.path, 'acceptance-missing', 'まとまりの受入条件（まとまりの文書の「受入条件」の節か、結ぶ要求の文書の「受入条件」の節）');
   }
 
   // 未決。
@@ -752,7 +827,9 @@ export function parseRequirementSet(files) {
   return {
     schemaVersion: MODEL_SCHEMA_VERSION, documents, ignored, units, definitions, relations, incoming, duplicates, undefinedReferences,
     answerers, issues, examples, answers, businessFlow, stateTransitions, screenTransitions, screenContents, dataExamples, dataMatrix, changes,
-    tables, warnings,
+    tables, warnings, functionLinks,
+    // 表の外の行（見出しを含む）。雛形の節が「未確定」のまま残っていないかの点検（requirements-checks.mjs の templateGaps）が読む。
+    prose: canonical.flatMap(document => document.body.prose.map(entry => ({ document: document.path, part: document.part, line: entry.line, section: entry.section, text: entry.text }))),
   };
 }
 

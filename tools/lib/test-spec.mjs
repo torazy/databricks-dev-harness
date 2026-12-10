@@ -5,7 +5,8 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, posix } from 'node:path';
 import { reader, digest, checkDelivery } from './delivery-assurance.mjs';
-import { acceptanceIds, assertAcceptanceId } from './acceptance.mjs';
+import { assertAcceptanceId } from './acceptance.mjs';
+import { readRequirementAcceptance } from './requirement-acceptance.mjs';
 import { documentFormat } from './document-format.mjs';
 import { atomicWrite, writeJson, pathInside, parseFrontmatter, timestamp } from './shared.mjs';
 import { OWNED_FILES } from './distribution.mjs';
@@ -191,10 +192,59 @@ export function parseTestSpec(text, path = '') {
   return { path, feature: featureName(path), frontmatter, layers, cases, problems };
 }
 
-async function loadAcceptance(root, read, spec, findings) {
+// ---- 形 3 の要求ごとのテスト仕様の範囲 ------------------------------------------
+
+const REQUIREMENT_SET = 'docs/product/requirements';
+/**
+ * 要求ごとのテスト仕様（docs/product/tests/REQ-NN-<題>-テスト仕様.md）なら、要求の属するまとまりと、そのまとまりに属する要求のテスト仕様の組を返す。
+ * 形 2 の機能ごとの仕様書（名前の末尾と front matter の requirement で結ぶ物）なら null。
+ * 「属する」は審判と同じ規則（ファイル名の ID の要求の文書の まとまり が、まとまりの文書の題と同じ）。別のまとまりの仕様書は組に入れない。
+ * まとまりが決まらない（要求の文書が無い・まとまりの欄が無いか知らないまとまり・ファイル名の ID と id が違う）時は例外。
+ * @returns {Promise<null|{ id: string, unit: string, specs: string[], requirements: string[], acceptance: Record<string, string[]>, known: Set<string> }>}
+ *   specs はまとまりの要求のテスト仕様（パスの順）、requirements はまとまりの要求の文書の要求、acceptance は要求 → その要求の受入条件、
+ *   known は正本の組のまとまりの受入条件の全部（対象ID の照合用）
+ */
+async function requirementSpecScope(root, specPath, text) {
+  const { designSource, readDesignSources, unitRequirementTestSpecs } = await import('./design-documents.mjs');
+  const source = designSource(specPath, text);
+  if (source?.role !== 'test') return null;
+  const { parseRequirementSet, readRequirementSources } = await import('./requirements-model.mjs');
+  let model, testSpecs;
+  try {
+    model = parseRequirementSet(await readRequirementSources(pathInside(root, REQUIREMENT_SET, 'requirement')));
+    ({ testSpecs } = await readDesignSources(root));
+  } catch (error) { throw new Error(`要求ごとのテスト仕様 ${specPath} の要件の正本の組（${REQUIREMENT_SET}）を読めません: ${error.message}`); }
+  const unit = model.units.find(entry => unitRequirementTestSpecs(model, entry.name, testSpecs).some(spec => spec.path === specPath));
+  if (!unit) throw new Error(`要求ごとのテスト仕様 ${specPath} の要求の属するまとまりが決まりません（ファイル名の ID と front matter の id が違う・要求の文書が無い・要求の文書の まとまり の欄が無いか知らないまとまり）。requirements check で直してください。`);
+  const requirements = model.documents.filter(document => document.fieldLines && document.owner === unit.name && /^REQ-\d+$/.test(document.id ?? '') && model.definitions[document.id]?.document === document.path)
+    .map(document => document.id);
+  const acceptanceOf = id => [...new Set((model.incoming[id] ?? []).filter(entry => entry.id.startsWith('AC-') && entry.column === '要求').map(entry => entry.id))];
+  const known = new Set(Object.entries(model.definitions).filter(([id, definition]) => id.startsWith('AC-') && definition.unit !== null).map(([id]) => id));
+  return {
+    id: source.fileId, unit: unit.name, specs: unitRequirementTestSpecs(model, unit.name, testSpecs).map(spec => spec.path),
+    requirements, acceptance: Object.fromEntries(requirements.map(id => [id, acceptanceOf(id)])), known,
+  };
+}
+// まとまりの要求のテスト仕様を全部読む（指定の仕様書は読んだ物を使う）。どれかに構造の指摘があれば止め、TC の ID が仕様書をまたいで重なれば止める。
+async function loadScopeSpecs(read, scope, spec) {
+  const specs = [];
+  for (const path of scope.specs) specs.push(path === spec.path ? spec : parseTestSpec(await readText(read, path), path));
+  for (const item of specs) requireSound(item);
+  const seen = new Map();
+  for (const item of specs) for (const tc of item.cases) {
+    if (seen.has(tc.id)) throw new Error(`${tc.id} がまとまり「${scope.unit}」の 2 つのテスト仕様にあります（${seen.get(tc.id)} と ${item.path}）。TC の ID は仕様書をまたいで重ねません。`);
+    seen.set(tc.id, item.path);
+  }
+  return specs;
+}
+
+async function loadAcceptance(root, read, spec, findings, scope = null) {
+  // 形 3 の要求ごとのテスト仕様: その要求の受入条件（要求の文書の受入条件と、要求を（要求: …）で指す受入条件）。
+  if (scope) return new Set(scope.acceptance[scope.id] ?? []);
   const requirement = spec.frontmatter.requirement;
   if (!requirement) { findings.push({ code: 'MISSING_REQUIREMENT', message: 'frontmatter に requirement（要件定義の repo 相対 path）がありません。' }); return null; }
-  try { return new Set(acceptanceIds(await readText(read, requirement))); }
+  // 形 3 のまとまりの文書なら、結ぶ要求の文書の受入条件も、この仕様書の受入条件（照合と網羅の対象）にする。
+  try { return new Set((await readRequirementAcceptance(root, requirement, { read: path => readText(read, path) })).definitions.map(entry => entry.id)); }
   catch (error) { findings.push({ code: 'UNREADABLE_REQUIREMENT', message: `要件定義 ${requirement} を読めないか受入条件の形が不正です: ${error.message}` }); return null; }
 }
 // 対象ID として知っている受入 ID。形 2 は要件の文書の受入条件だけ（own のまま）。形 3（doc_format: 3）は、正本の組の
@@ -214,7 +264,8 @@ async function knownAcceptance(root, read, spec, own) {
   return known;
 }
 async function loadSpec(root, read, specPath) {
-  return parseTestSpec(await readText(read, assertRelative(specPath, '--spec')), specPath);
+  const text = await readText(read, assertRelative(specPath, '--spec'));
+  return Object.assign(parseTestSpec(text, specPath), { text });
 }
 function requireSound(spec) {
   if (spec.problems.length) throw new Error(`仕様書 ${spec.path} に構造の指摘があります。先に testspec check で直してください: ${[...new Set(spec.problems.map(p => p.code))].join(', ')}`);
@@ -226,10 +277,16 @@ export async function checkTestSpec(root, specPath) {
   const read = await reader(root);
   const spec = await loadSpec(root, read, specPath);
   const findings = [...spec.problems];
-  const acceptance = await loadAcceptance(root, read, spec, findings);
-  const known = await knownAcceptance(root, read, spec, acceptance);
+  // 形 3 の要求ごとのテスト仕様は、要求の受入条件で網羅を見て、正本の組のまとまりの受入条件で対象ID を照らす。範囲が決まらなければ評価しない。
+  let scope = null, acceptance = null, known = null;
+  try {
+    scope = await requirementSpecScope(root, specPath, spec.text);
+    acceptance = await loadAcceptance(root, read, spec, findings, scope);
+    known = scope ? new Set([...acceptance, ...scope.known]) : await knownAcceptance(root, read, spec, acceptance);
+  } catch (error) { findings.push({ code: 'UNREADABLE_REQUIREMENT', message: error.message }); }
+  const source = scope ? `要件の正本の組（要求 ${scope.id}・まとまり「${scope.unit}」）` : `要件定義 ${spec.frontmatter.requirement}`;
   for (const tc of spec.cases) {
-    if (known) for (const id of tc.acceptance) if (!known.has(id)) findings.push({ code: 'UNKNOWN_ACCEPTANCE_ID', id: tc.id, message: `${tc.id}: 対象ID ${id} は要件定義 ${spec.frontmatter.requirement} の受入条件にありません。` });
+    if (known) for (const id of tc.acceptance) if (!known.has(id)) findings.push({ code: 'UNKNOWN_ACCEPTANCE_ID', id: tc.id, message: `${tc.id}: 対象ID ${id} は${source}の受入条件にありません。` });
     if (tc.status === '作成済み') for (const path of tc.automationPaths) if (!(await fileExists(root, path))) findings.push({ code: 'MISSING_AUTOMATION', id: tc.id, message: `${tc.id}: 状態が作成済みですが、自動化の path ${path} がありません。` });
   }
   if (acceptance) for (const id of acceptance) if (!spec.cases.some(tc => tc.acceptance.includes(id))) findings.push({ code: 'UNCOVERED_ACCEPTANCE', id, message: `受入条件 ${id} を確かめる TC がありません。` });
@@ -245,13 +302,17 @@ export async function generateContract(root, { spec: specPath, contract: contrac
   const read = await reader(root);
   const spec = await loadSpec(root, read, specPath);
   requireSound(spec);
+  // 形 3 の要求ごとのテスト仕様なら、要求の属するまとまりの要求のテスト仕様を全部使う（別のまとまりの仕様書は混ぜない）。
+  // testCases を丸ごと差し替えるので、1 本だけから作ると同じまとまりの他の要求の TC を消してしまうため。
+  const scope = await requirementSpecScope(root, specPath, spec.text);
+  const specs = scope ? await loadScopeSpecs(read, scope, spec) : [spec];
   assertRelative(contractPath, '--contract');
   if (!(await fileExists(root, contractPath))) throw new Error(`品質契約 ${contractPath} がありません。harness/templates/delivery-contract.json を写して作ってから実行してください。`);
   const contract = JSON.parse(await readText(read, contractPath));
   if (!contract || typeof contract !== 'object' || Array.isArray(contract) || !Array.isArray(contract.testCases)) throw new Error(`品質契約 ${contractPath} に testCases 配列がありません。`);
   const existing = new Map(contract.testCases.filter(tc => tc && typeof tc === 'object').map(tc => [tc.id, tc]));
   const added = [], kept = [], resetResults = [];
-  const testCases = spec.cases.map(tc => {
+  const testCases = specs.flatMap(item => item.cases).map(tc => {
     const generated = { id: tc.id, requirements: tc.acceptance, level: tc.level, environment: tc.environment, preconditions: tc.preconditions, steps: tc.steps, expected: tc.expected, result: null };
     const previous = existing.get(tc.id);
     if (!previous) { added.push(tc.id); return generated; }
@@ -260,14 +321,14 @@ export async function generateContract(root, { spec: specPath, contract: contrac
     else if (previous.result) resetResults.push(tc.id);
     return generated;
   });
-  const removed = [...existing.keys()].filter(id => !spec.cases.some(tc => tc.id === id));
+  const removed = [...existing.keys()].filter(id => !testCases.some(tc => tc.id === id));
   const updated = { ...contract, testCases };
   const shapeReport = await checkDelivery(root, updated, { phase: 'design' });
   const shapeFindings = shapeReport.findings.filter(finding => finding.code === 'INVALID_SHAPE');
   await writeJson(pathInside(root, contractPath, '--contract'), updated);
-  return { mode: 'advisory', certifiesAcceptance: false, spec: specPath, contract: contractPath, feature: spec.feature, generated: testCases.length, added, kept, resetResults, removed,
+  return { mode: 'advisory', certifiesAcceptance: false, spec: specPath, contract: contractPath, feature: spec.feature, ...(scope ? { unit: scope.unit, specs: scope.specs } : {}), generated: testCases.length, added, kept, resetResults, removed,
     shape: { ok: !shapeFindings.length, findings: shapeFindings },
-    summary: `testCases ${testCases.length} 件を仕様書から生成して書き込みました（result 保持 ${kept.length}、リセット ${resetResults.length}、削除 ${removed.length}）。testCases 以外の欄は変えていません。実行や受入の証明ではありません。` };
+    summary: `testCases ${testCases.length} 件を${scope ? `まとまり「${scope.unit}」の要求のテスト仕様 ${scope.specs.length} 本` : '仕様書'}から生成して書き込みました（result 保持 ${kept.length}、リセット ${resetResults.length}、削除 ${removed.length}）。testCases 以外の欄は変えていません。実行や受入の証明ではありません。` };
 }
 
 // ---- plan ---------------------------------------------------------------------
@@ -280,13 +341,17 @@ export async function planTests(root, { spec: specPath, size, ids = [], touch = 
   const bytes = await read(assertRelative(specPath, '--spec'));
   const spec = parseTestSpec(bytes.toString('utf8'), specPath);
   requireSound(spec);
-  const known = new Set(spec.cases.map(tc => tc.id));
-  for (const id of ids) if (!known.has(id)) throw new Error(`--id の ${id} は仕様書にありません。`);
+  // 形 3 の要求ごとのテスト仕様なら、要求の属するまとまりの要求のテスト仕様を全部使う（別のまとまりの仕様書は混ぜない）。
+  const scope = await requirementSpecScope(root, specPath, bytes.toString('utf8'));
+  const specs = scope ? await loadScopeSpecs(read, scope, spec) : [spec];
+  const cases = specs.flatMap(item => item.cases);
+  const known = new Set(cases.map(tc => tc.id));
+  for (const id of ids) if (!known.has(id)) throw new Error(`--id の ${id} は${scope ? `まとまり「${scope.unit}」の要求のテスト仕様` : '仕様書'}にありません。`);
   const touched = touch.map(path => normalizePath(assertRelative(normalizePath(path), '--touch')));
   const selected = [], skipped = [], gaps = [];
   if (normalized === '小') {
     if (!ids.length && !touched.length) throw new Error('小では --id TC-01,… か --touch PATH,… のどちらかが必要です。');
-    for (const tc of spec.cases) {
+    for (const tc of cases) {
       const hit = touched.filter(path => tc.automationPaths.includes(path));
       if (ids.includes(tc.id)) selected.push({ id: tc.id, level: tc.level, reason: '--id で指定' });
       else if (hit.length) selected.push({ id: tc.id, level: tc.level, reason: `--touch の path が自動化に一致: ${hit.join(', ')}` });
@@ -294,10 +359,17 @@ export async function planTests(root, { spec: specPath, size, ids = [], touch = 
     }
     if (!selected.length) gaps.push({ kind: 'selection', message: '--id / --touch に一致する TC がありません。' });
   } else {
-    for (const tc of spec.cases) selected.push({ id: tc.id, level: tc.level, reason: normalized === '中' ? '中: 機能の一式' : '大: 層一式' });
+    for (const tc of cases) selected.push({ id: tc.id, level: tc.level, reason: normalized === '中' ? (scope ? '中: まとまりの一式' : '中: 機能の一式') : '大: 層一式' });
   }
   let acceptance = null;
-  if (normalized === '大') {
+  if (normalized === '大' && scope) {
+    // まとまりの要求ごとに: テスト仕様があるか、要求の受入条件ごとに TC があるか、仕様書ごとに「適用する」の層に TC があるか。
+    const covered = new Set(scope.specs.map(path => path.slice(path.lastIndexOf('/') + 1).match(/^REQ-\d+/)?.[0]));
+    for (const id of scope.requirements) if (!covered.has(id)) gaps.push({ kind: 'requirement', id, message: `まとまり「${scope.unit}」の要求 ${id} のテスト仕様がありません（testspec draft --id ${id}）。` });
+    acceptance = new Set(scope.requirements.flatMap(id => scope.acceptance[id] ?? []));
+    for (const id of acceptance) if (!cases.some(tc => tc.acceptance.includes(id))) gaps.push({ kind: 'acceptance', id, message: `受入条件 ${id} を確かめる TC がありません。` });
+    for (const item of specs) for (const row of item.layers) if (row.applied === '適用する' && !item.cases.some(tc => tc.layer === row.layer)) gaps.push({ kind: 'layer', layer: row.layer, spec: item.path, message: `${item.path}: 層 ${row.layer} は「適用する」ですが TC がありません。` });
+  } else if (normalized === '大') {
     const findings = [];
     acceptance = await loadAcceptance(root, read, spec, findings);
     for (const finding of findings) gaps.push({ kind: 'requirement', message: finding.message });
@@ -307,13 +379,16 @@ export async function planTests(root, { spec: specPath, size, ids = [], touch = 
   const date = today();
   const jsonPath = out ? assertRelative(out, '--out') : `work/quality/${spec.feature}-テスト計画-${date.replaceAll('-', '')}.json`;
   const markdownPath = jsonPath.replace(/\.json$/i, '') + '.md';
-  const plan = { schemaVersion: 1, mode: 'advisory', certifiesAcceptance: false, feature: spec.feature, spec: { path: specPath, sha256: digest(bytes) }, size: normalized, selected, skipped, gaps, createdAt: timestamp(), files: { json: jsonPath, markdown: markdownPath } };
+  // 形 3 では、まとまりの要求のテスト仕様の全部の hash を残す（report が計画の後の変更を見る）。
+  const scoped = scope ? { unit: scope.unit, specs: await Promise.all(scope.specs.map(async path => ({ path, sha256: path === specPath ? digest(bytes) : digest(await read(path)) }))) } : {};
+  const plan = { schemaVersion: 1, mode: 'advisory', certifiesAcceptance: false, feature: spec.feature, spec: { path: specPath, sha256: digest(bytes) }, ...scoped, size: normalized, selected, skipped, gaps, createdAt: timestamp(), files: { json: jsonPath, markdown: markdownPath } };
   await writeJson(pathInside(root, jsonPath, '--out'), plan);
   await atomicWrite(pathInside(root, markdownPath, '--out'), renderPlan(plan));
   return { ...plan, exitCode: gaps.length ? 1 : 0 };
 }
 function renderPlan(plan) {
-  const lines = [`# ${plan.feature} テスト計画（${plan.size}）`, '', `- 仕様書: \`${plan.spec.path}\`（sha256 ${plan.spec.sha256}）`, `- 作成: ${plan.createdAt}`, '- 位置づけ: 参考記録。実行や受入の証明ではない。', '', '## 選んだテスト', '', '| テストID | level | 理由 |', '|---|---|---|'];
+  const lines = [`# ${plan.feature} テスト計画（${plan.size}）`, '', `- 仕様書: \`${plan.spec.path}\`（sha256 ${plan.spec.sha256}）`,
+    ...(plan.unit ? [`- まとまり「${plan.unit}」の要求のテスト仕様: ${plan.specs.map(item => `\`${item.path}\``).join('、')}`] : []), `- 作成: ${plan.createdAt}`, '- 位置づけ: 参考記録。実行や受入の証明ではない。', '', '## 選んだテスト', '', '| テストID | level | 理由 |', '|---|---|---|'];
   for (const item of plan.selected) lines.push(`| ${item.id} | ${item.level ?? ''} | ${cell(item.reason)} |`);
   if (!plan.selected.length) lines.push('| （なし） | | |');
   lines.push('', '## 選ばなかったテスト', '', '| テストID | 理由 |', '|---|---|');
@@ -369,6 +444,12 @@ export async function reportTests(root, { plan: planPath, results: resultsPath, 
     try { const current = digest(await read(plan.spec.path)); specChanged = current !== plan.spec.sha256; if (specChanged) risks.push(`計画の後に仕様書が変わった（計画 ${plan.spec.sha256.slice(0, 8)} → 現在 ${current.slice(0, 8)}）`); }
     catch { risks.push(`計画時の仕様書 ${plan.spec.path} を読めない`); }
   }
+  // 形 3 の計画は、まとまりの要求のテスト仕様の全部を見る（指定の仕様書は上で見た）。
+  for (const entry of Array.isArray(plan.specs) ? plan.specs : []) {
+    if (typeof entry?.path !== 'string' || typeof entry?.sha256 !== 'string' || entry.path === plan.spec?.path) continue;
+    try { const current = digest(await read(entry.path)); if (current !== entry.sha256) { specChanged = true; risks.push(`計画の後に仕様書 ${entry.path} が変わった（計画 ${entry.sha256.slice(0, 8)} → 現在 ${current.slice(0, 8)}）`); } }
+    catch { risks.push(`計画時の仕様書 ${entry.path} を読めない`); }
+  }
   for (const entry of results) if (planned.has(entry.id) && entry.status === 'fail') risks.push(`${entry.id} が fail: ${entry.summaryLine || '集計行の記録なし'}`);
   for (const entry of notRun) risks.push(`${entry.id} は未実行（${entry.reason}）`);
   for (const gap of plan.gaps ?? []) risks.push(`計画の空き: ${gap.message}`);
@@ -416,10 +497,14 @@ export async function coverageReport(root, { testsDirs = ['tests'], out, include
   if (!specPaths.length) throw new Error(`${SPEC_DIRECTORY}/ にテスト仕様書（*${SPEC_SUFFIX}）がありません。intake create か testspec draft で作ってください。`);
   const features = [], uncoveredAcceptance = [], unprepared = [], referenced = new Set(), problems = [], unevaluated = [];
   for (const path of specPaths) {
-    const spec = parseTestSpec(await readText(read, path), path);
+    const text = await readText(read, path);
+    const spec = parseTestSpec(text, path);
     for (const problem of spec.problems) problems.push({ spec: path, ...problem });
     const findings = [];
-    const acceptance = await loadAcceptance(root, read, spec, findings);
+    // 形 3 の要求ごとのテスト仕様は、その要求の受入条件で網羅を見る。
+    let acceptance = null;
+    try { acceptance = await loadAcceptance(root, read, spec, findings, await requirementSpecScope(root, path, text)); }
+    catch (error) { findings.push({ code: 'UNREADABLE_REQUIREMENT', message: error.message }); }
     for (const finding of findings) problems.push({ spec: path, ...finding });
     // 構造の指摘や要件定義の読取の失敗がある仕様書は、受入 ID の網羅を評価できない。「空きなし」にせず空きとして数える。
     const codes = [...new Set([...spec.problems, ...findings].map(item => item.code))];
@@ -475,7 +560,7 @@ export function testNames(path, text) {
   return names.length ? [...new Set(names)] : [basename(path)];
 }
 // 製品内の TC の最大番号。product-documents.mjs の allocateIds と同じ範囲（docs/product（intake を除く）と work/plans）を見る。
-async function highestTestCase(root) {
+export async function highestTestCase(root) {
   const markdown = [...await walkFiles(root, 'docs/product', { extensions: ['.md'], skip: new Set(['intake', 'node_modules']), label: 'docs/product' }), ...await walkFiles(root, 'work/plans', { extensions: ['.md'], skip: new Set(['node_modules']), label: 'work/plans' })];
   let highest = 0;
   for (const path of markdown) {
@@ -533,7 +618,7 @@ const USAGE = {
   plan: 'testspec plan --spec PATH --size 小|中|大 [--id TC-01,…] [--touch PATH,…] [--out PATH]',
   report: 'testspec report --plan PATH --results PATH [--review-status pass|fail|not-run --review-evidence PATH] [--decision "…"] [--new-test PATH,…] [--out PATH]',
   coverage: 'testspec coverage [--tests-dir DIR,…] [--out PATH] [--json] [--include-harness-tests]',
-  draft: 'testspec draft --feature 機能名 --requirement PATH --from-tests DIR,… [--include-harness-tests]',
+  draft: 'testspec draft --feature 機能名 --requirement PATH --from-tests DIR,… [--include-harness-tests] | testspec draft --id REQ-NN',
 };
 const OPTIONS = {
   check: { valued: ['--spec'], required: ['--spec'] },
@@ -541,12 +626,16 @@ const OPTIONS = {
   plan: { valued: ['--spec', '--size', '--id', '--touch', '--out'], required: ['--spec', '--size'] },
   report: { valued: ['--plan', '--results', '--review-status', '--review-evidence', '--decision', '--new-test', '--out'], required: ['--plan', '--results'] },
   coverage: { valued: ['--tests-dir', '--out'], flags: ['--json', '--include-harness-tests'], required: [] },
-  draft: { valued: ['--feature', '--requirement', '--from-tests'], flags: ['--include-harness-tests'], required: ['--feature', '--requirement', '--from-tests'] },
+  draft: { valued: ['--feature', '--requirement', '--from-tests', '--id'], flags: ['--include-harness-tests'], required: ['--feature', '--requirement', '--from-tests'] },
+  // 要求ごとのテスト仕様（形 3 の組）。--id だけを受ける。
+  'draft-id': { valued: ['--id'], required: ['--id'] },
 };
 function parseArguments(action, args) {
+  // testspec draft --id REQ-NN は要求ごとのテスト仕様を作る別の形（--feature などと混ぜない）。
+  if (action === 'draft' && args.includes('--id')) action = 'draft-id';
   const spec = OPTIONS[action];
-  if (!spec) throw new Error(`testspec ${Object.keys(OPTIONS).join('|')} を指定してください。`);
-  const usage = `使い方: ${USAGE[action]}`;
+  if (!spec) throw new Error(`testspec ${Object.keys(USAGE).join('|')} を指定してください。`);
+  const usage = `使い方: ${USAGE[action] ?? USAGE.draft}`;
   const options = {};
   for (let index = 0; index < args.length; index += 1) {
     const key = args[index];
@@ -571,6 +660,11 @@ export async function testSpecCommand(root, action, args = []) {
   if (action === 'coverage') {
     const { exitCode, markdown, ...report } = await coverageReport(root, { testsDirs: o['--tests-dir'] ? splitList(o['--tests-dir']) : ['tests'], out: o['--out'], includeHarnessTests: Boolean(o['--include-harness-tests']) });
     return { report, text: o['--json'] ? JSON.stringify(report, null, 2) : markdown, exitCode };
+  }
+  if (o['--id']) {
+    const { createRequirementTestSpec } = await import('./design-documents.mjs');
+    const report = await createRequirementTestSpec(root, { id: o['--id'], highestTestCase });
+    return { report, text: JSON.stringify(report, null, 2), exitCode: 0 };
   }
   const report = await draftTestSpec(root, { feature: o['--feature'], requirement: o['--requirement'], fromTests: splitList(o['--from-tests']), includeHarnessTests: Boolean(o['--include-harness-tests']) });
   return { report, text: JSON.stringify(report, null, 2), exitCode: 0 };

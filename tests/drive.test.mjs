@@ -13,7 +13,7 @@ import { readJson, sha256 } from "../tools/lib/shared.mjs";
 import { runDrive, runDriveCommand, designHeadings, selectTask, costOf, cleanupSteps, DRIVE_USAGE, REASON_CODES, reviewerOutputJson, reviewVerdictProblems, reviewRecord, pathsOutsideWork, changedOutsideWorkStates, longPathProblems } from "../tools/lib/drive.mjs";
 import { DEFAULT_COPILOT_AI_CREDITS } from "../tools/lib/loop-budget.mjs";
 import { runVerdictCommand } from "../tools/lib/verdict.mjs";
-import { createApproval } from "../tools/lib/approval.mjs";
+import { approveViaBoard } from "./helpers/approval-route.mjs";
 import { createTask, taskRecords, updateTask } from "../tools/lib/tasks.mjs";
 import { validateSchema, validateDurableArtifacts } from "../tools/lib/schema.mjs";
 import { FLOW_CHECKS } from "../tools/lib/integration-contract.mjs";
@@ -78,7 +78,7 @@ async function fixture(t, { integration = false, touches = false, models } = {})
   for (const name of ["ac-01", "ac-02"]) await put(root, `tests/${name}.test.mjs`, `// 案件のテスト ${name}\n`);
   await put(root, "work/evidence/human.md", "人が決めた記録。\n");
   await put(root, "work/sessions/S-1.md", SESSION);
-  await createApproval(root, { session: "S-1", gate: "product-intent", actor: "owner", evidence: "work/evidence/human.md" });
+  await approveViaBoard(root,{ session: "S-1", gate: "product-intent", actor: "owner", evidence: "work/evidence/human.md" });
   if (integration) {
     await put(root, INTEGRATION_EVIDENCE, INTEGRATION_TEXT);
     await put(root, INTEGRATION_PATH, integratedContract());
@@ -92,7 +92,7 @@ async function fixture(t, { integration = false, touches = false, models } = {})
   assert.equal((await verdict("check", "add", "--session", "S-1", "--ac", "AC-02", "--kind", "test", "--file", "tests/ac-02.test.mjs", "--", ...checkArgv("app-02.txt"))).exitCode, 0);
   const baseline = await verdict("run", "--session", "S-1", "--expect-fail");
   assert.equal(baseline.exitCode, 0, baseline.text);
-  await createApproval(root, { session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
+  await approveViaBoard(root,{ session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
   git(root, ["init", "-q", "-b", "main"]);
   for (const [key, value] of [["user.name", "Harness Test"], ["user.email", "harness-test@example.invalid"], ["commit.gpgSign", "false"], ["tag.gpgSign", "false"], ["core.autocrlf", "false"], ["core.hooksPath", join(gitHome, "empty-hooks")]]) git(root, ["config", key, value]);
   await put(root, ".git/info/exclude", "/tools/\n/harness/\n");
@@ -2782,4 +2782,130 @@ test("試運転は次の task の implementer の起動に段のモデルと eff
   assert.equal(dry.exitCode, 0, JSON.stringify(dry.report));
   assert.deepEqual(modelFlags(dry.report.launch), ["--model", "haiku", "--effort", "medium"]);
   assert.deepEqual(dry.report.model, { step: 1, requestedModel: "haiku", requestedEffort: "medium" });
+});
+
+// ---- 設計の文書の組（designs:）を持つ作業記録の通し ---------------------------------
+// 形 3 の正本の組（tests/fixtures/requirements-v3）の写しで、REQ-10 を要求の文書（機能: FN-05）へ移した案件。
+// 作業記録は designs: に機能の文書 FN-05 を 1 件持ち、architecture: を持たない。FN-05 に結ぶ要求は REQ-08（AC-17）と REQ-10（AC-20）。
+const PER_ID_SET = "docs/product/requirements";
+const PER_ID_UNIT = `${PER_ID_SET}/10-発送の登録.md`;
+const PER_ID_FN = "docs/product/functions/FN-05-発送待ちの一覧.md";
+const PER_ID_FN_TEXT = "---\ndoc_format: 3\nid: FN-05\n---\n# 発送待ちの一覧\n\n受付済みの注文を古い順に出し、日数がたった注文に印を付ける。\n";
+const PER_ID_REQ_ROW = "| 受付から日数がたっても発送されていない注文が目立つ | REQ-10 | 機能 | 重要 | 1 | 提案 | AI の提案 | G-02 | ISS-48 | 発送漏れに気づけるようにする |\n";
+
+async function designSetFixture(t, { doneWhen = "AC-17 と AC-20 を確かめる" } = {}) {
+  const scratch = await mkdtemp(join(temporaryBase, "harness-drive-"));
+  t.after(async () => { assert.ok(scratch.startsWith(`${temporaryBase}${sep}`)); await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
+  const root = join(scratch, "project");
+  await cp(join(repository, "tools"), join(root, "tools"), { recursive: true });
+  await cp(join(repository, "harness/schemas"), join(root, "harness/schemas"), { recursive: true });
+  for (const path of ["harness/router.json", "harness/workloads.json", "AGENTS.md", "harness.config.json"]) await put(root, path, await readFile(join(repository, path), "utf8"));
+  await put(root, ".gitignore", "tmp/\n.harness/runtime/\n");
+  await cp(join(repository, "tests/fixtures/requirements-v3"), join(root, PER_ID_SET), { recursive: true });
+  const unitText = await readFile(join(root, PER_ID_UNIT), "utf8");
+  const acLine = unitText.split("\n").find((line) => line.startsWith("- AC-20: "));
+  assert.ok(acLine && unitText.includes(PER_ID_REQ_ROW));
+  // まとまりは合意済み（accepted）にする（審判は合意した要件だけを読む）。
+  await put(root, PER_ID_UNIT, unitText.replace("status: draft\n", "status: accepted\n").replace(PER_ID_REQ_ROW, "").replace(`${acLine}\n`, ""));
+  const fields = ["doc_format: 3", "part: 要求", "id: REQ-10", "まとまり: 発送の登録", "種類: 機能", "目標: G-02", "出どころ: AI の提案", "状態: 提案",
+    "優先度: 重要", "未決: ISS-48", "答える人: 倉庫担当", "機能: FN-05"];
+  await put(root, `${PER_ID_SET}/要求/REQ-10-発送されていない注文が目立つ.md`, ["---", ...fields, "---", "", "# 受付から日数がたっても発送されていない注文が目立つ", "", "## 説明", "", "発送漏れに気づけるようにする。", "", "## 受入条件", "", acLine, ""].join("\n"));
+  await put(root, PER_ID_FN, PER_ID_FN_TEXT);
+  await put(root, "work/evidence/human.md", "人が決めた記録。\n");
+  await put(root, "work/sessions/S-1.md", SESSION.replace("requirement: docs/product/requirements/demo.md\narchitecture: docs/product/architecture/demo.md\n", `requirement: ${PER_ID_UNIT}\ndesigns: ${JSON.stringify([PER_ID_FN])}\n`));
+  // 作るものの決定（形 3 はまとまりの取り出しを固定する。drive は決定の有無だけを見るので、受領を直に置く）。
+  const { parseRequirementSet, readRequirementSources } = await import("../tools/lib/requirements-model.mjs");
+  const { requirementApprovalScope } = await import("../tools/lib/requirements-approval.mjs");
+  const model = parseRequirementSet(await readRequirementSources(join(root, PER_ID_SET)));
+  await put(root, "work/approvals/S-1/product-intent.json", { schemaVersion: 1, gate: "product-intent", sessionId: "S-1", decision: "approved", requirementScopes: [requirementApprovalScope(model, PER_ID_UNIT)] });
+  await createTask(root, { id: "APP-01", title: "発送待ちの一覧を実装", session: "S-1", architecture: PER_ID_FN, done_when: doneWhen });
+  const verdict = (...rest) => runVerdictCommand(root, rest[0], rest.slice(1));
+  const init = await verdict("init", "--session", "S-1");
+  assert.equal(init.exitCode, 0, init.text);
+  for (const ac of (await readJson(join(root, "work/verdict/S-1.json"))).items.map((item) => item.ac)) {
+    const file = `tests/${ac.toLowerCase()}.test.mjs`;
+    await put(root, file, `// 案件のテスト ${ac}\n`);
+    const added = await verdict("check", "add", "--session", "S-1", "--ac", ac, "--kind", "test", "--file", file, "--", ...checkArgv("app-01.txt"));
+    assert.equal(added.exitCode, 0, added.text);
+  }
+  const baseline = await verdict("run", "--session", "S-1", "--expect-fail");
+  assert.equal(baseline.exitCode, 0, baseline.text);
+  await approveViaBoard(root, { session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
+  git(root, ["init", "-q", "-b", "main"]);
+  for (const [key, value] of [["user.name", "Harness Test"], ["user.email", "harness-test@example.invalid"], ["commit.gpgSign", "false"], ["tag.gpgSign", "false"], ["core.autocrlf", "false"], ["core.hooksPath", join(gitHome, "empty-hooks")]]) git(root, ["config", key, value]);
+  await put(root, ".git/info/exclude", "/tools/\n/harness/\n");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-q", "-m", "init"]);
+  git(root, ["checkout", "-q", "-b", "feature/x"]);
+  return root;
+}
+
+test("組（designs:）を持つ作業記録: task の受入条件が task の機能に結ぶ要求の物なら、設計書の見出しを求めずに worktree→implementer→審判→merge→reviewer→done と通る", async (t) => {
+  const root = await designSetFixture(t);
+  const mock = mockProvider(root);
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  assert.equal(result.report.status, "awaiting-human");
+  assert.equal(await taskStatus(root, "APP-01"), "done");
+  assert.deepEqual(mock.calls.map((call) => `${call.task}/${call.role}`), ["APP-01/implementer", "APP-01/reviewer"]);
+  assert.equal(git(root, ["show", "feature/x:app-01.txt"]).status, 0, "実装が依頼の枝に入る");
+});
+
+test("組（designs:）を持つ作業記録: done の後に本線で機能の文書に節を足しても done の確かめ直しと現在地は確認済みのまま、成果物のバイトが変わると無効になる", async (t) => {
+  const root = await designSetFixture(t);
+  const result = await drive(root, mockProvider(root));
+  assert.equal(result.exitCode, 0, JSON.stringify(result.report));
+  assert.equal(await taskStatus(root, "APP-01"), "done");
+  const { validateTaskCompletion } = await import("../tools/lib/tasks.mjs");
+  const { workState } = await import("../tools/lib/work-state.mjs");
+  const doneTask = async () => (await taskRecords(root)).find((task) => task.id === "APP-01");
+  const verificationOf = async () => (await workState(root, { session: "S-1" })).sessions.find((session) => session.id === "S-1").tasks.find((task) => task.id === "APP-01").verification;
+  // 局面 F の全件の審判は審判の記録（各 AC の result の at）を書き直し、受領証の審判の値と合わなくなる（組の有無に依らない今の振る舞い）。
+  // 機能の文書の変更だけを見るため、審判の記録を done の時（局面 F の記録の 1 つ前の commit）の内容に戻してから確かめる。
+  const verdictPath = "work/verdict/S-1.json";
+  assert.match(git(root, ["log", "-1", "--format=%s"]).stdout, /局面 F の記録/);
+  await writeFile(join(root, verdictPath), git(root, ["show", `HEAD^:${verdictPath}`]).stdout);
+  assert.equal(await verificationOf(), "valid", "done の時の審判の記録なら確認済み");
+  // 本線（依頼の枝）で機能の文書に節を足す（後の依頼が同じ機能を直した形。見出しが変わっても終わった task は無効にならない）。
+  await put(root, PER_ID_FN, `${PER_ID_FN_TEXT}\n## 後の依頼で足した節\n\n発送待ちの一覧に担当者の列を足す。\n`);
+  git(root, ["add", "--", PER_ID_FN]);
+  git(root, ["commit", "-q", "-m", "機能の文書に節を足す"]);
+  // 新しく done にする時の検査（completed なし）は今のとおり機能の文書の変更を見て断る。終わった task の確かめ直しは受領証の固定を使う。
+  await assert.rejects(validateTaskCompletion(root, await doneTask()), /Task review scope is stale/);
+  await validateTaskCompletion(root, await doneTask(), { completed: true });
+  assert.equal(await verificationOf(), "valid", "機能の文書の変更では現在地の確認は無効にならない");
+  // 成果物のバイトを変えると、今のとおり無効になる。
+  const artifact = join(root, "app-01.txt");
+  await writeFile(artifact, `${await readFile(artifact, "utf8")}変えた行。\n`);
+  await assert.rejects(validateTaskCompletion(root, await doneTask(), { completed: true }), /Task artifact changed: app-01\.txt/);
+  assert.match(await verificationOf(), /^invalid: /, "成果物が変わると現在地の確認は無効");
+});
+
+test("組（designs:）を持つ作業記録: task の枝が組の機能の文書を変えると、merge の前に frozen-changed で止まり、依頼の枝の文書は変わらない", async (t) => {
+  const root = await designSetFixture(t);
+  const mock = mockProvider(root, {
+    implementer: async (call) => {
+      await put(call.options.cwd, PER_ID_FN, `${PER_ID_FN_TEXT}\n実装役が足した行。\n`);
+      await implementDefault(call); // APP-01 は git add -A と commit
+    },
+  });
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 1, JSON.stringify(result.report));
+  assert.equal(result.report.reason.code, "frozen-changed");
+  assert.match(result.report.reason.text, /docs\/product\/functions\/FN-05-発送待ちの一覧\.md/);
+  assert.deepEqual(mock.calls.map((call) => call.role), ["implementer"]);
+  assert.equal(git(root, ["show", "feature/x:app-01.txt"], { allowFail: true }).status === 0, false, "merge しない");
+  assert.equal(git(root, ["show", `feature/x:${PER_ID_FN}`]).stdout, PER_ID_FN_TEXT, "依頼の枝の機能の文書は変わらない");
+});
+
+test("組（designs:）を持つ作業記録: task の受入条件が task の機能に結ぶ要求の物でないと、provider を起こさず prerequisite で止まる", async (t) => {
+  // AC-18 は REQ-09（FN-06 に結ぶ）の受入条件で、task の機能 FN-05 に結ぶ要求の物ではない。
+  const root = await designSetFixture(t, { doneWhen: "AC-17 と AC-18 を確かめる" });
+  const mock = mockProvider(root);
+  const result = await drive(root, mock);
+  assert.equal(result.exitCode, 1, JSON.stringify(result.report));
+  assert.equal(result.report.reason.code, "prerequisite");
+  assert.match(result.report.reason.text, /task の受入条件が、task の機能に結ぶ要求（要求の文書の 機能 の欄）の受入条件にありません: APP-01（FN-05 に結ぶ要求の受入条件に無い: AC-18）/);
+  assert.deepEqual(mock.calls, [], "provider を起こさない");
+  assert.equal(git(root, ["rev-parse", "--verify", "-q", "refs/heads/drive/APP-01"], { allowFail: true }).status === 0, false, "task の枝を作らない");
 });

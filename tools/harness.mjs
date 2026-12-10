@@ -18,9 +18,11 @@ import process from "node:process";
 import { connectDatabricks, doctorDatabricks } from "./lib/databricks.mjs";
 import { assertSetupEntry } from './lib/project-creation.mjs';
 import { createIntake, answerIntake, approveIntake, showIntake, addIntakeQuestion } from "./lib/intake.mjs";
-import { allocateRequirementIds } from "./lib/product-documents.mjs";
+import { allocateRequirementIds, createRequirementDocument } from "./lib/product-documents.mjs";
+import { documentFormat } from "./lib/document-format.mjs";
 import { REQUIREMENTS_SET_DIRECTORY, importAnswerExport } from "./lib/requirements-import.mjs";
-import { checkRequirementSet, compareRequirementViews, writeRequirementViews } from "./lib/requirements-views.mjs";
+import { answerHoldNotice, checkRequirementSet, compareRequirementViews, writeRequirementViews } from "./lib/requirements-views.mjs";
+import { requirementsNextSteps } from "./lib/requirements-next-steps.mjs";
 import { approvalScopeErrors } from "./lib/requirements-approval.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
@@ -111,6 +113,29 @@ async function exists(path) {
   } catch {
     return false;
   }
+}
+
+// intake create の段（--tier）を CLI の層で決める（道具の内部 createIntake の既定は形 2 のまま）。
+// - --tier が無い: docs/product/requirements/ の直下に形 2 か旧形式（doc_format の無い）の *-要件定義.md が無ければ段 2（形 3）。
+//   あれば今までどおり形 2 で作り、形 3 へ移す提案の 1 行を stderr に出す（移すのは利用者の了承の後。REQUIREMENTS_MIGRATION.md）。
+// - --tier 1: 形 2 で作り、依頼の記録に段を書かない（--tier の無い形 2 の依頼と同じ記録。intake approve の形 2 の道を通る）。
+// - それ以外（2・3・値なし・誤り・重複）は createIntake にそのまま渡す（誤りは createIntake が断る）。
+async function intakeCreateTier(root, options) {
+  if (options.tier === "1" || options.tier === 1) {
+    const { tier, ...rest } = options;
+    return rest;
+  }
+  if (options.tier !== undefined) return options;
+  const directory = join(root, "docs/product/requirements");
+  const entries = (await exists(directory)) ? await readdir(directory, { withFileTypes: true }) : [];
+  const form2 = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith("-要件定義.md")) continue;
+    if (documentFormat(await readFile(join(directory, entry.name), "utf8")) !== 3) form2.push(entry.name);
+  }
+  if (!form2.length) return { ...options, tier: "2" };
+  console.error(`この案件には形 2 か旧形式の要件定義（${form2.slice(0, 3).join("、")}${form2.length > 3 ? " ほか" : ""}）があるので、今までどおり形 2 で作ります。新しい製品・機能の要件を回答の画面で聞く形 3 へ移すことを利用者に提案してください（移すのは了承の後。docs/harness/operations/REQUIREMENTS_MIGRATION.md）。`);
+  return options;
 }
 
 async function listFiles(base, current = base) {
@@ -594,8 +619,10 @@ Commands:
         (公式 skill の台帳 harness/databricks-official-skills.json を上流の manifest と CLI の cli-compat から作る。--write が無ければ標準出力。手で持つ notes は残す)
   official-skills ledger --check   (台帳の報告。古さ・同梱にあって上流に無い skill は警告だけ。読めない・workloads が experimental を引くと終了 1)
   official-skills recheck [--skills-dir DIR] [--json]   (公式の誤りへの上書きごとに、公式の skill に目印が残るかを示す。既定は ~/.databricks/aitools/skills。読むだけで終了 0)
-  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3（段 2・3 の依頼は要件を形 3 の正本の組に作る。省くと今の形）]
-  requirements id --kind G|REQ|BR|NF|FN|UI|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
+  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3|1（段 2・3 は要件を形 3 の正本の組に作る。1 は形 2（小さな修正）。省くと、形 2・旧形式の要件定義が無い案件は段 2、ある案件は形 2 と形 3 へ移す提案）]
+  requirements id --kind G|REQ|BR|NF|FN|UI|RP|BT|IF|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
+  requirements new --unit まとまり --title "要求の文"   # 要求の番号と受入条件の番号を採り（requirements id と同じ番号の記録）、雛形から要求の文書 docs/product/requirements/要求/REQ-NN-<題>.md を作る
+  design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title "題" [--session S]   # 21 にある ID の設計の文書（docs/product/functions|ui|interfaces/<ID>-<題>.md）を雛形から作る。採番しない。承認済みで要確認でない作るものの決定の取り出しにある ID だけ（形 3 の正本の組がある案件だけ）。--session で作業記録の設計の文書の組（designs:）に足す（その作業記録の決定の取り出しにある ID だけ。既にある文書は作らずに足す）
   requirements views --tier 2|3 [--write]   # 形 3 の正本から表示（docs/product/requirements/表示/）を作る。--write で書き、無ければ違いだけを出す（違えば終了 1）
   requirements check --tier 2|3   # 形 3 の正本の組の点検（表示との一致、回答の記録の取り込みの節の照合、承認した取り出しが承認の後に変わった要確認 approval-scope-changed を含む）。失敗が 1 件でもあれば終了 1
   requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]   # 回答の画面の書き出しを回答の記録に足す（版が違えば断る。同じ書き出しは 2 回足さない。経路は screen（file の控え）、--board-receipt がある時は screen（board）で受領と照らし合わせる。足した後に表示を作り直す）
@@ -634,8 +661,11 @@ Commands:
   expect run --pipeline <名前または ID> --profile P --warehouse W [--max-failed 0] [--out PATH]   (Lakeflow expectations の failed_records 合計。上限超えは終了 1、update 無しは 2。読むだけで更新は起こさない)
   deployment simulate --id RUN_ID --session SESSION_ID --scenario success|validation-failed|deployment-failed|deployment-pending|start-failed|health-failed|deployment-timeout|scope-mismatch   （合成の模擬。Databricks へは配備しない。実配備は release-work）
   deployment show --id RUN_ID (read-only; synthetic observations, never live)
-  approval create --session ID --gate GATE --actor PERSON --evidence PATH --artifact PATH
+  approval create --session ID --gate GATE --via board --board-receipt ID --actor PERSON --evidence PATH [--artifact PATH (repeat)]   (--via board は board の判断の頁の承認のボタンだけが使う)
+  approval create --session ID --gate GATE --via chat --quote "人の承認の言葉そのまま" --check 項目ID=答え (repeat) [--actor 表示の名] [--evidence 補足] [--artifact PATH (repeat)]   (会話の承認。先に approval page --write で控えの頁を作り、人に開いてもらう。人の言葉は頁を作った後の物だけ。--check は頁の項目ごとに 1 つ: 確かめた項目は ok、選ぶ項目は選んだ値。駆動役・ループの中では使えない)
                   [--ui-contract docs/product/ui/FILE.json] (required for ui-mock; verdict-contract は work/verdict/ID.json の baseline と要件・テスト仕様・検査ファイルを固定する)
+  approval page --session ID --gate GATE [--artifact PATH (repeat)] [--ui-contract docs/product/ui/FILE.json] [--write]   # 関門の判断の頁（見せる物は承認が固定する物と同じ組・頁の版・確かめる項目）。--write で読むだけの控えの頁と見せる物の指定を work/evidence/decision-pages/ に書き、無ければ要約の JSON だけを出す
+  approval page --session ID --gate requirement-scope --write   # 承認した範囲の確かめ（共有の正本の行だけの差で要確認の作るものの決定。完了した作業記録でも作る）。項目は差の行ごと。記録は approval create --gate requirement-scope --via chat --quote ... --check row-...=ok だけ（board のボタンは無い）。product-intent.json と作業記録は書き換えず work/approvals/ID/requirement-scope-時刻.json を書く
   approval-scope record --id ID --session ID --request PATH --actor PERSON --evidence PATH --expires-at UTC
   approval-scope check --id ID --session ID --request PATH (read-only; not execution permission)
   approval-scope revoke --id ID --actor PERSON --evidence PATH
@@ -769,7 +799,7 @@ try {
   else if (command === 'session' && subcommand === 'resume') console.log(JSON.stringify(await memory.resumeSession(root,options),null,2));
   else if (command === "session" && subcommand === "list") await listSessions();
   else if (command === "knowledge" && subcommand === "add") await memory.addKnowledge(root, options);
-  else if (command === "intake" && subcommand === "create") await createIntake(root, options);
+  else if (command === "intake" && subcommand === "create") await createIntake(root, await intakeCreateTier(root, options));
   else if (command === "intake" && subcommand === "answer") await answerIntake(root, options);
   else if (command === "intake" && subcommand === "approve") await approveIntake(root, options);
   else if (command === "intake" && subcommand === "show") await showIntake(root, options);
@@ -780,6 +810,18 @@ try {
     if (unknown.length) throw new Error(`intake question add で指定できるのは ${allowed.map((key) => `--${key}`).join(" と ")} だけです（知らない引数: ${unknown.map((key) => `--${key.replaceAll("_", "-")}`).join("、")}）。`);
     if (typeof options.id !== "string" || options.id === "") throw new Error("intake question add には --id <依頼の ID> を 1 つ指定してください。");
     await addIntakeQuestion(root, { id: options.id, question: options.question, owner: options.owner, issue: options.issue, category: options.category });
+  }
+  else if (command === "requirements" && subcommand === "new") {
+    if (options._.length || Object.keys(options).some((key) => !["_", "unit", "title"].includes(key))) throw new Error("requirements new で指定できるのは --unit と --title だけです。");
+    console.log(JSON.stringify(await createRequirementDocument(root, { unit: options.unit, title: options.title }), null, 2));
+  }
+  // ID ごとの設計の文書（要件の承認の後に、21 にある ID を受けて作る。採番しない）。
+  else if (command === "design" && subcommand === "new") {
+    if (options._.length || Object.keys(options).some((key) => !["_", "id", "title", "session"].includes(key))) throw new Error("design new で指定できるのは --id と --title と --session だけです（design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title \"題\" [--session <作業記録>]）。");
+    if (options.session !== undefined && (typeof options.session !== "string" || !options.session)) throw new Error("design new の --session には作業記録の ID を 1 つ指定してください。");
+    if (typeof options.id !== "string" || !options.id) throw new Error("design new には --id <21 にある ID> を 1 つ指定してください。");
+    const { createDesignDocument } = await import("./lib/design-documents.mjs");
+    console.log(JSON.stringify(await createDesignDocument(root, { id: options.id, title: options.title, ...(options.session !== undefined ? { session: options.session } : {}) }), null, 2));
   }
   else if (command === "requirements" && subcommand === "id") {
     if (options._.length || Object.keys(options).some((key) => !["_", "kind", "count"].includes(key))) throw new Error("requirements id で指定できるのは --kind と --count だけです。");
@@ -809,6 +851,8 @@ try {
     if (subcommand === "views" && options.write) {
       const result = await writeRequirementViews(dir, { tier });
       console.log(JSON.stringify({ written: result.written.length, removed: result.removed }, null, 2));
+      // 回答の画面の止め（AI が埋める物が残るまとまりの問いを出さなかった）。終了コードは 0 のまま（views --write; check の順を保つ）。
+      for (const line of answerHoldNotice(result.held, tier)) console.error(line);
     } else if (subcommand === "views") {
       const difference = await compareRequirementViews(dir, { tier });
       console.log(JSON.stringify(difference, null, 2));
@@ -822,7 +866,10 @@ try {
       result.errors.push(...await approvalScopeErrors(root));
       console.log(JSON.stringify(result, null, 2));
       if (result.errors.length) {
-        console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${[...new Set(result.errors.map((entry) => entry.code))].join("、")}）。`);
+        const codes = [...new Set(result.errors.map((entry) => entry.code))];
+        console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${codes.join("、")}）。`);
+        // code のまとまりごとの次の手（AI が埋める物が残る時は「回答の画面はまだ渡さない」も）。
+        for (const line of requirementsNextSteps(codes, tier)) console.error(line);
         process.exitCode = 1;
       }
     } else {
@@ -908,6 +955,27 @@ try {
     if (subcommand === "simulate" && record.status !== "simulated-success") process.exitCode = 1;
   }
   else if (command === "approval" && subcommand === "create") await createApproval(root, options);
+  // 関門の判断の頁。--write が無ければ要約の JSON だけ（何も書かない）。--write で控えの頁（静的な HTML）と見せる物の指定を書く。
+  else if (command === "approval" && subcommand === "page") {
+    const allowed = ["session", "gate", "artifact", "ui_contract", "write"];
+    const unknown = [...options._, ...Object.keys(options).filter((key) => !["_", ...allowed].includes(key)).map((key) => `--${key.replaceAll("_", "-")}`)];
+    if (unknown.length) throw new Error(`approval page で指定できるのは --session・--gate・--artifact（複数可）・--ui-contract・--write だけです（知らない引数: ${unknown.join("、")}）。`);
+    for (const key of ["session", "gate", "ui_contract"]) if (options[key] !== undefined && typeof options[key] !== "string") throw new Error(`approval page の --${key.replaceAll("_", "-")} には値を 1 つ指定してください。`);
+    if (options.artifact === true || (Array.isArray(options.artifact) && options.artifact.some((value) => value === true))) throw new Error("approval page の --artifact には見せる物のパスを指定してください。");
+    if (options.write !== undefined && options.write !== true) throw new Error("approval page の --write は値を取りません。");
+    const { buildDecisionPage, writeDecisionPage } = await import("./lib/decision-page.mjs");
+    const { decisionPagePath } = await import("./lib/approval.mjs");
+    const pageOptions = { session: options.session, gate: options.gate, artifact: options.artifact, ui_contract: options.ui_contract };
+    const summary = (page, path) => ({ session: page.session, gate: page.gate, label: page.label, version: page.version, files: page.files.length,
+      omitted: page.files.filter((file) => file.text === null).length, items: page.items.length, path });
+    if (options.write) {
+      const written = await writeDecisionPage(root, pageOptions);
+      console.log(JSON.stringify({ ...summary(written.page, written.path), spec: written.specPath, written: true }, null, 2));
+    } else {
+      const page = await buildDecisionPage(root, pageOptions);
+      console.log(JSON.stringify({ ...summary(page, decisionPagePath(page.session, page.gate, page.version)), written: false }, null, 2));
+    }
+  }
   else if (command === "approval-scope") {
     const result = await scopeCommand(root, subcommand, rest);
     console.log(JSON.stringify(result, null, 2));

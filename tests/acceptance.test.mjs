@@ -6,6 +6,7 @@ import { join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { acceptanceIds, sealEvidence, validateReceipt } from "../tools/lib/evidence.mjs";
 import { createApproval } from "../tools/lib/approval.mjs";
+import { approveViaBoard, boardApprovalOptions } from "./helpers/approval-route.mjs";
 import { createIntake } from "../tools/lib/intake.mjs";
 import { answerAsHuman, approveAsHuman } from "./helpers/intake-human.mjs";
 import { closeSession } from "../tools/lib/memory.mjs";
@@ -130,7 +131,7 @@ test("receipt use revalidates exact coverage and refuses completing a forged inc
 test("existing requirement approval rejects invalid definitions before any record changes", async t => {
   const root = await fixture(t, "- AC-01: valid.\n- AC-Dx: invalid.\n");
   const before = await readFile(join(root, "work/sessions/S.md"));
-  await assert.rejects(createApproval(root, { session: "S", gate: "product-intent", actor: "fixture-owner", evidence }), /Invalid acceptance/);
+  await assert.rejects(approveViaBoard(root, { session: "S", gate: "product-intent", actor: "fixture-owner", evidence }), /Invalid acceptance/);
   assert.equal(await exists(join(root, "work/approvals/S/product-intent.json")), false);
   assert.deepEqual(await readFile(join(root, "work/sessions/S.md")), before);
 });
@@ -191,8 +192,10 @@ for (const change of ["requirement contents", "session requirement pointer"]) {
     const invalid = req("- AC-01: first.\n- AC-01: duplicated.\n");
     await atomicWrite(join(root, alternate), invalid);
     let changed = false, expectedSession = await readFile(sessionPath);
+    // 経路（board の受領）は読み取りを差し替える前に書く。
+    const routed = await boardApprovalOptions(root, { session: "S", gate: "product-intent", actor: "fixture-owner", evidence });
     await interceptedRead(async () => {
-      await assert.rejects(createApproval(root, { session: "S", gate: "product-intent", actor: "fixture-owner", evidence }), /requirement.*changed/i);
+      await assert.rejects(createApproval(root, routed), /requirement.*changed/i);
     }, async path => {
       if (!changed && resolve(String(path)) === resolve(root, evidence)) {
         changed = true;

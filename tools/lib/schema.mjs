@@ -4,10 +4,13 @@ import { exists, readJson, repoRelative } from "./shared.mjs";
 
 // Deliberately small validator for the vocabulary used by this repository's schemas.
 // Not a general-purpose JSON Schema implementation; unsupported assertion keywords fail explicitly.
-const keywords = new Set(["$schema", "$id", "title", "description", "type", "required", "properties", "items", "additionalProperties", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "minItems", "maxItems", "minLength", "pattern", "format"]);
+const keywords = new Set(["$schema", "$id", "title", "description", "type", "required", "properties", "items", "additionalProperties", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "minItems", "maxItems", "minLength", "pattern", "format", "if", "then"]);
 export function validateSchema(schema, value, location = "$") {
   const errors = [];
   for (const key of Object.keys(schema)) if (!keywords.has(key)) errors.push(`${location}: unsupported schema keyword ${key}`);
+  // if / then: if の schema に合う値にだけ then の schema を当てる（then の無い if・if の無い then は形の誤り）。
+  if (Object.hasOwn(schema, "if") !== Object.hasOwn(schema, "then")) errors.push(`${location}: if and then must be used together`);
+  else if (schema.if && validateSchema(schema.if, value, location).length === 0) errors.push(...validateSchema(schema.then, value, location));
   const type = (candidate) => candidate === "null" ? value === null : candidate === "array" ? Array.isArray(value) : candidate === "object" ? value !== null && typeof value === "object" && !Array.isArray(value) : candidate === "integer" ? Number.isInteger(value) : typeof value === candidate;
   if (schema.type && !(Array.isArray(schema.type) ? schema.type : [schema.type]).some(type)) return [...errors, `${location}: invalid type`];
   if (schema.enum && !schema.enum.some((item) => JSON.stringify(item) === JSON.stringify(value))) errors.push(`${location}: unexpected enum value`);

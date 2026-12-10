@@ -26,6 +26,8 @@ export const OWNED_FILES = new Set([
   "tests/intake-verdict.test.mjs",
   "tests/project-creation.test.mjs",
   "tests/project-board-state.test.mjs", "tests/project-board-gates.test.mjs", "tests/project-board-activity.test.mjs", "tests/project-board-server.test.mjs",
+  // 関門の承認の経路と判断の頁。helpers/approval-route.mjs は approval・acceptance などの配る試験も読む。
+  "tests/approval-route.test.mjs", "tests/helpers/approval-route.mjs", "tests/decision-page.test.mjs", "tests/decision-page-board.test.mjs",
   "tests/purpose-ui-probe.test.mjs", "tests/task-evidence.test.mjs", "tests/edit-records.test.mjs", "tests/language-guard.test.mjs", "tests/route-focus.test.mjs",
   "tests/session-size.test.mjs", "tests/project-phase.test.mjs", "tests/project-phase-inject.test.mjs", "tests/project-phase-gate.test.mjs",
   "tests/platform-nested-bundle.test.mjs",
@@ -52,7 +54,8 @@ export const OWNED_FILES = new Set([
   "tests/requirements-figures.test.mjs", "tests/requirements-checks.test.mjs", "tests/requirements-views.test.mjs",
   "tests/requirements-answer-page.test.mjs", "tests/requirements-answer-board.test.mjs", "tests/requirements-import.test.mjs", "tests/helpers/fake-dom.mjs",
   "tests/requirements-approval.test.mjs", "tests/requirements-convergence.test.mjs", "tests/helpers/mark-prints.mjs",
-  "tests/requirements-prototype.test.mjs", "tests/helpers/prototype-urls.mjs",
+  "tests/requirements-documents.test.mjs", "tests/intake-screen-issues.test.mjs", "tests/requirement-acceptance-readers.test.mjs", "tests/design-documents.test.mjs",
+  "tests/requirements-prototype.test.mjs", "tests/helpers/prototype-urls.mjs", "tests/design-sets.test.mjs", "tests/design-flow.test.mjs",
   "tests/fixtures/requirements-v3/00-製品.md", "tests/fixtures/requirements-v3/01-回答の記録.md", "tests/fixtures/requirements-v3/02-全体に関わること.md",
   "tests/fixtures/requirements-v3/10-商品の管理.md", "tests/fixtures/requirements-v3/10-安全と運用.md", "tests/fixtures/requirements-v3/10-月次の売上一覧.md",
   "tests/fixtures/requirements-v3/10-注文の受付.md", "tests/fixtures/requirements-v3/10-発送の登録.md", "tests/fixtures/requirements-v3/20-業務フロー.md",

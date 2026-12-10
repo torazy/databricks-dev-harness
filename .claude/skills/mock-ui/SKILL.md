@@ -19,7 +19,7 @@ description: Databricks Appsの画面を、実際のAppKit部品と架空デー�
 
 ## 配置・動きを段階的に相談する
 
-1. 画面設計に、対象のすべての画面・目的・項目・操作と遷移・現状（未描画/相談中/合意済み）を残す。`## 画面遷移図` の節に、画面一覧・画面遷移の表と同じ画面ID で Mermaid の `flowchart` を描く（表が正本。画面を足したら表と図の両方に足す）。データ・項目・ER設計も並行して進める。未決の動きは質問として期限と一緒に残し、勝手に実装で決めない。
+1. 画面設計に、対象のすべての画面・目的・項目・操作と遷移・現状（未描画/相談中/合意済み）を残す。`## 画面遷移図` の節に、画面一覧・画面遷移の表と同じ画面ID で Mermaid の `flowchart` を描く（表が正本。画面を足したら表と図の両方に足す）。データ・項目・ER設計も並行して進める。未決の動きは質問として期限と一緒に残し、勝手に実装で決めない。形 3 の要件の組では、画面設計を依頼ごとに作らず、画面ごとの文書 `docs/product/ui/UI-NN-<題>.md`（帳票は `RP-NN-<題>.md`）に書く。文書は要件の承認の後に `node tools/harness.mjs design new --id UI-NN --title "<題>" --session <作業記録>` で、21 にある画面 ID を受けて作る（画面の一覧と画面 → 機能の結び付きの正本は 21。画面の文書は画面の今の姿だけ）。
 2. 実際のアプリ、固定版のAppKit部品、共通スタイル、架空のfixtureデータを使う。見た目だけ似せた別のHTMLや、作り直した結合用アプリは使わない。同じ部品から描画した静的HTMLは、見た目だけの相談に使える。fixtureであること・未接続であることを表示する。
 3. 今回の画面で、配置・ラベル・密度・頼まれた動きを判断できる分だけ作る。必要なら小さな状態・入力・タブ・ダイアログは作ってよい。保存・本物の認証・業務計算・全体の整合・広いE2Eは、配置を見せるためには作らない。
 4. 意図した部品とスタイルで描画され、表示を妨げるエラーが無く、実データに接続していないことを確かめたら見せる。**全画面・全状態・完成したUI契約・別contextの正式レビューを、最初の相談の条件にしない。**
@@ -43,9 +43,13 @@ intake の Q-07 で「正解が未確定な部分（指標の定義・画面の�
 
 正式な承認の証拠には、画面設計で決めた画面幅・倍率ごとの実測を入れる。測るのは、見出しと入力欄の整列・入力文字の見切れ（現実的な長さの架空の文字を入れる）・表の収まりの 3 項目。画面幅・倍率・許容差の値は案件ごとに画面設計で決める（倍率の例: 100%・125%・150%）。雛形は `harness/templates/ui-measure/`（判定の純関数・Playwright の spec・負例）で、出た JSON と画像は UI契約の `previews[].evidence` に残す。最初の配置の相談には求めない。
 
-その上でUI契約（全画面・全状態・実際のソース/スタイル/版・描画と動作の証拠）を完成させ、別contextの独立レビューを受け、`node tools/harness.mjs delivery ui-check --contract docs/product/ui/<機能名>-画面契約.json --phase mock` を実行する（`docs/harness/operations/UI_RUNTIME_FIDELITY.md`）。UI契約のファイル名は画面設計と同じ日本語の機能名にする（例: `売上訂正-画面契約.json`）。検査はピクセルの一致や本人を証明しない。
+その上でUI契約（全画面・全状態・実際のソース/スタイル/版・描画と動作の証拠）を完成させ、別contextの独立レビューを受け、`node tools/harness.mjs delivery ui-check --contract docs/product/ui/<機能名>-画面契約.json --phase mock` を実行する（`docs/harness/operations/UI_RUNTIME_FIDELITY.md`）。UI契約のファイル名は画面設計と同じ日本語の機能名にする（例: `売上訂正-画面契約.json`）。形 3 の作業記録では、UI契約の `screens[].id` を画面 ID（`UI-NN`）にし、その画面の文書を作業記録の設計の文書の組（`designs:`）に入れておく（組に無い画面 ID は画面の契約の検査で断られる）。画面の承認は画面の文書の内容も固定するので、承認の後に画面の文書を直すと承認が古くなり、取り直す。検査はピクセルの一致や本人を証明しない。
 
-利用者の実際の判断で止まる。承認されたら `approval create --session ID --gate ui-mock --actor PERSON --evidence PATH --artifact MOCK_FILE --ui-contract docs/product/ui/<機能名>-画面契約.json` で記録する。途中のコメント、静的HTMLだけ、一部の合意、指標・切り口の手動プロトタイプでは承認にしない。データ接続の前に `delivery ui-approval-check` で承認が有効か確かめ、承認済みのアプリを build-work で広げる。データ・権限・配備はそれぞれ別の判断。
+利用者の実際の判断で止まる。承認は人が判断の頁（承認が固定する試作・架空データと、画面契約の画面と状態ごとの「試作で見た」の項目）で答える。経路は 2 つ。
+- board の頁（主の道）: 人に「board の関門の『確かめて答える』を開いて項目に答えて承認してください」と頼む。`approval create --via board` は board が打つ。AI は `approval create` を打たない。
+- 会話（控えの道。board を開けない時）: `node tools/harness.mjs approval page --session ID --gate ui-mock --artifact MOCK_FILE --ui-contract docs/product/ui/<機能名>-画面契約.json --write` で控えの頁を作り、人に開いてもらい、項目ごとの答えと人の承認の言葉をもらってから `node tools/harness.mjs approval create --session ID --gate ui-mock --via chat --quote "人の承認の言葉そのまま" --check 項目ID=ok --artifact MOCK_FILE --ui-contract docs/product/ui/<機能名>-画面契約.json`（`--check` は頁の項目ごとに繰り返す）で記録する。人に見せていない版と、頁を作る前の人の言葉は記録できない。× か ？ の項目があれば記録しない。頁を見せた後に試作を直したら、頁を作り直して見てもらい直す。駆動役・ループの中では使えない（人の関門で止まる）。
+
+途中のコメント、静的HTMLだけ、一部の合意、指標・切り口の手動プロトタイプでは承認にしない。データ接続の前に `delivery ui-approval-check` で承認が有効か確かめ、承認済みのアプリを build-work で広げる。データ・権限・配備はそれぞれ別の判断。
 
 ## アプリの初期化が必要な時だけ
 

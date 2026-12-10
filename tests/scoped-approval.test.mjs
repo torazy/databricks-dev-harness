@@ -229,3 +229,37 @@ test("old approval JSON is not a scoped decision", async t => {
   await put(root, "work/approvals/scopes/scope-1.json", { schemaVersion: 1, sessionId: "S-1", gate: "product-intent", decision: "approved", actor: "owner", evidence: "work/evidence/decision.md" });
   assert.equal((await checkScope(root, options(), { now: () => epoch })).eligibleForReuse, false);
 });
+test("設計の文書の組（designs:）を持つ作業記録: 範囲の承認は組の全部を固定し、組の文書を変える・組に足すと止まる。後の依頼が機能の文書を変えると進行中の先の側が止まり、取り直すと通る", async t => {
+  const { root } = await fixture(t);
+  const fn = "docs/product/functions/FN-01-受注.md", ui = "docs/product/ui/UI-01-受注の一覧.md", other = "docs/product/functions/FN-02-出荷.md";
+  for (const [path, text] of [[fn, "# 受注\n"], [ui, "# 受注の一覧\n"], [other, "# 出荷\n"]]) await put(root, path, text);
+  const session = (id, designs) => put(root, `work/sessions/${id}.md`, `---\nid: ${id}\nstatus: active\nrequirement: docs/product/requirements/orders.md\ndesigns: ${JSON.stringify(designs)}\ngate: product-intent\ngate_status: approved\n---\n# Fixture session\n`);
+  await session("S-1", [ui, fn]); await session("S-2", [fn, ui]);
+  const created = record(root); assert.equal(created.status, 0, created.stderr);
+  const saved = JSON.parse(await readFile(join(root, "work/approvals/scopes/scope-1.json"), "utf8"));
+  assert.deepEqual(saved.designs, [fn, ui], "記録は組のパスの並び（全体設計へ後退しない）");
+  assert.equal(Object.hasOwn(saved, "architecture"), false);
+  assert.ok(Object.hasOwn(saved.binding, fn) && Object.hasOwn(saved.binding, ui), "固定は組の全部");
+  const passed = check(root); assert.equal(passed.status, 0, passed.stderr);
+  // 組の画面の文書を変えると止まる。戻すと通る。
+  await put(root, ui, "# 受注の一覧（変更）\n");
+  assert.equal(JSON.parse(check(root).stdout).eligibleForReuse, false);
+  await put(root, ui, "# 受注の一覧\n");
+  assert.equal(check(root).status, 0);
+  // 範囲の承認の後に組へ文書を足すと止まる。
+  await session("S-2", [fn, ui, other]);
+  assert.equal(JSON.parse(check(root).stdout).reason, "context-changed");
+  await session("S-2", [fn, ui]);
+  assert.equal(check(root).status, 0);
+  // 後の依頼（S-3）が同じ機能の文書を変えると、進行中の先の依頼（S-1）の範囲の承認は止まる。取り直すと通る。
+  await session("S-3", [fn]);
+  await put(root, fn, "# 受注（後の依頼が書き足した）\n");
+  const stale = JSON.parse(check(root, "scope-1", "S-1").stdout);
+  assert.equal(stale.eligibleForReuse, false); assert.equal(stale.reason, "context-changed");
+  assert.match(stale.next, /designs: の組[\s\S]*後の依頼が同じ機能の文書を変えた[\s\S]*取り直して/, "止まった時の案内に取り直しの手順を書く");
+  const again = record(root, "scope-2"); assert.equal(again.status, 0, again.stderr);
+  assert.equal(check(root, "scope-2", "S-1").status, 0, "取り直した範囲の承認は通る");
+  // 組の欄の形が違う作業記録は断る。
+  await put(root, "work/sessions/S-2.md", `---\nid: S-2\nstatus: active\nrequirement: docs/product/requirements/orders.md\ndesigns: ${fn}\ngate: product-intent\ngate_status: approved\n---\n# Fixture session\n`);
+  assert.equal(JSON.parse(check(root).stdout).reason, "invalid-product-context");
+});

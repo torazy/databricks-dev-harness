@@ -2,11 +2,13 @@
 // 決まり（末尾の「変更の履歴」の表・役割ごとの図と表の節）を守っているかを見る。Mermaid の文法の正しさは見ない（囲みが閉じていることと 1 行目の種類だけ）。
 // productDocumentShape は純関数。tools/harness.mjs check と docs reformat-check（document-reformat.mjs）が使う。
 // 形 3（製品に 1 組の要件の正本。front matter の doc_format: 3）は docs/product/requirements/ の中だけに置き、part ごとの節の表
-// （FORMAT3_SECTIONS）と文法（表の先頭の列・表の外の行頭に ID を置かない、受入条件はまとまりの文書だけ）で検査する。
+// （FORMAT3_SECTIONS）と文法（表の先頭の列・表の外の行頭に ID を置かない、受入条件はまとまりの文書と 1 件 1 文書だけ）で検査する。
+// 1 件 1 文書（要求 REQ など。id-documents.mjs の ID_DOCUMENT_KINDS）は、種類の決まりの置き場・ファイル名の ID・必須の節で検査する。
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { acceptanceDefinitions } from './acceptance.mjs';
 import { documentFormat, frontMatterValue } from './document-format.mjs';
+import { ID_DOCUMENT_KINDS, idDesignDocumentErrors, idDocumentKind, idDocumentPlacementError } from './id-documents.mjs';
 
 // 役割のフォルダー。README.md・standards/・intake/・decisions/ は対象外（update-verification.mjs の checkProductDocuments と同じ規則）。
 export const DOCUMENT_ROLES = Object.freeze(['requirements', 'functions', 'ui', 'interfaces', 'tests', 'architecture', 'data', 'environments', 'runbooks']);
@@ -63,8 +65,10 @@ export function isCurrentDocumentFormat(text) {
 
 // 形 3 の正本の種類（front matter の part）ごとの必須の節（深さ 2 の見出し）。種類はファイル名でなく part で決める。
 export const FORMAT3_UNIT_PART = 'まとまり';
+// まとまりの文書の要求の表と受入条件の節は、要求を 1 件 1 文書（要求/REQ-NN-<題>.md）にした組では持たない。
+// 持つ時は 2 つをそろえて持つ（format3DocumentShape の unit-requirements-pair）。業務での使われ方も要求の文書へ移る。
 export const FORMAT3_SECTIONS = Object.freeze({
-  [FORMAT3_UNIT_PART]: Object.freeze(['要求', '業務での使われ方', '業務の決まり', '受入条件']),
+  [FORMAT3_UNIT_PART]: Object.freeze(['業務の決まり']),
   製品: Object.freeze(['背景と目的', '目標と測り方', '利用者と関係者', '答える人', '範囲', 'まとまりと順番', '作らない文書と理由', '受け入れの方法', '承認した後の変更の扱い']),
   回答の記録: Object.freeze(['答えの原文']),
   全体: Object.freeze(['業務の決まり', '非機能']),
@@ -278,6 +282,8 @@ export function productDocumentShape(text, role, path) {
   for (const hit of historyInBody(lines, excluded)) {
     results.push(finding('warning', 'history-in-body', `本文に経緯らしき記述（日付付きの箇条書き・「から変更」「変更前」）がある。本文は今の設計だけにし、経緯は「${HISTORY_HEADING}」の表へ: ${hit.text.slice(0, 80)}`, hit.number));
   }
+  // ID ごとの設計の文書（FN・UI・RP・BT・IF）と要求ごとのテスト仕様: 置き場・ファイル名の ID・結び付きの欄（id-documents.mjs）。
+  if (path !== undefined) for (const error of idDesignDocumentErrors(String(path), text)) results.push(finding('error', error.code, error.message));
   return results;
 }
 
@@ -325,19 +331,30 @@ function format3DocumentShape(text, role, path) {
     return [finding('error', 'format3-location', `形 3（doc_format: 3）の文書は docs/product/requirements/ の中だけに置く（役割: ${role}）`)];
   }
   const part = frontMatterValue(text, 'part');
-  if (!part || !Object.hasOwn(FORMAT3_SECTIONS, part)) {
-    return [finding('error', 'format3-part', `形 3 の文書の front matter の part が無いか不明（${part ?? '無し'}）。${Object.keys(FORMAT3_SECTIONS).join('・')} のどれかを書く`)];
+  const idKind = idDocumentKind(part);
+  if (!part || (!Object.hasOwn(FORMAT3_SECTIONS, part) && !idKind)) {
+    const known = [...Object.keys(FORMAT3_SECTIONS), ...Object.values(ID_DOCUMENT_KINDS).filter(spec => spec.format === 3).map(spec => spec.part)];
+    return [finding('error', 'format3-part', `形 3 の文書の front matter の part が無いか不明（${part ?? '無し'}）。${known.join('・')} のどれかを書く`)];
   }
-  const misplaced = path === undefined ? null : format3Placement(String(path), part);
+  if (idKind && path !== undefined) {
+    const error = idDocumentPlacementError(idKind, String(path), text, FORMAT3_DIRECTORY);
+    if (error) return [finding('error', /ファイル名の ID/.test(error) ? 'id-document-name-mismatch' : 'format3-location', error)];
+  }
+  const misplaced = path === undefined || idKind ? null : format3Placement(String(path), part);
   if (misplaced) return [finding('error', 'format3-location', misplaced)];
+  const withAcceptance = part === FORMAT3_UNIT_PART || Boolean(idKind?.acceptance);
   const { lines, unclosed } = markdownLines(text);
   if (unclosed) results.push(finding('error', 'unclosed-fence', '囲み（``` / ~~~）が閉じていない', unclosed.line));
   const parts = sections(lines);
-  for (const heading of FORMAT3_SECTIONS[part]) {
-    if (!parts.some(candidate => candidate.depth === 2 && candidate.title === heading)) results.push(finding('error', 'missing-section', `形 3 の文書（part: ${part}）の節「## ${heading}」が無い`));
+  const hasSection = heading => parts.some(candidate => candidate.depth === 2 && candidate.title === heading);
+  for (const heading of idKind ? idKind.sections : FORMAT3_SECTIONS[part]) {
+    if (!hasSection(heading)) results.push(finding('error', 'missing-section', `形 3 の文書（part: ${part}）の節「## ${heading}」が無い`));
+  }
+  if (part === FORMAT3_UNIT_PART && hasSection('要求') !== hasSection('受入条件')) {
+    results.push(finding('error', 'unit-requirements-pair', `まとまりの文書は「## 要求」の表と「## 受入条件」の節をそろえて持つ（要求を 要求/ の文書に書く組ではどちらも持たない）`));
   }
   const ledger = intakeLedgerRegion(lines, part);
-  const acceptance = part === FORMAT3_UNIT_PART ? parts.find(candidate => candidate.depth === 2 && ACCEPTANCE_TITLE.test(candidate.title)) : null;
+  const acceptance = withAcceptance ? parts.find(candidate => candidate.depth === 2 && ACCEPTANCE_TITLE.test(candidate.title)) : null;
   const inside = (region, index) => region && index >= region.start && index < region.end;
   const tableRows = new Set();
   for (const table of tablesIn(lines, 0, lines.length)) {
@@ -356,15 +373,15 @@ function format3DocumentShape(text, role, path) {
       return;
     }
     if (line.fence || tableRows.has(index)) return;
-    if (line.heading && ACCEPTANCE_TITLE.test(line.heading.title) && part !== FORMAT3_UNIT_PART) {
-      results.push(finding('error', 'format3-acceptance-outside-unit', `「${line.heading.title}」の節を持てるのは、まとまりの文書（part: ${FORMAT3_UNIT_PART}）だけ`, line.number));
+    if (line.heading && ACCEPTANCE_TITLE.test(line.heading.title) && !withAcceptance) {
+      results.push(finding('error', 'format3-acceptance-outside-unit', `「${line.heading.title}」の節を持てるのは、まとまりの文書（part: ${FORMAT3_UNIT_PART}）と要求の文書（part: 要求）だけ`, line.number));
       return;
     }
     const start = leadingWord(line.text);
     // 行頭の語か、行頭の「語:」（受入条件の解析器が定義の候補と見る形。例: 「作る（Q-02）: …」）に ID の形の語がある行。
     if (FORMAT3_ID_WORD.test(start) || FORMAT3_ID_ANYWHERE.test(start.match(/^([^ \t:：]+)[ \t]*[:：]/)?.[1] ?? '')) results.push(finding('error', 'format3-id-line-start', `表の外の行の行頭が ID の形の語。定義は表の行（ID は 2 列目以降）に置き、文の中で ID に触れる: ${line.text.trim().slice(0, 80)}`, line.number));
   });
-  if (part === FORMAT3_UNIT_PART) {
+  if (withAcceptance && acceptance) {
     try { acceptanceDefinitions(text); }
     catch (error) { results.push(finding('error', 'format3-acceptance', `受入条件を読めない: ${error.message}`)); }
   }

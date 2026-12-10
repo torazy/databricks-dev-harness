@@ -1,7 +1,7 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { acceptanceIds } from "./acceptance.mjs";
+import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
 import { policyHash } from "./policy.mjs";
 import { pathInside, sha256, withFileLock, writeJson, exists, assertNoSecrets, parseFrontmatter, SESSION_ID } from "./shared.mjs";
 
@@ -206,10 +206,14 @@ export async function captureDeploymentCandidate(root, options) {
   identifier(options.session, "invalid-session");
   relativePath(options.component); relativePath(options.requirement); identity(options.identity);
   const requirementBytes = await bytes(root, options.requirement);
-  acceptanceIds(requirementBytes.toString("utf8"));
+  // 形 3 のまとまりの文書なら、結ぶ要求の文書の受入条件も読み、その文書の sha256 を候補に入れる（書き換えると候補の ID が変わる）。
+  // 結ぶ文書が無い要件（形 2 など）は、前の候補と同じ形（requirement は path と sha256 だけ）。
+  const hashes = new Map();
+  const { documents } = await readRequirementAcceptance(root, options.requirement, { text: requirementBytes.toString("utf8"),
+    read: async path => { const data = await bytes(root, path); hashes.set(path, sha256(data)); return data.toString("utf8"); } });
   const binding = await sessionBinding(root, options.session, options.requirement);
   const body = { schemaVersion: 1, mode: "simulation", adapter: "fixture-v1", session: options.session, sessionBinding: binding, component: options.component,
-    requirement: { path: options.requirement, sha256: sha256(requirementBytes) }, identity: structuredClone(options.identity),
+    requirement: { path: options.requirement, sha256: sha256(requirementBytes), ...(documents.length ? { documents: documents.map(path => ({ path, sha256: hashes.get(path) })) } : {}) }, identity: structuredClone(options.identity),
     excludedRoots: EXCLUDED, inventory: await inventory(root, options.component), policyInputs: await policyInputs(root), policyHash: await policyHash(root) };
   return freeze({ ...body, id: sha256(canonical(body)) });
 }
@@ -219,8 +223,19 @@ function candidateShape(candidate) {
   if (!HASH.test(id) || id !== sha256(canonical(body)) || candidate.schemaVersion !== 1 || candidate.mode !== "simulation" || candidate.adapter !== "fixture-v1") stop("invalid-candidate");
   identity(candidate.identity);
   relativePath(candidate.component); identifier(candidate.session, "invalid-session");
-  keys(candidate.requirement, ["path", "sha256"], "invalid-candidate-requirement");
+  // documents（結ぶ要求の文書の path と sha256。パスの順）は、結ぶ文書がある時だけある。前の候補には無い。
+  keys(candidate.requirement, Object.hasOwn(candidate.requirement ?? {}, "documents") ? ["path", "sha256", "documents"] : ["path", "sha256"], "invalid-candidate-requirement");
   relativePath(candidate.requirement.path);
+  if (Object.hasOwn(candidate.requirement, "documents")) {
+    const documents = candidate.requirement.documents;
+    if (!Array.isArray(documents) || !documents.length || documents.length > MAX_FILES) stop("invalid-candidate-requirement");
+    let previous = "";
+    for (const item of documents) {
+      keys(item, ["path", "sha256"], "invalid-candidate-requirement"); relativePath(item.path);
+      if (item.path <= previous || !HASH.test(item.sha256)) stop("invalid-candidate-requirement");
+      previous = item.path;
+    }
+  }
   keys(candidate.sessionBinding, ["path", "id", "status", "requirement", "gate", "gateStatus"], "invalid-candidate-session");
   if (candidate.sessionBinding.path !== "work/sessions/" + candidate.session + ".md" || candidate.sessionBinding.id !== candidate.session ||
       candidate.sessionBinding.status !== "active" || candidate.sessionBinding.requirement !== candidate.requirement.path ||

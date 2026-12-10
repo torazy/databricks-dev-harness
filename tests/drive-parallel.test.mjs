@@ -14,7 +14,7 @@ import { readJson, sha256 } from "../tools/lib/shared.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runDrive, runDriveCommand, selectTasks, verdictRun } from "../tools/lib/drive.mjs";
 import { runVerdictCommand } from "../tools/lib/verdict.mjs";
-import { createApproval } from "../tools/lib/approval.mjs";
+import { approveViaBoard } from "./helpers/approval-route.mjs";
 import { createTask, taskRecords } from "../tools/lib/tasks.mjs";
 import { validateSchema } from "../tools/lib/schema.mjs";
 
@@ -72,7 +72,7 @@ async function fixture(t, { count = 2, touches = {}, usdMicros = null, format3 =
   for (const name of ["ac-01", "ac-02", "ac-03"]) await put(root, `tests/${name}.test.mjs`, `// 案件のテスト ${name}\n`);
   await put(root, "work/evidence/human.md", "人が決めた記録。\n");
   await put(root, "work/sessions/S-1.md", SESSION);
-  await createApproval(root, { session: "S-1", gate: "product-intent", actor: "owner", evidence: "work/evidence/human.md" });
+  await approveViaBoard(root,{ session: "S-1", gate: "product-intent", actor: "owner", evidence: "work/evidence/human.md" });
   for (const [index, id] of IDS.slice(0, count).entries()) {
     await createTask(root, { id, title: `実装 ${id}`, session: "S-1", done_when: `${format3 ? "REQ-05 と " : ""}AC-0${index + 1} を確かめる`, ...(touches[id] ? { touches: touches[id] } : {}) });
   }
@@ -83,7 +83,7 @@ async function fixture(t, { count = 2, touches = {}, usdMicros = null, format3 =
   }
   const baseline = await verdict("run", "--session", "S-1", "--expect-fail");
   assert.equal(baseline.exitCode, 0, baseline.text);
-  await createApproval(root, { session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
+  await approveViaBoard(root,{ session: "S-1", gate: "verdict-contract", actor: "owner", evidence: "work/evidence/human.md" });
   if (usdMicros !== null) {
     await put(root, "work/evidence/budget.md", "予算の承認\n");
     await put(root, "work/budgets/headless-policy.json", { schemaVersion: 1, kind: "headless-budget", status: "approved", actor: "fixture-operator", limits: { usdMicros, creditMicros: 0 }, evidence: [{ path: "work/evidence/budget.md", sha256: sha256(await readFile(join(root, "work/evidence/budget.md"))) }] });

@@ -65,7 +65,7 @@ test("README の冒頭に、取得・案件の作成・更新の 3 段と置き�
   assert.match(intro, /案件は[^\n]*別のフォルダーに作/);
   // 置き換える値は名前で意味が分かる形で、表に「名前／何か／例」がある。
   assert.match(start, /^\| 名前 \| 何か \| 例 \|$/m);
-  for (const name of ["<ハーネスを置くフォルダー>", "<案件を作るフォルダー>", "<案件名>"]) assert.match(start, new RegExp(`^\\| \`${name}\` \\|`, "m"), name);
+  for (const name of ["<配布用のリポジトリの URL>", "<ハーネスを置くフォルダー>", "<案件を作るフォルダー>", "<案件名>"]) assert.match(start, new RegExp(`^\\| \`${name}\` \\|`, "m"), name);
   // new-project は無い親のフォルダーを作るので、表の <案件を作るフォルダー> の行にそう書く（親が先に要るように読める文を書かない）。
   const targetRow = start.match(/^\| `<案件を作るフォルダー>` \|[^\n]*$/m)?.[0] ?? "";
   assert.ok(targetRow.includes("親のフォルダーが無ければ作ります"), `表の <案件を作るフォルダー> の行: ${targetRow}`);
@@ -75,7 +75,7 @@ test("README の冒頭に、取得・案件の作成・更新の 3 段と置き�
   const steps = ["### ① ハーネスを取得する", "### ② 案件を作る", "### ③ ハーネスを更新して各案件に適用する"].map((heading) => start.indexOf(heading));
   assert.ok(steps.every((index) => index > 0) && steps[0] < steps[1] && steps[1] < steps[2], `3 段の見出しの位置: ${steps}`);
   const [clone, create, update] = [start.slice(steps[0], steps[1]), start.slice(steps[1], steps[2]), start.slice(steps[2])];
-  assert.ok(clone.includes("git clone https://github.com/torazy/databricks-dev-harness.git <ハーネスを置くフォルダー>"), "① clone の URL");
+  assert.ok(clone.includes("git clone <配布用のリポジトリの URL> <ハーネスを置くフォルダー>"), "① clone の URL は置き換えの記号で示す");
   assert.ok(create.includes("node <ハーネスを置くフォルダー>/tools/new-project.mjs --target <案件を作るフォルダー>"), "② new-project の 1 行");
   assert.ok(update.includes("git pull"), "③ ハーネスを置くフォルダーで git pull");
   assert.ok(update.includes("node tools/update-harness.mjs plan --source <ハーネスを置くフォルダー>"), "③ 案件で plan");
@@ -92,6 +92,29 @@ test("README の冒頭に、取得・案件の作成・更新の 3 段と置き�
   const section = cli.split(/^## 案件を作る（new-project\.mjs）$/m)[1]?.split(/^## /m)[0] ?? "";
   assert.ok(section.includes("node <ハーネスを置くフォルダー>/tools/new-project.mjs --target <案件を作るフォルダー> [--name <案件名>]"), "CLI_REFERENCE の new-project の書き方");
   assert.match(section, /終了コード: 0[^\n]*2（停止）/);
+});
+
+test("配布する中身と配布用の README に、ハーネス自身のリポジトリを指す GitHub の URL（アカウント・組織の名前入り）を書かない", async (t) => {
+  // 配布版は個人のアカウント以外（organization など）のリポジトリにも置くので、取得先は置き換えの記号 <配布用のリポジトリの URL> で示す。
+  // 対象は git の追跡ファイルのうち配布の管理対象（harnessManagedPath）と、配布の木の README.md の正本 development/distribution/README.md。
+  // この試験のファイル自身も管理対象なので、当たる文字列をそのまま書かず、部品をつないで正規表現を作る。
+  if (!await isHarnessSource(root)) return t.skip("配布の管理対象の一覧は開発元・配布版で確かめる");
+  const { spawnSync } = await import("node:child_process");
+  const { harnessManagedPath } = await import("../tools/lib/distribution.mjs");
+  const listed = spawnSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8" });
+  if (listed.status !== 0) return t.skip(`git の追跡ファイルを一覧できない: ${listed.stderr}`);
+  const files = listed.stdout.split("\0").filter((path) => path && (harnessManagedPath(path) || path === "development/distribution/README.md"));
+  assert.ok(files.length > 0, "配布の管理対象の追跡ファイルがある");
+  const repositoryUrl = new RegExp(["github", "\\.com[/:][^/\\s]+/", "databricks", "-dev-harness"].join(""));
+  const found = [];
+  for (const path of files) {
+    let bytes;
+    try { bytes = await readFile(join(root, path)); } catch { continue; }
+    if (bytes.includes(0)) continue;
+    const lines = bytes.toString("utf8").split(/\r?\n/);
+    lines.forEach((line, index) => { if (repositoryUrl.test(line)) found.push(`${path}:${index + 1}`); });
+  }
+  assert.deepEqual(found, [], "取得先は <配布用のリポジトリの URL> で示す");
 });
 
 test("developer guide explains real workflows and has valid cross-page links and accessible comparisons", async () => {
@@ -699,11 +722,82 @@ test("製品文書の名前: 文書標準に名前の表と規則があり、手
   assert.match(names, /^\| 依頼記録（設計書ではない） \| `docs\/product\/intake\/<日時>-<機能名>\/`/m);
   assert.match(names, /^1\. 機能名は依頼の日本語の業務名にする。日時・依頼ID・英字やローマ字のスラッグを付けない。[^\n]*日本語の文字（かな・漢字）を含まなければ、`intake create` は文書を作らずに止まる[^\n]*`testspec draft --feature`[^\n]*`<同じ機能名>-要件定義\.md` の時（旧案件の互換）だけ通る/m);
   assert.match(names, /^2\. 製品に1つの文書は `<種類>\.md`[^\n]*`<種類>-<領域>\.md`/m);
-  assert.match(names, /^3\. [^\n]*`<機能名>-画面契約\.json`[^\n]*`<題>\.md`[^\n]*日時を付けない[^\n]*`ADR-NNNN-<日本語の題>\.md`[^\n]*唯一の例外/m);
+  assert.match(names, /^3\. [^\n]*`<機能名>-画面契約\.json`[^\n]*`<題>\.md`[^\n]*日時を付けない[^\n]*`ADR-NNNN-<日本語の題>\.md`[^\n]*形 3 の ID ごとの文書も ID で参照されるので ID を先に置く（規則 6）。番号・ID を先に置くのはこの 2 つだけ/m);
   assert.match(names, /^4\. `docs\/product\/intake\/<日時>-<機能名>\/` は道具の依頼記録で、設計書ではない。[^\n]*名前を変えない/m);
   assert.match(names, /^5\. 既存の文書の名前は変えない。[^\n]*0\.8\.x の旧名[^\n]*そのまま読める/m);
   assert.match(standard, /^### 文書の名前$/m);
   // 判断記録と要件の文書（開発元の docs/development/）の照合は tests/development-docs.source.test.mjs。
+});
+
+test("形 3 の設計の文書は ID ごとの 1 件 1 文書で、文書の決まり・手引き・skill・雛形・案件の README が同じ名前と CLI を書く", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  const section = (text, heading) => text.split(heading)[1]?.split(/\n#{2,3} /)[0] ?? "";
+  // 文書の決まり: 「依頼のたびに作る」は形 2 だけ。形 3 は ID ごと、形 2 は今のまま。
+  const standard = await read("docs/harness/operations/DOCUMENTATION_STANDARD.md");
+  const unit = section(standard, "## 製品の文書の単位");
+  assert.doesNotMatch(unit, /^製品に1つの文書と、機能（依頼）ごとの文書に分ける。[^\n]*機能ごとの文書は依頼のたびに作る。$/m, "形を問わず依頼のたびに作る、と書かない");
+  assert.match(unit, /^- 形 3 の要件の組（段 2・3 の依頼）では、設計の文書を ID ごとに 1 件 1 文書にする[^\n]*依頼のたびに作らず[^\n]*`intake create` は設計の文書を作らず、要件の承認の後に `design new` で作る。テスト仕様は要求ごとに `testspec draft --id` で作る。$/m);
+  assert.match(unit, /^- 形 2 の要件[^\n]*今までどおりで、機能（依頼）ごとの文書を依頼のたびに作る[^\n]*要件を形 3 へ移す（\[REQUIREMENTS_MIGRATION\]\(REQUIREMENTS_MIGRATION\.md\)）。$/m);
+  for (const path of ["docs/product/functions/FN-NN-<題>.md", "docs/product/ui/UI-NN-<題>.md", "docs/product/ui/RP-NN-<題>.md", "docs/product/functions/BT-NN-<題>.md", "docs/product/interfaces/IF-NN-<題>.md", "docs/product/tests/REQ-NN-<題>-テスト仕様.md"]) {
+    assert.ok(unit.split("\n").some(line => line.startsWith(`| ID ごと（形 3） | \`${path}\` |`)), `単位の表: ${path}`);
+  }
+  assert.match(unit, /設計の文書の front matter は `id` と `title` だけにし、結び付きの欄を持たない/);
+  assert.match(unit, /要求 → 機能は要求の文書の front matter の `機能`/);
+  assert.match(unit, /テスト仕様の front matter の `id` は要求の ID にする。`requirement:`[^\n]*書かない/);
+  assert.match(unit, /作業記録は設計の文書の組（`designs:`）を持ち、task の `architecture:` はその中の 1 件/);
+  const names = section(standard, "### 文書の名前");
+  assert.match(names, /^\| ID ごとの設計の文書（形 3） \| `docs\/product\/<役割>\/<ID>-<題>\.md`（`design new` が作る。役割は ID の種類で決まる: FN と BT は `functions`、UI と RP は `ui`、IF は `interfaces`） \|/m);
+  assert.match(names, /^\| 要求ごとのテスト仕様（形 3） \| `docs\/product\/tests\/REQ-NN-<題>-テスト仕様\.md`（`testspec draft --id` が作る） \|/m);
+  assert.match(names, /^6\. 形 3 の ID ごとの文書は `<ID>-<題>\.md`（テスト仕様は `REQ-NN-<題>-テスト仕様\.md`）にし、役割のフォルダーの直下に置く。[^\n]*設計の段で新しい番号を採らない（`design new` は 21 に無い ID を断る）/m);
+  assert.match(names, /^5\. [^\n]*依頼ごとに作った旧い設計書（`<機能名>-機能設計\.md` など）も読み続け、ID ごとの文書へ移す道具は無い/m);
+  // コマンド一覧: design new と testspec draft --id の項、採番の種類に RP・BT・IF。
+  const cli = await read("docs/harness/operations/CLI_REFERENCE.md");
+  const designLine = cli.split("\n").find(line => line.startsWith("- `design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title T [--session <作業記録>]`:")) ?? "";
+  for (const phrase of ["`21-機能と画面.md` にある ID を受けて", "採番はしない", "`docs/product/functions/FN-NN-<題>.md`", "`docs/product/interfaces/IF-NN-<題>.md`", "`work/approvals/*/product-intent.json`", "要確認の決定にだけある ID も断る", "`designs:`", "`id` と `title` だけ"]) assert.ok(designLine.includes(phrase), `CLI_REFERENCE の design new: ${phrase}`);
+  const draftLine = cli.split("\n").find(line => line.startsWith("- `testspec draft --id REQ-NN`:")) ?? "";
+  for (const phrase of ["`docs/product/tests/REQ-NN-<題>-テスト仕様.md`", "承認済みの作るものの決定が無ければ断る", "`testspec draft --feature` は今のまま"]) assert.ok(draftLine.includes(phrase), `CLI_REFERENCE の testspec draft --id: ${phrase}`);
+  assert.match(cli, /^- `requirements id --kind G\|REQ\|BR\|NF\|FN\|UI\|RP\|BT\|IF\|DATA\|EX\|ISS\|Q\|AC \[--count N\]`:/m);
+  assert.match(cli, /^node tools\/harness\.mjs design new --id FN-01 --title "[^"]+" --session SESSION_ID$/m);
+  assert.match(cli, /^node tools\/harness\.mjs testspec draft --id REQ-01$/m);
+  // テスト仕様の手引き: --id の行、要求ごとの節、検査のファイルは後の依頼が新しく作る。
+  const spec = await read("docs/harness/operations/TEST_SPECIFICATION.md");
+  assert.match(spec, /^\| `testspec draft --id REQ-NN` \| `docs\/product\/tests\/REQ-NN-<題>-テスト仕様\.md`/m);
+  const perRequirement = section(spec, "## 形 3 の要求ごとのテスト仕様");
+  assert.match(perRequirement, /審判の検査のファイル（`checks\[\]\.files`）は承認の後も凍結が続く。後の依頼は、同じ機能を扱う時でも、その依頼の新しい要求のテスト仕様と新しい試験のファイルを作る/);
+  assert.match(perRequirement, /他のまとまりの試験を混ぜない/);
+  // skill: define-work の設計の段、build-work の凍結と承認の取り直し、mock-ui の画面の文書、update-harness の旧い設計書。
+  const define = await read("harness/skills/define-work/SKILL.md");
+  const designStage = section(define, "### 形 3 の設計の文書（要件の承認の後）");
+  for (const phrase of ["依頼のたびに設計書を作らない", "`intake create` は設計の文書もテスト仕様も作らない", "`node tools/harness.mjs design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title \"<題>\" [--session <作業記録>]`", "採番はしない", "`designs:`", "`node tools/harness.mjs testspec draft --id REQ-NN`", "要求の文書の `機能` で同じ機能に結ぶ（21 の行は足さない）"]) assert.ok(designStage.includes(phrase), `define-work の設計の段: ${phrase}`);
+  assert.match(define, /要求 → 機能は要求の文書の front matter の `機能` に[^\n]*21 の機能の行に要求の列を持たない/);
+  const build = await read("harness/skills/build-work/SKILL.md");
+  assert.match(build, /審判の検査のファイル（`checks\[\]\.files`）は、作業記録が終わった後も凍結が続く。後の依頼は、同じ機能を扱う時でも先の依頼の試験のファイルに書き足さず、新しい試験のファイルを作って自分の審判に登録する。/);
+  assert.match(build, /後の依頼が機能の文書を変えると、同じ文書を組（`designs:`）に持つ進行中の先の依頼の範囲の承認は `context-changed`、画面の承認は「承認が古い」で止まる。止めを緩めず、先の依頼の担当が変わった所を読んで承認を取り直す/);
+  assert.match(build, /形 3 は要求ごとの `docs\/product\/tests\/REQ-NN-<題>-テスト仕様\.md`/);
+  assert.match(await read("harness/skills/mock-ui/SKILL.md"), /画面ごとの文書 `docs\/product\/ui\/UI-NN-<題>\.md`[^\n]*`node tools\/harness\.mjs design new --id UI-NN --title "<題>" --session <作業記録>`/);
+  assert.match(await read("harness/skills/update-harness/SKILL.md"), /更新の中で ID ごとの文書（`FN-NN-<題>\.md` など）へ移さない[^\n]*`design new --id`[^\n]*`testspec draft --id REQ-NN`/);
+  // 品質の標準（docs/product/standards/QUALITY.md）と製品の文書の README（docs/product/README.md）は案件の持ち物で、案件が書き換えてよく、
+  // 新しい案件には create-project が配布の bootstrap の写し（harness/project-bootstrap.json）を置く。品質の標準は bootstrap の写しを読み
+  // （開発元では実物と同じ文であることを下で確かめる）、開発元の README の表は開発元だけで確かめる。新しい案件の README は下の bootstrap で確かめる。
+  const bootstrap = JSON.parse(await read("harness/project-bootstrap.json")).files;
+  const source = await isHarnessSource(root);
+  assert.match(bootstrap["docs/product/standards/QUALITY.md"], /要求ごと（`docs\/product\/tests\/REQ-NN-<題>-テスト仕様\.md`）/, "bootstrap の docs/product/standards/QUALITY.md");
+  if (source) assert.match(await read("docs/product/README.md"), /^\| `functions\/FN-NN-<題>\.md` \|/m, "docs/product/README.md");
+  // 手引きの残り: 名前の決まりの改めを書く。
+  for (const [path, pattern] of [
+    ["docs/harness/operations/REQUIREMENTS_MIGRATION.md", /`design new --id`[^\n]*`testspec draft --id REQ-NN`/],
+    ["docs/harness/operations/DELIVERY_ASSURANCE.md", /形 3 は要求ごとの `docs\/product\/tests\/REQ-NN-<題>-テスト仕様\.md`/],
+    ["docs/harness/operations/DOCUMENT_REFORMAT.md", /形 3 の ID ごとの設計の文書[^\n]*対象外/],
+    ["docs/harness/operations/PROJECT_INDEX.md", /`docs\/product\/functions\/FN-NN-<題>\.md`/],
+    ["docs/harness/operations/UI_RUNTIME_FIDELITY.md", /`screens\[\]\.id` を画面 ID（`UI-NN`）にして、その画面の文書（`docs\/product\/ui\/UI-NN-<題>\.md`）が組にあることを確かめる/],
+    ["docs/harness/operations/UPDATING_EXISTING_PROJECTS.md", /更新では ID ごとの文書へ移さない[^\n]*`design new --id`/],
+    ["docs/harness/operations/VERDICT.md", /先の依頼のテスト仕様と検査のファイル（`checks\[\]\.files`）に書き足さず/],
+    ["harness/templates/product-architecture.md", /^\| [^|]*形 3[^|]* \| `docs\/product\/functions\/FN-NN-<題>\.md`/m],
+    ["harness/templates/execution-plan.md", /形 3 の要件の組の依頼では、front matter の `design:` を書かない/],
+  ]) assert.match(await read(path), pattern, path);
+  // 開発元では、品質の標準は配布の bootstrap の写しと同じ文（案件では案件が書き換えてよいので比べない）。
+  if (source) assert.equal(bootstrap["docs/product/standards/QUALITY.md"], (await read("docs/product/standards/QUALITY.md")).replaceAll("\r\n", "\n"));
+  assert.ok(bootstrap["docs/product/README.md"].includes("`<役割>/<ID>-<題>.md`"), "新しい案件の README に ID ごとの名前");
 });
 
 test("正式な画面承認の証拠に画面幅・倍率ごとの 3 項目の実測があり、4 か所が同じ節を指す", async () => {
@@ -1058,8 +1152,8 @@ test("define-work に形 3 の要件定義の節があり、工程 1〜8・画�
   }
   // 批評は別の文脈の読み手が出し、人には人にしか答えられない物だけを持って行く。
   assert.match(section, /^- 工程 5 批評: [^\n]*別の文脈の読み手[^\n]*これだけで作れるか[^\n]*この画面だけで答えられるか[^\n]*人にしか答えられない[^\n]*3 つ目だけ/m);
-  // 聞き方: 1 回の画面は 10 問・30 分まで。答えの無い問いは「確かめていない」。
-  assert.match(section, /10 問・30 分まで/);
+  // 聞き方: 1 回の画面の上限（10 問）は重い問いの数に当て、入りきらない重い問いは次の回に回して承認を止めたまま。答えの無い問いは「確かめていない」。
+  assert.match(section, /1 回の画面の上限（10 問）は重い問いの数に当て、軽い行の印は数えない。入りきらない重い問いは次の回に回し、承認を止めたままにする（落とさない）/);
   assert.match(section, /「確かめていない」と数え/);
   // 承認の後の変更: 変更の記録の置き場と節、取り出しで読む範囲、食い違いでは止まって人に聞く。
   const change = section.split("\n").find(line => line.startsWith("- 工程 8 承認の後の変更:")) ?? "";
@@ -1075,11 +1169,63 @@ test("define-work に形 3 の要件定義の節があり、工程 1〜8・画�
   assert.match(define, /`intake answer` は回答を[^\n]*質問台帳[^\n]*本文の該当箇所[^\n]*書き換えて反映[^\n]*形 3 の要件では、人の答えは取り込みの CLI（`requirements import`）が回答の記録へ足し/);
   // --tier の案内は define-work だけが持つ。orchestrate-work は段 1 の依頼でも読むので、形 3 の話を足さない（段 1 の手順の案内の字数を増やさない）。
   const orchestrate = await read("harness/skills/orchestrate-work/SKILL.md");
-  assert.match(orchestrate, /intake create --title "\.\.\." --summary "\.\.\."` で要件・設計・計画・作業記録のたたき台を作る。確認した/);
+  assert.match(orchestrate, /intake create --title "\.\.\." --summary "\.\.\."` で要件の問いを出して答えを待つ。問いを出したらそのターンを終え/);
   assert.doesNotMatch(orchestrate, /--tier|形 3|doc_format/);
   // 生成物（Claude Code・Copilot 用の写し）も同じ節を持つ。
   for (const path of [".claude/skills/define-work/SKILL.md", ".github/skills/define-work/SKILL.md"]) {
     assert.equal(sectionOf(await read(path)), section, `${path}: 形 3 の要件定義の節が正本と同じ`);
+  }
+});
+
+// 新しい製品の要件定義は問いを出して止まる: 入口と手順の文に「問いを出したらターンを終える」と「答えの前に設計の中身を書かない」があり、
+// 問いの数を減らす向きの元の文（重要な質問だけ・上位 5 件ほど・重要な未回答だけ・10 問・30 分まで など）が残っていない。
+test("define-work・orchestrate-work・build-work・AGENTS.md・Copilot の入口・案内の文書は、問いを出したらターンを終え、答えの前に設計の中身を書かないと書き、問いを減らす元の文を持たない", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  const stopAfterQuestions = ["harness/skills/define-work/SKILL.md", "harness/skills/orchestrate-work/SKILL.md", "harness/skills/build-work/SKILL.md", "AGENTS.md", ".github/copilot-instructions.md",
+    "docs/harness/operations/OPERATING_MODEL.md", "docs/USAGE.md"];
+  for (const path of stopAfterQuestions) {
+    const text = await read(path);
+    assert.match(text, /そのターンを終え/, `${path}: 問いを出したらターンを終える`);
+    assert.match(text, /答えの前に[^\n]*機能設計・画面設計・テスト仕様/, `${path}: 答えの前に設計の中身を書かない`);
+  }
+  // define-work は手順 4 と形 3 の工程 3 の両方に書き、設計の雛形はそのまま、要件の正本の組の雛形の行は回答の画面を渡す前に埋めると書く。
+  const define = await read("harness/skills/define-work/SKILL.md");
+  const step4 = define.split(/^4\. /m)[1].split(/^5\. /m)[0];
+  const fillBracket = "（機能設計・画面設計・テスト仕様の雛形はそのまま。要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋め、`requirements check` の AI が埋める物を 0 件にする）";
+  assert.ok(step4.includes(`問いを出したら（回答の画面を渡したら）そのターンを終える。答えの前に、機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`), "define-work 手順 4 の括弧");
+  const process3 = define.split("\n").find(line => line.startsWith("- 工程 3 聞き取り:")) ?? "";
+  assert.ok(process3.includes(`問いを出したら（回答の画面を渡したら）そのターンを終える。答えの前に、機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`), "define-work 工程 3 の括弧");
+  assert.ok((await read("harness/skills/orchestrate-work/SKILL.md")).includes(`答えの前に機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`), "orchestrate-work の括弧");
+  for (const path of ["harness/skills/define-work/SKILL.md", "harness/skills/orchestrate-work/SKILL.md"]) assert.doesNotMatch(await read(path), /`intake create` が作る雛形はそのまま/, `${path}: 前の括弧が残らない`);
+  // 工程 7（承認）も、人に聞く物と、回答の画面を渡す前に AI が埋める物を分けて書く（止める物をまとめて「AI が埋めない」と書かない）。
+  const process7 = define.split("\n").find(line => line.startsWith("- 工程 7 承認:")) ?? "";
+  assert.ok(process7.includes("承認を止める未決・重い問い・印の無い重い前提は AI が埋めず、画面で人に答えてもらう。雛形の行の残り・非機能の観点・答える人は、回答の画面を渡す前に AI が埋める。"), "define-work 工程 7 の分け方");
+  assert.ok(!process7.includes("止める物を AI が埋めず"), "define-work 工程 7 に前の文が残らない");
+  // 常に読まれる入口（AGENTS.md・Copilot の入口）にも、回答の画面を渡す前に雛形を埋める 1 句。
+  for (const path of ["AGENTS.md", ".github/copilot-instructions.md"]) {
+    assert.ok((await read(path)).includes("要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋める（`requirements check` の AI が埋める物を 0 件にする）。"), `${path}: 雛形を埋めてから渡す`);
+  }
+  // 問いを減らす向きではなく、落とさず負荷を下げる向きの文。いつ画面で聞くかの基準（未決 3 件以上・重い問い・見比べる物）。
+  for (const text of [step4, process3]) assert.match(text, /軽い問いに仮の答え（おすすめ）を置く・重い順に並べる・回を分ける、で下げる/);
+  assert.match(step4, /未決が 3 件以上、重い問いが 1 件でも、または流れ・画面を見比べる物がある時は、回答の画面/);
+  assert.match(define, /^description: [^\n]*要件の問いを出して答えを待ち/m);
+  // 入口の言い換え: 「たたき台を作る」を「要件の問いを出して答えを待つ」へ。
+  for (const path of ["harness/skills/orchestrate-work/SKILL.md", "harness/skills/build-work/SKILL.md"]) assert.match(await read(path), /要件の問いを出して答えを待つ/, path);
+  // 問いを減らす元の文が残っていない（hook の案内と調査の索引の文も含む）。
+  const reducing = [/結果を変える重要な質問だけ/, /上位 5 件ほど/, /重要な未回答だけ/, /10 問・30 分まで/, /業務判断だけを質問/, /判断が必要な点だけを質問/, /が変わる時だけ質問する/, /1回の短い会話にまとめる/,
+    /(?:要件|設計)[^\n。]{0,20}のたたき台を作/, /define-work の案で人の判断を待つ/];
+  const reducingTargets = [...stopAfterQuestions, "docs/harness/operations/DOCUMENTATION_STANDARD.md", "docs/harness/operations/SETUP_WALKTHROUGH.md", "tools/lib/workloads.mjs", "tools/agent-hook.mjs"];
+  for (const path of reducingTargets) {
+    const text = await read(path);
+    for (const pattern of reducing) assert.doesNotMatch(text, pattern, `${path}: ${pattern}`);
+  }
+  // 生成物（Claude Code・Copilot 用の写し）も同じ文を持つ（agent-assets:sync で作る）。
+  for (const provider of [".claude", ".github"]) {
+    for (const skill of ["define-work", "orchestrate-work", "build-work"]) {
+      const copy = await read(`${provider}/skills/${skill}/SKILL.md`);
+      assert.match(copy, /そのターンを終え/, `${provider}: ${skill}`);
+      for (const pattern of reducing) assert.doesNotMatch(copy, pattern, `${provider}: ${skill}: ${pattern}`);
+    }
   }
 });
 
@@ -1129,7 +1275,7 @@ test("要件定義を形 3 へ移す手順書に節があり、作り直しの�
   for (const expected of [/node tools\/harness\.mjs docs migrate-plan/, /node tools\/harness\.mjs docs migrate-check --plan/, /node tools\/harness\.mjs docs migrate-apply --plan/, /`--design`/,
     /下書きの組[^\n]*`docs\/product\/requirements\/` へ写してから書き直す/, /`path#節`/, /「移行（第 N 回の M 行目）」/, /「合意待ち」/, /AI が中身を埋めずに[^\n]*「穴」/,
     /「種類」と移した先の節を旧と比べる/, /requirements views --tier 2\|3 --write/, /前提の台帳の分類/, /主に読むまとまり/, /案件の会話で利用者の 1 回の了承/, /AI が代わりに記録を作らない/,
-    /設計書を形 3 の正本の組に取り込むことは、次の版で行う/, /\[設計書の作り直し\]\(DOCUMENT_REFORMAT\.md\)/, /上限 1,000,000/]) assert.match(guide, expected);
+    /依頼ごとの設計書（`<機能名>-機能設計\.md` など）は、移した後もそのまま読まれる。ID ごとの設計の文書[^\n]*へ移す道具は無い/, /ID ごとの設計書にするには、ここの手順で要件を形 3 へ移す/, /\[設計書の作り直し\]\(DOCUMENT_REFORMAT\.md\)/, /上限 1,000,000/]) assert.match(guide, expected);
   // 移さない物の表に、道具が外す場合（ベンチマーク・依頼の記録が 2 件以上）がある。--tier の例は段を決め打ちせず、省いた時の段を書く。
   assert.match(guide, /^\| 依頼の記録が 2 件以上ある要件定義 \| どの承認に結ぶか決まらない/m);
   assert.match(guide, /^\| ベンチマーク（`<機能名>-ベンチマーク\.md`） \| [^\n]*形 3 にせず形 2 のまま置く/m);
@@ -1198,4 +1344,29 @@ test("試作の画面の渡し方: mock-ui・define-work・文書標準・画面
     const copy = await read(`${provider}/skills/define-work/SKILL.md`);
     for (const line of [choose, prototype]) assert.ok(copy.includes(line), `${provider}: define-work の ${line.slice(0, 20)}`);
   }
+});
+
+test("承認した範囲の確かめ: 関門 requirement-scope を CLI の案内・define-work の工程 8・schema に書き、provider の写しにも同じ文がある。board のボタンの関門には入れない", async () => {
+  const reference = await readFile(join(root, "docs/harness/operations/CLI_REFERENCE.md"), "utf8");
+  assert.match(reference, /`approval page --session ID --gate requirement-scope --write`/);
+  assert.match(reference, /会話の経路だけで、board のボタンはありません/);
+  const skill = await readFile(join(root, "harness/skills/define-work/SKILL.md"), "utf8");
+  const line = skill.split("\n").find((text) => text.startsWith("- 工程 8 承認の後の変更"));
+  assert.match(line, /approval page --session <先の作業記録> --gate requirement-scope --write/);
+  for (const provider of [".claude", ".github"]) {
+    const copy = await readFile(join(root, provider, "skills/define-work/SKILL.md"), "utf8");
+    assert.ok(copy.includes(line), `${provider}: define-work の工程 8 の写し`);
+  }
+  const schema = JSON.parse(await readFile(join(root, "harness/schemas/approval.schema.json"), "utf8"));
+  assert.ok(schema.properties.gate.enum.includes("requirement-scope"));
+  for (const key of ["basedOn", "scopeDiff", "confirmedKeys", "previousConfirmation"]) assert.ok(Object.hasOwn(schema.properties, key), key);
+  // gate が requirement-scope の時だけ、範囲の確かめの欄を必須にする（検証器の if / then）。ほかの関門には求めない。
+  assert.deepEqual(schema.then.required.filter((key) => ["basedOn", "scopeDiff", "confirmedKeys", "previousConfirmation", "route"].includes(key)).sort(), ["basedOn", "confirmedKeys", "previousConfirmation", "route", "scopeDiff"]);
+  const base = { schemaVersion: 1, sessionId: "S-1", decision: "approved", actor: "user", evidence: "work/evidence/x.md", decidedAt: "2026-12-05T00:00:00Z" };
+  assert.deepEqual(validateSchema(schema, { ...base, gate: "ui-mock" }), []);
+  assert.ok(validateSchema(schema, { ...base, gate: "requirement-scope" }).includes("$: missing basedOn"));
+  assert.ok(validateSchema({ if: { required: ["gate"] } }, {}).includes("$: if and then must be used together"));
+  const { BUTTON_GATES } = await import("../tools/lib/project-board-gates.mjs");
+  const { PAGE_GATES } = await import("../tools/lib/approval.mjs");
+  assert.ok(PAGE_GATES.includes("requirement-scope") && !BUTTON_GATES.includes("requirement-scope"));
 });

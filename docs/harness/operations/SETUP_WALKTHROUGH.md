@@ -177,7 +177,7 @@ Appは作成時に専用service principalが割り当てられます。必要な
 
 初回の依頼例（値は本人が選んだものにする）:
 
-> この案件のAGENTS.mdとactive sessionを確認して。接続profileはharness-dev、workspaceは今回指定したURL。開発はdevのUsers配下を使う。営業データの分析アプリを作りたい。まず要件と設計を作り、架空データの操作できるモックを見せて。重要な未回答だけ質問して。本データ接続・権限変更・deployは承認を待って。
+> この案件のAGENTS.mdとactive sessionを確認して。接続profileはharness-dev、workspaceは今回指定したURL。開発はdevのUsers配下を使う。営業データの分析アプリを作りたい。まず要件を定義して、決めることは回答の画面で聞いて。答えの後に設計と、架空データの操作できるモックを見せて。本データ接続・権限変更・deployは承認を待って。
 
 変数ファイル作成をエージェントに任せる例:
 

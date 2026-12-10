@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CHECK_ERROR_CODES, CHECK_NOTICE_CODES, checkRequirements, hasScreenAnswer, requirementCriticality } from '../tools/lib/requirements-checks.mjs';
+import { CHECK_ERROR_CODES, CHECK_NOTICE_CODES, checkRequirements, hasScreenAnswer, requirementCriticality, templateGaps } from '../tools/lib/requirements-checks.mjs';
 import { ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_SCHEMA_VERSION, answerImportSections, checkAnswerImports } from '../tools/lib/requirements-checks.mjs';
 import { parseRequirementSet, parseRespondent } from '../tools/lib/requirements-model.mjs';
 import { ISSUE_WEIGHT_REASONS, ROW_WEIGHT_REASONS, isAiAdded, isMigrationSource, issueWeight, rowWeight } from '../tools/lib/requirements-weight.mjs';
@@ -71,12 +71,61 @@ const CASES = [
   ['answer-not-reflected', '01-回答の記録.md', 'あり。月次の売上の「売上」をいつ計上するか（受付日か発送日か）は未定。', '発送日の月で入れる。'],
   ['unknown-unit-in-approval', '30-未決.md', '| ISS-10 | 止める（発送の登録） |', '| ISS-10 | 止める（発送） |'],
   ['unknown-answerer', '30-未決.md', '| ISS-03 | 止める（注文の受付） | 戻せる | 受注担当 |', '| ISS-03 | 止める（注文の受付） | 戻せる | 受注担当（営業とも） |'],
+  ['template-row-left', '02-全体に関わること.md', '| 操作の記録は管理者だけが見られ、どの役割も変更・削除できない | BR-21 |', '| 未確定 | BR-21 |'],
+  ['non-functional-aspect-uncovered', '02-全体に関わること.md', '| AC-42 | — | 鮮度 |', '| AC-42 | — | — |'],
+  ['heavy-aspect-provisional', '02-全体に関わること.md', '| 未定（ISS-13 で決める。候補は 1 年・3 年・7 年） |', '| 3 年 |'],
+  // 要求の文書の組（REQ-10 を表の行から要求の文書へ移した組）で 1 か所だけ誤りを入れる。
+  ['requirement-unit-invalid', () => movedRequirement({ unit: '発送' })],
+  ['requirement-function-mismatch', () => movedRequirement({ functions: 'FN-06' })],
 ];
+
+// まとまり「発送の登録」の要求 REQ-10 と受入条件 AC-20 を、表の行から要求の文書（要求/REQ-10-….md）へ移した組。
+// unit は要求の文書の まとまり の欄、functions は 機能 の欄（21 の FN-05 の行は REQ-10 を指したまま）。
+const MOVED_UNIT = '10-発送の登録.md';
+const MOVED_ROW = '| 受付から日数がたっても発送されていない注文が目立つ | REQ-10 | 機能 | 重要 | 1 | 提案 | AI の提案 | G-02 | ISS-48 | 発送漏れに気づけるようにする |\n';
+function movedRequirement({ unit = '発送の登録', functions = 'FN-05', sources = SOURCES } = {}) {
+  const acLine = sources.find(source => source.path === MOVED_UNIT).text.split('\n').find(line => line.startsWith('- AC-20: '));
+  const moved = sources.map(source => (source.path === MOVED_UNIT ? { path: MOVED_UNIT, text: source.text.replace(MOVED_ROW, '').replace(`${acLine}\n`, '') } : source));
+  assert.notEqual(moved.find(source => source.path === MOVED_UNIT).text, sources.find(source => source.path === MOVED_UNIT).text);
+  const fields = ['doc_format: 3', 'part: 要求', 'id: REQ-10', `まとまり: ${unit}`, '種類: 機能', '目標: G-02', '出どころ: AI の提案', '状態: 提案', '優先度: 重要', '未決: ISS-48', '答える人: 倉庫担当', ...(functions === null ? [] : [`機能: ${functions}`])];
+  const text = ['---', ...fields, '---', '', '# 受付から日数がたっても発送されていない注文が目立つ', '', '## 説明', '', '発送漏れに気づけるようにする。', '',
+    '## 業務での使われ方', '', '| 場面 | 誰が | 何をする |', '|---|---|---|', '| 発送漏れに気づく | 倉庫担当 | 受付から 3 営業日を過ぎた注文の印を見て、先に確かめる |', '', '## 受入条件', '', acLine, ''].join('\n');
+  return [...moved, { path: '要求/REQ-10-発送されていない注文が目立つ.md', text }];
+}
+
+test('非機能の観点（AC-08）: 「該当なし」に理由が無い・値が未確定・行が無い観点は覆っていない。理由つきの「該当なし」と未決の ID は覆う', () => {
+  const NF28 = '| 注文を保存するとすぐ月次の売上に入る（注文と同じデータを読む） |';
+  const uncovered = sources => check(sources).errors.filter(entry => entry.code === 'non-functional-aspect-uncovered').map(entry => entry.detail.match(/観点「(.+?)」/)[1]);
+  assert.deepEqual(uncovered(SOURCES), []);
+  assert.deepEqual(uncovered(broken('02-全体に関わること.md', NF28, '| 該当なし |')), ['鮮度'], '理由の無い「該当なし」');
+  assert.deepEqual(uncovered(broken('02-全体に関わること.md', NF28, '| 該当なし（） |')), ['鮮度'], '括弧の中が空の「該当なし」');
+  assert.deepEqual(uncovered(broken('02-全体に関わること.md', NF28, '| 未確定 |')), ['鮮度'], '値が雛形の印のまま');
+  assert.deepEqual(uncovered(broken('02-全体に関わること.md', NF28, '| 該当なし（売上は月次でしか見ない） |')), [], '理由つきの「該当なし」');
+  assert.deepEqual(uncovered(broken('02-全体に関わること.md', '| AC-42 | — | 鮮度 |', '| AC-42 | ISS-13 | 鮮度 |', broken('02-全体に関わること.md', NF28, '| 未定 |'))), [], '値が未定でも未決の ID を持てば覆う');
+  // 重い観点の未決の行（値が空）は仮の答えにならない。値を置くと失敗し、合意（人の答え）なら通る。
+  const heavy = sources => check(sources).errors.filter(entry => entry.code === 'heavy-aspect-provisional').map(entry => entry.id);
+  const provisional = broken('02-全体に関わること.md', '| 未定（ISS-13 で決める。候補は 1 年・3 年・7 年） |', '| 3 年 |');
+  assert.deepEqual(heavy(provisional), ['NF-14']);
+  assert.deepEqual(heavy(broken('02-全体に関わること.md', '| 3 年 | 依頼者 | 提案 | AI の提案 |', '| 3 年 | 依頼者 | 合意 | Q-03 |', provisional)), [], '人の答えの値は仮の答えでない');
+  // 重い観点（権限）の行を AI が「該当なし（理由）」にしたのも仮の答え。人が答えた「該当なし（理由）」は止めない。
+  const NF19 = '| 使える人 | NF-19 | セキュリティ | 社内の 8 人だけ。会社のアカウントでログインする | IT | 合意待ち | Q-03。ログインの形は AI の提案 | REQ-17 | AC-30 | ISS-32 | 権限 |';
+  const aiNotApplicable = broken('02-全体に関わること.md', NF19, '| 使える人 | NF-19 | セキュリティ | 該当なし（社内向けなので全員が見てよい） | IT | 提案 | AI の提案 | REQ-17 | AC-30 | — | 権限 |');
+  assert.deepEqual(heavy(aiNotApplicable), ['NF-19'], 'AI の「該当なし」は重い観点の仮の答え');
+  assert.deepEqual(uncovered(aiNotApplicable), [], '覆ってはいる（覆っていない観点には数えない）');
+  assert.deepEqual(templateGaps(parseRequirementSet(aiNotApplicable)).heavyAspectProvisional.map(entry => entry.id), ['NF-19'], '承認の止めにも数える');
+  const humanNotApplicable = broken('02-全体に関わること.md', NF19, '| 使える人 | NF-19 | セキュリティ | 該当なし（社内向けなので全員が見てよい） | IT | 合意 | Q-03 | REQ-17 | AC-30 | — | 権限 |');
+  assert.deepEqual(heavy(humanNotApplicable), [], '人が答えた「該当なし」は止めない');
+  // 軽い観点（鮮度）の AI の「該当なし（理由）」は仮の答えに数えない（重い観点だけ）。
+  assert.deepEqual(heavy(broken('02-全体に関わること.md', '| 注文を保存するとすぐ月次の売上に入る（注文と同じデータを読む） |', '| 該当なし（売上は月次でしか見ない） |')), []);
+  // 観点の列の無い非機能の表（0.22.0 までの組）は、12 の観点の全部を覆っていないと数える。
+  const old = SOURCES.map(source => (source.path === '02-全体に関わること.md' ? { ...source, text: source.text.replace(/ 観点 \|\n/, ' 備考 |\n') } : source));
+  assert.equal(uncovered(old).length, 12);
+});
 
 test('失敗にする code ごとに 1 つずつ誤りを入れると、その code だけが 1 件以上出る', () => {
   assert.deepEqual(CASES.map(([code]) => code).sort(), [...CHECK_ERROR_CODES].sort(), '全部の code に試験がある');
   for (const [code, path, from, to] of CASES) {
-    const { errors } = check(broken(path, from, to));
+    const { errors } = check(typeof path === 'function' ? path() : broken(path, from, to));
     assert.ok(errors.some(entry => entry.code === code), `${code} が出ない`);
     assert.deepEqual(codes(errors), [code], `${code} のほかの失敗が出た: ${JSON.stringify(errors.filter(entry => entry.code !== code).slice(0, 3))}`);
   }

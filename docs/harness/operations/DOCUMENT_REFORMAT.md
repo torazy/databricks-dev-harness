@@ -9,6 +9,7 @@
 ## 対象
 
 - 旧形式の設計書: 役割のフォルダー（`docs/product/` の `requirements`・`functions`・`ui`・`interfaces`・`tests`・`architecture`・`data`・`environments`・`runbooks`）にある `.md` で、front matter に `doc_format: 2` を持たないもの。`README.md`・`standards/`・`intake/`・`decisions/` は対象外。
+- 形 3 の ID ごとの設計の文書（`docs/product/functions/FN-NN-<題>.md`・`docs/product/ui/UI-NN-<題>.md` など）と要求ごとのテスト仕様（`REQ-NN-<題>-テスト仕様.md`）は、初めから新しい形で作られるので対象外。依頼ごとに作った旧い設計書を ID ごとの文書へ分けることも、この手順では行わない（形の変更ではなく分け方に人の判断が要るので、移す道具は無い。利用者の了承で行う別の作業）。
 - 旧形式の件数は、ハーネスの更新後のレポートの検査「設計書の形」（未確認 `not-run` と件数）と、`node tools/harness.mjs check` の警告（「旧形式の設計書 N 件」）に出る。旧形式のままでも開発は続けられる（check は失敗しない）。
 
 ## 前提（作り直しの決まり）

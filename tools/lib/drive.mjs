@@ -20,6 +20,7 @@ import { copilotJsonl, sanitizedCopilotEvents } from "./copilot-probe.mjs";
 import { readGitState } from "./git-state.mjs";
 import { checkpointSession } from "./memory.mjs";
 import { findSession } from "./session-state.mjs";
+import { sessionDesignSet } from "./session-designs.mjs";
 import { checkIntegration } from "./integration-contract.mjs";
 import { validateUiApproval } from "./ui-contract.mjs";
 import { HISTORY_HEADING, QUESTION_LEDGER_HEADING } from "./document-shape.mjs";
@@ -357,6 +358,23 @@ function carriedTasks(previous) {
 
 function failed(text, code = "prerequisite") { return { ok: false, code, text }; }
 
+// 組を持つ作業記録の task の受入条件と、task の機能（architecture: の FN-NN）に結ぶ要求の受入条件の食い違い（task ごとの文）。
+export async function functionAcceptanceMismatch(root, tasks, format3) {
+  if (!tasks.length) return [];
+  const { functionRequirementsOf } = await import("./design-documents.mjs");
+  let functions;
+  try { functions = await functionRequirementsOf(root); } catch (error) { return [`要件の正本の組を読めません（${cleanInline(error.message)}）`]; }
+  const result = [];
+  for (const task of tasks) {
+    const fn = /^(FN-\d+)(?:-|\.md$)/.exec(String(task.architecture ?? "").split("/").pop() ?? "")?.[1];
+    const allowed = new Set(functions[fn]?.acceptance ?? []);
+    const outside = acIds(task, format3).filter((id) => !allowed.has(id));
+    if (!fn) result.push(`${task.id}（architecture: ${task.architecture} が機能の文書 FN-NN-<題>.md ではありません）`);
+    else if (outside.length) result.push(`${task.id}（${fn} に結ぶ要求の受入条件に無い: ${outside.join(", ")}）`);
+  }
+  return result;
+}
+
 async function prerequisites(ctx, { dryRun }) {
   const { root, opts } = ctx;
   const S = opts.session;
@@ -418,9 +436,18 @@ async function prerequisites(ctx, { dryRun }) {
     const ids = acIds(task, ctx.format3);
     if (!ids.length || ids.some((id) => !items.has(id))) return failed(`task ${task.id} の done_when に審判の受入条件がありません（または審判に無い AC）: ${task.done_when}`);
   }
+  // 設計の文書の組（designs:）を持つ作業記録は、設計書の見出しを求めず、task の受入条件が task の機能に結ぶ要求の受入条件であることを
+  // 結び付きの正本（要求の文書の 機能 の欄、旧い組は 21 の要求の列）から確かめる。
+  let designSet;
+  try { designSet = sessionDesignSet(session); } catch (error) { return failed(cleanInline(error.message)); }
+  ctx.designSet = designSet;
+  if (designSet.perId) {
+    const mismatch = await functionAcceptanceMismatch(root, mine.filter((record) => !TERMINAL_TASK.has(record.status)), ctx.format3);
+    if (mismatch.length) return failed(`task の受入条件が、task の機能に結ぶ要求（要求の文書の 機能 の欄）の受入条件にありません: ${mismatch.join("、")}。task の architecture: の機能の文書か done_when の受入条件を直すか、要求の文書の 機能 の欄で結んで要件の承認を取り直してください。`);
+  }
   // 設計書の見出し。merge の後に分かると merge 済みで止まるので、終わっていない全 task を起動の前に見る（人が 1 回で全部直せる）。
   const missing = [];
-  for (const task of mine.filter((record) => !TERMINAL_TASK.has(record.status))) {
+  for (const task of designSet.perId ? [] : mine.filter((record) => !TERMINAL_TASK.has(record.status))) {
     let text = null;
     try { text = await readFile(pathInside(root, task.architecture), "utf8"); } catch { text = null; }
     const ids = acIds(task, ctx.format3);
@@ -743,7 +770,10 @@ async function implementAndJudge(ctx, task, entry, loop) {
   const frozen = await frozenVerdictArtifacts(root);
   if (frozen.unreadable.length) return stopped("verdict-stale", `審判の記録か承認を読めません: ${frozen.unreadable.join(", ")}`, { task: id });
   const designs = (await taskRecords(root)).filter((record) => record.session === ctx.opts.session).map((record) => record.architecture).filter(Boolean);
-  const frozenPaths = [...new Set([...frozen.paths, ...designs])];
+  // 設計の文書の組（designs:）を持つ作業記録は、組の全部を凍結に足す（今の作業記録を読み直す。読めなければ起動の時の組）。
+  let set = ctx.designSet?.paths ?? [];
+  try { set = sessionDesignSet(await findSession(root, ctx.opts.session)).paths; } catch { /* 起動の時の組を使う */ }
+  const frozenPaths = [...new Set([...frozen.paths, ...designs, ...set])];
   // 差分は worktree の基点から（並行で他の task の merge が本線を進めても、その差分を混ぜない）。
   const changed = diffNames(root, base, entry.branch);
   const touched = changed.filter((path) => frozenPaths.some((frozenPath) => frozenPath.toLowerCase() === path.toLowerCase()));
@@ -1103,11 +1133,12 @@ async function reviewContext(ctx, task, entry) {
   const artifacts = (entry.artifacts ?? []).filter((path) => !path.startsWith("work/") && inHead(root, path));
   const bound = (await exists(pathInside(root, verdictFile(task.session)))) ? 1 : 0;
   if (artifacts.length + bound > MAX_ARTIFACTS) return { code: "too-many-artifacts", text: `task ${task.id} の変更ファイルが多すぎます（${artifacts.length} 件。上限 ${MAX_ARTIFACTS - bound}）。task を分けてください。` };
-  const headings = designHeadings(await readFile(pathInside(root, task.architecture), "utf8"), [task.id, ...acIds(task, ctx.format3)]);
-  if (!headings.length) return { code: "design-heading-missing", text: `設計書 ${task.architecture} に task ${task.id} か ${acIds(task, ctx.format3).join(", ")} を本文に含む見出しがありません。設計書の節に task ID か AC を書いてください。` };
+  // 組を持つ作業記録の task は見出しを使わず、task の証拠が機能の文書の全体の hash を固定する。
+  const headings = ctx.designSet?.perId ? [] : designHeadings(await readFile(pathInside(root, task.architecture), "utf8"), [task.id, ...acIds(task, ctx.format3)]);
+  if (!ctx.designSet?.perId && !headings.length) return { code: "design-heading-missing", text: `設計書 ${task.architecture} に task ${task.id} か ${acIds(task, ctx.format3).join(", ")} を本文に含む見出しがありません。設計書の節に task ID か AC を書いてください。` };
   const evidence = artifacts.length ? artifacts : [verdictFile(task.session)];
   let template;
-  try { template = await ctx.serial.task(() => taskProofCommand(root, "review-context", { id: task.id, design_heading: headings, artifact: artifacts })); }
+  try { template = await ctx.serial.task(() => taskProofCommand(root, "review-context", { id: task.id, ...(headings.length ? { design_heading: headings } : {}), artifact: artifacts })); }
   catch (error) { return { code: "design-heading-missing", text: `review-context を作れません: ${cleanInline(error.message)}` }; }
   return { template, artifacts: evidence, headings };
 }
@@ -2075,7 +2106,7 @@ function reviewerPrompt(ctx, task, { attempt, k, path, review, problems }) {
     `- task: ${task.id} — ${task.title}`,
     `- 完了の条件（done_when）: ${task.done_when}`,
     `- 受入条件: ${ids.join(", ")}`,
-    `- 設計の見出し: ${review.headings.join(" / ")}`,
+    review.headings.length ? `- 設計の見出し: ${review.headings.join(" / ")}` : `- 設計: ${task.architecture}（機能の文書の全体。受領証が文書の hash を固定する）`,
     `- 成果物: ${review.artifacts.join(", ")}`,
     `- 審判の記録: ${verdict}（検査のログは work/evidence/verdict/${S}/。ログは読んでよいが evidence には書かない）`,
     `- 審判の記録のキー（${verdict}）の artifactHashes の値は \`task-verdict:\` で始まる、この task の受入条件の部分の digest で、\`evidence hashes\` の sha256 とは一致しない。審判の記録は中身（この task の受入条件の result）で確かめる。`,

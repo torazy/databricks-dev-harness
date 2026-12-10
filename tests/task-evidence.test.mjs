@@ -485,3 +485,47 @@ test('resealing preserves the previous task receipt', async t => {
   await assert.rejects(seal(root, review), /already exists/);
   assert.equal(await readFile(join(root, result.path), 'utf8'), before);
 });
+
+// 設計の文書の組（designs:）を持つ作業記録の task。設計の参照は機能の文書 FN-01 の 1 本（組の 1 件）。
+const FUNCTION_DESIGN = 'docs/product/functions/FN-01-保存.md';
+async function perIdFixture(t) {
+  const parent = await realpath(tmpdir()), root = await mkdtemp(join(parent, 'harness-task-proof-'));
+  t.after(async () => { assert.ok(root.startsWith(parent + sep)); await rm(root, { recursive: true, force: true }); });
+  await cp(join(repository, 'tools'), join(root, 'tools'), { recursive: true });
+  for (const p of ['AGENTS.md', 'harness.config.json']) await put(root, p, await readFile(join(repository, p), 'utf8'));
+  await put(root, 'docs/product/requirements/demo.md', DEMO_REQUIREMENT);
+  await put(root, FUNCTION_DESIGN, '---\nid: FN-01\ntitle: 保存\n---\n\n# 保存\n\nINSERTと再取得\n');
+  await put(root, 'work/evidence/save.md', '試験用の実行結果\n');
+  await put(root, 'apps/save.ts', 'fixture source\n');
+  await put(root, 'work/sessions/S-1.md', `---\nid: S-1\ntitle: demo\nstatus: active\nintent: build\nprovider: codex\nphase: verify\ngate_status: approved\nrequirement: docs/product/requirements/demo.md\ndesigns: ${JSON.stringify([FUNCTION_DESIGN])}\n---\n`);
+  let task = await createTask(root, { id: 'APP-01', title: '保存を実装', session: 'S-1', done_when: 'AC-01 の保存と再取得を検証する' });
+  for (const status of ['ready', 'running', 'verifying']) task = await updateTask(root, { id: task.id, status, expected_revision: task.revision, summary: status });
+  return { root, task };
+}
+
+test('組を持つ作業記録の task の証拠（AC-07）: 見出しを使わず封の時に機能の文書の全体の hash を固定し、終わった後の文書の変更では done を無効にせず、成果物のバイトが変われば無効にする', async t => {
+  const { root, task } = await perIdFixture(t);
+  assert.equal(task.architecture, FUNCTION_DESIGN, '組が 1 件なら task の architecture: はその 1 件');
+  await assert.rejects(taskProofCommand(root, 'review-context', { id: 'APP-01', design_heading: '保存', artifact: ['apps/save.ts'] }), /見出し/);
+  const context = await taskProofCommand(root, 'review-context', { id: 'APP-01', artifact: ['apps/save.ts', 'work/evidence/save.md'] });
+  assert.deepEqual(context.scope.design, [{ path: FUNCTION_DESIGN, sha256: await fileHash(root, FUNCTION_DESIGN) }], '機能の文書の全体の hash を固定する');
+  const review = { ...context, status: 'pass', independent: true, reviewer: 'separate-reviewer', provider: 'codex', reviewerContext: 'separate-context', results: [{ id: 'AC-01', status: 'pass', evidence: ['work/evidence/save.md'] }] };
+  // 封の前に機能の文書が変わると封をしない（封の時の固定は弱めない）。
+  const before = await readFile(join(root, FUNCTION_DESIGN), 'utf8');
+  await put(root, FUNCTION_DESIGN, before + '\n## 追記\n');
+  await put(root, 'work/reviews/review.json', review);
+  await assert.rejects(taskProofCommand(root, 'seal', { id: 'APP-01', review: 'work/reviews/review.json', output: 'work/reviews/seal.json' }), /stale/);
+  await put(root, FUNCTION_DESIGN, before);
+  const sealed = await taskProofCommand(root, 'seal', { id: 'APP-01', review: 'work/reviews/review.json', output: 'work/reviews/seal.json' });
+  const done = await updateTask(root, { id: task.id, status: 'done', expected_revision: task.revision, summary: 'verified', evidence: 'work/evidence/save.md', verifier_evidence: sealed.path });
+  // 後の依頼が本線で機能の文書に節を足しても、終わった task の確かめ直し（受領証の写し）は通る。
+  await put(root, FUNCTION_DESIGN, before + '\n## 後の依頼が足した節\n');
+  await validateTaskCompletion(root, done, { completed: true });
+  const listed = (await listTasks(root)).find(item => item.id === 'APP-01');
+  assert.equal(listed.status, 'done');
+  // 新しく done にする検査（completed なし）は、封の時の固定と違えば通さない。
+  await assert.rejects(validateTaskCompletion(root, done), /stale/);
+  // 成果物のバイトが変われば、終わった task の確かめ直しでも今どおり無効にする。
+  await put(root, 'apps/save.ts', 'changed source\n');
+  await assert.rejects(validateTaskCompletion(root, done, { completed: true }), /Task artifact changed: apps\/save\.ts/);
+});

@@ -12,7 +12,7 @@ doc_format: 2
 
 ## 設計文書の案内
 
-製品全体の文書と、機能ごとの文書があります。詳しい内容はそれぞれの文書に書き、ここへは複製しません。
+製品全体の文書と、機能ごとの文書があります。詳しい内容はそれぞれの文書に書き、ここへは複製しません。形 3 の要件の組の機能・画面などは、ID ごとの文書（今の姿）を持ちます。
 
 | 知りたいこと | 文書 |
 |---|---|
@@ -22,6 +22,11 @@ doc_format: 2
 | 画面一覧・画面遷移 | `docs/product/ui/<機能名>-画面設計.md`（画面がある機能） |
 | 外部境界（API・連携・ファイル） | `docs/product/interfaces/<機能名>-外部インターフェース設計.md`（外部との境界がある機能） |
 | 機能ごとのテスト（層 1〜5 のテスト一覧と受入条件・機能・画面との対応） | `docs/product/tests/<機能名>-テスト仕様.md` |
+| 機能・画面などの一覧と結び付き（形 3 の要件の組） | `docs/product/requirements/21-機能と画面.md` と要求の文書（`docs/product/requirements/要求/REQ-NN-<題>.md`） |
+| 機能・処理ごとの設計（形 3。ID ごとに 1 件 1 文書） | `docs/product/functions/FN-NN-<題>.md`、`docs/product/functions/BT-NN-<題>.md` |
+| 画面・帳票ごとの設計（形 3。ID ごとに 1 件 1 文書） | `docs/product/ui/UI-NN-<題>.md`、`docs/product/ui/RP-NN-<題>.md` |
+| 外部 IF ごとの設計（形 3。ID ごとに 1 件 1 文書） | `docs/product/interfaces/IF-NN-<題>.md` |
+| 要求ごとのテスト（形 3） | `docs/product/tests/REQ-NN-<題>-テスト仕様.md` |
 | データ一覧・データ項目・関連 | 製品に1つのデータ設計 |
 | 環境ごとに確かめられること | 製品に1つの環境設計 |
 | 運用・監視・復旧 | 製品に1つの運用手順 |

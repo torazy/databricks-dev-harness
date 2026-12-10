@@ -10,7 +10,7 @@ import process from 'node:process';
 import { createIntake, answerIntake, approveIntake } from '../tools/lib/intake.mjs';
 import { answerAsHuman, approveAsHuman, appendHumanTurn } from './helpers/intake-human.mjs';
 import { runVerdictCommand } from '../tools/lib/verdict.mjs';
-import { createApproval } from '../tools/lib/approval.mjs';
+import { approveViaBoard } from './helpers/approval-route.mjs';
 import { parseFrontmatter, readJson, sha256 } from '../tools/lib/shared.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
 
@@ -54,7 +54,7 @@ async function approvedWithVerdict(t) {
   for (const { ac } of items) await verdict(root, 'check', 'add', '--session', session, '--ac', ac, '--kind', 'bundle-validate', '--', ...fail);
   const baseline = await verdict(root, 'run', '--session', session, '--expect-fail');
   assert.equal(baseline.exitCode, 0, baseline.text);
-  await createApproval(root, { session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
+  await approveViaBoard(root,{ session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
   assert.equal(await sessionField(root, m, 'gate'), 'verdict-contract');
   return { root, m, session };
 }
@@ -199,7 +199,7 @@ async function approvedLegacyWithVerdict(t) {
   for (const { ac } of items) await verdict(root, 'check', 'add', '--session', session, '--ac', ac, '--kind', 'bundle-validate', '--', ...fail);
   const baseline = await verdict(root, 'run', '--session', session, '--expect-fail');
   assert.equal(baseline.exitCode, 0, baseline.text);
-  await createApproval(root, { session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
+  await approveViaBoard(root,{ session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
   return { root, m, session, legacy };
 }
 

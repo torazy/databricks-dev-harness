@@ -28,6 +28,30 @@ if (process.argv[2] === "statusline") {
   await new Promise((done) => process.stdout.write(text ? `${text}\n` : "", done));
   process.exit(0);
 }
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const [action = "context", ...rawArgs] = process.argv.slice(2);
+const options = parseArgs(rawArgs);
+const provider = options.provider || "claude";
+// 入力は、ほかのモジュールを読む前に読む（下の Copilot の後の置き場の見分けで、読み込みより前に抜けるため）。
+let input;
+try { input = await stdinJson(); }
+catch (error) { deny(provider, error.message); process.exit(0); }
+
+// Copilot（CLI・VS Code）は .github/hooks/harness.json（--provider copilot）と .claude/settings.json（--provider claude）の hook を両方走らせる。
+// 後の置き場（.claude 側）と見分けた時（tools/lib/session-usage.mjs の copilotMirroredHook）は、先の置き場が同じ入力で済ませているので、
+// 起動の時・依頼の時・停止は何もせず {} を返して抜ける（文脈・記録・停止時の確認をしない）。道具の前は判定を今のとおり返し、記録の補助だけを書かない。
+// 要約の前・失敗の後は見分けず、今のとおり動く。
+let copilotMirrored = false;
+if (provider === "claude" && process.env.COPILOT_CLI) {
+  try { copilotMirrored = await (await import("./lib/session-usage.mjs")).copilotMirroredHook(root, action, input, { provider }); }
+  catch { copilotMirrored = false; }
+}
+if (copilotMirrored && action !== "policy") {
+  await new Promise((done) => process.stdout.write("{}\n", done));
+  process.exit(0);
+}
+
 const [
   { activeAutoLoop },
   { writeJson, timestamp, parseFrontmatter },
@@ -54,13 +78,12 @@ const [
   import("./lib/document-format.mjs"),
 ]);
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const responseLanguage = "回答・進捗・質問・レビューは日本語。明示的な別言語指定はその出力に限る。コード・ログ・引用は原文。英語の資料やツール出力に合わせて回答言語を変えない。";
 // 依頼の種類ごとの最初の関門（人の判断）。推定だけでは実装の手順書から入って承認を飛ばすことがあるため、短く添える。
 const GATE_HINT = {
   // 小さな修正の依頼にも付くので短く保つ（段 1 の依頼の差し込みの字数を増やさない。tests/route-focus.test.mjs が上限を確かめる）。
   // 承認の基準は intake approve（会話の「いいよ」を承認と読まない）。
-  "product-intent": "最初の関門は「作るもの（要件）の決定」。intake approve まで新機能・API・データ・権限を雛形も含めて実装を始めず、define-work の案で人の判断を待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  "product-intent": "最初の関門は「作るもの（要件）の決定」。intake approve まで新機能・API・データ・権限を雛形も含めて実装を始めず、define-work で問い、答えを待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
   "ui-mock": "最初の関門は「画面の承認」。実際の部品と架空データの試作で承認を得るまで、本番のデータにつながない。",
   "production-deploy": "本番への反映は人が行う。エージェントは dev 環境までを確かめる。",
   "harness-policy-review": "ハーネス本体の変更は、要件・証拠・独立レビューを揃えてから行う。",
@@ -69,8 +92,8 @@ const GATE_HINT = {
 // 関門の名前の最初の 1 文を除く。要件定義・人の承認待ちのまとまりがあり実装・配備の依頼の時は、工程の行の後ろの文（承認の前に実装を始めない。
 // 表示・文言・設定値の小さな修正は直してよい）と重なる最後の 1 文も除く。工程の行が出ない時は GATE_HINT のまま（今の文を変えない）。
 const PHASE_GATE_HINT = {
-  plain: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work の案で人の判断を待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
-  pending: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work の案で人の判断を待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。",
+  plain: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work で問い、答えを待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  pending: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work で問い、答えを待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。",
 };
 // 実装・配備に当たる経路（要件定義・人の承認待ちのまとまりがある時、工程の 1 行に「承認の前に実装を始めない」を付ける。project-phase.mjs の buildNoticeNeeded）。
 // define（要件の相談）と調査・レビューは含めない。mock-ui（画面の試作）も含めない（試作は要件の承認の後に製品のコードに書いてよい）。
@@ -217,13 +240,6 @@ function emitContext(event, message, written) {
   else console.log(text);
 }
 
-const [action = "context", ...rawArgs] = process.argv.slice(2);
-const options = parseArgs(rawArgs);
-const provider = options.provider || "claude";
-let input;
-try { input = await stdinJson(); }
-catch (error) { deny(provider, error.message); process.exit(0); }
-
 if (action === "context") {
   const { message, phaseTimedOut } = await contextMessage();
   // 工程の読み取りが時間切れの時は読み取りが残るので、出力を書き終えてから終わる（書き終えの合図が来なければ 3 秒で終わる）。
@@ -255,7 +271,9 @@ if (action === "context") {
       ? `作業の入口の手がかりはありません。続きの依頼なら該当する作業記録から再開し、新しい依頼なら ${selected.skill} から始める。`
       : `作業の入口の推定: ${selected.id}（skill: ${selected.skill}）。${selected.workload.selectedIds.length ? `対象の種類: ${selected.workload.selectedIds.join(", ")}。` : ""}`;
     // 実装・配備の依頼（関門の案内を付ける依頼のうち BUILD_ROUTES）で要件定義・人の承認待ちのまとまりがある時は、工程の行に「承認の前に実装を始めない」を付ける。
-    const buildRequest = hinted && BUILD_ROUTES.has(selected.id);
+    // 実装か配備かは言い方で選んだ id（承認された要件の無い案件で要件定義へ回す前の id）で決める（回した後も実装の依頼として止めの文を付ける）。
+    const requestedId = selected.heuristicId ?? selected.id;
+    const buildRequest = hinted && BUILD_ROUTES.has(requestedId);
     if (buildRequest) phaseLine = renderLine({ buildRequest });
     // 最初の関門を明示する（推定だけを渡すと、実装の手順書から入って承認を飛ばす）。手がかりの無い続きの依頼には足さない。
     if (hinted && phaseLine && selected.firstGate === "product-intent") {
@@ -265,7 +283,10 @@ if (action === "context") {
       hint += pending ? PHASE_GATE_HINT.pending : PHASE_GATE_HINT.plain;
       // 小さな修正の依頼（build の経路）の差し込みの字数を、工程の行が無い時より増やさない（tests/route-focus.test.mjs の上限）。
       // 工程の行の上限を、案内を詰めて空いた字数（改行の 1 字を除く）にする。要件定義・人の承認待ちのまとまりがある時は実装を止める文が要るので 120 字のまま。
-      if (!pending && selected.id === "build") phaseLine = renderLine({ buildRequest, limit: length(GATE_HINT["product-intent"]) - length(PHASE_GATE_HINT.plain) - 1 });
+      // 実装の依頼を要件定義へ回した時は、入口の推定の文が build の時より長い分も詰める（差し込みの字数を build の時より増やさない）。
+      const longerHead = requestedId === selected.id ? 0
+        : Math.max(0, length(`${selected.id}${selected.skill}`) - length(`${requestedId}${selected.heuristicSkill ?? ""}`));
+      if (!pending && requestedId === "build") phaseLine = renderLine({ buildRequest, limit: length(GATE_HINT["product-intent"]) - length(PHASE_GATE_HINT.plain) - 1 - longerHead });
     } else if (hinted) hint += GATE_HINT[selected.firstGate] ?? "";
     // 配備に関わる依頼では、基盤の決め事の有無を知らせる。
     if (selected.id === "release") hint += `${await platformStatusLine(root).catch(() => "")}。`;
@@ -279,7 +300,8 @@ if (action === "context") {
   // 判定は tools/lib/hook-policy.mjs（関門と今の細かい判定を両方かけて厳しい方。大きさの上限の外は締め切り付き。配備の記録は最終が通す時だけ）。
   // 判定の全体を子プロセスで走らせ、hook の起動から時間の予算（POLICY_BUDGET_MS）を過ぎたら子を kill して deny。
   // 判定より先に、会話の記録の場所と時刻だけを残す（deny の時も残る。本文は残さない。失敗は中で握りつぶす）。
-  await recordConversationPointer(root, input);
+  // Copilot の後の置き場（.claude 側）では、場所と下の記録の補助を書かない（先の置き場が同じ操作を記録済み）。判定は今のとおり返す。
+  if (!copilotMirrored) await recordConversationPointer(root, input);
   const decision = await policyWithinBudget(root, input, { judge });
   for (const warning of decision.warnings) console.error(warning);
   if (decision.action === "deny") deny(provider, decision.reason);
@@ -288,7 +310,7 @@ if (action === "context") {
     // 承認を求めた（ask）操作も、人が許可すれば走るので、作業の記録の補助は通す時と同じく残す。
     // 記録の補助は予算の外なので、hook の起動から RECORD_DEADLINE_MS を締め切りにする（過ぎたら始めず、Git・lock の待ち・ループも打ち切る）。
     const records = { deadline: Date.now() + RECORD_DEADLINE_MS - performance.now() };
-    try {
+    if (!copilotMirrored) try {
       // 応答の最初のツールの前に、Gitの差分の基準を覚える（シェルでの改名・移動・一括置換も終了時に数えるため）。
       await trackBaseline(root, input, records);
       await trackEdits(root, input, decision.tool, decision.targets, records);
@@ -343,7 +365,7 @@ if (action === "context") {
   try {
     const { stopGuidance } = await import("./lib/session-usage.mjs");
     const remaining = STOP_HOOK_BUDGET_MS - performance.now() - 500;
-    guidance = await stopGuidance(root, input, { blocking, provider, decisionStats, deadline: Date.now() + Math.max(0, Math.min(1500, remaining)) });
+    guidance = await stopGuidance(root, input, { blocking, blockReason: blocking ? reasons.join("\n\n") : null, provider, decisionStats, deadline: Date.now() + Math.max(0, Math.min(1500, remaining)) });
   } catch { guidance = null; }
   console.log(blocking ? JSON.stringify({ decision: "block", reason: reasons.join("\n\n") })
     : guidance ? JSON.stringify({ systemMessage: guidance }) : "{}");

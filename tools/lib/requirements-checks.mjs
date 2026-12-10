@@ -8,7 +8,8 @@
 //   form3-grammar              形 3 の文書の形の検査（document-shape.mjs）の error。受入条件の節の外の行頭の ID など
 //   undecided-without-issue    表の行のセル（出どころの列を除く）に未定・未確認・確認中・仮の答え・仮定・TBD があるのに、
 //                              その行が開いている未決を指していない（未決の文書と回答の記録は見ない。回答の記録は人の答えの原文を
-//                              足すだけで直せないため。答えの「未定」は反映の点検と未決で扱う）
+//                              足すだけで直せないため。答えの「未定」は反映の点検と未決で扱う）。1 件 1 文書（要求の文書）は
+//                              front matter の欄を表の行のセルと同じに見る
 //   ai-proposal-agreed         要求・業務の決まり・非機能の行で、出どころが AI の提案（か仮定）だけなのに状態が「合意」。
 //                              出どころの括弧の外に 依頼 か問いの ID（Q-NN）が無ければ AI の提案だけと見る（空・未確定・なし・不明・調査も）。
 //                              ただし画面の印で確かめた行（screenMarkState の confirmed）で、出どころの列に、数えた ○ の
@@ -35,6 +36,18 @@
 //                              （下の「反映の点検の範囲」）
 //   unknown-unit-in-approval   未決の承認の列のまとまり名が、まとまりに無い
 //   unknown-answerer           未決・例・非機能の答える人（と相談先の括弧）が、00-製品 の答える人の表に無い
+//   template-row-left          雛形の行の残り（ID か先頭の列が「未確定」の行。00-製品 の「背景と目的」「範囲」「利用者と関係者」の節が
+//                              「未確定」のまま。1 件 1 文書の front matter の欄が「未確定」のまま。受入条件の本文が「未確定」のまま）。
+//                              templateGaps の templateRows（承認の止めにも同じ物を数える）
+//   non-functional-aspect-uncovered  非機能の観点（NON_FUNCTIONAL_ASPECTS）のどれかに、ID のある行で、値（測れる文）・「該当なし（理由）」・
+//                              未決の ID のどれかを持つ物が無い。templateGaps の uncoveredAspects
+//   heavy-aspect-provisional   重い観点（HEAVY_NON_FUNCTIONAL_ASPECTS）の行に、AI の仮の答え（出どころが AI の側で、合意でない値。
+//                              「該当なし（理由）」も含む）がある。
+//                              templateGaps の heavyAspectProvisional（重い観点は未決にして仮の答えを置かない）
+//   requirement-unit-invalid   要求の文書の まとまり の欄が無いか、まとまりの文書の題に無い名前（モデルの warnings の
+//                              id-document-owner-missing・id-document-unit-unknown）
+//   requirement-function-mismatch  要求が、要求の文書の 機能 の欄と 21 の機能の行の 要求 の列（旧い組）の両方に現れ、機能の組が違う
+//                              （21 の列に無い要求は比べない）
 // 追跡（requirement-* ・ function-* ・ screen-* ・ data-* ・ rule-*）は、段 3 は全部を見る。段 2 は、要求の 2 つと業務の決まりを
 // 「重要な要求」（requirementCriticality）とそれにつながる行だけ見る。機能・画面・データの 3 つは、つながる先が無いこと自体が
 // 抜けなので、段 2 でも全部を見る。
@@ -87,15 +100,18 @@ import { createHash } from 'node:crypto';
 import { documentFormat } from './document-format.mjs';
 import { FORMAT3_DIRECTORY, markdownLines, productDocumentShape } from './document-shape.mjs';
 import { compareCodePoints, compareIds, parseRelationCell, parseRespondent } from './requirements-model.mjs';
-import { isAiAdded, isFunctionalRequirement, isOpenIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
+import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, isAiAdded, isFunctionalRequirement, isOpenIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
 import { ASK_PREFIX, NO_TEXT_ANSWER, UNDECIDED_ANSWER_TERMS, UNKNOWN_ANSWER, askAnswer } from './requirements-answer-words.mjs';
 
 export const CHECK_ERROR_CODES = Object.freeze([
   'duplicate-id', 'undefined-reference', 'form3-grammar', 'undecided-without-issue', 'ai-proposal-agreed', 'issue-without-decider',
   'requirement-without-function', 'function-without-requirement', 'screen-without-function', 'data-without-function',
   'requirement-without-acceptance', 'rule-without-acceptance', 'heavy-issue-not-stopping', 'answer-not-reflected',
-  'unknown-unit-in-approval', 'unknown-answerer',
+  'unknown-unit-in-approval', 'unknown-answerer', 'template-row-left', 'non-functional-aspect-uncovered', 'heavy-aspect-provisional',
+  'requirement-unit-invalid', 'requirement-function-mismatch',
 ]);
+// 要求の文書の属する先の誤り（モデルの warnings の code）。点検は失敗（requirement-unit-invalid）にする。
+const UNIT_WARNINGS = Object.freeze(['id-document-owner-missing', 'id-document-unit-unknown']);
 export const CHECK_NOTICE_CODES = Object.freeze(['unconfirmed-light-assumption', 'issue-after-prototype', 'model-warning', 'acceptance-pending', 'approval-unreadable']);
 export const REQUIREMENT_TIERS = Object.freeze([2, 3]);
 // 決まっていないことを表す語（表の行のセルで探す）。「未確定」は雛形の空欄の印なので入れない。
@@ -614,6 +630,21 @@ export function checkRequirements({ files, model, tier, answerImportRecord = nul
       fail('undecided-without-issue', table.document, row.line, id, `「${[...new Set(words)].join('」「')}」があるのに、開いている未決（ISS）を指していない: ${row.cells[0]}`);
     }
   }
+  // 1 件 1 文書（要求の文書）の欄も、表の行と同じに見る（欄は表の行の列と同じ名前。場所は最初に語のあった欄の行）。
+  for (const { definition, document } of idDocumentDefinitions(model)) {
+    const words = [];
+    let line = null;
+    for (const [name, text] of Object.entries(definition.columns)) {
+      if (name === SOURCE_COLUMN) continue;
+      const match = UNDECIDED_WORDS.exec(text);
+      if (!match) continue;
+      words.push(match[0]);
+      line ??= document.fieldLines?.[name] ?? definition.line;
+    }
+    if (!words.length) continue;
+    if (Object.values(definition.columns).some(text => parseRelationCell(text, ['ISS']).some(reference => isOpenIssue(issueById.get(reference.id))))) continue;
+    fail('undecided-without-issue', document.path, line, definition.id, `「${[...new Set(words)].join('」「')}」があるのに、開いている未決（ISS）を指していない: ${definition.name}`);
+  }
 
   // 4. AI の提案だけなのに合意。
   for (const definition of definitions) {
@@ -772,6 +803,12 @@ export function checkRequirements({ files, model, tier, answerImportRecord = nul
     }
   }
 
+  // 9. 雛形の残り・非機能の観点（templateGaps。承認の止めと同じ物）。答える人の無い未決は 5 の unknown-answerer が失敗にする。
+  const gaps = templateGaps(model);
+  for (const row of gaps.templateRows) fail('template-row-left', row.document, row.line, row.id, row.detail);
+  for (const row of gaps.uncoveredAspects) fail('non-functional-aspect-uncovered', row.document, row.line, null, row.detail);
+  for (const row of gaps.heavyAspectProvisional) fail('heavy-aspect-provisional', row.document, row.line, row.id, row.detail);
+
   // 知らせ。
   for (const definition of definitions) {
     if (!['REQ', 'BR', 'NF'].includes(definition.kind) || !adopted(definition) || definition.status === AGREED || !isAiAdded(definition.source)) continue;
@@ -789,7 +826,18 @@ export function checkRequirements({ files, model, tier, answerImportRecord = nul
         `承認の列が${issue.approval.text === '' ? '空' : `「${issue.approval.text}」`}で、止める（まとまり名）・止める（全部）・止めない のどれとしても読めない。直すまで、${units.length ? `まとまり（${units.join('、')}）` : 'すべてのまとまり'}の承認の 1 枚は承認できない`);
     }
   }
-  for (const warning of model.warnings) notice('model-warning', warning.document, null, null, `${warning.code}: ${warning.missing}`);
+  // 要求の文書の属する先（まとまり）が無い・まとまりに無い名前は失敗にする（受入条件の読み手と同じ規則で「属する」を決めるため）。
+  for (const warning of model.warnings) {
+    if (UNIT_WARNINGS.includes(warning.code)) fail('requirement-unit-invalid', warning.document, null, null, `${warning.code}: ${warning.missing}（要求の文書の まとまり の欄を、まとまりの文書の題と同じにする）`);
+    else notice('model-warning', warning.document, null, null, `${warning.code}: ${warning.missing}`);
+  }
+  // 要求 → 機能の結び付きが、要求の文書の 機能 の欄と 21 の機能の行の 要求 の列（旧い組）の両方にあって、機能の組が違う。
+  for (const [id, link] of Object.entries(model.functionLinks ?? {}).sort((a, b) => compareIds(a[0], b[0]))) {
+    if (!link.document.length || !link.table.length) continue;
+    if (link.document.join('\u0000') === link.table.join('\u0000')) continue;
+    fail('requirement-function-mismatch', link.documentPath, link.line, id,
+      `要求 ${id} の機能が、要求の文書の 機能 の欄（${link.document.join('、')}）と 21 の機能の行の 要求 の列（${link.table.join('、')}）で違う。どちらかに揃える（21 の列を外して要求の文書だけにしてもよい）`);
+  }
 
   errors.sort(compareEntries(CHECK_ERROR_CODES));
   notices.sort(compareEntries(CHECK_NOTICE_CODES));
@@ -958,12 +1006,162 @@ export function screenAnswerLookup(model, verified = []) {
     && answerer !== null && textOf(answer.answeredBy) === answerer);
 }
 
+// ---- 雛形の残りと非機能の観点 ----
+const TEMPLATE_MARK = '未確定';
+// 00-製品 の、雛形のまま残してはいけない節。
+export const PRODUCT_REQUIRED_SECTIONS = Object.freeze(['背景と目的', '範囲', '利用者と関係者']);
+const NOT_APPLICABLE = /^該当なし[（(]\s*\S[^]*[）)]$/;
+const idCellIndex = header => header.findIndex(cell => cell === 'ID' || cell.endsWith('ID'));
+const isIdCell = text => /^[A-Z]+-\d+$/.test(String(text ?? '').trim());
+const nonFunctionalTable = table => table.section?.h2 === '非機能' && idCellIndex(table.header) >= 0;
+// 1 件 1 文書（front matter の欄の行を持つ文書）と、その文書が定義した 1 件（重複で別の場所の定義になった物は除く）。文書のパスの順。
+function idDocumentDefinitions(model) {
+  return model.documents.filter(document => document.fieldLines && document.id)
+    .map(document => ({ document, definition: model.definitions[document.id] }))
+    .filter(({ document, definition }) => definition && definition.document === document.path)
+    .sort((a, b) => compareCodePoints(a.document.path, b.document.path));
+}
+// 受入条件の本文が雛形の「未確定」のまま（「- AC-NN: 未確定（要求: …）」）。
+const TEMPLATE_ACCEPTANCE = /^未確定(?:\s*[（(]|$)/;
+
+/**
+ * 雛形の残り・覆っていない非機能の観点・重い観点の仮の答え・答える人の無い未決（純粋な関数）。
+ * 点検（checkRequirements）と承認の止め（approvalBlockers）が同じ物を数える。
+ * @param {object} model  parseRequirementSet の結果
+ * @returns {{ templateRows: Gap[], uncoveredAspects: Gap[], heavyAspectProvisional: Gap[], answererMissing: Gap[] }}
+ *   Gap は { id, document, line, detail }（id は行の ID か観点の名前。無ければ null）。
+ */
+export function templateGaps(model) {
+  if (!model || !model.definitions) throw new TypeError('templateGaps の model は parseRequirementSet の結果です。');
+  const partByDocument = new Map(model.documents.map(document => [document.path, document.part]));
+  const gap = (id, document, line, detail) => ({ id, document: document ?? null, line: line ?? null, detail });
+  const templateRows = [], uncoveredAspects = [], heavyAspectProvisional = [], answererMissing = [];
+  // (a) 雛形の行の残り: ID の列か先頭の列が「未確定」の行（回答の記録は除く）。観点の行は (b) で数える（2 重に数えない）。
+  for (const table of model.tables ?? []) {
+    if (partByDocument.get(table.document) === '回答の記録') continue;
+    const idIndex = idCellIndex(table.header);
+    const aspectIndex = nonFunctionalTable(table) ? table.header.indexOf('観点') : -1;
+    for (const row of table.rows) {
+      const first = String(row.cells[0] ?? '').trim(), idText = idIndex >= 0 ? String(row.cells[idIndex] ?? '').trim() : null;
+      if (first !== TEMPLATE_MARK && idText !== TEMPLATE_MARK) continue;
+      if (aspectIndex >= 0 && NON_FUNCTIONAL_ASPECTS.includes(String(row.cells[aspectIndex] ?? '').trim())) continue;
+      templateRows.push(gap(isIdCell(idText) ? idText : null, table.document, row.line,
+        `雛形の行が「${TEMPLATE_MARK}」のまま残っている（${table.section?.h2 ?? '—'} の表: ${row.cells.join(' | ')}）`));
+    }
+  }
+  // 1 件 1 文書の front matter の欄が「未確定」のまま（要求の文書の 目標・優先度 など。表の行の列と同じに見る）。
+  for (const { definition, document } of idDocumentDefinitions(model)) {
+    for (const [name, text] of Object.entries(definition.columns)) {
+      if (String(text ?? '').trim() !== TEMPLATE_MARK) continue;
+      templateRows.push(gap(definition.id, document.path, document.fieldLines?.[name] ?? definition.line,
+        `雛形の欄が「${TEMPLATE_MARK}」のまま残っている（${definition.id} の ${name}）`));
+    }
+  }
+  // 受入条件の本文が雛形の「未確定」のまま。
+  for (const definition of Object.values(model.definitions).filter(item => item.kind === 'AC').sort((a, b) => compareIds(a.id, b.id))) {
+    if (!TEMPLATE_ACCEPTANCE.test(String(definition.body ?? '').trim())) continue;
+    templateRows.push(gap(definition.id, definition.document, definition.line, `受入条件の本文が雛形の「${TEMPLATE_MARK}」のまま残っている（${definition.id}: ${definition.body}）`));
+  }
+  // 00-製品 の節（背景と目的・範囲・利用者と関係者）が「未確定」のまま。
+  const product = model.documents.find(document => document.part === '製品');
+  if (product) {
+    for (const heading of PRODUCT_REQUIRED_SECTIONS) {
+      const headingLine = (model.prose ?? []).find(entry => entry.document === product.path && entry.section?.h2 === heading && entry.text === heading);
+      if (!headingLine) continue;
+      const text = (model.prose ?? []).filter(entry => entry.document === product.path && entry.section?.h2 === heading && entry.line !== headingLine.line)
+        .map(entry => entry.text.trim()).filter(value => value && value !== TEMPLATE_MARK);
+      const rows = (model.tables ?? []).filter(table => table.document === product.path && table.section?.h2 === heading)
+        .flatMap(table => table.rows).filter(row => !row.cells.every(cell => EMPTY.test(String(cell).trim())) && String(row.cells[0] ?? '').trim() !== TEMPLATE_MARK);
+      if (!text.length && !rows.length) templateRows.push(gap(null, product.path, headingLine.line, `00-製品 の「${heading}」の節が「${TEMPLATE_MARK}」のまま（中身が無い）`));
+    }
+  }
+  // (b) 非機能の観点の被覆。重い観点は、AI の仮の答えを置かない。
+  const overall = model.documents.find(document => document.part === '全体');
+  const tables = (model.tables ?? []).filter(table => nonFunctionalTable(table) && table.header.includes('観点'));
+  const issueIds = new Set(model.issues.map(issue => issue.id));
+  for (const aspect of NON_FUNCTIONAL_ASPECTS) {
+    const rows = tables.flatMap(table => table.rows.filter(row => String(row.cells[table.header.indexOf('観点')] ?? '').trim() === aspect).map(row => ({ table, row })));
+    let covered = false;
+    for (const { table, row } of rows) {
+      const cell = name => { const index = table.header.indexOf(name); return index < 0 ? '' : String(row.cells[index] ?? '').trim(); };
+      const id = String(row.cells[idCellIndex(table.header)] ?? '').trim();
+      if (!isIdCell(id) || CLOSED_ROW.test(cell('状態'))) continue;
+      const value = cell('値');
+      const notApplicable = NOT_APPLICABLE.test(value);
+      const concrete = !notApplicable && !EMPTY.test(value) && !/^該当なし/.test(value) && !UNDECIDED_WORDS.test(value);
+      const issues = parseRelationCell(cell('未決'), ['ISS']).map(reference => reference.id).filter(issueId => issueIds.has(issueId));
+      if (notApplicable || concrete || issues.length) covered = true;
+      // 「該当なし（理由）」も、AI が置いた物は仮の答えに数える（重い観点を外すかは答える人が決める）。人が答えた「該当なし」は止めない。
+      if (HEAVY_NON_FUNCTIONAL_ASPECTS.includes(aspect) && (concrete || notApplicable) && isAiAdded(cell(SOURCE_COLUMN)) && cell('状態') !== AGREED) {
+        heavyAspectProvisional.push(gap(id, table.document, row.line, `重い観点「${aspect}」の行に AI の仮の答え「${value}」がある（重い観点は値を空にして未決にし、答える人の画面で聞く）`));
+      }
+    }
+    if (!covered) {
+      const place = rows[0] ?? null;
+      uncoveredAspects.push(gap(aspect, place?.table.document ?? overall?.path ?? null, place?.row.line ?? null,
+        `非機能の観点「${aspect}」に、ID のある行で値（測れる文）・「該当なし（理由）」・未決の ID のどれかを持つ物が無い${tables.length ? '' : '（非機能の表に「観点」の列が無い。雛形の観点ごとの行を足す）'}`));
+    }
+  }
+  // (c) 答える人が「未確定」か空の、開いた未決（人として扱わず、回答の画面を作らない）。
+  for (const issue of model.issues) {
+    if (isOpenIssue(issue) && issue.answerer.name === null) answererMissing.push(gap(issue.id, issue.document, issue.line, `未決の答える人が「${issue.answerer.text || '空'}」（00-製品 の答える人の表の人を書く）`));
+  }
+  return { templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing };
+}
+
+// templateGaps の 4 つの一覧と、点検の code の対応（AI が埋める物。requirements-next-steps.mjs の AI_FILL_CODES と同じ 4 つ）。
+export const AI_FILL_GAP_CODES = Object.freeze({
+  templateRows: 'template-row-left', uncoveredAspects: 'non-functional-aspect-uncovered', heavyAspectProvisional: 'heavy-aspect-provisional', answererMissing: 'unknown-answerer',
+});
+
+/**
+ * まとまり 1 つに数える AI が埋める物（templateGaps をまとまりに割り当てた物。純粋な関数）。承認の止め（approvalBlockers）と
+ * 回答の画面の止め（answerScreenHolds）が同じ判定を使う。
+ * まとまりの文書の雛形の行は、そのまとまりの物だけを数える（共有の正本の行と非機能は製品に 1 組なので、どのまとまりにも数える）。
+ * 1 件 1 文書（要求の文書。欄・業務での使われ方の行・受入条件の本文）は、属する先（front matter の まとまり）がこのまとまりの物だけを数える。
+ * @returns {{ templateRows: Gap[], uncoveredAspects: Gap[], heavyAspectProvisional: Gap[], answererMissing: Gap[] }}
+ */
+export function unitFillGaps(model, unit, gaps = templateGaps(model)) {
+  const unitPath = model.units.find(entry => entry.name === unit)?.path ?? null;
+  const unitDocuments = new Set(model.documents.filter(document => document.unit).map(document => document.path));
+  // 属する先が無い・空・まとまりの一覧に無い名前の文書（属する先の欄を持たない種類も）は、どこにも結ばない物と同じく全部のまとまりに数える。
+  const unitNameSet = new Set(model.units.map(entry => entry.name));
+  const ownerByDocument = new Map(model.documents.filter(document => document.fieldLines).map(document => [document.path, document.owner ?? null]));
+  const ownedBy = path => { const owner = ownerByDocument.get(path); return owner && unitNameSet.has(owner) ? owner : null; };
+  const reaches = issue => { if (!issue) return true; const units = issueUnits(model, issue.id); return !units.length || units.includes(unit); };
+  const templateRows = gaps.templateRows.filter(row => (ownerByDocument.has(row.document) ? (ownedBy(row.document) ?? unit) === unit
+    : !unitDocuments.has(row.document) || row.document === unitPath));
+  const answererMissing = gaps.answererMissing.filter(row => reaches(model.issues.find(issue => issue.id === row.id)));
+  return { templateRows, uncoveredAspects: gaps.uncoveredAspects, heavyAspectProvisional: gaps.heavyAspectProvisional, answererMissing };
+}
+
+/**
+ * 回答の画面の止め（純粋な関数）。AI が埋める物（templateGaps の 4 つ）が残るまとまりの問いは、回答の画面に出さない。
+ * まとまりへの割り当ては承認の止めと同じ unitFillGaps（共有の文書の物は全部のまとまりに数えるので、全部のまとまりが止まる）。
+ * まとまりの無い組で AI が埋める物が残る時も全部止める。
+ * @returns {{ total: number, counts: Record<string, number>, units: { unit: string, total: number, counts: Record<string, number> }[], held: Set<string>, all: boolean }}
+ *   total・counts は組の全体の件数（code → 件数。0 件の code は書かない）。held は止まったまとまりの名前。all は全部止まるか。
+ */
+export function answerScreenHolds(model) {
+  const gaps = templateGaps(model);
+  const countsOf = lists => Object.fromEntries(Object.entries(AI_FILL_GAP_CODES).filter(([key]) => lists[key].length).map(([key, code]) => [code, lists[key].length]));
+  const sum = counts => Object.values(counts).reduce((total, value) => total + value, 0);
+  const counts = countsOf(gaps);
+  const total = sum(counts);
+  const units = model.units.map(entry => { const unitCounts = countsOf(unitFillGaps(model, entry.name, gaps)); return { unit: entry.name, total: sum(unitCounts), counts: unitCounts }; })
+    .filter(entry => entry.total > 0);
+  const held = new Set(units.map(entry => entry.unit));
+  const all = total > 0 && (model.units.length === 0 || held.size === model.units.length);
+  return { total, counts, units, held, all };
+}
+
 /**
  * まとまり 1 つの承認を止める物を数える（純粋な関数）。
  * @param {{ model: object, verified: { document: string, start: number, end: number }[], unit: string }} input
  *   verified は checkAnswerImports の verified。unit はまとまりの名前（model.units の name）。
  * @returns {{ unit: string, stopping: Blocker[], unreadable: Blocker[], heavyWithoutScreen: Blocker[], unmarkedHeavy: Blocker[],
- *   lightUnconfirmed: string[], canApprove: boolean }}  Blocker は { id, document, line, detail }。並びは ID の順。
+ *   lightUnconfirmed: string[], templateRows: Blocker[], uncoveredAspects: Blocker[], heavyAspectProvisional: Blocker[], answererMissing: Blocker[],
+ *   canApprove: boolean }}  Blocker は { id, document, line, detail }。並びは ID の順（templateGaps の 4 つは templateGaps の順）。
  */
 export function approvalBlockers({ model, verified = [], unit } = {}) {
   if (!model || !model.definitions) throw new TypeError('approvalBlockers の model は parseRequirementSet の結果です。');
@@ -1020,9 +1218,14 @@ export function approvalBlockers({ model, verified = [], unit } = {}) {
   lightUnconfirmed.sort(compareIds);
   // 軽い未決なのに承認の列が止める物（stopping のうち。止めを増やすのは AI の判断なので失敗にしない）。
   const lightStopping = stopping.filter(row => lightApartFromStop(model, row.id)).map(row => row.id);
+  // 雛形の残り・覆っていない非機能の観点・重い観点の仮の答え・答える人の無い未決（点検と同じ templateGaps。まとまりへの割り当ては
+  // unitFillGaps。回答の画面の止め answerScreenHolds も同じ関数を使う）。
+  const { templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing } = unitFillGaps(model, unit);
   return {
     unit, stopping, unreadable, heavyWithoutScreen, unmarkedHeavy, laterUnconfirmed, lightUnconfirmed, lightStopping,
-    canApprove: !stopping.length && !unreadable.length && !heavyWithoutScreen.length && !unmarkedHeavy.length && !laterUnconfirmed.length,
+    templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing,
+    canApprove: !stopping.length && !unreadable.length && !heavyWithoutScreen.length && !unmarkedHeavy.length && !laterUnconfirmed.length
+      && !templateRows.length && !uncoveredAspects.length && !heavyAspectProvisional.length && !answererMissing.length,
   };
 }
 

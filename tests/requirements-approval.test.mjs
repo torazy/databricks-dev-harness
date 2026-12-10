@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import process from 'node:process';
@@ -19,15 +19,23 @@ import {
 } from '../tools/lib/requirements-approval.mjs';
 import { REQUIREMENTS_SET_FILES } from '../tools/lib/product-documents.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
-import { rowWeight, unitsOf } from '../tools/lib/requirements-weight.mjs';
+import { readRequirementAcceptance } from '../tools/lib/requirement-acceptance.mjs';
+import { NON_FUNCTIONAL_ASPECTS, rowWeight, unitsOf } from '../tools/lib/requirements-weight.mjs';
 import { addIntakeQuestion, createIntake, undecidedAnswers } from '../tools/lib/intake.mjs';
 import { runVerdictCommand, frozenVerdictArtifacts } from '../tools/lib/verdict.mjs';
+import { approveViaBoard } from './helpers/approval-route.mjs';
+import { buildDecisionPage, writeDecisionPage } from '../tools/lib/decision-page.mjs';
 import { createApproval } from '../tools/lib/approval.mjs';
+import { AUTONOMOUS_ENV_KEYS } from '../tools/lib/human-route.mjs';
+import { requirementScopePlan, scopeItemId } from '../tools/lib/requirement-scope.mjs';
+import { appendHumanTurn } from './helpers/intake-human.mjs';
+import { createTask } from '../tools/lib/tasks.mjs';
+import { addSessionDesign } from '../tools/lib/session-designs.mjs';
 import { validateSchema } from '../tools/lib/schema.mjs';
 import { commandGate } from '../tools/lib/hook-policy.mjs';
 import { productEditDenial } from '../tools/lib/edit-records.mjs';
 import { readJson } from '../tools/lib/shared.mjs';
-import { answerAsHuman, approveAsHuman } from './helpers/intake-human.mjs';
+import { answerAsHuman, approveAsHuman, fillRequirementTemplate, withoutIntakeIssueRows } from './helpers/intake-human.mjs';
 import { withMarkPrints } from './helpers/mark-prints.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
 
@@ -42,8 +50,13 @@ const ISSUE_ROW = '| 一覧の並び | ISS-01 | 止めない | 戻せる | 受�
 const EXAMPLE_HEADER = '| 場面 | 例ID | 答える人 | 種類 | 起きることの候補 | 人の答え | 出どころ | 決まり | 未決 |\n|---|---|---|---|---|---|---|---|---|\n';
 const SCREEN_COLUMNS = '| 質問 | ID | 答え（原文） | 答えた人 | 未決 | 版 | 書き出し | 経路 | 印 |\n|---|---|---|---|---|---|---|---|---|\n';
 
+// 非機能の 12 の観点を覆う行（観点を覆わない組は承認を止めるので、合成の組は観点ごとに「該当なし（理由）」を人の答えで持つ）。
+const ASPECT_TABLE = `| 決めること | 非機能ID | 観点 | 値 | 答える人 | 状態 | 出どころ | 要求 | 未決 |\n|---|---|---|---|---|---|---|---|---|\n${NON_FUNCTIONAL_ASPECTS
+  .map((aspect, index) => `| ${aspect}の扱い | NF-${81 + index} | ${aspect} | 該当なし（合成の試験の材料） | 依頼者 | 合意 | 依頼 | — | — |`).join('\n')}\n`;
+const aspectsOnly = () => `${front('全体')}# 全体に関わること\n\n## 非機能\n\n${ASPECT_TABLE}`;
 function baseFiles() {
   return {
+    '02-全体に関わること.md': aspectsOnly(),
     '00-製品.md': `${front('製品')}# 試験の製品 — 製品\n\n## 答える人\n\n| 呼び名 | 誰か | 主に読むまとまり |\n|---|---|---|\n| 依頼者 | 社長 | 在庫 |\n| 受注担当 | 注文を受ける人 | 在庫、出荷 |\n\n## まとまりと順番\n\n| 順番 | まとまり | 先に要るもの | 担当 | 未決 |\n|---|---|---|---|---|\n| 1 | 在庫 | — | 受注担当 | — |\n| 2 | 出荷 | 在庫 | 受注担当 | — |\n`,
     '01-回答の記録.md': `${front('回答の記録')}# 回答の記録\n\n## 答えの原文\n\n| 質問 | ID | 答え（原文） | 答えた人 | 未決 |\n|---|---|---|---|---|\n| 何を作るか | Q-01 | 在庫の引き当て | 依頼者 | — |\n`,
     '10-在庫.md': `${front('まとまり')}# 在庫\n\n## 要求\n\n| 要求 | 要求ID | 種類 | 優先度 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|---|\n| 在庫を引き当てる | REQ-01 | 機能 | 必須 | 合意 | 依頼 | — |\n\n## 業務の決まり\n\n| 決まり | 決まりID | 要求 | 出どころ | 状態 | 未決 |\n|---|---|---|---|---|---|\n| 在庫が足りなければ受け付けない | BR-01 | REQ-01 | 依頼 | 合意 | — |\n\n## 受入条件\n\n- AC-01: 在庫が足りない注文を断る（要求: REQ-01）（決まり: BR-01）\n`,
@@ -174,7 +187,7 @@ test('承認の止め: AI が足した重い行は、合意でも照合の通っ
 const OVERALL_RULE = '| 取消は当日だけ受け付ける | BR-09 | — | 合意 | AI の提案 | — |';
 const OVERALL_NF = '| 注文を見られる人 | NF-09 | セキュリティ | 受注担当だけ | 依頼者 | 合意 | AI の提案 | — | — | — |';
 const overall = (rule = OVERALL_RULE, nf = OVERALL_NF) => `${front('全体')}# 全体に関わること\n\n## 業務の決まり\n\n| 決まり | 決まりID | 要求 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|\n${rule}\n\n## 非機能\n\n`
-  + `| 決めること | 非機能ID | 大項目 | 値 | 答える人 | 状態 | 出どころ | 要求 | 確かめ方 | 未決 |\n|---|---|---|---|---|---|---|---|---|---|\n${nf}\n`;
+  + `| 決めること | 非機能ID | 大項目 | 値 | 答える人 | 状態 | 出どころ | 要求 | 確かめ方 | 未決 |\n|---|---|---|---|---|---|---|---|---|---|\n${nf}\n\n${ASPECT_TABLE}`;
 
 test('承認の止め: どのまとまりにも結ばない共有の正本の重い行（AI が足した業務の決まり・非機能）は、全部のまとまりの承認で数え、○ で外れる', () => {
   const files = { ...baseFiles(), '02-全体に関わること.md': overall() };
@@ -990,9 +1003,13 @@ const TEMPLATE_ISSUE_ROW = /^\| 未確定 \| 未確定 \|.*\|$/m;
 // 雛形の未決の表の空の行を、在庫の要求（REQ-01）と出荷の要求（REQ-02）に結ぶ軽い未決 2 件に置き換える。
 async function writeIssues(root, { first = ISSUE_ROW } = {}) {
   const path = join(root, ISSUES);
-  const text = await readFile(path, 'utf8');
+  // intake create が依頼の問いから立てた未決の行は、この試験の材料では使わない（依頼の問いは会話の intake answer で答える）ので消し、
+  // 合成の未決 2 件を表の先頭に置く（雛形の未決の行は intake create が依頼の問いの行に置き換える）。
+  const text = withoutIntakeIssueRows(await readFile(path, 'utf8'));
   const second = '| 出荷の締め | ISS-02 | 止めない | 戻せる | 受注担当 | 試作を見て | 締めが遅れる | A: 夕方 B: 昼 | 受注担当 | A。いつもの時刻 | 試作の前 | REQ-02 | 未決 |';
-  const next = TEMPLATE_ISSUE_ROW.test(text) ? text.replace(TEMPLATE_ISSUE_ROW, `${first}\n${second}`) : text.replace(/^\| 一覧の並び \| ISS-01 \|.*$/m, first);
+  const next = TEMPLATE_ISSUE_ROW.test(text) ? text.replace(TEMPLATE_ISSUE_ROW, `${first}\n${second}`)
+    : /^\| 一覧の並び \| ISS-01 \|/m.test(text) ? text.replace(/^\| 一覧の並び \| ISS-01 \|.*$/m, first)
+    : text.replace(/^(\| 決めること \|[^\n]*\n\|[-|]+\|\n)/m, `$1${first}\n${second}\n`);
   assert.ok(next.includes(first));
   await writeFile(path, next);
 }
@@ -1002,12 +1019,13 @@ async function useIssueHeader(root) {
   const text = await readFile(path, 'utf8');
   await writeFile(path, text.replace(/^\| 決めること \|[^\n]*\n\|[-|]+\|\n/m, ISSUE_HEADER));
 }
-async function twoUnits(t) {
+async function twoUnits(t, { fill = true } = {}) {
   const root = await project(t);
   const stock = await create(root, '在庫');
   const ship = await create(root, '出荷');
   await useIssueHeader(root);
   await writeIssues(root);
+  if (fill) await fillRequirementTemplate(root);
   await answerAll(root, stock);
   return { root, stock, ship };
 }
@@ -1047,31 +1065,55 @@ test('intake approve（段 2）: 承認を止める未決が残れば受領証�
 });
 
 test('雛形から作った組: 業務の決まりに結ぶ例は重いと判定されて承認を止め、出どころを「未確定」のまま残した業務の決まりも止める', async t => {
-  const { root, stock } = await twoUnits(t);
+  const { root, stock } = await twoUnits(t, { fill: false });
   const unitPath = join(root, stock.artifacts.requirementPath);
   const examplesPath = join(root, 'docs/product/requirements/24-確かめる例.md');
   const unitText = await readFile(unitPath, 'utf8');
-  const reqId = unitText.match(/^\| 未確定 \| (REQ-\d+) \|/m)?.[1];
-  assert.ok(reqId, '材料の前提: 雛形の要求の行に ID がある');
-  // 雛形の業務の決まりの空の行に ID と要求を書き、出どころは雛形の「未確定」のまま残す。
+  // 新しく作る組の要求は 1 件 1 文書（要求/REQ-NN-<題>.md）。まとまり「在庫」に結ぶ要求の文書の ID を使う。
+  const reqId = (await requirementDocumentOf(root, '在庫'))?.id;
+  assert.ok(reqId, '材料の前提: まとまりに結ぶ要求の文書がある');
+  // 雛形の業務の決まりの空の行に ID と要求を書き、出どころは雛形の「未確定」のまま残す（ほかの雛形の行は埋める）。
   const templateRule = /^\| 未確定 \| 未確定 \| 未確定 \| 未確定 \| 未確定 \| 未確定 \|$/m;
   assert.ok(templateRule.test(unitText), '材料の前提: 雛形の業務の決まりの空の行');
   await writeFile(unitPath, unitText.replace(templateRule, `| 在庫が足りなければ受け付けない | BR-01 | ${reqId} | 未確定 | 合意待ち | — |`));
+  await fillRequirementTemplate(root);
   const leftover = await requirementApprovalStatus(root, stock.artifacts.requirementPath);
   assert.deepEqual([ids(leftover.unmarkedHeavy), leftover.canApprove], [['BR-01'], false], '出どころの初期値「未確定」は AI が足した側');
   await writeFile(unitPath, (await readFile(unitPath, 'utf8')).replace('| BR-01 | ' + reqId + ' | 未確定 |', '| BR-01 | ' + reqId + ' | 依頼 |'));
   assert.equal((await requirementApprovalStatus(root, stock.artifacts.requirementPath)).canApprove, true, '材料の前提: 例を書く前は承認できる');
-  // 雛形の例の表（列は道具が読む名前）に、業務の決まりに結ぶ例を書く。
+  // 雛形の例の表（列は道具が読む名前。雛形の空の行は埋める時に消した）に、業務の決まりに結ぶ例を書く。
   const examplesText = await readFile(examplesPath, 'utf8');
-  const templateExample = /^\| 未確定 \| 未確定 \|.*\|$/m;
-  assert.ok(templateExample.test(examplesText), '材料の前提: 雛形の例の空の行');
-  await writeFile(examplesPath, examplesText.replace(templateExample, '| 在庫 3 に数量 2 が 2 件続けて来た | EX-01 | 受注担当 | 場合分け | A: 2 件目を断る。B: 入荷待ちにする。（おすすめ A） | まだ聞いていない | 未確定 | BR-01 | — |'));
+  const templateExample = /^(\| 場面（数字の入った例） \| 例ID \|.*\|\n\|[-|]+\|)$/m;
+  assert.ok(templateExample.test(examplesText), '材料の前提: 雛形の例の表');
+  await writeFile(examplesPath, examplesText.replace(templateExample, '$1\n| 在庫 3 に数量 2 が 2 件続けて来た | EX-01 | 受注担当 | 場合分け | A: 2 件目を断る。B: 入荷待ちにする。（おすすめ A） | まだ聞いていない | 未確定 | BR-01 | — |'));
   const model = parseRequirementSet(await readRequirementSources(join(root, 'docs/product/requirements')));
   assert.deepEqual(model.examples.map(example => [example.id, example.rules, example.columns['出どころ']]), [['EX-01', ['BR-01'], '未確定']], '雛形の列から例・決まり・出どころを読む');
   assert.deepEqual(rowWeight(model, 'EX-01'), { heavy: true, reasons: ['business-rule'] });
   const status = await requirementApprovalStatus(root, stock.artifacts.requirementPath);
   assert.deepEqual([ids(status.unmarkedHeavy), status.canApprove], [['EX-01'], false]);
   await assert.rejects(approve(root, stock), /印の無い重い前提 1 件（EX-01）/);
+});
+
+test('雛形のまま（AC-07）: intake create --tier 2 の直後は承認できず、雛形の行と覆っていない非機能の観点を数え、承認の 1 枚も「承認できます」と書かず、intake approve は断る', async t => {
+  const root = await project(t);
+  const m = await create(root, '在庫');
+  await answerAll(root, m);
+  const status = await requirementApprovalStatus(root, m.artifacts.requirementPath);
+  assert.equal(status.canApprove, false);
+  assert.ok(status.templateRows.length > 0, '雛形の行の残りを数える');
+  assert.deepEqual(status.uncoveredAspects.map(row => row.id), [...NON_FUNCTIONAL_ASPECTS], '12 の観点を全部数える');
+  assert.ok(status.reasons.some(reason => /雛形の「未確定」のままの行・節 \d+ 件/.test(reason)));
+  assert.ok(status.reasons.some(reason => reason.startsWith('覆っていない非機能の観点 12 件')));
+  const views = join(root, 'docs/product/requirements/表示');
+  const sheet = await readFile(join(views, '承認の1枚-在庫.md'), 'utf8');
+  assert.ok(!sheet.includes('承認できます。') && sheet.includes('まだ承認できません。'));
+  assert.match(sheet, /覆っていない非機能の観点: 12 件/);
+  await assert.rejects(readFile(join(views, '回答-未確定.html')), { code: 'ENOENT' }, '答える人「未確定」の回答の画面は作らない');
+  await assert.rejects(approve(root, m), /覆っていない非機能の観点 12 件/);
+  // 雛形を埋めると、この止めは外れる（ほかの止めは無い組）。
+  await fillRequirementTemplate(root);
+  const filled = await requirementApprovalStatus(root, m.artifacts.requirementPath);
+  assert.deepEqual([filled.templateRows, filled.uncoveredAspects, filled.canApprove], [[], [], true]);
 });
 
 test('intake approve（形 2）: tier の無い依頼は要件の承認の止めを通らず、受領証に requirementScopes を書かない', async t => {
@@ -1118,7 +1160,7 @@ test('要確認: ほかのまとまりの行だけを直しても current、承�
   assert.equal(stale.stale, true);
   assert.deepEqual(stale.requirementScope.changed, ['ISS-01']);
   assert.match(stale.reason, /承認した要件の範囲が変わっています: ISS-01/);
-  await assert.rejects(createApproval(root, { session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' }), /承認した要件の範囲が変わっています: ISS-01/);
+  await assert.rejects(approveViaBoard(root,{ session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' }), /承認した要件の範囲が変わっています: ISS-01/);
   await assert.rejects(verdict(root, 'init', '--session', session, '--reset'), /承認した要件の範囲が変わっています: ISS-01/);
   await assert.rejects(readFile(join(root, 'work/approvals', session, 'verdict-contract.json')), { code: 'ENOENT' });
   // 変わった ID を変更の記録に書かずに承認を取り直すと断る（要件 AC-14: 変更の記録に触れた ID が残る）。受領証は書き換えない。
@@ -1302,17 +1344,47 @@ test('要確認: 変わった ID が変更の記録に無ければ断りの文�
   assert.equal((await verdict(root, 'run', '--session', session)).exitCode, 2);
 });
 
+test('intake approve（段 2）: 受領証の artifactHashes に、まとまりに結ぶ要求の文書を固定し、別のまとまりの要求の文書は入れない', async t => {
+  const { root, stock } = await twoUnits(t);
+  const own = await requirementDocumentOf(root, '在庫'), other = await requirementDocumentOf(root, '出荷');
+  assert.ok(own && other, '材料の前提: まとまりごとに要求の文書がある');
+  const relative = path => path.slice(root.length + 1).replaceAll('\\', '/');
+  const manifest = await approve(root, stock);
+  const receipt = await readJson(join(root, 'work/approvals', stock.sessionId, 'product-intent.json'));
+  assert.equal(receipt.artifactHashes[relative(own.path)], createHash('sha256').update(await readFile(own.path)).digest('hex'));
+  assert.ok(!Object.hasOwn(receipt.artifactHashes, relative(other.path)));
+  assert.deepEqual(manifest.approval.artifactHashes, receipt.artifactHashes);
+});
+
 const FUNCTIONS = 'docs/product/requirements/21-機能と画面.md';
 // 共有の正本の機能と画面に、在庫の要求（REQ-01）に結ぶ機能 FN-01 と、その画面 UI-01 を書く。
 const writeFunctions = root => writeFile(join(root, FUNCTIONS),
   `${front('機能と画面')}# 機能と画面\n\n## 機能\n\n| 機能 | ID | 要求 | 出どころ | 状態 |\n|---|---|---|---|---|\n| 在庫の引き当て | FN-01 | REQ-01 | 依頼 | 合意 |\n\n## 画面\n\n| 画面 | ID | 機能 | 誰が使う | 状態 |\n|---|---|---|---|---|\n| 注文の入力 | UI-01 | FN-01 | 受注担当 | 合意 |\n`);
-// まとまりの文書の要求の表の REQ-01 の行の、出どころの列だけを直す。
-async function editUnitRequirement(root, unitPath) {
-  const path = join(root, unitPath);
-  const text = await readFile(path, 'utf8');
-  const next = text.split('\n').map(line => (line.startsWith('|') && line.includes('| REQ-01 |') ? line.replace('| 依頼 |', '| 依頼（承認の後に直した） |') : line)).join('\n');
-  assert.notEqual(next, text, '材料の前提: まとまりの文書に REQ-01 の行がある');
-  await writeFile(path, next);
+// まとまり（題）に結ぶ要求の文書（要求/REQ-NN-<題>.md の front matter の まとまり が題の物）の { path, id }。無ければ null。
+async function requirementDocumentOf(root, unit) {
+  const directory = join(root, 'docs/product/requirements/要求');
+  for (const name of (await readdir(directory)).sort()) {
+    const text = await readFile(join(directory, name), 'utf8');
+    if (new RegExp(`^まとまり: ${unit}$`, 'm').test(text)) return { path: join(directory, name), id: /^id: (REQ-\d+)$/m.exec(text)?.[1] ?? null };
+  }
+  return null;
+}
+// まとまり「在庫」に結ぶ要求の文書 REQ-01 の、出どころの欄だけを直す（新しい組の要求の定義は要求の文書の front matter）。
+async function editUnitRequirement(root) {
+  const document = await requirementDocumentOf(root, '在庫');
+  assert.equal(document?.id, 'REQ-01', '材料の前提: まとまり「在庫」の要求の文書が REQ-01');
+  const text = await readFile(document.path, 'utf8');
+  const next = text.replace(/^出どころ: 依頼$/m, '出どころ: 依頼（承認の後に直した）');
+  assert.notEqual(next, text, '材料の前提: 要求の文書の出どころが「依頼」');
+  await writeFile(document.path, next);
+}
+// まとまり「在庫」に結ぶ要求の文書の本文（説明の節）だけを直す（front matter と表と受入条件は変えない）。
+async function editRequirementBody(root) {
+  const document = await requirementDocumentOf(root, '在庫');
+  const text = await readFile(document.path, 'utf8');
+  const next = text.replace(/^## 説明\n\n/m, '## 説明\n\n承認の後に書き足した説明の文。');
+  assert.notEqual(next, text, '材料の前提: 要求の文書に説明の節がある');
+  await writeFile(document.path, next);
 }
 
 test('要確認（まとまりの文書）: 承認の後にまとまりの文書の要求を直すと、変わった ID・下流の受入条件と共有の正本の機能・画面・変更の記録の照合が出る', async t => {
@@ -1327,7 +1399,7 @@ test('要確認（まとまりの文書）: 承認の後にまとまりの文書
   assert.equal((await approvalScopeStatus(root, session)).state, 'current');
   await readyVerdict(root, session);
 
-  await editUnitRequirement(root, stock.artifacts.requirementPath);
+  await editUnitRequirement(root);
   const review = await approvalScopeStatus(root, session);
   assert.equal(review.state, 'needs-review');
   assert.deepEqual(review.changed, ['REQ-01']);
@@ -1353,6 +1425,11 @@ test('要確認（まとまりの文書）: 承認の後にまとまりの文書
   // 要件の承認を取り直すと current に戻る。
   await approve(root, stock);
   assert.equal((await approvalScopeStatus(root, session)).state, 'current');
+  // 要求の文書の本文（説明の節）だけを直しても、その要求の ID が変わった行になる（本文の全体を指紋に入れる）。
+  await editRequirementBody(root);
+  const body = await approvalScopeStatus(root, session);
+  assert.equal(body.state, 'needs-review');
+  assert.deepEqual(body.unitDocument.changed, ['REQ-01']);
 });
 
 test('要確認（unitRows の無い前の受領証）: 例外にならず、まとまりの文書の行は比べずに共有の正本の行だけで比べる', async t => {
@@ -1366,7 +1443,7 @@ test('要確認（unitRows の無い前の受領証）: 例外にならず、ま
   const oldReceipt = { ...receipt, requirementScopes: [older] };
   assert.deepEqual(validateSchema(await readJson(join(repository, 'harness/schemas/approval.schema.json')), oldReceipt), [], 'unitRows は必須でない');
   await writeFile(receiptPath, JSON.stringify(oldReceipt, null, 2));
-  await editUnitRequirement(root, stock.artifacts.requirementPath);
+  await editUnitRequirement(root);
   const unitOnly = await approvalScopeStatus(root, session);
   assert.equal(unitOnly.state, 'current', 'まとまりの文書の行は比べない（ファイル全体の sha256 は受領証の artifactHashes が見る）');
   assert.deepEqual([unitOnly.changed, unitOnly.unitDocument.changed], [[], []]);
@@ -1400,7 +1477,7 @@ test('問いを後から足す: 固定の問いと重ならない番号で台帳
   // 要件の文書の質問台帳（### Q-NN category）にも、作成時の問いと同じ形で入り、受入条件の解析器が読める。
   const requirementText = await readFile(join(root, stock.artifacts.requirementPath), 'utf8');
   assert.match(requirementText, new RegExp(`### ${added.id} follow-up\\n\\n質問: 在庫が足りない時、誰に知らせますか。\\n\\n回答: 未回答`));
-  assert.doesNotThrow(() => acceptanceIds(requirementText));
+  await assert.doesNotReject(readRequirementAcceptance(root, stock.artifacts.requirementPath, { text: requirementText }));
   // 答えるまで承認しない。今の answer（--via chat --quote）で、足した問いの ID と文のまま答えられる。
   await assert.rejects(approve(root, stock), new RegExp(added.id));
   await answerAsHuman(root, { id: stock.id, question: added.id, answer: '倉庫の担当に知らせる', actor: 'fixture' });
@@ -1425,7 +1502,7 @@ test('問いを後から足す: 答える側・分類・未決の形を確かめ
   assert.equal(await ledger(), count, '断った時は台帳を変えない');
   await approve(root, stock);
   await readyVerdict(root, stock.sessionId);
-  await createApproval(root, { session: stock.sessionId, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
+  await approveViaBoard(root,{ session: stock.sessionId, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
   await assert.rejects(addIntakeQuestion(root, { id: stock.id, question: '問い' }), /審判（verdict-contract）が承認済み/);
   assert.equal(await ledger(), count);
 });
@@ -1479,7 +1556,7 @@ test('CLI: requirements check は、承認の後に承認した取り出しが�
   await writeRequirementViews(dir, { tier: 2 });
   assert.deepEqual(scopeErrors(run('requirements', 'check', '--tier', '2')), []);
   // 承認したまとまりの文書の要求を直すと失敗にする。
-  await editUnitRequirement(root, stock.artifacts.requirementPath);
+  await editUnitRequirement(root);
   await writeRequirementViews(dir, { tier: 2 });
   const changed = run('requirements', 'check', '--tier', '2');
   assert.equal(changed.status, 1);
@@ -1532,7 +1609,7 @@ test('未定の答えの知らせ: intake approve の前に「未定」「分か
   assert.deepEqual(logs, [`work/approvals/${m.sessionId}/product-intent.json`]);
 });
 
-test('凍結: 審判の承認の後でも、形 3 の共有の正本と 表示/ は hook で止めず、まとまりの文書は止める', async t => {
+test('凍結: 審判の承認の後でも、形 3 の共有の正本と 表示/ は hook で止めず、まとまりの文書と結んだ要求の文書は止める', async t => {
   const { root, stock } = await twoUnits(t);
   await approve(root, stock);
   const session = stock.sessionId;
@@ -1541,7 +1618,7 @@ test('凍結: 審判の承認の後でも、形 3 の共有の正本と 表示/ 
   await mkdir(join(root, dirname(view)), { recursive: true });
   await writeFile(join(root, view), '# 要求一覧\n');
   await readyVerdict(root, session, [shared, view]);
-  await createApproval(root, { session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
+  await approveViaBoard(root,{ session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
   const { paths, unreadable } = await frozenVerdictArtifacts(root);
   assert.deepEqual(unreadable, []);
   assert.ok(paths.includes('docs/product/requirements/10-在庫.md'), 'まとまりの文書は凍結のまま');
@@ -1554,6 +1631,71 @@ test('凍結: 審判の承認の後でも、形 3 の共有の正本と 表示/ 
   assert.match(String(await productEditDenial(root, 'edit', [join(root, 'docs/product/requirements/10-在庫.md')])), /承認済みの審判/);
   const unitGate = await commandGate(root, 'echo x > docs/product/requirements/10-在庫.md', ['bash'], false);
   assert.notEqual(unitGate.action, 'none', '書き込みの関門がまとまりの文書を凍結として扱う');
+  // まとまりに結ぶ要求の文書（要求/REQ-NN-<題>.md）も凍結の組に入り、まとまりの文書と同じく hook で止める。
+  const requirementDocument = (await requirementDocumentOf(root, '在庫'))?.path;
+  assert.ok(requirementDocument, '材料の前提: まとまり「在庫」に結ぶ要求の文書がある');
+  const requirementRelative = requirementDocument.slice(root.length + 1).split(sep).join('/');
+  assert.match(requirementRelative, /^docs\/product\/requirements\/要求\/REQ-\d+-[^/]+\.md$/);
+  assert.ok(paths.includes(requirementRelative), `要求の文書は凍結の組に入る: ${JSON.stringify(paths)}`);
+  assert.match(String(await productEditDenial(root, 'edit', [requirementDocument])), /承認済みの審判/);
+  const requirementGate = await commandGate(root, `echo x > ${requirementRelative}`, ['bash'], false);
+  assert.notEqual(requirementGate.action, 'none', '書き込みの関門が要求の文書を凍結として扱う');
+});
+
+test('通し: 要求の文書の組で intake approve → verdict init・check add --ac → task の done_when → 作るものの決定の頁が、要求の文書の受入条件を読んで通る', async t => {
+  const { root, stock } = await twoUnits(t);
+  const unitPath = stock.artifacts.requirementPath;
+  const document = await requirementDocumentOf(root, '在庫');
+  const documentPath = document.path.slice(root.length + 1).split(sep).join('/');
+  // 材料の前提: 受入条件はまとまりの文書に無く、要求の文書にだけある。
+  const unitAtStart = await readFile(join(root, unitPath), 'utf8');
+  assert.throws(() => acceptanceIds(unitAtStart), /No acceptance criteria/, 'まとまりの文書だけでは受入条件が読めない');
+  const { definitions } = await readRequirementAcceptance(root, unitPath);
+  const ac = definitions.find(entry => entry.document === documentPath);
+  assert.ok(ac, `要求の文書の受入条件を読む: ${JSON.stringify(definitions)}`);
+  assert.equal(ac.id, 'AC-01');
+  // 1. intake approve。
+  await approve(root, stock);
+  const session = stock.sessionId;
+  // 形 3 の新しい依頼: 作るものの決定の固定に設計書（依頼ごとの機能設計・全体設計）を入れない。要件と要求の文書だけ。
+  const intentReceipt = await readJson(join(root, 'work/approvals', session, 'product-intent.json'));
+  assert.deepEqual(Object.keys(intentReceipt.artifactHashes).filter(path => !path.startsWith('docs/product/requirements/')), [], JSON.stringify(intentReceipt.artifactHashes));
+  // 2. verdict init は要求の文書の AC-01 を項目にし、要求の文書を凍結の組（requirementDocuments）に入れる。check add --ac AC-01 が通る。
+  assert.equal((await verdict(root, 'init', '--session', session)).exitCode, 0);
+  const contract = await readJson(join(root, 'work/verdict', `${session}.json`));
+  assert.ok(contract.items.some(item => item.ac === 'AC-01'), JSON.stringify(contract.items.map(item => item.ac)));
+  assert.ok(contract.requirementDocuments.includes(documentPath), JSON.stringify(contract.requirementDocuments));
+  assert.equal((await verdict(root, 'check', 'add', '--session', session, '--ac', 'AC-01', '--kind', 'bundle-validate', '--', ...fail)).exitCode, 0);
+  await assert.rejects(verdict(root, 'check', 'add', '--session', session, '--ac', 'AC-99', '--kind', 'bundle-validate', '--', ...fail), /AC-99/, '要求の文書に無い受入 ID は断る');
+  // 3. task の done_when の AC-01 は要求の文書の受入条件として通り、無い ID は断る。
+  // 形 3 の新しい依頼の作業記録は設計の文書の組（designs:）を持ち、組が空のうちは task を作らずに design new --session を案内する。
+  await assert.rejects(createTask(root, { id: 'STOCK-01', title: '在庫の引き当て', session, done_when: 'AC-01 を満たす' }), /designs:）が空[\s\S]*design new --id FN-NN[\s\S]*--session/);
+  const functionDesign = 'docs/product/functions/FN-01-在庫の引き当て.md';
+  await mkdir(join(root, 'docs/product/functions'), { recursive: true });
+  await writeFile(join(root, functionDesign), '---\nid: FN-01\ntitle: 在庫の引き当て\n---\n\n# 在庫の引き当て\n');
+  await addSessionDesign(root, session, functionDesign);
+  const task = await createTask(root, { id: 'STOCK-01', title: '在庫の引き当て', session, done_when: 'AC-01 を満たす' });
+  assert.equal(task.architecture, functionDesign, '組が 1 件なら task の architecture: はその 1 件');
+  assert.equal(task.requirement, unitPath);
+  await assert.rejects(createTask(root, { id: 'STOCK-02', title: '無い受入条件', session, done_when: 'AC-99 を満たす' }), /done_when の受入 ID が要件[^:]*にありません: AC-99/);
+  // 4. 審判の判断の頁は要求の文書の受入条件の本文を出す（「要件に定義がありません」にしない）。頁の前提の全件 fail の確認をとる。
+  for (const { ac: other } of contract.items.filter(item => item.ac !== 'AC-01')) await verdict(root, 'check', 'add', '--session', session, '--ac', other, '--kind', 'bundle-validate', '--', ...fail);
+  const baseline = await verdict(root, 'run', '--session', session, '--expect-fail');
+  assert.equal(baseline.exitCode, 0, baseline.text);
+  const verdictPage = await buildDecisionPage(root, { session, gate: 'verdict-contract' });
+  const verdictItem = verdictPage.items.find(item => item.id === 'ac-AC-01');
+  assert.ok(verdictItem.facts.includes(`AC-01: ${ac.body}`), JSON.stringify(verdictItem.facts));
+  // 5. 作るものの決定の頁（product-intent）。依頼から作った要件（front matter に intake）は intake approve で答える経路なので
+  // 頁は作らない（今の設計どおり）。頁の経路（approval create）の要件と同じ形にするため intake の欄だけを外すと、頁は要求の文書の AC-01 を項目に出す。
+  await assert.rejects(buildDecisionPage(root, { session, gate: 'product-intent' }), /Use intake approve/);
+  const unitText = await readFile(join(root, unitPath), 'utf8');
+  const withoutIntake = unitText.replace(/^intake: .*\n/m, '');
+  assert.notEqual(withoutIntake, unitText, '材料の前提: まとまりの文書の front matter に intake の欄がある');
+  await writeFile(join(root, unitPath), withoutIntake);
+  const intentPage = await buildDecisionPage(root, { session, gate: 'product-intent' });
+  assert.deepEqual(intentPage.items.map(item => item.id), definitions.map(entry => `ac-${entry.id}`));
+  const intentItem = intentPage.items.find(item => item.id === 'ac-AC-01');
+  assert.deepEqual(intentItem.facts, [`AC-01: ${ac.body}`, `要件: ${unitPath}`]);
 });
 
 test('受領証の schema の unit: 10- の名前と、移した元のパスのまとまり（例 受注.md）は通り、共有の正本の名前と直下でない物は通らない。isUnitDocumentPath も同じ形', async () => {
@@ -1602,4 +1744,322 @@ test('表示の古さ（AC-7）: intake answer・question add・approve の後�
   assert.deepEqual(await viewsDiffer(), [], 'approve の後');
   await addIntakeQuestion(root, { id: stock.id, question: '在庫が足りない時、誰に知らせますか。' });
   assert.deepEqual(await viewsDiffer(), [], 'question add の後');
+});
+
+// ---- 承認した範囲の確かめ（関門 requirement-scope）----
+// 完了した作業記録の作るものの決定が、共有の正本の行（21 の画面の行）の差だけで要確認になった時に、人が差の行だけを見て確かめ直す。
+
+const SCOPE_GATE = 'requirement-scope';
+const SCOPE_SHOWN_AT = '2026-12-04T00:00:00.000Z';
+const SCOPE_QUOTE = '差の行を確かめました。この範囲で承認します。';
+const sessionFile = (root, session) => join(root, 'work/sessions', `${session}.md`);
+async function setSessionStatus(root, session, status) {
+  const path = sessionFile(root, session);
+  const text = await readFile(path, 'utf8');
+  assert.match(text, /^status: \S+$/m, '材料の前提: 作業記録に status がある');
+  await writeFile(path, text.replace(/^status: \S+$/m, `status: ${status}`));
+}
+// 21 の画面の表（最後の表）に、機能 FN-01（在庫の要求 REQ-01 に結ぶ）に結ぶ画面の行を足し、表示を作り直す。
+async function addScreen(root, id, name) {
+  const path = join(root, FUNCTIONS);
+  await writeFile(path, `${(await readFile(path, 'utf8')).replace(/\n*$/, '\n')}| ${name} | ${id} | FN-01 | 受注担当 | 合意 |\n`);
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+}
+// 駆動役・ループの環境変数を外す（人の会話から CLI を打つ時の環境）。試験の後に戻す。
+function humanEnvironment(t) {
+  const saved = Object.fromEntries(AUTONOMOUS_ENV_KEYS.map(key => [key, process.env[key]]));
+  for (const key of AUTONOMOUS_ENV_KEYS) delete process.env[key];
+  t.after(() => { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+}
+// まとまり「在庫」を承認し、審判の承認と作業記録の完了まで進める（完了は作業記録の front matter を試験の材料として書く）。
+async function completedStock(t, { verdictApproved = true } = {}) {
+  humanEnvironment(t);
+  const { root, stock, ship } = await twoUnits(t);
+  await writeFunctions(root);
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+  await approve(root, stock);
+  const session = stock.sessionId;
+  if (verdictApproved) {
+    await readyVerdict(root, session);
+    await approveViaBoard(root, { session, gate: 'verdict-contract', actor: 'owner', evidence: 'work/evidence/human.md' });
+  }
+  await setSessionStatus(root, session, 'completed');
+  return { root, stock, ship, session };
+}
+// 変更の記録（形 3 の節を全部持つ物）を書き、表示を作り直す。
+async function writeScopeChange(root, name, id) {
+  await mkdir(join(root, 'docs/product/requirements/変更'), { recursive: true });
+  await writeFile(join(root, `docs/product/requirements/変更/${name}.md`),
+    `${front('変更')}# 変更 ${name}\n\n## 依頼の原文\n\n画面を足したい。\n\n## 何を変えるか\n\n画面 ${id} を足す。\n\n## 触れる ID\n\n| 中身 | ID | 扱い |\n|---|---|---|\n| 画面を足す | ${id} | 足す |\n\n`
+    + '## 承認\n\n| 日付 | 決めたこと | 承認した人 |\n|---|---|---|\n| 2026-12-05 | 採る | 依頼した人 |\n');
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+}
+const confirmations = async (root, session) => (await readdir(join(root, 'work/approvals', session))).filter(name => name.startsWith(`${SCOPE_GATE}-`)).sort();
+async function showScopePage(root, session, now = SCOPE_SHOWN_AT) {
+  return writeDecisionPage(root, { session, gate: SCOPE_GATE }, { now });
+}
+const scopeChecks = page => page.items.map(item => `${item.id}=ok`);
+async function confirmScope(root, session, { quote = SCOPE_QUOTE, page, speak = true } = {}) {
+  if (speak) await appendHumanTurn(root, { shown: '承認した範囲の確かめの頁を作りました。開いて確かめてください。', quote });
+  return createApproval(root, { session, gate: SCOPE_GATE, via: 'chat', quote, check: scopeChecks(page) });
+}
+async function assertScopeRejected(root, session, options, pattern, label) {
+  const before = await confirmations(root, session);
+  await assert.rejects(createApproval(root, { session, gate: SCOPE_GATE, ...options }), pattern, label);
+  assert.deepEqual(await confirmations(root, session), before, `確かめの受領証を書かない: ${label}`);
+}
+
+test('承認した範囲の確かめ（AC-01・AC-02・AC-03・AC-08）: 完了した作業記録のまとまりが 21 の画面の行の追加で要確認になり、差の行だけの頁を人が会話で承認すると product-intent と作業記録を変えずに要確認が消える', async t => {
+  const { root, session } = await completedStock(t);
+  const run = await withCli(root);
+  const receiptPath = join(root, 'work/approvals', session, 'product-intent.json');
+  const scopeErrors = result => JSON.parse(result.stdout).errors.filter(entry => entry.code === 'approval-scope-changed');
+  const completed = run('requirements', 'check', '--tier', '2');
+  assert.deepEqual(scopeErrors(completed), [], '材料の前提: 完了の時は要確認でない');
+  // この試験の材料の組は、範囲と関係しない点検の失敗（答える人の表・決める時）を元から持つ。範囲の点検のほかが完了の時と同じかを比べる。
+  const otherCodes = result => [...new Set(JSON.parse(result.stdout).errors.map(item => item.code))].filter(code => code !== 'approval-scope-changed').sort();
+  // AC-01: 別の依頼が 21 に在庫の機能に結ぶ画面の行を足すと、requirements check が終了 1 で approval-scope-changed を出す。
+  await addScreen(root, 'UI-02', '在庫の一覧');
+  const failed = run('requirements', 'check', '--tier', '2');
+  assert.equal(failed.status, 1, failed.stderr);
+  const [entry, ...rest] = scopeErrors(failed);
+  assert.deepEqual(rest, []);
+  assert.deepEqual([entry.session, entry.added, entry.changed, entry.removed], [session, ['UI-02'], [], []]);
+  // AC-08: 共有の行だけの差なら、確かめの頁を案内し、作るものの決定の取り直しを案内しない。
+  assert.match(entry.detail, new RegExp(`approval page --session ${session} --gate requirement-scope --write`));
+  assert.doesNotMatch(entry.detail, /intake approve/);
+  const stale = (await verdict(root, 'status', '--session', session)).report;
+  assert.equal(stale.stale, true);
+  assert.match(stale.reason, /approval page --session .* --gate requirement-scope --write/);
+  assert.doesNotMatch(stale.reason, /intake approve/);
+  // 変更の記録に UI-02 を書く（今の決まり）。
+  await writeScopeChange(root, '0001-在庫の一覧の画面', 'UI-02');
+  // AC-02: 頁の項目は範囲の差の行とちょうど同じ。
+  const shown = await showScopePage(root, session);
+  assert.deepEqual(shown.page.items.map(item => item.id), [scopeItemId('UI-02')]);
+  assert.match(scopeItemId('UI-02'), /^row-[a-f0-9]{16}$/);
+  const facts = shown.page.items[0].facts.join('\n');
+  for (const pattern of [/行の鍵: UI-02/, /変わり方: 増えた/, /今の行: .*在庫の一覧/, /下流の要確認: /, /変更の記録 変更\/0001-在庫の一覧の画面\.md: 題/]) assert.match(facts, pattern);
+  assert.equal(shown.spec.gate, SCOPE_GATE);
+  // AC-03: 作業記録が完了していても通り、product-intent.json と作業記録のファイルの bytes は変わらず、受領証は schema に合う。
+  const intentBefore = await readFile(receiptPath);
+  const sessionBefore = await readFile(sessionFile(root, session));
+  const receipt = await confirmScope(root, session, { page: shown.page });
+  assert.deepEqual(await readFile(receiptPath), intentBefore, 'product-intent.json を書き換えない');
+  assert.deepEqual(await readFile(sessionFile(root, session)), sessionBefore, '作業記録を書き換えない');
+  const [name] = await confirmations(root, session);
+  assert.match(name, /^requirement-scope-\d{8}-\d{6}-\d{3}\.json$/);
+  const stored = await readJson(join(root, 'work/approvals', session, name));
+  assert.deepEqual(validateSchema(await readJson(join(repository, 'harness/schemas/approval.schema.json')), stored), []);
+  assert.equal(stored.basedOn, createHash('sha256').update(intentBefore).digest('hex'));
+  assert.deepEqual(stored.scopeDiff, [{ id: scopeItemId('UI-02'), key: 'UI-02', change: 'added' }]);
+  assert.deepEqual([stored.gate, stored.sessionId, stored.decision, stored.route.via, stored.pageVersion], [SCOPE_GATE, session, 'approved', 'chat', shown.page.version]);
+  assert.ok(Object.hasOwn(stored.requirementScopes[0].rows, 'UI-02'));
+  assert.equal(receipt.path, `work/approvals/${session}/${name}`);
+  // その後 requirements check は終了 0、審判の status は範囲の理由で古くならない。
+  const passed = run('requirements', 'check', '--tier', '2');
+  assert.deepEqual(scopeErrors(passed), []);
+  assert.deepEqual(otherCodes(passed), otherCodes(completed), '範囲の点検のほかは完了の時と同じ');
+  assert.equal(passed.status, completed.status, '終了の状態は完了の時と同じ（範囲の点検で失敗しない）');
+  const status = await approvalScopeStatus(root, session);
+  assert.deepEqual([status.state, status.confirmation], ['current', `work/approvals/${session}/${name}`]);
+  const fresh = (await verdict(root, 'status', '--session', session)).report;
+  assert.equal(Object.hasOwn(fresh, 'requirementScope'), false);
+  // board のボタンの関門には入らない（AC-09 の一部）。
+  const { BUTTON_GATES } = await import('../tools/lib/project-board-gates.mjs');
+  assert.ok(!BUTTON_GATES.includes(SCOPE_GATE));
+});
+
+test('承認した範囲の確かめ（AC-04）: 見た後に変わった・頁より前の発言・発言の使い回し・エージェントの経路・無人の実行・まとまりの文書の差・記録に無い ID・止める未決・範囲の無い決定は断り、何も書かない', async t => {
+  const { root, session } = await completedStock(t);
+  await addScreen(root, 'UI-02', '在庫の一覧');
+  // 変更の記録に無い ID の差は、頁も承認も断る。
+  await assert.rejects(requirementScopePlan(root, session), /変更の記録に触れた ID が書かれていない差があります（UI-02）/);
+  await writeScopeChange(root, '0001-在庫の一覧の画面', 'UI-02');
+  // 頁を見せた後に、正本・変更の記録・未決の行を変えると「見た後に変わった」。
+  const issuesPath = join(root, ISSUES);
+  const changePath = join(root, 'docs/product/requirements/変更/0001-在庫の一覧の画面.md');
+  const editors = [
+    ['正本', async () => { const path = join(root, FUNCTIONS); await writeFile(path, (await readFile(path, 'utf8')).replace('| 在庫の一覧 | UI-02 |', '| 在庫の一覧（全部） | UI-02 |')); }],
+    ['変更の記録', async () => writeFile(changePath, `${await readFile(changePath, 'utf8')}\n## 何を変えるか\n\n画面を足す。\n`)],
+    ['未決の行', async () => writeFile(issuesPath, (await readFile(issuesPath, 'utf8')).replace('締めが遅れる', '締めが一日遅れる'))],
+  ];
+  for (const [label, edit] of editors) {
+    const shown = await showScopePage(root, session);
+    await appendHumanTurn(root, { quote: `${SCOPE_QUOTE}（${label}）` });
+    const original = await Promise.all([FUNCTIONS, ISSUES, 'docs/product/requirements/変更/0001-在庫の一覧の画面.md'].map(path => readFile(join(root, path), 'utf8')));
+    await edit();
+    await assertScopeRejected(root, session, { via: 'chat', quote: `${SCOPE_QUOTE}（${label}）`, check: scopeChecks(shown.page) }, /見た後に変わった/, label);
+    await Promise.all([FUNCTIONS, ISSUES, 'docs/product/requirements/変更/0001-在庫の一覧の画面.md'].map((path, index) => writeFile(join(root, path), original[index])));
+  }
+  // 頁より前の発言（頁を発言の後に作った）。
+  const later = await showScopePage(root, session, '2099-01-01T00:00:00.000Z');
+  await appendHumanTurn(root, { quote: `${SCOPE_QUOTE}（前）` });
+  await assertScopeRejected(root, session, { via: 'chat', quote: `${SCOPE_QUOTE}（前）`, check: scopeChecks(later.page) }, /より後の物ではありません/, '頁より前の発言');
+  // エージェントの経路・board の経路。
+  const shown = await showScopePage(root, session);
+  await assertScopeRejected(root, session, { via: 'agent', check: scopeChecks(shown.page) }, /--via agent はありません/, 'エージェント');
+  await assertScopeRejected(root, session, { via: 'board', board_receipt: '0'.repeat(32), evidence: 'work/evidence/human.md' }, /会話の道.*だけで記録します/, 'board');
+  // 無人の実行（駆動役・ループの環境変数）。
+  await appendHumanTurn(root, { quote: `${SCOPE_QUOTE}（無人）` });
+  process.env.HARNESS_LOOP_ID = 'loop-1';
+  try { await assertScopeRejected(root, session, { via: 'chat', quote: `${SCOPE_QUOTE}（無人）`, check: scopeChecks(shown.page) }, /駆動役・自律ループの中では/, '無人'); }
+  finally { delete process.env.HARNESS_LOOP_ID; }
+  // 同じ発言の使い回し: 1 回目は通り、同じ作業記録の 2 回目と、別の作業記録の受領証にある発言は断る。
+  const first = await confirmScope(root, session, { page: shown.page, quote: `${SCOPE_QUOTE}（1 回目）` });
+  await addScreen(root, 'UI-03', '在庫の履歴');
+  await writeScopeChange(root, '0002-在庫の履歴の画面', 'UI-03');
+  const again = await showScopePage(root, session);
+  assert.deepEqual(again.page.items.map(item => item.id), [scopeItemId('UI-03')], '2 回目の差は 1 回目の確かめとの差');
+  await assertScopeRejected(root, session, { via: 'chat', quote: `${SCOPE_QUOTE}（1 回目）`, check: scopeChecks(again.page) }, /既に使いました/, '同じ作業記録の 2 回目');
+  const otherPath = join(root, 'work/approvals/S-other/requirement-scope-20261205-000000-000.json');
+  const spoken = await appendHumanTurn(root, { quote: `${SCOPE_QUOTE}（別の作業記録）` });
+  await mkdir(dirname(otherPath), { recursive: true });
+  await writeFile(otherPath, JSON.stringify({ ...first, path: undefined, sessionId: 'S-other', route: { ...first.route, entryId: spoken.entryId } }));
+  await assertScopeRejected(root, session, { via: 'chat', quote: `${SCOPE_QUOTE}（別の作業記録）`, check: scopeChecks(again.page) }, /既に使いました/, '別の作業記録');
+  // 止める未決（どのまとまりも止める）。
+  const issuesText = await readFile(issuesPath, 'utf8');
+  await writeFile(issuesPath, `${issuesText.replace(/\n*$/, '\n')}| 出荷の箱 | ISS-03 | 止める（全部） | 戻せる | 受注担当 | 試作を見て | 箱が足りない | A: 大 B: 小 | 受注担当 | A | 試作の前 | REQ-02 | 未決 |\n`);
+  await assert.rejects(requirementScopePlan(root, session), /承認を止める未決が 1 件あります（ISS-03）/);
+  await writeFile(issuesPath, issuesText);
+  // まとまりの文書の行の差は intake approve へ。
+  await editUnitRequirement(root);
+  await assert.rejects(requirementScopePlan(root, session), /まとまりの文書の行が変わっています（REQ-01）[\s\S]*intake approve/);
+  // 範囲（requirementScopes）の無い作るものの決定。
+  const receiptPath = join(root, 'work/approvals', session, 'product-intent.json');
+  const intent = await readJson(receiptPath);
+  delete intent.requirementScopes;
+  await writeFile(receiptPath, JSON.stringify(intent));
+  await assert.rejects(requirementScopePlan(root, session), /承認した範囲（requirementScopes）がありません[\s\S]*intake approve/);
+  assert.equal((await confirmations(root, session)).length, 1, '1 回目の受領証だけ');
+});
+
+test('承認した範囲の確かめ（AC-05・AC-07）: 確かめの後の変更は新しい確かめとの差になり、intake approve の取り直しの後は新しい決定と比べる。形の違う・basedOn の合わない確かめは使わない', async t => {
+  const { root, session, stock } = await completedStock(t);
+  await addScreen(root, 'UI-02', '在庫の一覧');
+  await writeScopeChange(root, '0001-在庫の一覧の画面', 'UI-02');
+  const shown = await showScopePage(root, session);
+  await confirmScope(root, session, { page: shown.page });
+  const [name] = await confirmations(root, session);
+  const confirmationPath = join(root, 'work/approvals', session, name);
+  const valid = await readFile(confirmationPath, 'utf8');
+  assert.equal((await approvalScopeStatus(root, session)).state, 'current');
+  // AC-07: 手で書き換えた・欄の欠けた・basedOn の合わない確かめの受領証は使わず、要確認のまま。
+  const tampered = [
+    ['basedOn', value => ({ ...value, basedOn: 'f'.repeat(64) })],
+    ['route の欠け', value => { const { route, ...rest } = value; return rest; }],
+    ['board の経路', value => ({ ...value, route: { ...value.route, via: 'board' } })],
+    ['別の作業記録', value => ({ ...value, sessionId: 'S-other' })],
+    ['差に無い行の書き換え', value => ({ ...value, requirementScopes: value.requirementScopes.map(scope => ({ ...scope, rows: { ...scope.rows, 'ISS-01': '0'.repeat(64) } })) })],
+    ['まとまりの文書の行の書き換え', value => ({ ...value, requirementScopes: value.requirementScopes.map(scope => ({ ...scope, unitRows: { ...scope.unitRows, 'REQ-01': '0'.repeat(64) } })) })],
+  ];
+  for (const [label, change] of tampered) {
+    await writeFile(confirmationPath, JSON.stringify(change(JSON.parse(valid))));
+    const status = await approvalScopeStatus(root, session);
+    assert.deepEqual([status.state, status.confirmation, status.added], ['needs-review', null, ['UI-02']], label);
+  }
+  await writeFile(confirmationPath, valid);
+  // AC-05: 確かめの後にもう一度正本を変えると、差は新しい確かめとの差として出る。
+  await addScreen(root, 'UI-03', '在庫の履歴');
+  const after = await approvalScopeStatus(root, session);
+  assert.deepEqual([after.state, after.added, after.unrecorded], ['needs-review', ['UI-03'], ['UI-03']]);
+  await writeScopeChange(root, '0002-在庫の履歴の画面', 'UI-03');
+  assert.deepEqual((await approvalScopeStatus(root, session)).unrecorded, []);
+  // intake approve で取り直した後は、新しい作るものの決定と比べる（古い確かめの受領証は basedOn が合わず使わない）。
+  await setSessionStatus(root, session, 'active');
+  await approve(root, stock);
+  const renewed = await approvalScopeStatus(root, session);
+  assert.deepEqual([renewed.state, renewed.confirmation], ['current', null]);
+  assert.ok(Object.hasOwn((await readJson(join(root, 'work/approvals', session, 'product-intent.json'))).requirementScopes[0].rows, 'UI-03'));
+});
+
+test('承認した範囲の確かめ（AC-05・AC-07）: 2 回目の確かめは 1 回目に続く鎖として使われて要確認が消え、確かめた鍵の累積や前の確かめの指紋を偽った受領証は使わない', async t => {
+  const { root, session } = await completedStock(t);
+  await addScreen(root, 'UI-02', '在庫の一覧');
+  await writeScopeChange(root, '0001-在庫の一覧の画面', 'UI-02');
+  const first = await showScopePage(root, session);
+  await confirmScope(root, session, { page: first.page, quote: '一回目の承認です。' });
+  const [firstName] = await confirmations(root, session);
+  const firstPath = `work/approvals/${session}/${firstName}`;
+  const firstStored = await readJson(join(root, firstPath));
+  assert.deepEqual([firstStored.previousConfirmation, firstStored.confirmedKeys], [null, ['UI-02']]);
+  assert.equal((await approvalScopeStatus(root, session)).state, 'current');
+  // 2 回目: 頁には新しい差（UI-03）だけを出し、受領証は 1 回目に続く（累積は UI-02 と UI-03）。
+  await addScreen(root, 'UI-03', '在庫の履歴');
+  await writeScopeChange(root, '0002-在庫の履歴の画面', 'UI-03');
+  const second = await showScopePage(root, session);
+  assert.deepEqual(second.page.items.map(item => item.id), [scopeItemId('UI-03')]);
+  await confirmScope(root, session, { page: second.page, quote: '二回目の承認です。' });
+  const names = await confirmations(root, session);
+  assert.equal(names.length, 2);
+  const secondName = names.find(name => name !== firstName);
+  const secondPath = join(root, 'work/approvals', session, secondName);
+  const secondText = await readFile(secondPath, 'utf8');
+  const secondStored = JSON.parse(secondText);
+  assert.deepEqual(secondStored.previousConfirmation, { path: firstPath, sha256: createHash('sha256').update(await readFile(join(root, firstPath))).digest('hex') });
+  assert.deepEqual([secondStored.confirmedKeys, secondStored.scopeDiff.map(entry => entry.key)], [['UI-02', 'UI-03'], ['UI-03']]);
+  assert.deepEqual(validateSchema(await readJson(join(repository, 'harness/schemas/approval.schema.json')), secondStored), []);
+  const after = await approvalScopeStatus(root, session);
+  assert.deepEqual([after.state, after.confirmation], ['current', `work/approvals/${session}/${secondName}`], '2 回目の確かめの後は要確認でない');
+  // 偽った受領証は使わず、使える 1 回目との差（UI-03）で要確認に戻る。
+  const forged = [
+    ['前の確かめに無い鍵を累積に足す', value => ({ ...value, confirmedKeys: [...value.confirmedKeys, 'ISS-01'] })],
+    ['累積から前の鍵を外す', value => ({ ...value, confirmedKeys: ['UI-03'] })],
+    ['前の確かめの sha256 が合わない', value => ({ ...value, previousConfirmation: { ...value.previousConfirmation, sha256: 'e'.repeat(64) } })],
+    ['前の確かめを外す', value => ({ ...value, previousConfirmation: null })],
+  ];
+  for (const [label, change] of forged) {
+    await writeFile(secondPath, JSON.stringify(change(secondStored)));
+    const status = await approvalScopeStatus(root, session);
+    assert.deepEqual([status.state, status.confirmation, status.added], ['needs-review', firstPath, ['UI-03']], label);
+  }
+  // 1 回目を書き換えると、鎖の始まりが崩れ、どちらも使わない（product-intent との差 UI-02・UI-03 で要確認）。
+  await writeFile(secondPath, secondText);
+  await writeFile(join(root, firstPath), JSON.stringify({ ...firstStored, actor: '書き換えた' }));
+  const broken = await approvalScopeStatus(root, session);
+  assert.deepEqual([broken.state, broken.confirmation], ['needs-review', firstPath], '1 回目は形が合えば使うが、2 回目は前の sha256 が合わない');
+  assert.deepEqual(broken.added, ['UI-03']);
+  // 範囲の確かめの受領証は schema の if / then で basedOn などの欄を必須にする。
+  const { basedOn, ...missing } = secondStored;
+  assert.ok(validateSchema(await readJson(join(repository, 'harness/schemas/approval.schema.json')), missing).includes('$: missing basedOn'));
+});
+
+test('承認した範囲の確かめ（AC-06）: 完了した作業記録の決定を intake question add --owner agent で取り消しても要確認は消えない。移行の取り消しと進行中の取り消しは今のまま', async t => {
+  // 審判の承認の後は問いを足せない（verdict revise が先）ので、審判を承認せずに完了した作業記録で確かめる。
+  const { root, session, stock } = await completedStock(t, { verdictApproved: false });
+  const receiptPath = join(root, 'work/approvals', session, 'product-intent.json');
+  await addScreen(root, 'UI-02', '在庫の一覧');
+  assert.equal((await approvalScopeStatus(root, session)).state, 'needs-review');
+  await addIntakeQuestion(root, { id: stock.id, question: '在庫の一覧の並びは決まっていますか。', owner: 'agent' });
+  const revoked = await readJson(receiptPath);
+  assert.equal(revoked.decision, 'revoked', '材料の前提: エージェントの問いで取り消された');
+  const status = await approvalScopeStatus(root, session);
+  assert.deepEqual([status.state, status.added], ['needs-review', ['UI-02']], '完了した作業記録の取り消しでは要確認は消えない');
+  // 取り消した受領証でも、範囲の確かめは受ける（取り消しの bytes を basedOn にする）。
+  await writeScopeChange(root, '0001-在庫の一覧の画面', 'UI-02');
+  const shown = await showScopePage(root, session);
+  await confirmScope(root, session, { page: shown.page });
+  assert.equal((await approvalScopeStatus(root, session)).state, 'current');
+  // 移行が取り消した受領証は比べない（依頼は新しい作業記録へ移っている）。
+  await writeFile(receiptPath, JSON.stringify({ ...revoked, reason: 'Requirement migrated to doc_format 3 (round 1); the approval before the migration is not the approval of the migrated document.' }));
+  assert.equal((await approvalScopeStatus(root, session)).state, 'none');
+  // 進行中の作業記録の取り消しは、今のまま取り直しの時の照合に任せる（工程の前の要確認には数えない）。
+  await writeFile(receiptPath, JSON.stringify(revoked));
+  await setSessionStatus(root, session, 'active');
+  assert.equal((await approvalScopeStatus(root, session)).state, 'none');
+  await assert.rejects(requirementScopePlan(root, session), /作業記録が進行中で、作るものの決定は取り消されています[\s\S]*intake approve/);
+});
+
+test('承認した範囲の確かめ（AC-08）: まとまりの文書の行の差なら requirements check の詳細と審判の範囲の理由は intake approve を案内する', async t => {
+  const { root, session } = await completedStock(t);
+  const run = await withCli(root);
+  await editUnitRequirement(root);
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+  const failed = run('requirements', 'check', '--tier', '2');
+  const entry = JSON.parse(failed.stdout).errors.find(item => item.code === 'approval-scope-changed');
+  assert.match(entry.detail, /intake approve --id <依頼の ID>/);
+  assert.doesNotMatch(entry.detail, /--gate requirement-scope/);
+  const stale = (await verdict(root, 'status', '--session', session)).report;
+  assert.match(stale.reason, /intake approve --id <依頼の ID>/);
+  assert.doesNotMatch(stale.reason, /--gate requirement-scope/);
 });

@@ -16,6 +16,8 @@ import { ANSWER_PAGE_ASSETS, answerPageData, renderAnswerPageData, writeRequirem
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
 import { readProjectBoardState, REQUIREMENT_VIEWS_WITHHELD_NOTE } from '../tools/lib/project-board-state.mjs';
 import { PROTOTYPE_LINKS_PATH, setPrototypeLink } from '../tools/lib/requirements-prototype.mjs';
+import { writeDecisionPage } from '../tools/lib/decision-page.mjs';
+import { BOARD_DECISIONS_DIRECTORY } from '../tools/lib/intake.mjs';
 import { repository } from './helpers/workloads.mjs';
 
 const PREFIX = 'harness-board-server-';
@@ -137,6 +139,8 @@ test('node tools/harness.mjs board --port 0 が URL の行を出して待ち受�
 
 test('/api/state は正しい token で読みの集約と動作状況を返し、人の判断待ちに関門・駆動役・依頼の質問が出る', async t => {
   const root = await project(t);
+  // 前提: 本番への反映の頁の見せる物の指定（AI が approval page --write で作る）。
+  await writeDecisionPage(root, { session: 'deploy', gate: 'production-deploy' });
   const b = await board(t, root);
   const response = await api(b, '/api/state');
   assert.equal(response.status, 200);
@@ -155,7 +159,9 @@ test('/api/state は正しい token で読みの集約と動作状況を返し�
   const deploy = actions.buttons.find(item => item.gate === 'production-deploy');
   assert.equal(deploy.available, true, deploy.reason);
   assert.match(deploy.note, /配備はしない/);
-  assert.ok(actions.commands.length > 0, 'ほかの関門の CLI の行');
+  // ほかの関門も欄に出る（判断の頁。開けない時は会話の道の CLI の行）。
+  assert.equal(actions.buttons.length, 6, 'approval create の関門 6 つ');
+  assert.ok(actions.buttons.every(item => /^node tools\/harness\.mjs approval create .*--via chat --quote /.test(item.command)), 'ほかの関門の CLI の行');
   assert.ok(state.documents.some(doc => doc.path === 'docs/product/functions/demo-機能設計.md'));
 });
 
@@ -297,8 +303,13 @@ test('守り: token・Host・Origin・Content-Type・本文の大きさに外れ
 
 test('正しい POST で関門の応答（配備の承認）が呼ばれ、証拠のファイルと受領証ができる。結果に「配備はしない」がある', async t => {
   const root = await project(t);
+  // 前提: 見せる物の指定を作り、人が判断の頁のデータを開いて全部の項目に ○（選ぶ項目は最初の選択肢）を付けて承認する。
+  await writeDecisionPage(root, { session: 'deploy', gate: 'production-deploy' });
   const b = await board(t, root);
-  const response = await post(b, JSON.stringify({ session: 'deploy', gate: 'production-deploy', actor: '山田', statement: '配備の計画と戻し方を確かめた。' }), { Origin: `http://127.0.0.1:${b.port}`, 'Content-Type': 'application/json; charset=utf-8' });
+  const page = await api(b, `/api/gates/page?${new URLSearchParams({ session: 'deploy', gate: 'production-deploy' })}`);
+  assert.equal(page.status, 200, page.text);
+  const checks = page.json.items.map(item => ({ id: item.id, answer: item.kind === 'choice' ? item.choices[0].value : 'ok' }));
+  const response = await post(b, JSON.stringify({ session: 'deploy', gate: 'production-deploy', actor: '山田', note: '配備の計画と戻し方を確かめた。', version: page.json.version, checks, decision: 'approve' }), { Origin: `http://127.0.0.1:${b.port}`, 'Content-Type': 'application/json; charset=utf-8' });
   assert.equal(response.status, 200, response.text);
   assertSecurityHeaders(response, '関門の応答');
   assert.equal(response.json.ok, true, response.json.error);
@@ -313,10 +324,74 @@ test('正しい POST で関門の応答（配備の承認）が呼ばれ、証�
   const malformed = await post(b, '{"session":');
   assert.equal(malformed.status, 400);
   assert.match(malformed.json.error, /JSON/);
-  const again = await post(b, JSON.stringify({ session: 'quiet', gate: 'verdict-contract', actor: '山田', statement: '了承した。' }));
+  const again = await post(b, JSON.stringify({ session: 'quiet', gate: 'unknown-gate', actor: '山田', note: '了承した。' }));
   assert.equal(again.status, 422);
   assert.equal(again.json.ok, false);
   assert.match(again.json.error, /board で応答できる関門/);
+});
+
+// 試験の git は利用者の設定・hook を持ち込まない。root の上の階層のリポジトリも探さない（board が呼ぶ CLI も同じ環境で読む）。
+const GIT_ENV_KEYS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'];
+async function isolatedGit(t, root) {
+  const saved = Object.fromEntries(GIT_ENV_KEYS.map(key => [key, process.env[key]]));
+  t.after(() => { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  for (const key of GIT_ENV_KEYS) delete process.env[key];
+  process.env.GIT_CEILING_DIRECTORIES = await realpath(tmpdir());
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  await put(root, '.git-test/gitconfig', '');
+  process.env.GIT_CONFIG_GLOBAL = join(root, '.git-test/gitconfig');
+  const hooks = join(root, '.git-test/hooks');
+  return (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Harness Test', '-c', 'user.email=harness-test@example.invalid', '-c', 'commit.gpgSign=false',
+      '-c', `core.hooksPath=${hooks}`, '-c', `init.templateDir=${hooks}`, ...args], { cwd: root, encoding: 'utf8', shell: false, timeout: 60_000, env: process.env });
+    assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr || result.error?.message}`);
+    return result.stdout.trim();
+  };
+}
+
+/** Git 管理の試験用の案件で、本番への反映の判断の頁を開く（HTTP の GET）。全部の項目に ○（選ぶ項目は最初の選択肢）を付けた答えを返す。 */
+async function gitDeployPage(t) {
+  const root = await project(t);
+  const git = await isolatedGit(t, root);
+  await writeDecisionPage(root, { session: 'deploy', gate: 'production-deploy' });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', '初回（合成）');
+  const head = git('rev-parse', 'HEAD');
+  const b = await board(t, root);
+  const page = await api(b, `/api/gates/page?${new URLSearchParams({ session: 'deploy', gate: 'production-deploy' })}`);
+  assert.equal(page.status, 200, page.text);
+  const checks = page.json.items.map(item => ({ id: item.id, answer: item.kind === 'choice' ? item.choices[0].value : 'ok' }));
+  // 頁の JS と同じ本文: 頁を開いた時に受け取った gitHead をそのまま送る。
+  const body = JSON.stringify({ session: 'deploy', gate: 'production-deploy', actor: '山田', note: '配備の計画と戻し方を確かめた。', version: page.json.version, gitHead: page.json.gitHead, checks, decision: 'approve' });
+  return { root, git, head, b, page, body };
+}
+
+test('Git 管理の案件: 頁で受け取った gitHead を POST に送ると本番への反映の承認が通り、受領証の gitHead が今の HEAD になる', async t => {
+  const { root, head, b, page, body } = await gitDeployPage(t);
+  assert.match(head, /^[0-9a-f]{40}$/);
+  assert.equal(page.json.gitHead, head, '頁のデータに頁を開いた時の HEAD');
+  const response = await post(b, body, { Origin: `http://127.0.0.1:${b.port}` });
+  assert.equal(response.status, 200, response.text);
+  assert.equal(response.json.ok, true, response.json.error);
+  assert.equal(response.json.receiptPath, 'work/approvals/deploy/production-deploy.json');
+  const receipt = await readJson(join(root, response.json.receiptPath));
+  assert.equal(receipt.decision, 'approved');
+  assert.equal(receipt.gitHead, head, '受領証に今の HEAD');
+});
+
+test('Git 管理の案件: 頁を開いた後に commit すると、本番への反映の承認は 422（見た後に変わった）で断られ、何も書かない', async t => {
+  const { root, git, head, b, body } = await gitDeployPage(t);
+  git('commit', '-q', '--allow-empty', '-m', '見た後の commit（合成）');
+  assert.notEqual(git('rev-parse', 'HEAD'), head);
+  const response = await post(b, body, { Origin: `http://127.0.0.1:${b.port}` });
+  assert.equal(response.status, 422, response.text);
+  assert.equal(response.json.ok, false);
+  assert.match(response.json.error, /^見た後に変わった（出す版の HEAD が変わった）: .*見た HEAD [0-9a-f]{12}、今の HEAD [0-9a-f]{12}/);
+  assert.match(response.json.next, /頁を開き直し/);
+  assert.equal(await exists(join(root, 'work/evidence/board')), false, '証拠を書かない');
+  assert.equal(await exists(join(root, 'work/approvals')), false, '受領証を作らない');
+  assert.deepEqual(await readdir(join(root, BOARD_DECISIONS_DIRECTORY)).catch(() => []), [], '押下の受領を作らない');
+  assert.match(await readFile(join(root, 'work/sessions/deploy.md'), 'utf8'), /^gate_status: pending$/m, '作業記録の関門は判断待ちのまま');
 });
 
 test('画面の資源: 外部の資源・インラインの script と style・on 属性・確認窓・innerHTML を使わず、token 無しで返す', async t => {
@@ -507,6 +582,8 @@ test('回答の頁: 伏せた行が無ければ、書類の一覧に前提の台
   for (const paths of [shown, withheld]) {
     assert.ok(paths.includes(`${SET}/表示/点検の結果.md`), '点検の結果はいつも出す');
     assert.ok(paths.some(path => /表示\/承認の1枚-.+\.md$/.test(path)), '承認の 1 枚はいつも出す');
+    assert.ok(paths.includes(`${SET}/表示/設計一覧.md`), '設計一覧はいつも出す（伏せない）');
+    assert.equal(paths.includes(`${SET}/表示/設計一覧.html`), false, '一覧に出すのは md だけ');
   }
   assert.deepEqual(withheld, shown.filter(path => !/表示\/(?:要求一覧|追跡表|前提の台帳)\.md$/.test(path)), '外すのはその 3 つだけ');
   // サーバーの決め方: 伏せた行の合計が 0 より大きい時だけ伏せる（材料は伏せた行がある）。

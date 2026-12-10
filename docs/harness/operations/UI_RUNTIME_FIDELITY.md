@@ -49,15 +49,16 @@ node tools/harness.mjs delivery ui-init --contract docs/product/ui/<機能名>-�
 node tools/harness.mjs delivery ui-hash --contract docs/product/ui/<機能名>-画面契約.json
 node tools/harness.mjs delivery ui-check --contract docs/product/ui/<機能名>-画面契約.json --phase preview
 node tools/harness.mjs delivery ui-check --contract docs/product/ui/<機能名>-画面契約.json --phase mock
-node tools/harness.mjs approval create --session ID --gate ui-mock --actor PERSON --evidence work/evidence/HUMAN.md --artifact apps/NAME/src/SCREEN.tsx --ui-contract docs/product/ui/<機能名>-画面契約.json
+node tools/harness.mjs approval page --session ID --gate ui-mock --artifact apps/NAME/src/SCREEN.tsx --ui-contract docs/product/ui/<機能名>-画面契約.json --write
+node tools/harness.mjs approval create --session ID --gate ui-mock --via chat --quote "人の承認の言葉そのまま" --check 項目ID=ok --artifact apps/NAME/src/SCREEN.tsx --ui-contract docs/product/ui/<機能名>-画面契約.json
 node tools/harness.mjs delivery ui-approval-check --approval work/approvals/ID/ui-mock.json --session ID --app-root apps/NAME
 ```
 
-実在するID/pathへ置換。ui-initは不完全な下書きの作成だけ。上書きを拒否する。他のdelivery UIコマンドは読み取り専用。ui-checkは成功終了でも画面一致や人の承認を証明しない。失敗時は終了値が非0で理由を返す。ui-hashはレビュー対象hashの計算のみ。
+実在するID/pathへ置換。画面の承認は、人が board の関門の「確かめて答える」（判断の頁。画面契約の画面と状態ごとに「試作で見た」を答える）で答えるのが主の道で、`approval create --via board` は board が打つ（AIは打たない）。上の `approval page`・`approval create --via chat` は会話で承認を受ける控えの道だけで使い、控えの頁を人に開いてもらってから人の承認の言葉を `--quote` に、項目ごとの答えを `--check 項目ID=ok`（頁の項目ごとに繰り返す）に渡す（人に見せていない版と、頁を作る前の人の言葉は記録できない。駆動役・ループの中では使えない）。詳しくは [CLI_REFERENCE](CLI_REFERENCE.md) の「関門の承認」。ui-initは不完全な下書きの作成だけ。上書きを拒否する。他のdelivery UIコマンドは読み取り専用。ui-checkは成功終了でも画面一致や人の承認を証明しない。失敗時は終了値が非0で理由を返す。ui-hashはレビュー対象hashの計算のみ。
 
 ## UI対応契約（agentが作成・更新）
 
-`docs/product/ui/<機能名>-画面契約.json`、schemaVersion: 1。参照refは `{path, sha256}`。正確な実行可能仕様は `tools/lib/ui-contract.mjs`、合成例は `tests/helpers/ui-fidelity.mjs`。例の架空証拠を案件へ流用しない。
+`docs/product/ui/<機能名>-画面契約.json`、schemaVersion: 1。参照refは `{path, sha256}`。旧い作業記録（設計の参照が `architecture:` の 1 本）では、契約の `architecture` をその 1 本と照らす。形 3 の作業記録（設計の文書の組 `designs:` を持つ）では、契約の設計の参照を組（パスと hash の一覧）と照らし、`screens[].id` を画面 ID（`UI-NN`）にして、その画面の文書（`docs/product/ui/UI-NN-<題>.md`）が組にあることを確かめる（組に無い画面 ID は断る）。画面の承認（ui-mock）は画面の文書の hash も固定するので、承認の後に画面の文書を直すと承認が古くなる。正確な実行可能仕様は `tools/lib/ui-contract.mjs`、合成例は `tests/helpers/ui-fidelity.mjs`。例の架空証拠を案件へ流用しない。
 
 | 欄 | 記録する内容 |
 |---|---|
@@ -80,7 +81,7 @@ AppKitのpackage.jsonとnpm package-lock.jsonで、appkit/appkit-uiの解決版�
 
 既存receiptが束縛する参照bytesの変更は、見た目が同じという推測では持ち越せない。新しい独立レビューだけで旧人承認を書き換えない。意味不変の派生承認は別機能であり、現在は未対応。一方、下書きの表示・feedbackの反映は、正式承認の取得を先に要求する工程ではない。
 
-- `approval create`: 契約なし、近似HTML、未解決差異、未確認状態、古い/自己レビュー、hash不一致を拒否。契約の全参照をreceiptへ結び付ける。
+- `approval create`: 経路（`--via board|chat`）なし、人が見た頁の版と今の物の不一致、契約なし、近似HTML、未解決差異、未確認状態、古い/自己レビュー、hash不一致を拒否。契約の全参照をreceiptへ結び付ける。
 - `ui-approval-check`: 現session・現appRootを指定し、契約だけでなく人の承認receiptとの対応も再確認。通常の対話型buildで承認を使う前に実行する。
 - loop: gate解除、以後のrun、provider/check実行後、完了判定で再検証する。別gateに進んでもUI承認依存を保持する。UI変更で停止した場合は差分確認と再承認後、未完了iterationの状況を記録し、必要なら新loopへ引き継ぐ。旧receipt/stateを手編集して続行しない。
 - scaffold: 新規fixture-only初期化は継続。`purpose integration`で別アプリを再生成しUI承認を流用する経路は停止。旧ready計画もapply前に拒否する。既存appの部品へ通常buildで接続処理を追加する。

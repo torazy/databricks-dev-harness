@@ -2,11 +2,13 @@ import { readFile, readdir } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { atomicWrite, assertNoSecrets, cleanInline, exists, optionList, parseFrontmatter, pathInside, repoRelative, sha256, timestamp, withFileLock } from "./shared.mjs";
 import { findSession } from "./session-state.mjs";
+import { sessionDesignSet } from "./session-designs.mjs";
 import { fileHash, validateReceipt } from "./evidence.mjs";
 import { validateTaskReceipt, validateTaskVerdict, taskReviewContext, sealTaskEvidence, sessionHasVerdict, validateDependencyReceipt } from './task-evidence.mjs';
 import { checkIntegration } from './integration-contract.mjs';
 import { taskProjectMembership } from './task-project-membership.mjs';
-import { acceptanceDefinitions, mentionedAcceptanceIds, taskAcceptanceIds } from './acceptance.mjs';
+import { mentionedAcceptanceIds, taskAcceptanceIds } from './acceptance.mjs';
+import { readRequirementAcceptance } from './requirement-acceptance.mjs';
 import { documentFormat } from './document-format.mjs';
 import { format3TableIds } from './document-shape.mjs';
 
@@ -126,14 +128,40 @@ export async function taskRecords(root, { readArtifact } = {}) {
  * 鍵が作れない時（リポジトリの外など）と鍵が違う時も拒む。保存してある表記は変えない。platform は試験で差し替えるための引数（公開の CLI には出さない）。
  */
 export function assertTaskSessionScope(root, task, session, platform = process.platform, { exact = false } = {}) {
-  for (const field of ["requirement", "architecture"]) {
-    if (task[field] === session[field]) continue;
-    let same = !exact && portableRelative(task[field], platform);
+  const sameRef = (value, expected) => {
+    if (value === expected) return true;
+    let same = !exact && portableRelative(value, platform);
     if (same) {
-      try { same = requirementKey(root, task[field], platform) === requirementKey(root, session[field], platform); } catch { same = false; }
+      try { same = requirementKey(root, value, platform) === requirementKey(root, expected, platform); } catch { same = false; }
     }
-    if (!same) throw new Error("Task requirement/architecture must match its session.");
+    return Boolean(same);
+  };
+  const designs = sessionDesignSet(session);
+  if (!designs.perId) {
+    for (const field of ["requirement", "architecture"]) if (!sameRef(task[field], session[field])) throw new Error("Task requirement/architecture must match its session.");
+    return;
   }
+  // 設計の文書の組（designs:）を持つ作業記録: task の architecture: は組の中の 1 件（その task の機能の文書）。
+  if (!sameRef(task.requirement, session.requirement)) throw new Error("Task requirement/architecture must match its session.");
+  if (!designs.paths.length) throw new Error(`作業記録 ${session.id} の設計の文書の組（designs:）が空のため、task を作れません。先に node tools/harness.mjs design new --id FN-NN --title "<題>" --session ${session.id} で、この task の機能の文書を組に足してください。`);
+  if (!designs.paths.some(path => sameRef(task.architecture, path))) throw new Error(`task の architecture: は、作業記録 ${session.id} の設計の文書の組（designs:）の 1 件にしてください: ${task.architecture ?? "なし"}（組: ${designs.paths.join("、")}）。組に無い文書は design new --id FN-NN --title "<題>" --session ${session.id} で足します。`);
+}
+
+/** 作業記録が設計の文書の組（designs:）を持つ新しい形か。 */
+export const perIdSession = session => sessionDesignSet(session).perId;
+
+// task を作る時の architecture: の既定。旧い作業記録は作業記録の 1 本。組を持つ作業記録は、組が 1 件の時だけその 1 件（ほかは --architecture で選ぶ）。
+function defaultTaskArchitecture(session) {
+  const designs = sessionDesignSet(session);
+  if (!designs.perId) return session.architecture;
+  return designs.paths.length === 1 ? designs.paths[0] : undefined;
+}
+
+// 組を持つ作業記録の task の architecture: は機能の文書（FN-NN-<題>.md）にする（drive が受入条件をその機能の要求と照らすため）。
+const FUNCTION_DESIGN = /^docs\/product\/functions\/FN-\d+(?:-[^/]*)?\.md$/;
+function assertFunctionDesign(task, session) {
+  if (!perIdSession(session)) return;
+  if (!FUNCTION_DESIGN.test(String(task.architecture ?? ""))) throw new Error(`task の architecture: は機能の文書（docs/product/functions/FN-NN-<題>.md）にしてください: ${task.architecture ?? "なし"}。画面の文書は組（designs:）に入れたまま、task は機能の文書を指します。`);
 }
 
 // リポジトリの場所に依らない相対の表記か。絶対パス（win32・posix の両方の形、C: のようなドライブ文字付き）と、
@@ -160,19 +188,24 @@ async function crossProjectRevision(root,task,records) {
   return (await inspectProject(root)).revision;
 }
 
-export async function validateTaskCompletion(root, task) {
+/**
+ * task の完了の検査。completed が真（既に done の task の確かめ直し: 現在地の表示・依存の検査・done の task の更新）で、作業記録が
+ * 設計の文書の組（designs:）を持つ時は、機能の文書を読まず受領証の固定（scope.design の hash）をそのまま使う（design: false）。
+ * 機能の文書は依頼をまたいで書き足す今の姿の文書なので、終わった後の変更で done を無効にしない。成果物のバイトの一致は今どおり確かめる。
+ */
+export async function validateTaskCompletion(root, task, { completed = false } = {}) {
   const session = await taskSession(root, task);
   if (session.gate_status === "pending") throw new Error("Resolve the pending session gate.");
-  return validateCompletedEvidence(root, task, session);
+  return validateCompletedEvidence(root, task, session, { design: !(completed && perIdSession(session)) });
 }
 
 // Evidence freshness is separate from permission to newly declare a task done.
-async function validateCompletedEvidence(root, task, session) {
+async function validateCompletedEvidence(root, task, session, { design = true } = {}) {
   if (!task.verifier_evidence || task.verifier_evidence === "none") throw new Error("Task completion requires --verifier-evidence receipt.");
   if (!task.evidence.length) throw new Error("Task completion requires evidence.");
   const kind = JSON.parse(await readFile(pathInside(root, task.verifier_evidence), 'utf8')).kind;
   const receipt = kind === 'task-receipt'
-    ? await validateTaskReceipt(root, task, task.verifier_evidence, session.provider)
+    ? await validateTaskReceipt(root, task, task.verifier_evidence, session.provider, { design })
     : await validateReceipt(root, task.verifier_evidence, { sessionId: session.id, requirement: task.requirement, implementer: session.provider });
   for (const evidence of task.evidence) if (!receipt.artifactHashes[evidence]) throw new Error("Task evidence must be included in the independent receipt: " + evidence);
   if (task.integration_contract && task.integration_contract !== 'none') {
@@ -224,7 +257,7 @@ async function assertDoneWhenAcceptance(root, task) {
   const mentioned = taskAcceptanceIds(task.done_when, text);
   if (!mentioned.length) return;
   let definitions;
-  try { definitions = acceptanceDefinitions(text); } catch (error) { throw unreadable(error); }
+  try { ({ definitions } = await readRequirementAcceptance(root, task.requirement, { text })); } catch (error) { throw unreadable(error); }
   const defined = new Set(definitions.map(d => d.id));
   const missing = mentioned.filter(id => !defined.has(id));
   if (missing.length) throw new Error("done_when の受入 ID が要件 " + task.requirement + " にありません: " + missing.join(", ") + "。受入 ID でない語（UTF-8 など）は言い換えるか、要件に受入条件を足してから作り直してください。");
@@ -283,7 +316,7 @@ export async function taskCoverage(root, options = {}) {
     const tasks = records.filter(t => recordKeys.get(t.id) === key);
     try {
       if (error) throw error;
-      const definitions = acceptanceDefinitions(await readFile(pathInside(root, requirement), "utf8"));
+      const { definitions } = await readRequirementAcceptance(root, requirement, { text: await readFile(pathInside(root, requirement), "utf8") });
       requirements.push({ requirement, ...acceptanceCoverage(definitions, tasks) });
     } catch (error) {
       requirements.push({ requirement, acceptance: [], withoutTasks: [], onlyCancelled: [], tasks: tasks.map(t => t.id), unreadable: error?.message ?? String(error) });
@@ -314,7 +347,7 @@ export async function createTask(root, options) {
     const task = {
       id, title: inline(options.title, "--title", 200), session: session.id,
       requirement: options.requirement || session.requirement,
-      architecture: options.architecture || session.architecture,
+      architecture: options.architecture || defaultTaskArchitecture(session),
       done_when: inline(options.done_when, "--done-when"), risk: options.risk || "low",
       status: "planned", depends_on: list(options.depends_on, "dependencies"), touches: touchesList(options.touches), evidence: [],
       verifier_evidence: "none", created: now, updated: now,
@@ -325,6 +358,7 @@ export async function createTask(root, options) {
     if (!["low", "medium", "high"].includes(task.risk)) throw new Error("Invalid task risk.");
     // 作る時は session と文字列の完全一致だけを認める（表記違いを許すのは既にある task を扱う入口だけ）。
     await taskSession(root, task, { active: true, exact: true });
+    assertFunctionDesign(task, session);
     await assertDoneWhenAcceptance(root, task);
     if (task.integration_contract !== 'none') await fileHash(root, task.integration_contract);
     if(task.integration_release!=='none'&&(!/^[A-Za-z][A-Za-z0-9-]{0,95}$/.test(task.integration_release)||task.integration_contract==='none'))throw new Error('Invalid integration release target.');
@@ -378,13 +412,13 @@ export async function updateTask(root, options) {
           if (dependency.status !== "done") throw new Error("Unfinished task dependency: " + id);
           // 審判のある session の依存先は「今も審判に合格している」で確かめる。審判の無い session は従来どおり。
           if (await sessionHasVerdict(root, dependency.session)) await validateDependencyFreshness(root, dependency);
-          else await validateTaskCompletion(root, dependency);
+          else await validateTaskCompletion(root, dependency, { completed: true });
         } catch (error) {
           throw Object.assign(new Error(error?.message ?? String(error), { cause: error }), { code: "dependency-stale", dependency: id });
         }
       }
     }
-    if (task.status === "done") await validateTaskCompletion(root, task);
+    if (task.status === "done") await validateTaskCompletion(root, task, { completed: original.status === "done" });
     const normalized = original.text.replaceAll("\r\n", "\n");
     const historyStart = normalized.indexOf("## History\n");
     if (historyStart < 0) throw new Error("Task history is missing; repair explicitly before update.");
@@ -432,6 +466,12 @@ export async function noteTask(root, options) {
   });
 }
 
+// 別の確かめの作業記録が task と同じ範囲か（要件が同じで、設計の参照が同じ・組に task の文書を含む）。
+function sameVerificationScope(root,task,verification){
+  if(verification.requirement!==task.requirement)return false;
+  const designs=sessionDesignSet(verification);
+  return designs.perId?designs.paths.includes(task.architecture):verification.architecture===task.architecture;
+}
 async function proofAuthorization(root,task,options) {
   const session=await taskSession(root,task,{active:!options.verification_session});
   if(session.gate_status==='pending') throw new Error('Resolve the pending human gate.');
@@ -439,7 +479,7 @@ async function proofAuthorization(root,task,options) {
   if(task.status!=='done')throw new Error('Alternate verification session is only for done tasks.');
   const verification=await findSession(root,options.verification_session);
   const membership=await taskProjectMembership(root);
-  if(verification.id!==options.verification_session || verification.status!=='active' || verification.gate_status==='pending' || verification.requirement!==task.requirement || verification.architecture!==task.architecture || !membership.ids.has(task.id)) throw new Error('Verification session must be active, same-scope, gated and in the indexed project.');
+  if(verification.id!==options.verification_session || verification.status!=='active' || verification.gate_status==='pending' || !sameVerificationScope(root,task,verification) || !membership.ids.has(task.id)) throw new Error('Verification session must be active, same-scope, gated and in the indexed project.');
   const {inspectProject}=await import('./project-index.mjs');
   const project=await inspectProject(root);
   return {session,verification,revision:sha256(JSON.stringify([session.revision,verification.revision,membership.revision,project.revision]))};

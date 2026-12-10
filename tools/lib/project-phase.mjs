@@ -364,6 +364,57 @@ export async function editApprovalPending(root) {
   }
 }
 
+// 振り分けの承認状態の読み取りの上限（ミリ秒）。route の hook の上限（10 秒）の中で、工程の読み取り（2 秒）と並ぶ。
+export const APPROVED_STATE_DEADLINE_MS = 2000;
+// 受領証の一覧を同時に読む数。
+const APPROVED_STATE_BATCH = 32;
+
+/**
+ * 振り分け（resolveRoute）用: 承認された要件があるか。案件でない（product.config.json の無い開発元など）時は product: false。
+ * 根拠は受領証だけ（projectPhase と同じ。intake.json の status は見ない）: 有効な要件の承認の受領証
+ * （work/approvals/<作業記録>/product-intent.json）。依頼の記録に結ぶ受領証も、依頼の記録を経ない承認（approval create）の受領証も
+ * 同じ場所にあるので、work/approvals の一覧を 1 回だけ巡る（依頼の記録は読まない。task・審判・正本の組の点検も読まない）。
+ * 有効かの判定は receiptState と同じ（gate・sessionId が合い decision が approved。読んだ物が有効な時だけ、保護の外への辿りが無いかを
+ * receiptState で確かめ直す）。上限（deadlineMs）を過ぎたら、読み終えていなくても approved: false（要件定義の側）に倒し timedOut: true を返す。
+ * 例外は投げず、読めない時は approved: false（要件定義の側）。
+ * @param {string} root
+ * @param {{ deadlineMs?: number }} [options]
+ * @returns {Promise<{ product: boolean, approved: boolean, timedOut?: boolean }>}
+ */
+export async function approvedRequirementState(root, { deadlineMs = APPROVED_STATE_DEADLINE_MS } = {}) {
+  const started = performance.now();
+  const limit = Number.isFinite(Number(deadlineMs)) && Number(deadlineMs) >= 0 ? Number(deadlineMs) : APPROVED_STATE_DEADLINE_MS;
+  const late = () => performance.now() - started >= limit;
+  try {
+    if (!(await isProductRoot(root))) return { product: false, approved: false };
+    let directory;
+    let sessions = [];
+    try {
+      directory = pathInside(root, "work/approvals");
+      sessions = await readdir(directory, { withFileTypes: true });
+    } catch { sessions = []; }
+    const names = sessions.filter((item) => item.isDirectory() && SAFE_NAME.test(item.name)).map((item) => item.name).sort();
+    // 1 件ずつの読みは、無い時は 1 回の読みの失敗で済ませる（pathInside の確かめは有効な物にだけ当てる）。
+    const quick = async (name) => {
+      try {
+        const value = JSON.parse(await readFile(join(directory, name, "product-intent.json"), "utf8"));
+        return Boolean(value) && typeof value === "object" && value.gate === "product-intent" && value.sessionId === name && value.decision === "approved";
+      } catch { return false; }
+    };
+    for (let index = 0; index < names.length; index += APPROVED_STATE_BATCH) {
+      if (late()) return { product: true, approved: false, timedOut: true };
+      const batch = names.slice(index, index + APPROVED_STATE_BATCH);
+      const hits = await Promise.all(batch.map(quick));
+      for (const [position, hit] of hits.entries()) {
+        if (hit && (await receiptState(root, batch[position], "product-intent")).state === "approved") return { product: true, approved: true };
+      }
+    }
+    return { product: true, approved: false };
+  } catch {
+    return { product: true, approved: false };
+  }
+}
+
 // ---- 表示 -----------------------------------------------------------------------
 
 const PHASE_HEADER = "案件の工程（記録から導いた現在地。指示ではない）";

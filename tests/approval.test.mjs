@@ -4,7 +4,8 @@ import { mkdtemp, realpath, rm, readFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { atomicWrite, parseFrontmatter, readJson, writeJson } from "../tools/lib/shared.mjs";
-import { createApproval } from "../tools/lib/approval.mjs";
+// 経路（--via board と board の受領）だけを足す。期待値は経路の前と同じ。
+import { approveViaBoard } from "./helpers/approval-route.mjs";
 import { baselineRecord, checksSha256 } from "../tools/lib/verdict.mjs";
 import { uiFixture } from './helpers/ui-fidelity.mjs';
 
@@ -25,27 +26,27 @@ const options = { session: "session", gate: "ui-mock", actor: "owner", evidence:
 test("UI approval rejects approximate HTML without runtime correspondence and preserves the pending gate", async (t) => {
   const root = await fixture(t);
   await atomicWrite(join(root, "docs/product/ui/paper.html"), '<span class="pseudo-select">商品分類</span>');
-  await assert.rejects(createApproval(root, { ...options, artifact: ["docs/product/ui/paper.html"] }), /UI.*contract|ui-contract/i);
+  await assert.rejects(approveViaBoard(root,{ ...options, artifact: ["docs/product/ui/paper.html"] }), /UI.*contract|ui-contract/i);
   assert.equal(parseFrontmatter(await readFile(join(root, "work/sessions/session.md"), "utf8")).gate_status, "pending");
   await assert.rejects(readFile(join(root, "work/approvals/session/ui-mock.json")), /ENOENT/);
 });
 test("mock approval binds executable artifacts and updates the active session", async (t) => {
   const root = await fixture(t);
   const ui = await uiFixture(root);
-  const result = await createApproval(root, { ...options, ui_contract: ui.path });
+  const result = await approveViaBoard(root,{ ...options, ui_contract: ui.path });
   assert.ok(result.artifactHashes[options.artifact[0]]);
   assert.equal(parseFrontmatter(await readFile(join(root, "work/sessions/session.md"), "utf8")).gate_status, "approved");
   assert.equal((await readJson(join(root, "work/approvals/session/ui-mock.json"))).actor, "owner");
 });
 test("mock approval cannot skip pending product intent", async (t) => {
   const root = await fixture(t, "product-intent");
-  await assert.rejects(createApproval(root, options), /existing gate/);
+  await assert.rejects(approveViaBoard(root,options), /existing gate/);
 });
 test("mock approval requires a real session, human evidence, and executable artifacts", async (t) => {
   const root = await fixture(t);
-  await assert.rejects(createApproval(root, { ...options, artifact: [] }), /artifact/);
-  await assert.rejects(createApproval(root, { ...options, session: "missing" }), /ENOENT/);
-  await assert.rejects(createApproval(root, { ...options, evidence: "missing" }), /ENOENT/);
+  await assert.rejects(approveViaBoard(root,{ ...options, artifact: [] }), /artifact/);
+  await assert.rejects(approveViaBoard(root,{ ...options, session: "missing" }), /ENOENT/);
+  await assert.rejects(approveViaBoard(root,{ ...options, evidence: "missing" }), /ENOENT/);
 });
 // 審判: verdict-contract は baseline（全件 fail の確認）が今の検査集合と一致する時だけ承認でき、要件・テスト仕様・検査ファイルの sha256 を固定する。
 async function verdictFixture(t) {
@@ -64,7 +65,7 @@ const verdictOptions = { session: "session", gate: "verdict-contract", actor: "o
 test("verdict-contract の承認は verdict JSON・要件・テスト仕様・検査ファイルの sha256 を固定し、受領証に verdictPath を書く", async (t) => {
   const { root, write } = await verdictFixture(t);
   await write();
-  const receipt = await createApproval(root, verdictOptions);
+  const receipt = await approveViaBoard(root,verdictOptions);
   assert.equal(receipt.verdictPath, "work/verdict/session.json");
   for (const path of ["work/verdict/session.json", "docs/product/requirements/demo.md", "docs/product/tests/demo-テスト仕様.md", "tests/ac-01.test.mjs", "work/evidence/human.md"]) assert.match(receipt.artifactHashes[path], /^[a-f0-9]{64}$/, path);
   assert.equal(parseFrontmatter(await readFile(join(root, "work/sessions/session.md"), "utf8")).gate_status, "approved");
@@ -72,37 +73,37 @@ test("verdict-contract の承認は verdict JSON・要件・テスト仕様・�
 });
 test("verdict-contract の承認は baseline が無い・検査集合が違う・検査の無い項目・要件の変更・verdict 無しを拒否し、session を pending のまま残す", async (t) => {
   const { root, verdict, write } = await verdictFixture(t);
-  await assert.rejects(createApproval(root, verdictOptions), /審判の記録がありません/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /審判の記録がありません/);
   const saved = verdict.baseline;
   verdict.baseline = null; await write();
-  await assert.rejects(createApproval(root, verdictOptions), /全件 fail の確認/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /全件 fail の確認/);
   verdict.baseline = { ...saved, checksSha256: "0".repeat(64) }; await write();
-  await assert.rejects(createApproval(root, verdictOptions), /検査集合が変わっています/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /検査集合が変わっています/);
   // AC ごとの記録が無い（旧い形）・検査ファイルの中身が baseline の後に変わった時も拒否する。
   const { items: records, ...oldShape } = saved;
   verdict.baseline = oldShape; await write();
-  await assert.rejects(createApproval(root, verdictOptions), /AC ごとの全件 fail の確認がありません/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /AC ごとの全件 fail の確認がありません/);
   verdict.baseline = saved; await write();
   await atomicWrite(join(root, "tests/ac-01.test.mjs"), "// baseline の後に書き換えた\n");
-  await assert.rejects(createApproval(root, verdictOptions), /検査または検査ファイルが変わっています: AC-01（検査ファイルが変わった）/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /検査または検査ファイルが変わっています: AC-01（検査ファイルが変わった）/);
   await atomicWrite(join(root, "tests/ac-01.test.mjs"), "// 案件のテスト\n");
   assert.equal(records.length, 1);
   verdict.baseline = saved; verdict.items.push({ ac: "AC-02", task: null, checks: [], result: null }); await write();
-  await assert.rejects(createApproval(root, verdictOptions), /検査の無い項目があります: AC-02/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /検査の無い項目があります: AC-02/);
   verdict.items.pop();
   // files が空の test / e2e / benchmark は、何も凍結されないので承認しない（baseline は今の検査集合に合わせ直して、拒否の理由がこれだけになるようにする）。
   verdict.items[0].checks.push({ kind: "e2e", argv: ["npx", "playwright", "test"], files: [] }); verdict.baseline = { ...verdict.baseline, checksSha256: checksSha256(verdict) }; await write();
-  await assert.rejects(createApproval(root, verdictOptions), /検査 AC-01 の e2e に検査ファイルがありません。--file で明示してください/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /検査 AC-01 の e2e に検査ファイルがありません。--file で明示してください/);
   verdict.items[0].checks.pop(); verdict.baseline = { ...verdict.baseline, checksSha256: checksSha256(verdict) };
   verdict.requirementSha256 = "1".repeat(64); await write();
-  await assert.rejects(createApproval(root, verdictOptions), /要件が審判の作成後に変わっています。verdict init --reset で作り直してください（承認済みなら先に verdict revise）/);
+  await assert.rejects(approveViaBoard(root,verdictOptions), /要件が審判の作成後に変わっています。verdict init --reset で作り直してください（承認済みなら先に verdict revise）/);
   assert.equal(parseFrontmatter(await readFile(join(root, "work/sessions/session.md"), "utf8")).gate_status, "pending");
   await assert.rejects(readFile(join(root, "work/approvals/session/verdict-contract.json")), /ENOENT/);
 });
 test("existing accepted requirements can be approved but intake questions cannot be bypassed", async (t) => {
   const root = await fixture(t, "product-intent");
-  const result = await createApproval(root, { ...options, gate: "product-intent" });
+  const result = await approveViaBoard(root,{ ...options, gate: "product-intent" });
   assert.ok(result.artifactHashes["docs/product/requirements/demo.md"]);
   await atomicWrite(join(root, "docs/product/requirements/demo.md"), "---\nstatus: accepted\nintake: docs/product/intake/demo/intake.json\n---\nRequirement\n");
-  await assert.rejects(createApproval(root, { ...options, gate: "product-intent" }), /intake approve/);
+  await assert.rejects(approveViaBoard(root,{ ...options, gate: "product-intent" }), /intake approve/);
 });

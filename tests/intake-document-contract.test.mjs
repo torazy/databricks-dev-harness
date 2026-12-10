@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile 
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createIntake, intakeWork } from '../tools/lib/intake.mjs';
 import { answerAsHuman, approveAsHuman } from './helpers/intake-human.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
@@ -476,17 +477,64 @@ test('intake create（画面・外部IFあり）が作る全種の設計書は�
   assert.ok(!secondFlow.includes('UI-01'), secondFlow);
 });
 
-test('installed CLI creates readable semantic documents, not just imported helper output', async t => {
+// 入れた CLI で intake create を打つ（--tier の既定は CLI の層で決める）。
+async function installedCli(t) {
   const root = await fixture(t);
   await cp(join(repository, 'tools'), join(root, 'tools'), { recursive: true });
   await cp(join(repository, 'harness/templates'), join(root, 'harness/templates'), { recursive: true });
-  const result = spawnSync(process.execPath, [join(root, 'tools/harness.mjs'), 'intake', 'create', '--title', '商品管理', '--summary', '合成API', '--workload', 'api'], { cwd: root, encoding: 'utf8' });
+  const run = (title, ...extra) => spawnSync(process.execPath, [join(root, 'tools/harness.mjs'), 'intake', 'create', '--title', title, '--summary', '合成API', '--workload', 'api', ...extra], { cwd: root, encoding: 'utf8' });
+  return { root, run };
+}
+
+test('installed CLI creates readable semantic documents, not just imported helper output（--tier 1 は形 2 で、依頼の記録に段を書かず、承認は形 2 の道を通る）', async t => {
+  const { root, run } = await installedCli(t);
+  const result = run('商品管理', '--tier', '1');
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.requirementPath, 'docs/product/requirements/商品管理-要件定義.md');
   const manifest = JSON.parse(await readFile(join(root, output.intake), 'utf8'));
+  assert.equal(Object.hasOwn(manifest, 'tier'), false, '--tier 1 は段を書かない');
   assert.ok(manifest.documentRoles.functions);
   assert.match(await readFile(join(root, manifest.documentRoles.functions), 'utf8'), /機能設計/);
+  assert.ok(!existsSync(join(root, 'docs/product/requirements/番号の記録.json')), '形 3 の正本の組を作らない');
+  for (const q of manifest.questions) await answerAsHuman(root, { id: manifest.id, question: q.id, answer: `合成の回答（${q.id}）`, actor: 'fixture' });
+  const approved = await approveAsHuman(root, { id: manifest.id, actor: 'owner', evidence: '合成の判断' });
+  assert.equal(approved.status, 'accepted');
+  assert.equal(Object.hasOwn(approved.approval ?? {}, 'requirementScopes'), false, '形 2 の承認（要件のまとまりの承認の止めを通らない）');
+});
+
+test('CLI の --tier の既定（AC-02）: 形 2・旧形式の要件定義が無い案件は段 2（形 3）で作り、ある案件は形 2 のまま形 3 へ移す提案の 1 行を出す', async t => {
+  // 要件定義の無い新しい案件: 形 3。
+  const fresh = await installedCli(t);
+  const created = fresh.run('商品管理');
+  assert.equal(created.status, 0, created.stderr);
+  const output = JSON.parse(created.stdout);
+  assert.equal(output.requirementPath, 'docs/product/requirements/10-商品管理.md');
+  assert.equal(JSON.parse(await readFile(join(fresh.root, output.intake), 'utf8')).tier, 2);
+  assert.doesNotMatch(created.stderr, /形 3 へ移す/);
+  // 形 3 の組が既にある案件の 2 件目も形 3（まとまりの文書は *-要件定義.md でない）。
+  const again = fresh.run('在庫管理');
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(JSON.parse(again.stdout).requirementPath, 'docs/product/requirements/10-在庫管理.md');
+
+  // 形 2 の要件定義がある案件と、旧形式（doc_format の無い）要件定義がある案件: 形 2 のまま、提案の 1 行。
+  for (const [label, front] of [['形 2', '---\ndoc_format: 2\nstatus: draft\n---\n\n'], ['旧形式', '---\nstatus: draft\n---\n\n']]) {
+    const old = await installedCli(t);
+    await mkdir(join(old.root, 'docs/product/requirements'), { recursive: true });
+    await writeFile(join(old.root, 'docs/product/requirements/受注-要件定義.md'), `${front}# 受注 要件定義\n`);
+    const result = old.run('商品管理');
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    const form2 = JSON.parse(result.stdout);
+    assert.equal(form2.requirementPath, 'docs/product/requirements/商品管理-要件定義.md', label);
+    assert.equal(Object.hasOwn(JSON.parse(await readFile(join(old.root, form2.intake), 'utf8')), 'tier'), false, label);
+    const lines = result.stderr.split('\n').filter(line => /形 3 へ移す/.test(line));
+    assert.equal(lines.length, 1, `${label}: 提案は 1 行`);
+    assert.match(lines[0], /受注-要件定義\.md/);
+    // --tier 2 を明示すれば、形 2 の要件定義がある案件でも形 3 で作る（移すかは利用者が決める）。
+    const explicit = old.run('在庫管理', '--tier', '2');
+    assert.equal(explicit.status, 0, explicit.stderr);
+    assert.equal(JSON.parse(explicit.stdout).requirementPath, 'docs/product/requirements/10-在庫管理.md', label);
+  }
 });
 
 // ---- 正解付きの問い（ベンチマーク）を要件の承認で固定する ----

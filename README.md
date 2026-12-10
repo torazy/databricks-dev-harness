@@ -2,7 +2,7 @@
 
 自然言語の要求から、Databricksのデータ処理、Genie、分析画面、業務アプリ、API、Notebook/SQL、ML/Serving、RAG/MCPを、GitHub CopilotまたはClaude Codeで再現可能に開発するためのハーネスです。対象別の質問・設計・公式技能・検証へつなぎます。
 
-**このリポジトリはハーネスの配布版（0.22.0）です。** 案件（作りたい製品）を作る元であり、作った案件を更新する元でもあります。**ハーネスのフォルダーでは開発しません。** 案件はハーネスとは別のフォルダーに作り、そのフォルダーで開発します。
+**このリポジトリはハーネスの配布版（0.23.0）です。** 案件（作りたい製品）を作る元であり、作った案件を更新する元でもあります。**ハーネスのフォルダーでは開発しません。** 案件はハーネスとは別のフォルダーに作り、そのフォルダーで開発します。
 
 ## まず使う
 
@@ -16,6 +16,7 @@
 
 | 名前 | 何か | 例 |
 |---|---|---|
+| `<配布用のリポジトリの URL>` | このハーネスの配布用のリポジトリの URL。配布の案内で受け取ったものを使う | 配布の案内にある URL（`https://` で始まり `.git` で終わる） |
 | `<ハーネスを置くフォルダー>` | このハーネスを取得して置く場所。案件ごとに作らず、1つでよい | `D:/tools/databricks-dev-harness`（Windows）、`$HOME/tools/databricks-dev-harness`（macOS・Linux） |
 | `<案件を作るフォルダー>` | 新しい案件を作る場所。**まだ無いフォルダー**を指定する（空のフォルダーでも止まる）。親のフォルダーが無ければ作ります（例の `projects` が無くてもよい）。ハーネスのフォルダーの中は指定できない | `D:/projects/sales-operations`（Windows）、`$HOME/projects/sales-operations`（macOS・Linux） |
 | `<案件名>` | 案件の名前。英小文字・数字・ハイフン。省くと `<案件を作るフォルダー>` の最後のフォルダー名になる | `sales-operations` |
@@ -27,7 +28,7 @@
 ### ① ハーネスを取得する
 
 ```text
-git clone https://github.com/torazy/databricks-dev-harness.git <ハーネスを置くフォルダー>
+git clone <配布用のリポジトリの URL> <ハーネスを置くフォルダー>
 ```
 
 ZIPをダウンロードして展開してもかまいませんが、③で `git pull` だけで最新にできるので clone をすすめます。取得したフォルダーは案件を作る元・更新する元として使い、その中では開発しません（setupもしません）。
@@ -79,7 +80,7 @@ node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --pla
 
 仕組みを詳しく知る方は、別ページの [ハーネスの構造と開発運用](docs/site/developer.html) へ。
 
-この版の変更点・互換性・移行の注意は [0.22.0リリース案内](docs/harness/releases/0.22.0.md) を、各版の変更点は [docs/harness/releases/](docs/harness/releases/) を参照してください。確かめた範囲と残る導入条件は[検証状況](docs/harness/operations/VALIDATION_STATUS.md)にあります。
+この版の変更点・互換性・移行の注意は [0.23.0リリース案内](docs/harness/releases/0.23.0.md) を、各版の変更点は [docs/harness/releases/](docs/harness/releases/) を参照してください。確かめた範囲と残る導入条件は[検証状況](docs/harness/operations/VALIDATION_STATUS.md)にあります。
 
 ## 確かめる
 

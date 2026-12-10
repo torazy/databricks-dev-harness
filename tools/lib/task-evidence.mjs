@@ -1,8 +1,11 @@
 import { readFile } from 'node:fs/promises';
 import { pathInside, repoRelative, parseFrontmatter, sha256, optionList, readJson, writeJson, assertNoSecrets, exists, withFileLock } from './shared.mjs';
 import { fileHash } from './evidence.mjs';
-import { acceptanceDefinitions, taskAcceptanceIds } from './acceptance.mjs';
+import { taskAcceptanceIds } from './acceptance.mjs';
+import { readRequirementAcceptance } from './requirement-acceptance.mjs';
 import { policyHash } from './policy.mjs';
+import { findSession } from './session-state.mjs';
+import { sessionDesignSet } from './session-designs.mjs';
 import { readVerdict, verdictFile, verdictAcStatus, verdictOutsideMainline, approvedVerdictContract, approvalFile, contractDrift, taskVerdictDigest } from './verdict.mjs';
 
 // review JSON と受領証の版。1: 審判の記録のキーの値はファイル全体の sha256。2: その task の AC の部分の digest（`task-verdict:<sha256>`）。
@@ -47,26 +50,40 @@ function designSection(content, title) {
   if (matches !== 1) throw new Error('Design heading missing or ambiguous: ' + title);
   return lines.slice(start, end).join('\n').trim();
 }
+/** task の作業記録が設計の文書の組（designs:）を持つ新しい形か。 */
+export async function taskUsesDesignSet(root, task) {
+  return sessionDesignSet(await findSession(root, task.session)).perId;
+}
+// 新しい形の task の設計の固定: 見出しの節の代わりに、task の機能の文書（architecture:）の全体の hash を固定する。
+// recorded を渡すと文書を読まず、受領証の scope.design をそのまま使う（終わった task の確かめ直しと依存の再検証。design: false）。
+async function wholeDesign(root, task, recorded) {
+  if (recorded === undefined) return [{ path: task.architecture, sha256: await fileHash(root, task.architecture) }];
+  if (!Array.isArray(recorded) || recorded.length !== 1 || recorded[0]?.path !== task.architecture || typeof recorded[0]?.sha256 !== 'string' || Object.keys(recorded[0]).length !== 2) throw new Error('Task proof requires the recorded design document hash.');
+  return [{ path: recorded[0].path, sha256: recorded[0].sha256 }];
+}
 // recordedBodies を渡すと設計書を読まず、その本文（受領証の scope.design の body）を各見出しの本文として使う（依存の再検証だけ）。
-async function scope(root, task, headings, recordedBodies) {
+// perId（作業記録が designs: の組を持つ）では見出しを使わず、機能の文書の全体の hash を固定する（recordedDesign は受領証の scope.design）。
+async function scope(root, task, headings, recordedBodies, { perId = false, recordedDesign } = {}) {
   const requirement = await readFile(pathInside(root, task.requirement), 'utf8');
   if (parseFrontmatter(requirement).status !== 'accepted') throw new Error('Task proof requires accepted requirements.');
-  const definitions = acceptanceDefinitions(requirement);
+  const { definitions } = await readRequirementAcceptance(root, task.requirement, { text: requirement });
   const mentioned = taskAcceptanceIds(task.done_when, requirement);
   if (!mentioned.length || mentioned.some(id => !definitions.some(d => d.id === id))) throw new Error('done_when must name the exact existing acceptance IDs for this task.');
-  if (!Array.isArray(headings) || !headings.length || headings.length > 20 || new Set(headings).size !== headings.length) throw new Error('Exact distinct design headings required.');
-  if (recordedBodies !== undefined && (!Array.isArray(recordedBodies) || recordedBodies.length !== headings.length || headings.some(h => typeof h !== 'string' || !h.trim()) || recordedBodies.some(b => typeof b !== 'string' || !b.trim()))) throw new Error('Task proof requires exact recorded design sections.');
-  const architecture = recordedBodies === undefined ? await readFile(pathInside(root, task.architecture), 'utf8') : null;
+  if (perId && headings !== undefined && (!Array.isArray(headings) || headings.length)) throw new Error('設計の文書の組（designs:）を持つ作業記録の task は、設計書の見出し（--design-heading）を使いません。機能の文書の全体を固定します。');
+  if (!perId && (!Array.isArray(headings) || !headings.length || headings.length > 20 || new Set(headings).size !== headings.length)) throw new Error('Exact distinct design headings required.');
+  if (!perId && recordedBodies !== undefined && (!Array.isArray(recordedBodies) || recordedBodies.length !== headings.length || headings.some(h => typeof h !== 'string' || !h.trim()) || recordedBodies.some(b => typeof b !== 'string' || !b.trim()))) throw new Error('Task proof requires exact recorded design sections.');
+  const architecture = !perId && recordedBodies === undefined ? await readFile(pathInside(root, task.architecture), 'utf8') : null;
   return { taskId: task.id, sessionId: task.session, title: task.title, doneWhen: task.done_when,
     integrationContract: task.integration_contract || 'none',
     ...(task.integration_release&&task.integration_release!=='none'?{integrationRelease:task.integration_release}:{}),
     ...(task.integration_environment&&task.integration_environment!=='none'?{integrationEnvironment:task.integration_environment}:{}),
     requirement: task.requirement, architecture: task.architecture,
     acceptance: definitions.filter(d => mentioned.includes(d.id)),
-    design: headings.map((heading, index) => ({ heading, body: recordedBodies === undefined ? designSection(architecture, heading) : recordedBodies[index] })) };
+    design: perId ? await wholeDesign(root, task, recordedDesign) : headings.map((heading, index) => ({ heading, body: recordedBodies === undefined ? designSection(architecture, heading) : recordedBodies[index] })) };
 }
 export async function taskReviewContext(root, task, options) {
-  const snapshot = await scope(root, task, optionList(options.design_heading));
+  const perId = await taskUsesDesignSet(root, task);
+  const snapshot = await scope(root, task, optionList(options.design_heading), undefined, { perId });
   // 審判（verdict）の記録がある session では、その記録を自動で結ぶ。値はファイル全体の sha256 ではなく、この task の done_when の AC の部分
   // （checks と result 全部、要件の sha256）の digest `task-verdict:<sha256>`。seal の後に verdict run がこの task の AC の result を
   // 書き換えると受領証が失効する。他の task の AC の result・updatedAt・整形の変化では失効しない。
@@ -94,7 +111,10 @@ async function validate(root, task, review, implementer, { hashes = true, design
   if (!review.reviewerContext?.trim() || review.implementationContext !== task.session || review.reviewerContext === review.implementationContext) throw new Error('Separate reviewer context required.');
   if(review.verificationSession!==undefined && (typeof review.verificationSession!=='string'||!review.verificationSession.trim()||review.verificationSession===review.reviewerContext))throw new Error('Separate verification/reviewer context required.');
   const recorded = Array.isArray(review.scope?.design) ? review.scope.design : undefined;
-  const current = await scope(root, task, recorded?.map(d => d?.heading), design ? undefined : (recorded?.map(d => d?.body) ?? []));
+  const perId = await taskUsesDesignSet(root, task);
+  const current = perId
+    ? await scope(root, task, [], undefined, { perId, recordedDesign: design ? undefined : recorded })
+    : await scope(root, task, recorded?.map(d => d?.heading), design ? undefined : (recorded?.map(d => d?.body) ?? []));
   if (JSON.stringify(current) !== JSON.stringify(review.scope) || sha256(JSON.stringify(current)) !== review.scopeHash) throw new Error('Task review scope is stale or belongs to another task.');
   if (hashes && review.policyHash !== await policyHash(root)) throw new Error('Task verification policy is stale.');
   if (!review.artifactHashes || !Object.keys(review.artifactHashes).length) throw new Error('Task artifacts required.');

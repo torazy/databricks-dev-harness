@@ -11,9 +11,12 @@ import process from "node:process";
 import { atomicWrite, exists, parseFrontmatter, readJson, sha256 } from "../tools/lib/shared.mjs";
 import { createIntake } from "../tools/lib/intake.mjs";
 import { answerAsHuman, appendHumanTurn } from "./helpers/intake-human.mjs";
-import { gateActions, answerGate, BUTTON_GATES } from "../tools/lib/project-board-gates.mjs";
+import { gateActions, answerGate, BUTTON_GATES, decisionPageData } from "../tools/lib/project-board-gates.mjs";
+import { GATE_LABELS, writeDecisionPage } from "../tools/lib/decision-page.mjs";
+import { BOARD_DECISIONS_DIRECTORY } from "../tools/lib/intake.mjs";
 import { repository, installWorkloadCatalog } from "./helpers/workloads.mjs";
 import { uiFixture } from "./helpers/ui-fidelity.mjs";
+import { boardRouteArgs } from "./helpers/approval-route.mjs";
 
 const NOW = "2026-11-19T01:02:03.456Z";
 const REQUIREMENT = "docs/product/requirements/demo.md";
@@ -39,7 +42,18 @@ async function requirement(root, status = "accepted") {
 
 const cli = (root, ...args) => spawnSync(process.execPath, [join(root, "tools/harness.mjs"), ...args], { cwd: root, encoding: "utf8" });
 const receiptOf = (root, id, gate) => readJson(join(root, `work/approvals/${id}/${gate}.json`));
-const answer = (root, id, gate, extra = {}) => answerGate(root, { session: id, gate, actor: "山田", statement: "要件の受入条件を読み、作るものとして了承した。", now: NOW, ...extra });
+const STATEMENT = "要件の受入条件を読み、作るものとして了承した。";
+// 人が board の判断の頁で答えるのと同じ入力: 頁のデータを開き、全部の項目に ○（選ぶ項目は最初の選択肢）を付けて承認する。
+// 判断の文（statement）は頁の書き添えとして送る。依頼の要件の作るものの決定（intake approve のボタン）は判断の文のまま。
+// 頁を開けない時は、版と答えの無いまま送る（answerGate が自分で断ることを確かめる）。
+async function answer(root, id, gate, extra = {}) {
+  const page = await decisionPageData(root, id, gate);
+  const checks = page.ok ? page.items.map((item) => ({ id: item.id, answer: item.kind === "choice" ? item.choices[0].value : "ok" })) : [];
+  const statement = extra.statement ?? STATEMENT;
+  return answerGate(root, { session: id, gate, actor: "山田", statement, note: statement, version: page.ok ? page.version : "0".repeat(64), checks, decision: "approve", now: NOW, ...extra });
+}
+// 見せる物の指定（AI が approval page --write で作る）。機密・戻せない移行・本番への反映の頁の前提。
+const writeSpec = (root, session, gate, options = {}) => writeDecisionPage(root, { session, gate, ...options });
 const listing = async (path) => (await exists(path)) ? readdir(path, { recursive: true }) : [];
 
 test("作るものの決定（approval create の経路）: 証拠を書いてから CLI を呼び、CLI で直接作ったものと同じ形の受領証ができる", async (t) => {
@@ -55,8 +69,11 @@ test("作るものの決定（approval create の経路）: 証拠を書いて�
   for (const text of ["要件の受入条件を読み、作るものとして了承した。", "山田", "board 経由", NOW]) assert.ok(evidence.includes(text), text);
 
   // 同じ案件で、CLI を直接打って作った受領証と形を比べる。
+  // 前提: CLI の道も人が答えた経路（board の受領。答えは頁の項目と同じ）で呼ぶ。
   await atomicWrite(join(root, "work/evidence/direct.md"), "人が直接 CLI で承認した記録。\n");
-  const direct = cli(root, "approval", "create", "--session", "direct", "--gate", "product-intent", "--actor", "山田", "--evidence", "work/evidence/direct.md");
+  const directPage = await decisionPageData(root, "direct", "product-intent");
+  const route = await boardRouteArgs(root, { session: "direct", gate: "product-intent" }, { checks: directPage.items.map((item) => ({ id: item.id, answer: "ok" })) });
+  const direct = cli(root, "approval", "create", "--session", "direct", "--gate", "product-intent", ...route, "--actor", "山田", "--evidence", "work/evidence/direct.md");
   assert.equal(direct.status, 0, direct.stderr);
   const viaBoard = await receiptOf(root, "board", "product-intent"), viaCli = await receiptOf(root, "direct", "product-intent");
   assert.deepEqual(Object.keys(viaBoard).sort(), Object.keys(viaCli).sort());
@@ -116,6 +133,7 @@ test("配備の承認: 受領証に証拠の hash が入り、結果とボタン
   const root = await project(t);
   await requirement(root);
   await session(root, "deploy", { gate: "production-deploy", gateStatus: "pending" });
+  await writeSpec(root, "deploy", "production-deploy");
   const actions = await gateActions(root, "deploy");
   const button = actions.buttons.find((item) => item.gate === "production-deploy");
   assert.equal(button.available, true, button.reason);
@@ -207,8 +225,23 @@ test("作業記録の id と大文字小文字だけ違う session は拒み、�
   assert.equal(await exists(join(root, "work/approvals")), false);
 });
 
-test("CLI が拒む時（要件が accepted でない・別の関門が判断待ち）は日本語の理由を返し、受領証はできない", async (t) => {
+test("CLI が拒む時（案件の設定に無い関門）は日本語の理由を返し、受領証はできず押下の受領も残らない。頁を開けない時（要件が accepted でない・別の関門が判断待ち）は CLI の前に断る", async (t) => {
   const root = await project(t);
+  await requirement(root);
+  await session(root, "deploy", { gate: "production-deploy", gateStatus: "pending" });
+  await writeSpec(root, "deploy", "production-deploy");
+  // 頁は開けるが、CLI（approval create）が「設定に無い関門」で拒む。
+  const config = JSON.parse(await readFile(join(root, "harness.config.json"), "utf8"));
+  config.humanGates = config.humanGates.filter((gate) => gate !== "production-deploy");
+  await writeFile(join(root, "harness.config.json"), JSON.stringify(config, null, 2));
+  const refused = await answer(root, "deploy", "production-deploy");
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /CLI が関門の記録を拒みました/);
+  assert.match(refused.error, /設定（harness\.config\.json）に無い関門/);
+  assert.equal(await exists(join(root, "work/approvals/deploy/production-deploy.json")), false);
+  assert.ok(await exists(join(root, refused.evidencePath)), "拒否の時も証拠のファイルは残してよい");
+  assert.deepEqual(await listing(join(root, BOARD_DECISIONS_DIRECTORY)), [], "CLI が使わずに断った押下の受領は消す");
+
   await requirement(root, "draft");
   await session(root, "draft");
   await session(root, "other", { gate: "ui-mock", gateStatus: "pending" });
@@ -216,35 +249,42 @@ test("CLI が拒む時（要件が accepted でない・別の関門が判断待
   for (const [id, gate, reason] of cases) {
     const result = await answer(root, id, gate);
     assert.equal(result.ok, false, id);
-    assert.match(result.error, /CLI が関門の記録を拒みました/);
-    assert.match(result.error, reason);
+    assert.match(result.error, reason, id);
+    assert.equal(result.evidencePath, undefined, id);
     assert.equal(await exists(join(root, `work/approvals/${id}/${gate}.json`)), false, id);
-    assert.ok(await exists(join(root, result.evidencePath)), "拒否の時も証拠のファイルは残してよい");
   }
   assert.equal(await exists(join(root, "work/approvals")), false);
 });
 
-test("不正な入力（未知の関門・空の判断の文・空の名前・長すぎる名前・../ を含む作業記録・無い作業記録・秘密らしい文字列）を拒み、何も書かない", async (t) => {
+test("不正な入力（未知の関門・空の名前・長すぎる名前・形の外れた版・答え・判断・../ を含む作業記録・無い作業記録・秘密らしい文字列）を拒み、何も書かない", async (t) => {
   const root = await project(t);
   await requirement(root);
   await session(root, "valid");
+  const page = await decisionPageData(root, "valid", "product-intent");
+  assert.equal(page.ok, true, page.error);
+  const good = { session: "valid", gate: "product-intent", actor: "山田", version: page.version, checks: page.items.map((item) => ({ id: item.id, answer: "ok" })), note: "了承した。", decision: "approve", now: NOW };
   const bad = [
-    [{ gate: "verdict-contract" }, /応答できる関門/],
     [{ gate: "unknown" }, /応答できる関門/],
-    [{ statement: "   " }, /判断の文/],
     [{ actor: " \n " }, /名前/],
     [{ actor: "あ".repeat(101) }, /100 文字/],
     [{ actor: "山田\u0007" }, /制御文字/],
-    [{ statement: "あ".repeat(4001) }, /4000 文字/],
+    [{ note: "あ".repeat(4001) }, /4000 文字/],
+    [{ version: "abc" }, /頁の版/],
+    [{ decision: "maybe" }, /approve（承認）か return（差し戻し）/],
+    [{ checks: "ok" }, /配列/],
+    [{ checks: [{ id: "ac-AC-01" }] }, /\{ id, answer, note\? \}/],
+    [{ checks: [{ id: "ac-AC-01", answer: "yes" }] }, /選べる値ではありません/],
+    [{ checks: [{ id: "ac-AC-01", answer: "ok" }, { id: "ac-AC-01", answer: "ok" }] }, /2 つあります/],
+    [{ checks: [{ id: "unknown-item", answer: "ok" }] }, /頁に無い項目/],
     [{ session: "../valid" }, /id の形/],
     [{ session: "..\\valid" }, /id の形/],
     [{ session: "missing" }, /見つかりません/],
-    [{ statement: "確認した password=hunter2secret" }, /秘密らしい文字列/],
+    [{ note: "確認した password=hunter2secret" }, /秘密らしい文字列/],
     [{ actor: "token: abcdefghijklmnop" }, /秘密らしい文字列/],
     [{ now: "not a date" }, /時刻/],
   ];
   for (const [extra, reason] of bad) {
-    const result = await answerGate(root, { session: "valid", gate: "product-intent", actor: "山田", statement: "了承した。", now: NOW, ...extra });
+    const result = await answerGate(root, { ...good, ...extra });
     assert.equal(result.ok, false, JSON.stringify(extra));
     assert.match(result.error, reason, JSON.stringify(extra));
   }
@@ -253,21 +293,26 @@ test("不正な入力（未知の関門・空の判断の文・空の名前・�
   await assert.rejects(gateActions(root, "../valid"), /id の形/);
 });
 
-test("gateActions は 3 つの関門のボタンと、ほかの関門（harness.config.json の humanGates）の CLI の行を返し、ファイルを書かない", async (t) => {
+test("gateActions は approval create の関門 6 つ全部に「確かめて答える」（判断の頁）を返し、開けない関門には理由を付ける。ファイルを書かない", async (t) => {
   const root = await project(t);
   await requirement(root);
   await session(root, "s1");
   const before = await listing(root);
   const actions = await gateActions(root, "s1");
   assert.deepEqual(actions.buttons.map((item) => item.gate), [...BUTTON_GATES]);
-  assert.deepEqual(actions.buttons.map((item) => item.label), ["作るものの決定", "画面の承認", "配備の承認"]);
-  assert.deepEqual(actions.commands.map((item) => item.gate), ["verdict-contract", "sensitive-data-or-permission-change", "destructive-migration"]);
-  for (const item of actions.commands) assert.match(item.command, new RegExp(`^node tools/harness\\.mjs approval create --session s1 --gate ${item.gate} `));
+  assert.deepEqual([...BUTTON_GATES], ["product-intent", "ui-mock", "verdict-contract", "sensitive-data-or-permission-change", "destructive-migration", "production-deploy"]);
+  assert.deepEqual(actions.buttons.map((item) => item.label), BUTTON_GATES.map((gate) => GATE_LABELS[gate]));
+  assert.deepEqual(actions.commands, [], "harness.config.json の humanGates はすべて判断の頁で答える");
+  for (const item of actions.buttons) assert.match(item.command, new RegExp(`^node tools/harness\\.mjs approval create --session s1 --gate ${item.gate} --via chat --quote `), item.gate);
   const intent = actions.buttons.find((item) => item.gate === "product-intent");
   assert.equal(intent.available, true, intent.reason);
-  assert.equal(intent.route, "approval create");
+  assert.equal(intent.route, "decision page");
+  assert.match(intent.version, /^[a-f0-9]{64}$/);
   assert.match(actions.buttons.find((item) => item.gate === "production-deploy").note, /承認を記録するだけで、配備はしない/);
-  // 作るものの決定が判断待ちの間は、ほかの関門のボタンは理由付きで使えない。
-  assert.match(actions.buttons.find((item) => item.gate === "production-deploy").reason, /先に関門 product-intent/);
+  // 作るものの決定が判断待ちの間は、ほかの関門の頁は理由付きで開けない。
+  for (const item of actions.buttons.filter((entry) => entry.gate !== "product-intent")) {
+    assert.equal(item.available, false, item.gate);
+    assert.match(item.reason, /別の関門が判断待ち.*先に関門 product-intent/, item.gate);
+  }
   assert.deepEqual(await listing(root), before);
 });

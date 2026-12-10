@@ -48,7 +48,7 @@ function chooser() {
     reply.data.people.forEach(function (entry) {
       var li = node('li');
       li.appendChild(link('/answer' + hashFor(entry.person), entry.person));
-      li.appendChild(document.createTextNode('（問い ' + entry.questions + ' 件、うち重い問い ' + entry.heavyQuestions + ' 件、絵 ' + entry.figures + ' 枚）'));
+      li.appendChild(document.createTextNode(entry.preparing ? '（準備中: AI が雛形を埋めて回答の画面を作り直すまで答えられません）' : '（問い ' + entry.questions + ' 件、うち重い問い ' + entry.heavyQuestions + ' 件、絵 ' + entry.figures + ' 枚）'));
       list.appendChild(li);
     });
     s.appendChild(list);

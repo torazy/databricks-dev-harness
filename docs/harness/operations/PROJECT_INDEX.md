@@ -39,6 +39,8 @@
 }
 ```
 
+例の `functions` は形 2 の依頼ごとの機能設計です。形 3 の要件の組では、設計の文書が ID ごとに 1 件 1 文書（`docs/product/functions/FN-NN-<題>.md`・`BT-NN-<題>.md`、`docs/product/ui/UI-NN-<題>.md`・`RP-NN-<題>.md`、`docs/product/interfaces/IF-NN-<題>.md`）になり、テスト仕様は要求ごと（`docs/product/tests/REQ-NN-<題>-テスト仕様.md`）になります。一 role を複数ファイルに分けられるので、それぞれの文書をその role に登録します。ID の一覧と結び付きの正本は要件の組（`21-機能と画面.md` と要求の文書の `機能`）で、設計の文書の front matter は `id` と `title` だけです（ほかに置けるのは形の印 `doc_format: 2` と `status`・`created`・`updated` だけで、結び付きの欄を持つと形の検査が `id-document-link-field` で失敗する）。
+
 `taskLinks` は `{"taskId":"TASK-01","designIds":["FN-01"]}` の配列です。索引からタスクを除いても実ファイルがあれば表示されます。機能をリリースから外しても、設計内にあれば「リリース未所属」として残ります。過去のsnapshotとの変更比較は工程レビューの持越し判定で扱います。
 
 ## 設計IDの定義

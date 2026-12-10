@@ -20,7 +20,7 @@ schema は `harness/schemas/verdict.schema.json`。`npm run harness:check` が�
 | 欄 | 意味 |
 |---|---|
 | `session` / `requirement` / `requirementSha256` | 作業記録の ID、その `requirement:` の path（`status: accepted` が必要）、要件ファイルの生 bytes の sha256。要件が変わると stale になる |
-| `testSpecs` | frontmatter の `requirement:` がこの要件を指すテスト仕様（`docs/product/tests/*.md`）の path |
+| `testSpecs` | frontmatter の `requirement:` がこの要件を指すテスト仕様（`docs/product/tests/*.md`）の path。要件が形 3 のまとまりの文書なら、それに加えて、そのまとまりに属する要求の要求ごとのテスト仕様（`docs/product/tests/REQ-NN-<題>-テスト仕様.md`。ファイル名の ID の要求の文書の `まとまり` が、まとまりの文書の題と同じ物）の path。他のまとまりの要求のテスト仕様は入らない。並びは path の順。`verdict init` の時に集める（後から足したテスト仕様は `verdict init --reset` で入る）。要件の正本の組を読めなければ `init` は止まる |
 | `benchmarks` | 任意。frontmatter の `requirement:` がこの要件を指すベンチマーク文書（`docs/product/requirements/*-ベンチマーク.md`）の path。`verdict init` が同じ機能のベンチマークを集めて書き、承認で固定し、承認後は凍結する。`check add` に書き忘れてもベンチマークは凍結から漏れない。この欄の無い旧い verdict JSON もそのまま読める |
 | `hints` | `verdict init` が残す候補。テスト仕様の `対象ID` に AC があり `自動化` が path の行から、AC ごとの `files` 候補と出典の仕様書。`checks` には入れない（検査の登録はエージェントが明示する） |
 | `items[]` | AC ごとに `ac`、`task`（その AC を `done_when` に持つ最初の task。無ければ `null`）、`checks[]`、`result` |
@@ -58,7 +58,10 @@ AC ごとの記録が「有効」なのは、今のその AC の `checks` の sh
 
 ## 人の関門 `verdict-contract`
 
-`node tools/harness.mjs approval create --session S --gate verdict-contract --actor 人 --evidence <人の判断の記録>`。`harness.config.json` の `humanGates` と `harness/schemas/approval.schema.json` の `gate` に入っている。
+人は判断の頁で、受入条件ごとに対応する検査と全件 fail の確認の結果を見て（検査の無い受入条件が先頭）、「この検査でこの受入条件を確かめられる」に項目ごとに答えてから承認する。`harness.config.json` の `humanGates` と `harness/schemas/approval.schema.json` の `gate` に入っている。経路は 2 つ（詳しくは [コマンド一覧](CLI_REFERENCE.md)の「関門の承認」）。
+
+- board の頁（主の道）: 人に「board の関門の『確かめて答える』を開いて項目に答えて承認してください」と頼む。`approval create --via board` は board が打つ。AI は打たない。
+- 会話（控えの道）: AI が `node tools/harness.mjs approval page --session S --gate verdict-contract --write` で控えの頁を作り、人に開いてもらい、項目ごとの答えと人の承認の言葉をもらってから `node tools/harness.mjs approval create --session S --gate verdict-contract --via chat --quote "人の承認の言葉そのまま" --check 項目ID=ok`（`--check` は頁の項目ごとに繰り返す）で記録する。人に見せていない版と、頁を作る前の人の言葉は記録できない。× か ？ の項目があれば記録しない。駆動役・ループの中では使えない（人の関門で止まる）。
 
 - 承認が固定するもの: 受領証の `artifactHashes` に verdict JSON・要件・`testSpecs`・`benchmarks`・全 `checks[].files` の sha256 が入り、`verdictPath` に verdict JSON の path が入る。
 - 拒否する条件: verdict JSON が無い・schema に合わない、要件が `requirementSha256` と違う、項目が 0 件、検査の無い項目がある、`files` が空の `test` / `e2e` / `benchmark` がある、`baseline` が無い、`baseline.checksSha256` が今の検査集合と違う（全件 fail の確認の後に検査を足した・外した）、`baseline.items` が無い（旧い形）か機械で確かめる AC のどれかに有効な AC ごとの記録が無い（全件 fail の確認の後に検査ファイルの中身を変えた・消した場合も含む）、固定するファイルが読めない。
@@ -76,12 +79,12 @@ AC ごとの記録が「有効」なのは、今のその AC の `checks` の sh
 4. `verdict init --session S --reset` で今の AC 一覧に作り直す。既存の AC の `checks` と、`baseline` の AC ごとの記録は引き継がれる（無くなった AC の記録は捨てる）。
 5. 検査を見直す（`check add` / `check remove`、検査ファイルの書き換え）。文言（意味）を変えた AC は必ず検査を見直す。検査も検査ファイルも変えなければ、その AC は 6 で引き継がれ、旧い意味の検査のまま再承認に出る。
 6. `verdict run --session S --expect-fail` で全件 fail を確かめる。走るのは有効な記録の無い AC（新しい AC、検査を足した・外した AC、検査ファイルの中身を変えた AC）だけで、検査も検査ファイルも変わっていない AC は前回の確認を引き継ぐ（報告の `ran` / `carried`）。done の task の AC は既に pass するが、変えていなければ走らないので rejected にならない。
-7. 人が `approval create --gate verdict-contract` で再承認する。
+7. 人が判断の頁で確かめ直して再承認する（`approval create --gate verdict-contract --via board|chat`。上の「人の関門 `verdict-contract`」の 2 つの経路）。
 8. done の task ごとに `verdict run --session S --task T` で本線の `result` を回し直す（`init --reset` で `result` が `null` に戻っているため）。
 
 承認の無い段階（承認前・`revoked` の後）で要件が変わった時は 2 から始める。
 
-- 審判が承認済みの間は、`intake answer` と、要件定義・ベンチマークの本文が変わる `intake approve` は拒否される（先に `verdict revise`）。機能設計だけを変えた `intake approve` は通り、審判は stale にならない（凍結は要件定義・テスト仕様・ベンチマーク・検査ファイルだけで、機能設計は対象外）。どちらも経路（`--via chat --quote` か board のボタン）が要る。
+- 審判が承認済みの間は、`intake answer` と、要件定義・ベンチマークの本文が変わる `intake approve` は拒否される（先に `verdict revise`）。機能設計だけを変えた `intake approve` は通り、審判は stale にならない（凍結は要件定義・テスト仕様・ベンチマーク・検査ファイルだけで、機能設計は対象外）。どちらも経路（`--via chat --quote` か board のボタン）が要る。形 3 の作るものの決定は設計の文書を固定しない（設計の文書は要件の承認の後に `design new` で作る）。設計の文書も審判の凍結の対象外で、作業記録の間の変更は drive の `frozen-changed` と範囲の承認の固定が止める。
 - 残る限界: 変えた AC の新しい検査が、既にある実装で pass するなら、今までどおり rejected になる（何かを確かめている検査であることを示せないため）。その AC の実装を一度退けてから fail を確かめるか、検査が確かめる内容を見直す。
 - 残る限界: AC ごとの記録の無い旧い形の `baseline`（この仕組みが入る前の承認）からは引き継がない。全 AC が走るので、done の task の AC が pass して rejected になる。その時は一度だけ実装を退けて全件 fail を確かめる（以後は AC ごとの記録が残る）。
 
@@ -91,6 +94,7 @@ AC ごとの記録が「有効」なのは、今のその AC の `checks` の sh
 
 - 常時: `work/verdict/` と `work/reviews/` の受領証（`*.task-receipt.json`・`*.receipt.json`）の直接編集とシェルからの書込み。review の下書き（reviewer が書く `work/reviews/<名>.json`）は止めない。
 - 承認済みの審判に属するファイル: 承認の受領証（`work/approvals/*/verdict-contract.json` の `decision: approved`）が指す verdict JSON の `requirement`・`testSpecs`・`benchmarks`・全 `files`。直接編集も、`sed -i`・リダイレクト・`cp` などシェルからの書込みも止める。理由文は「承認済みの審判です。変えるなら `verdict revise` で人の承認を取り直してください」。
+- 凍結は作業記録が終わった後も続く。後の依頼が同じ機能を扱う時は、先の依頼のテスト仕様と検査のファイル（`checks[].files`）に書き足さず、その依頼の新しい要求のテスト仕様（`testspec draft --id REQ-NN`）と新しい試験のファイルを作って自分の審判に登録する。形 3 の要求ごとのテスト仕様は、属するまとまりの審判の承認でだけ止まり、別のまとまりの要求のテスト仕様は止まらない。
 - hook は会話の session を特定できないので、承認済みの審判を全部走査して止める。承認が無い・`revoked` のものは止めない。実装コードの編集は止めない。
 - 承認の受領証はあるが verdict JSON が読めない時は、その案件の `docs/product/requirements/`・`docs/product/tests/` 全体を止める（fail-closed。理由文に「verdict JSON が読めない」を添える）。
 - 凍結中の文書は、設計書を新しい形に作り直す手順（[DOCUMENT_REFORMAT](DOCUMENT_REFORMAT.md)）の対象外にする。作り直しのために `verdict revise` しない。その機能の次の改修で要件を直す時（「承認後に要件を変えるとき」）に合わせて作り直す。
@@ -152,7 +156,7 @@ node tools/harness.mjs benchmark run --spec docs/product/requirements/売上-ベ
 node tools/harness.mjs benchmark run --spec docs/product/requirements/売上-ベンチマーク.md --fixture tests/fixtures/benchmark/売上
 ```
 
-- 新しい依頼はベンチマーク文書 `docs/product/requirements/<機能名>-ベンチマーク.md`（`intake create` が作り、依頼の承認で要件定義と一緒に固定される）を `--spec` で指定する。既存の案件のテスト仕様の `## ベンチマーク` 節も、同じく `--spec docs/product/tests/<機能名>-テスト仕様.md` で読める。
+- 新しい依頼はベンチマーク文書 `docs/product/requirements/<機能名>-ベンチマーク.md`（`intake create` が作り、依頼の承認で要件定義と一緒に固定される）を `--spec` で指定する。既存の案件のテスト仕様の `## ベンチマーク` 節も、同じく `--spec docs/product/tests/<機能名>-テスト仕様.md`（形 2）で読める。
 - 文書の `## ベンチマーク`（`--section` で別名）の最初の表を読む。列はこの順: `ID | 問い | 正解の出し方 | 対象の出し方 | 言い換え`。6 列目以降（ベンチマーク文書の `期待する結果` など）は読み飛ばし、比較に使わない（列の説明は[テスト仕様書の使い方](TEST_SPECIFICATION.md)）。
 - `出し方` は `SELECT` / `WITH` で始まる SQL（先頭のコメントは読み飛ばす）か、案件内の `.sql` ファイルの path。案件の外・それ以外の書き方は終了 2。`対象の出し方` が空か「手動」の行は `manual` として分母から除く（`正解の出し方` だけが空なら終了 2）。自動の問いが 0 件なら終了 2。
 - 比較の規則: 行は多重集合（順不問）、列は位置で対応し列数が違えば fail、数値（数値に読める文字列を含む）は有効 4 桁に丸めて比べ、文字列は前後の空白を除き、null は null とだけ等しい。差分は正解にしか無い行・対象にしか無い行を先頭 5 行ずつ記録する。
@@ -182,7 +186,9 @@ node tools/harness.mjs verdict check add --session S-003 --ac AC-02 --kind bench
 # 比べる問いの無い機能（ベンチマークが全部「手動」）は benchmark の検査を登録しない（終了 2 になる）
 node tools/harness.mjs verdict check add --session S-003 --ac AC-03 --kind manual --note "人が画面で確かめる"
 node tools/harness.mjs verdict run --session S-003 --expect-fail
-node tools/harness.mjs approval create --session S-003 --gate verdict-contract --actor 利用者名 --evidence work/evidence/verdict-review.md
+# 承認は人が board の判断の頁で答える（board が approval create --via board を打つ）。会話で受ける時だけ次の 2 行
+node tools/harness.mjs approval page --session S-003 --gate verdict-contract --write
+node tools/harness.mjs approval create --session S-003 --gate verdict-contract --via chat --quote "この検査の一覧で承認します。" --check ac-AC-01=ok --check ac-AC-02=ok --check ac-AC-03=ok
 ```
 
 ## 未確認の事項（canary で確認する）

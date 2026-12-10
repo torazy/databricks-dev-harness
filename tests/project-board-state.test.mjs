@@ -331,3 +331,32 @@ test('readProductDocument: ファイルのリンクで外・許可の外を指�
   await symlink(join(root, 'work/sessions/S-1.md'), join(root, 'docs/product/functions/session.md'), 'file');
   await assert.rejects(readProductDocument(root, 'docs/product/functions/session.md'), /リンク/);
 });
+
+test('形 3 の要求ごとのテスト仕様: 要求と属するまとまりを添え、別のまとまりの仕様書と分けて見せる。旧い名前の仕様書はまとまりを添えない', async (t) => {
+  const root = await temporary(t);
+  const set = 'docs/product/requirements';
+  const { cp } = await import('node:fs/promises');
+  const { fileURLToPath } = await import('node:url');
+  await cp(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/requirements-v3'), join(root, set), { recursive: true });
+  const requirementDoc = (id, unit, ac) => ['---', 'doc_format: 3', 'part: 要求', `id: ${id}`, `まとまり: ${unit}`, '種類: 機能', '状態: 提案', '---', '', `# ${id} の要求`, '', '## 受入条件', '', ac, ''].join('\n');
+  // 表の行の REQ-10・REQ-14 を、要求の文書へ移す（同じ ID を 2 か所で定義しない）。
+  for (const [path, id] of [['10-発送の登録.md', 'REQ-10'], ['10-注文の受付.md', 'REQ-14']]) {
+    const text = await readFile(join(root, set, path), 'utf8');
+    await put(root, `${set}/${path}`, text.split('\n').filter(line => !line.includes(`| ${id} |`)).join('\n'));
+  }
+  await put(root, `${set}/要求/REQ-10-発送.md`, requirementDoc('REQ-10', '発送の登録', '- AC-91: 印が付く。（要求: REQ-10）'));
+  await put(root, `${set}/要求/REQ-14-取引先.md`, requirementDoc('REQ-14', '注文の受付', '- AC-92: 取引先が出る。（要求: REQ-14）'));
+  const spec = id => TEST_SPEC.replace('requirement: docs/product/requirements/demo-要件定義.md', `doc_format: 2\nid: ${id}\ntitle: ${id}`);
+  await put(root, 'docs/product/tests/REQ-10-発送-テスト仕様.md', spec('REQ-10'));
+  await put(root, 'docs/product/tests/REQ-14-取引先-テスト仕様.md', spec('REQ-14'));
+  await put(root, 'docs/product/tests/REQ-99-無い-テスト仕様.md', spec('REQ-99'));
+  await put(root, 'docs/product/tests/demo-テスト仕様.md', TEST_SPEC);
+  const state = await readProjectBoardState(root);
+  assert.deepEqual(Object.fromEntries(state.tests.specs.map(item => [item.path, [item.requirement ?? null, item.unit ?? null]])), {
+    'docs/product/tests/REQ-10-発送-テスト仕様.md': ['REQ-10', '発送の登録'],
+    'docs/product/tests/REQ-14-取引先-テスト仕様.md': ['REQ-14', '注文の受付'],
+    'docs/product/tests/REQ-99-無い-テスト仕様.md': ['REQ-99', null],
+    'docs/product/tests/demo-テスト仕様.md': [null, null],
+  });
+  assert.ok(state.tests.specs.every(item => !('text' in item)), '本文は渡さない');
+});

@@ -99,7 +99,7 @@ export async function workState(root, options = {}) {
     for (const task of owned.slice(0, taskLimit)) {
       let verification = task.status === "done" ? "valid" : "not completed";
       if (task.status === "done") {
-        try { await validateTaskCompletion(root, task); } catch (error) { verification = "invalid: " + text(error.message, 180); }
+        try { await validateTaskCompletion(root, task, { completed: true }); } catch (error) { verification = "invalid: " + text(error.message, 180); }
       }
       shown.push({ id: task.id, title: text(task.title, 160), status: task.status, dependsOn: task.depends_on,
         verification, revision: task.revision, path: repoRelative(root, task.path) });

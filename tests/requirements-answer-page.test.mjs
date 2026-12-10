@@ -528,3 +528,29 @@ test('共有の JS: 軽い問いは hasRec で「おすすめでよい」を置�
   assert.ok(images.length >= warehouse.board.data.figs.length, '絵は出す側の img');
   assert.ok(images.every(image => /^\/answer\/fig\/.+\.svg$/.test(image.getAttribute('src'))));
 });
+
+// 回答の画面の止め: AI が埋める物が共有の文書に残る時、board の頁のデータは準備中（問い・印の行が無い）で、共有の画面の JS は
+// 件数と人が AI に伝える 1 文だけを出し、節の移りのボタン・書き出しの口を作らない。
+test('回答の画面の止め: 準備中の頁のデータでは、共有の画面の JS が問い・書き出しの口を作らず、件数と人が AI に伝える 1 文だけを出す', () => {
+  const person = RECORD.answerSheets[0].answerer;
+  const shared = SOURCES.map(source => {
+    if (source.path !== '21-機能と画面.md') return source;
+    const line = source.text.split('\n').find(entry => entry.startsWith('| ') && entry.includes('| FN-01 |'));
+    return { ...source, text: source.text.replace(line, `${line}\n| ${Array(line.split('|').length - 2).fill('未確定').join(' | ')} |`) };
+  });
+  const board = renderAnswerPageData(shared, { tier: 3, person });
+  assert.ok(board.data.preparing, '準備中のデータ');
+  const saved = [];
+  const dom = runAnswerScript({
+    script: ANSWER_PAGE_ASSETS.script,
+    adapter: () => ({ load: done => done(board.data), figure: () => null, reveal: () => {}, saveLabel: '送る', saveNote: '', save: json => saved.push(json) }),
+  });
+  const { document, findAll } = dom;
+  assert.match(document.getElementById('h1').textContent, /（準備中）$/);
+  const intro = document.getElementById('s-intro').textContent;
+  assert.match(intro, /AI が埋める物が \d+ 件残っている/);
+  assert.ok(intro.includes('雛形を埋めて回答の画面を作り直してください'));
+  assert.equal(findAll(document.getElementById('nav'), node => node.tagName === 'button').length, 0, '節の移りのボタンを作らない');
+  for (const id of ['s-qs', 's-ai', 's-out']) assert.equal(document.getElementById(id).textContent, '', `${id} は空`);
+  assert.deepEqual(saved, []);
+});

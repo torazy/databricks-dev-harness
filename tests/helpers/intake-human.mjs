@@ -56,3 +56,81 @@ export async function answerAsHuman(root, options) {
 export async function approveAsHuman(root, options) {
   return approveIntake(root, await humanApprovalOptions(root, options));
 }
+
+// ---- 形 3 の雛形を AI が埋めた形にする（雛形の「未確定」の行が残る組は承認しない） ----
+// intake create（段 2・3）が作った正本の組の「未確定」の行を、試験の材料として埋める。承認の止めを外すのは雛形の残り・
+// 非機能の観点・答える人の無い未決だけで、ほかの止め（未決・重い行・画面の答え）は呼ぶ側の試験のまま。
+// - 00-製品: 背景と目的・利用者と関係者・範囲を書き、答える人の表に「依頼した人」を置く（雛形が「依頼した人」の行を持つ時はそのまま）
+// - 02-全体に関わること: 非機能の観点の行を「該当なし（合成の試験の材料）」・人の答え（依頼・合意）で埋め、番号の記録の NF を進める
+// - まとまりの文書: 要求の行（REQ）の名前を入れる
+// - そのほか、先頭の列が「未確定」の行（全部の列が未確定の雛形の行と、雛形の未決の行）は消す
+// 最後に表示を作り直す（承認の 1 枚が今の正本と同じでないと intake approve が断るため）。
+const REQUIREMENT_SET = 'docs/product/requirements';
+const PRODUCT_FILLS = [
+  ['| 呼び名 | 役割 | 人数 | 使う場面 |\n|---|---|---|---|\n| 未確定 | 未確定 | 未確定 | 未確定 |', '| 呼び名 | 役割 | 人数 | 使う場面 |\n|---|---|---|---|\n| 受注担当 | 注文を受ける | 3 人 | 毎日 |'],
+  ['| 範囲 | 作る・作らない | 理由 |\n|---|---|---|\n| 未確定 | 未確定 | 未確定 |', '| 範囲 | 作る・作らない | 理由 |\n|---|---|---|\n| 依頼の中身 | 作る | 依頼のとおり |'],
+  ['| 呼び名 | 答える範囲 | 答え方 |\n|---|---|---|\n| 未確定 | 未確定 | 未確定 |', '| 呼び名 | 答える範囲 | 答え方 |\n|---|---|---|\n| 依頼した人 | 目的・範囲・非機能 | 回答の画面 |'],
+  ['## 背景と目的\n\n未確定\n', '## 背景と目的\n\n合成の試験の製品。依頼の業務を画面で行う。\n'],
+];
+// intake create（段 2・3）が依頼の人の問いと重い非機能の観点から立てた未決の行（決めることの文の末尾に「（依頼の問い）」か
+// 「（非機能の観点）」を持つ。tools/lib/intake-issues.mjs）を消す。依頼の問いを会話の intake answer で答える試験の材料で、
+// 画面の取り込みで閉じる経路は tests/intake-screen-issues.test.mjs が確かめる。
+const INTAKE_ISSUE_ROW = /^\| [^|\n]*（(?:依頼の問い|非機能の観点)）[^\n]*\n?/gm;
+export const withoutIntakeIssueRows = text => String(text).replace(INTAKE_ISSUE_ROW, '');
+
+// keepIntakeIssues: true の時は、intake create が立てた依頼の人の問い・重い観点の未決の行を消さない（AI が雛形を埋めた後も、
+// 人に聞く重い問いが回答の画面に残る形。tests/intake-screen-issues.test.mjs の回答の画面の止めの試験）。
+export async function fillRequirementTemplate(root, { tier = 2, keepIntakeIssues = false } = {}) {
+  const { readdir, readFile, writeFile } = await import('node:fs/promises');
+  const { NON_FUNCTIONAL_ASPECTS } = await import('../../tools/lib/requirements-weight.mjs');
+  const { refreshRequirementViews } = await import('../../tools/lib/requirements-approval.mjs');
+  const dir = join(root, REQUIREMENT_SET);
+  const recordPath = join(dir, '番号の記録.json');
+  // 番号の記録が無い組（移した組）は、観点の行に、組の中の NF の最大より後の番号を使う（記録は作らない）。
+  const record = await readFile(recordPath, 'utf8').then(JSON.parse, error => { if (error.code === 'ENOENT') return null; throw error; });
+  const used = async () => Math.max(0, ...(await Promise.all((await readdir(dir)).filter(entry => entry.endsWith('.md')).map(entry => readFile(join(dir, entry), 'utf8'))))
+    .flatMap(text => [...text.matchAll(/(?<![A-Za-z])NF-(\d+)/g)].map(match => Number(match[1]))));
+  let nf = record ? record.highest?.NF ?? 0 : await used();
+  const firstNf = nf;
+  for (const name of (await readdir(dir)).filter(entry => entry.endsWith('.md')).sort()) {
+    const path = join(dir, name);
+    const before = (await readFile(path, 'utf8')).replace(/\r\n/g, '\n');
+    let text = /^part: 未決$/m.test(before) && !keepIntakeIssues ? withoutIntakeIssueRows(before) : before;
+    for (const [from, to] of PRODUCT_FILLS) text = text.replace(from, to);
+    text = text.replace(new RegExp(`^\\| 未確定 \\| 未確定 \\| (${NON_FUNCTIONAL_ASPECTS.join('|')}) \\|.*$`, 'gm'), (line, aspect) => {
+      nf += 1;
+      // 人に聞く重い観点の未決（intake create が未決の列に書いた ID）を残す時は、値を空にして未決の ID で覆う。
+      const issue = keepIntakeIssues ? /\| (ISS-\d+) \|\s*$/.exec(line)?.[1] : null;
+      if (issue) return `| ${aspect}の扱い | NF-${String(nf).padStart(2, '0')} | ${aspect} | — | 依頼した人 | 依頼 | 合意待ち | ${issue} |`;
+      return `| ${aspect}の扱い | NF-${String(nf).padStart(2, '0')} | ${aspect} | 該当なし（合成の試験の材料） | 依頼した人 | 依頼 | 合意 | — |`;
+    });
+    // 観点の列の無い前の組（移した組など）は、非機能の節の終わりに観点の表を足す。
+    const section = text.indexOf('\n## 非機能\n');
+    if (/^part: 全体$/m.test(text) && section >= 0 && !/^\| 決めること \| [^|\n]*ID \| 観点 \|/m.test(text)) {
+      const end = text.indexOf('\n## ', section + 1);
+      // 答える人の列は置かない（前の組の答える人の表に「依頼した人」が無いため）。
+      const rows = NON_FUNCTIONAL_ASPECTS.map(aspect => { nf += 1; return `| ${aspect}の扱い | NF-${String(nf).padStart(2, '0')} | ${aspect} | 該当なし（合成の試験の材料） | 依頼 | 合意 | — |`; });
+      const table = `\n| 決めること | 非機能ID | 観点 | 値 | 出どころ | 状態 | 未決 |\n|---|---|---|---|---|---|---|\n${rows.join('\n')}\n`;
+      text = end < 0 ? `${text.replace(/\n*$/, '\n')}${table}` : `${text.slice(0, end).replace(/\n*$/, '\n')}${table}${text.slice(end)}`;
+    }
+    const title = /^# (.+)$/m.exec(text)?.[1]?.trim() ?? '依頼';
+    text = text.replace(/^\| 未確定 \| (REQ-\d+) \|(.*)$/gm, (_, id, rest) => `| ${title}を行う | ${id} |${rest.replaceAll('| 未確定 ', '| — ').replace(/\| 未確定 \|$/, '| — |')}`);
+    text = text.split('\n').filter(line => !/^\| 未確定 \|/.test(line)).join('\n');
+    if (text !== before) await writeFile(path, text);
+  }
+  // 要求の文書（要求/REQ-NN-<題>.md。intake create の段 2・3 が最初の 1 件を作る）: front matter の「未確定」と、業務での使われ方の
+  // 雛形の行と、受入条件の本文の「未確定」を埋める。
+  const requirementDir = join(dir, '要求');
+  const requirementNames = await readdir(requirementDir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  for (const name of requirementNames.filter(entry => /^REQ-\d+.*\.md$/.test(entry)).sort()) {
+    const path = join(requirementDir, name);
+    const before = (await readFile(path, 'utf8')).replace(/\r\n/g, '\n');
+    const title = /^# (.+)$/m.exec(before)?.[1]?.trim() ?? '依頼';
+    const text = before.replace(/^目標: 未確定$/m, '目標: —').replace(/^優先度: 未確定$/m, '優先度: —').replace(/^機能: 未確定$/m, '機能: —')
+      .replace(/^\| 未確定 \| 未確定 \| 未確定 \|$/gm, `| 依頼の業務 | 依頼した人 | ${title}を行う |`)
+      .replace(/^(- AC-\d+: )未確定（要求:/gm, `$1${title}ができる（要求:`);
+    if (text !== before) await writeFile(path, text);
+  }
+  if (record && nf !== firstNf) await writeFile(recordPath,`${JSON.stringify({ ...record, highest: { ...record.highest, NF: nf } }, null, 2)}\n`);
+  await refreshRequirementViews(root, { tier });
+}

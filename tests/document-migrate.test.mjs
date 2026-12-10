@@ -19,7 +19,8 @@ import { harnessManagedPath } from '../tools/lib/distribution.mjs';
 import { writeBoardDecision } from '../tools/lib/intake.mjs';
 import { ANSWER_EXPORT_FORMAT } from '../tools/lib/requirements-import.mjs';
 import { VIEW_RECORD_NAME } from '../tools/lib/requirements-views.mjs';
-import { appendHumanTurn, answerAsHuman } from './helpers/intake-human.mjs';
+import { appendHumanTurn, answerAsHuman, fillRequirementTemplate } from './helpers/intake-human.mjs';
+import { boardRouteArgs } from './helpers/approval-route.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE = join(repository, 'tests/fixtures/document-migrate');
@@ -92,6 +93,16 @@ const check = (root, tier = '2') => checkMigration(root, { plan: PLAN, tier });
 const problemsOf = async (root, tier) => (await check(root, tier)).problems;
 
 // ---- AC-1: 計画 ----
+
+test('計画（承認した範囲の確かめの受領証）: 了承の一覧の古くなる承認に requirement-scope-*.json を並べず、作るものの決定は並べる', async t => {
+  const root = await project(t);
+  const scopePath = `work/approvals/${STOCK_ID}-delivery/requirement-scope-20261003-000000-000.json`;
+  await put(root, scopePath, JSON.stringify({ schemaVersion: 1, sessionId: `${STOCK_ID}-delivery`, gate: 'requirement-scope', decision: 'approved', decidedAt: '2026-10-03T00:00:00Z' }));
+  await plan(root);
+  const consent = await read(root, `${PLAN}/${CONSENT_FILE}`);
+  assert.match(consent, /## 古くなる承認と受領証[\s\S]*work\/approvals\/20261001-000000-000-在庫-delivery\/product-intent\.json`/);
+  assert.ok(!consent.includes('requirement-scope-'), '確かめの受領証は並べない');
+});
 
 test('計画（旧形式）: 写し・台帳・対応表・ID の対応の表・了承の一覧を work/evidence/ に作り、docs/product/ を変えない', async t => {
   const root = await project(t);
@@ -629,7 +640,7 @@ test('確定の後（子のプロセス）: verdict init と approval create --g
     assert.match(init.stderr, /要件が accepted ではありません/);
   }
   await put(root, 'work/evidence/human.md', '人の判断の記録（試験）。\n');
-  const intent = run('approval', 'create', '--session', session, '--gate', 'product-intent', '--actor', 'owner', '--evidence', 'work/evidence/human.md');
+  const intent = run('approval', 'create', '--session', session, '--gate', 'product-intent', '--actor', 'owner', '--evidence', 'work/evidence/human.md', ...await boardRouteArgs(root, { session, gate: 'product-intent' }));
   assert.notEqual(intent.status, 0, intent.stdout);
   assert.match(intent.stderr, /Use intake approve/);
   assert.equal(existsSync(join(root, `work/approvals/${session}/product-intent.json`)), false);
@@ -645,6 +656,13 @@ test('確定の後（子のプロセス）: verdict init と approval create --g
   const unmarked = await approveChat();
   assert.notEqual(unmarked.status, 0, unmarked.stdout);
   assert.match(unmarked.stderr, /承認を止める物が残っています[\s\S]*承認を止める未決 1 件（ISS-01）[\s\S]*印の無い重い前提 3 件（BR-01、REQ-03、REQ-04）/);
+  // 移した組の雛形の残りと非機能の観点は移行の照合で数えず、承認の前に AI が埋める。埋める前は承認を止め、回答の画面も準備中にする
+  // （AI が埋める物が残るまとまりの問いは回答の画面に出さない）ので、回答の画面を渡す前に埋める。
+  assert.match(unmarked.stderr, /覆っていない非機能の観点 12 件/);
+  ok(run('requirements', 'views', '--tier', '2', '--write'), 'views（埋める前）');
+  const preparing = JSON.parse(await read(root, `${SET}/表示/${VIEW_RECORD_NAME}`)).answerSheets.find(entry => entry.answerer === '受注担当');
+  assert.equal(preparing.held?.preparing, true, '埋める前の回答の画面は準備中');
+  await fillRequirementTemplate(root, { tier: 2 });
 
   // 表示を作り、業務の人の役が回答の画面で答えた書き出しを取り込む（回答の画面は子のプロセスが書いた表示/ から読む）。
   // answers は問いの ID → 正本の記号、marks は印を付ける行の ID。戻り値は取り込みの書き出しの印と、画面の印の行。

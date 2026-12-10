@@ -9,6 +9,7 @@
     "session": { "type": "string", "minLength": 1 },
     "requirement": { "type": "string", "minLength": 1 },
     "requirementSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "requirementDocuments": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "testSpecs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "benchmarks": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "hints": {

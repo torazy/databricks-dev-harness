@@ -58,6 +58,13 @@ async function receipt(root, id, gate = "product-intent") {
   await put(root, `work/approvals/${sessionId}/${gate}.json`, { schemaVersion: 1, sessionId, gate, decision: "approved", actor: "user", evidence: "試験", decidedAt: "2026-12-01T00:00:00Z", artifactHashes: {} });
 }
 
+// 依頼の記録を経ない承認（approval create）の要件の受領証。作る系の振り分け（build・mock-ui）は、承認された要件のある案件でだけ
+// 言い方で選ぶので、実装・画面の試作の依頼の経路を確かめる試験の案件に置く（承認された要件の無い案件は要件定義へ回る。下の試験）。
+// 依頼の記録を作らないので、工程のまとまりと工程の行は変わらない。
+async function approvedBase(root) {
+  await receipt(root, "20261130-000000-000-base");
+}
+
 async function session(root, id, { title = `作業 ${id}`, current = "現在地の説明", next = "次の作業の説明" } = {}) {
   await put(root, `work/sessions/${id}.md`, ["---", `id: ${id}`, `title: ${title}`, "status: active", "intent: build", "updated: 2026-12-02T00:00:00Z", "---", "",
     "## 記録 2026-12-02T00:00:00Z", "", `- 要約: ${current}`, `- 次: ${next}`, ""].join("\n"));
@@ -161,6 +168,7 @@ test("開始時の文の上限（4,000 字）を越える大きな台帳・多�
 test("依頼ごと: 実装の依頼では工程の 1 行に「承認の前に実装を始めない」が付き、進行中の作業記録が 2 件でも出る。相談の依頼では付かない", async (t) => {
   const root = await project(t);
   await intake(root, "20261201-000000-000-sales", { title: "売上の画面" });
+  await approvedBase(root);
   await session(root, "S-ONE");
   await session(root, "S-TWO");
   for (const provider of PROVIDERS) {
@@ -191,6 +199,7 @@ test("依頼ごと: 実装の依頼では工程の 1 行に「承認の前に実
 test("依頼ごと: 人の承認待ちの無い案件の小さな修正の依頼は、まとまりの名前が長くても差し込みが 367 字以下で、工程の行が出る", async (t) => {
   const asking = await project(t);
   await intake(asking, "20261201-000000-000-stock", { title: `在庫の照会${"長".repeat(80)}`, status: "needs-answers" });
+  await approvedBase(asking);
   const designing = await project(t);
   await intake(designing, "20261201-000000-000-stock", { title: `在庫の照会${"長".repeat(80)}`, status: "accepted" });
   await receipt(designing, "20261201-000000-000-stock");
@@ -214,6 +223,7 @@ test("依頼ごと: 画面の試作の依頼（mock-ui）と、設計・人の�
   // 要件定義・人の承認待ちのある案件でも、画面の試作の依頼には付けない（mock-ui は実装・配備の経路に入れない）。
   const requirements = await project(t);
   await intake(requirements, "20261201-000000-000-sales", { title: "売上の画面" });
+  await approvedBase(requirements);
   // 要件は承認済みで、画面の承認（ui-mock）を待つだけの案件。
   const screen = await project(t);
   await intake(screen, "20261201-000000-000-sales", { title: "売上の画面", status: "accepted", ui: true });
@@ -226,6 +236,83 @@ test("依頼ごと: 画面の試作の依頼（mock-ui）と、設計・人の�
       const routed = route(screen, provider, prompt);
       assert.deepEqual(phaseLines(routed.message), ["工程: 設計（人の承認待ち: 売上の画面）"], `${provider} ${prompt}`);
       assert.ok(!routed.message.includes("承認の前に実装を始めない"), routed.message);
+    }
+  }
+});
+
+// 最初の要件が承認待ち（受領証がどこにも無い）の案件。実装の依頼は要件定義（define）に推定するが、実装の依頼としての止めの文
+// （工程の行の「承認の前に実装を始めない」）と、小さな修正の文を工程の行だけに出す案内はそのまま付く。
+test("依頼ごと: 承認された要件の無い案件では、実装の依頼も要件定義（define）に推定し、工程の行に「承認の前に実装を始めない」が付く", async (t) => {
+  const root = await project(t);
+  await intake(root, "20261201-000000-000-sales", { title: "売上の画面" });
+  await session(root, "S-ONE");
+  await session(root, "S-TWO");
+  for (const provider of PROVIDERS) {
+    for (const prompt of [BUILD_PROMPT, SMALL_FIX_PROMPT, "注文の取消の API を実装して"]) {
+      const { message } = route(root, provider, prompt);
+      assert.match(message, /作業の入口の推定: define（skill: define-work）/, `${provider} ${prompt}`);
+      const [line, ...rest] = phaseLines(message);
+      assert.equal(rest.length, 0, message);
+      assert.equal(line, "工程: 要件定義（人の承認待ち: 売上の画面）。承認の前に実装を始めない。表示・文言・設定値の小さな修正は直してよい。", `${provider} ${prompt}`);
+      assert.match(message, /intake approve まで新機能・API・データ・権限は雛形も含めて実装せず/, `${provider} ${prompt}`);
+      assert.match(message, /--via agent/, `${provider} ${prompt}`);
+      assert.ok(!message.includes("小さな修正は要件が無くても直してよい"), message);
+      assert.equal(message.split("小さな修正").length, 2, message);
+      assert.ok(!message.includes(GATE_FULL), message);
+    }
+    // 相談の依頼と手がかりの無い続きの依頼には付かない。
+    const define = route(root, provider, DEFINE_PROMPT);
+    assert.match(define.message, /作業の入口の推定: define（skill: define-work）/);
+    assert.deepEqual(phaseLines(define.message), ["工程: 要件定義（人の承認待ち: 売上の画面）"]);
+    assert.deepEqual(phaseLines(route(root, provider, "続きをお願いします").message), ["工程: 要件定義（人の承認待ち: 売上の画面）"]);
+  }
+});
+
+// 最初の要件が承認待ちの案件の画面の試作の依頼（言い方では mock-ui）。mock-ui は実装・配備の経路に入れないので、要件定義へ回した後も
+// 工程の行の後ろの文は付かず、工程の行が出る時の案内（PHASE_GATE_HINT の plain）になる。
+test("依頼ごと: 承認された要件の無い案件の画面の試作の依頼は要件定義（define）に推定し、工程の行の後ろの文は付かない", async (t) => {
+  const root = await project(t);
+  await intake(root, "20261201-000000-000-sales", { title: "売上の画面" });
+  for (const provider of PROVIDERS) {
+    const { message } = route(root, provider, "売上の画面のモックを見たい");
+    assert.match(message, /作業の入口の推定: define（skill: define-work）。対象の種類: rich-app。/);
+    assert.deepEqual(phaseLines(message), ["工程: 要件定義（人の承認待ち: 売上の画面）"]);
+    assert.match(message, /intake approve まで新機能・API・データ・権限は雛形も含めて実装せず/);
+    assert.match(message, /表示・文言・設定値の小さな修正は要件が無くても直してよい/);
+    assert.ok(!message.includes(GATE_FULL), message);
+  }
+});
+
+// 最初の要件が問いの答え待ち（受領証がどこにも無い）の案件の小さな修正の依頼。要件定義（define）に推定し、承認された要件のある
+// 案件と同じく、差し込みは 367 字以下で、工程の行が出て、止めの文は付かない（関門の案内が同じ趣旨を伝える）。
+test("依頼ごと: 承認された要件の無い問いの答え待ちの案件の小さな修正の依頼は、define に推定し、差し込みが 367 字以下で工程の行が出る", async (t) => {
+  const root = await project(t);
+  await intake(root, "20261201-000000-000-stock", { title: `在庫の照会${"長".repeat(80)}`, status: "needs-answers" });
+  for (const provider of PROVIDERS) {
+    const { message } = route(root, provider, SMALL_FIX_PROMPT);
+    assert.match(message, /作業の入口の推定: define（skill: define-work）/);
+    assert.match(message, /intake approve まで新機能・API・データ・権限は雛形も含めて実装せず/);
+    assert.match(message, /小さな修正は要件が無くても直してよい/);
+    const lines = phaseLines(message);
+    assert.equal(lines.length, 1, message);
+    assert.match(lines[0], /^工程: 要件定義（進行中: 在庫/);
+    assert.ok(!message.includes("承認の前に実装を始めない"), message);
+    assert.ok(chars(message) <= SMALL_FIX_CONTEXT_LIMIT, `${provider}: ${chars(message)} 字`);
+  }
+});
+
+// 依頼の記録も受領証も無い案件（承認待ちのまとまりが無い）。工程の行が出ないので、実装の依頼を要件定義へ回しても、関門の案内は
+// 工程の行の無い時の全文（GATE_HINT）のまま（小さな修正の文を含む）で、止めの文は出ない。
+test("依頼ごと: 依頼の記録の無い案件では、実装の依頼を要件定義（define）に推定し、関門の案内は工程の行の無い時の全文になる", async (t) => {
+  const root = await project(t);
+  for (const provider of PROVIDERS) {
+    for (const prompt of [BUILD_PROMPT, "注文の取消の API を実装して"]) {
+      const { message } = route(root, provider, prompt);
+      assert.match(message, /作業の入口の推定: define（skill: define-work）/, `${provider} ${prompt}`);
+      assert.deepEqual(phaseLines(message), [], message);
+      assert.ok(message.includes(GATE_FULL), message);
+      assert.match(message, /表示・文言・設定値の小さな修正は要件が無くても直してよい/);
+      assert.ok(!message.includes("承認の前に実装を始めない"), message);
     }
   }
 });

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import test from "node:test";
+import test, { after } from "node:test";
 import { freshTemplateFixture } from "./helpers/initialization.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -16,16 +16,40 @@ function run(command, args, input = "") {
   return result.stdout.trim();
 }
 
-test("routes Japanese UI work to the mock-first workflow", () => {
-  const output = run("node", [
-    "tools/harness.mjs",
-    "route",
-    "--prompt",
-    "売上訂正を登録するダッシュボード画面を作って",
-  ]);
-  const route = JSON.parse(output);
+// route の CLI は tools/harness.mjs の置き場所を根に読む。案件の中（product.config.json のある根）で配る試験を回すと、承認された要件の無い
+// 案件では作る系（build・mock-ui）を要件定義へ回す。言い方の振り分けの試験は、開発元と同じ状態の一時の根（freshTemplateFixture は
+// 案件の印の product.config.json・.harness/ を写さない）に写した CLI で呼ぶ。案件の状態による振り分けは tests/workloads.test.mjs。
+let routeParent = null, routeProject = null;
+after(async () => { if (routeParent) await rm(routeParent, { recursive: true, force: true }); });
+async function routeInSourceLikeRoot(prompt) {
+  if (!routeProject) {
+    const base = await realpath(tmpdir());
+    routeParent = await mkdtemp(join(base, "harness-route-cli-"));
+    assert.ok(routeParent.startsWith(base + sep));
+    const project = join(routeParent, "route-project");
+    await freshTemplateFixture(root, project);
+    routeProject = project;
+  }
+  const result = spawnSync(process.execPath, ["tools/harness.mjs", "route", "--prompt", prompt], { cwd: routeProject, encoding: "utf8", shell: false });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return JSON.parse(result.stdout.trim());
+}
+
+test("routes Japanese UI work to the mock-first workflow", async () => {
+  const route = await routeInSourceLikeRoot("売上訂正を登録するダッシュボード画面を作って");
   assert.equal(route.route, "mock-ui");
   assert.equal(route.firstGate, "ui-mock");
+});
+
+test("新しい製品を作る依頼は route の CLI で define-work に振り分け、理由は先回り（new-product）", async () => {
+  for (const prompt of ["地域別の売り上げ分析アプリを作りたい", "売り上げ分析のアプリを作って"]) {
+    const route = await routeInSourceLikeRoot(prompt);
+    assert.equal(route.route, "define", prompt);
+    assert.equal(route.skill, "define-work", prompt);
+    assert.equal(route.firstGate, "product-intent", prompt);
+    assert.equal(route.reason, "new-product", prompt);
+    assert.ok(!["keyword-hint", "no-keyword-default"].includes(route.reason), prompt);
+  }
 });
 
 test("Copilot session hook injects durable-context guidance", () => {

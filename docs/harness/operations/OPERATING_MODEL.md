@@ -55,7 +55,7 @@
 
 ## 質問の方針
 
-答えで業務の振る舞い・正本のデータ・機密データの扱い・権限・大きな費用・戻せない設計・画面の承認・本番リリースが変わる時だけ質問する。それ以外は調べ、戻せる前提を書いて記録し、先へ進む。質問は普段使う言葉で、選択肢・影響・おすすめを添える。
+資料・許された調べで分かることは聞かずに調べ、戻せる前提を書いて記録する。答えで業務の振る舞い・正本のデータ・機密データの扱い・権限・大きな費用・戻せない設計・画面の承認・本番リリースが変わる物は、作る前に決めることとして落とさず質問する。人の負荷は、軽い問いに仮の答え（おすすめ）を置く・重い順に並べる・回を分ける、で下げる（問いを削って下げない）。質問は普段使う言葉で、選択肢・影響・おすすめを添える。未決が 3 件以上、重い問いが 1 件でも、または流れ・画面を見比べる物がある時は回答の画面で聞く。要件の問いを出したらそのターンを終え、答えの前に機能設計・画面設計・テスト仕様・審判の中身を書かない。
 
 ## 人の判断
 
@@ -74,6 +74,8 @@
 | 高 | 人が実行するか、人が答えるまで進めない。機械が止めるのは、承認の記録が要る工程と、直接書いたコマンドだけ（スクリプトファイルの中身は判定しない） | `production-deploy`（本番への反映）、`destructive-migration`（戻せない移行）、`sensitive-data-or-permission-change`（機密・権限の変更）、Databricks の破壊（destroy・削除。command policy が止める）、外の skill・plugin の取り込みと公式 skill の導入・更新・削除（`databricks aitools install` など。人が自分で実行する。command policy で拒否する止めは今後の版で足す。それまでは人が行う決まり） |
 | 中 | 要約と証拠を見て答える（command の関門はコマンド 1 件ごとの確認） | `product-intent`（作るものの決定）、`ui-mock`（画面の承認）、`verdict-contract`（審判）、command の関門（読み切れない形のコマンド。対話では確認、無人では拒否） |
 | 低 | 機械だけ（人に聞かない） | 決め事の範囲の dev への配備、読むだけの操作、戻せる編集 |
+
+承認の記録が要る関門（`product-intent` のうち依頼の無い要件、`ui-mock`、`verdict-contract`、`sensitive-data-or-permission-change`、`destructive-migration`、`production-deploy`）は、人が判断の頁で、承認が固定する物と確かめる項目を見て答える。主の道は board の関門の「確かめて答える」で、`approval create --via board` は board が打つ。board を開けない時は、AI が `approval page --write` で控えの頁を作って人に開いてもらい、人の承認の言葉と項目ごとの答えを `approval create --via chat --quote "…" --check 項目ID=答え ...` で記録する（頁を作る前の言葉と、× か ？ のある答えは記録できない）。機密データ・権限の変更、戻せない移行、本番への反映は、見せる物（差分・戻し方を書いた証拠のファイルなど）を AI が `--artifact` にして先に `approval page --write` を打つ（board の頁もこの指定を読む）。人が見た後に物が変われば承認は断られる。駆動役・ループの中では会話の経路は使えず、人の関門で止まる。手順は [コマンド一覧](CLI_REFERENCE.md)の「関門の承認」。
 
 command の関門の確認（ask）の届き方は経路で違う。Claude Code の対話と auto mode、Copilot CLI の対話（信頼したフォルダーで、autopilot を除く）では人に届く。`claude -p`（人に聞けない起動）と Copilot CLI の `-p` では拒否になる。VS Code の Copilot では、Manual と Assisted では人に届くが、Allow all では人に届かずに自動で許可される（Copilot CLI の autopilot では拒否になる）。hook はどの方式かを見分けられないので、VS Code の Allow all では command の関門は人の確認にならない。読み切れる形で書いた高の段の操作（本番への配備・Databricks の破壊など）と一般の危険の規則は拒否（deny）で止まるが、変数・別名・関数などで隠れた形は command の関門（ask）になるので、VS Code の Allow all では止まらない。本番の資格がある環境では、VS Code の Allow all と Autopilot を使わない。drive・loop の中では hook 自身が拒否に変える。command policy は誤りを決定的に防ぎ、関門へ振り分ける仕組みで、安全の境界ではない。境界は、開発用の profile、本番の資格を手元に置かないこと、deny の規則、使える OS での sandbox に置く。auto mode の分類器は、人が頼んだ破壊的な操作を通すことがある。そのため、一般の危険の規則（git の破壊・フォルダーごとの削除・データベースの削除など）は auto mode でも hook で止める。
 

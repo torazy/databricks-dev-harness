@@ -20,6 +20,7 @@ import {
 import { verdictFile } from "./verdict.mjs";
 import { policyHash } from "./policy.mjs";
 import { fileHash, validateReceipt } from "./evidence.mjs";
+import { linkedRequirementDocuments } from "./requirement-acceptance.mjs";
 import { validateUiApproval } from "./ui-contract.mjs";
 import { loopSessionPath, readLoopSession } from './session-loop.mjs';
 import { commandResultAsync } from './command-async.mjs';
@@ -198,7 +199,11 @@ async function initLoopLocked(root, options, dependencies = {}) {
   if (sessionFields.gate_status === "pending") state.gate = { id: sessionFields.gate || "product-intent", status: "pending", evidence: null };
   if (sessionFields.requirement && sessionFields.requirement !== "unassigned") {
     const requirement = pathInside(root, sessionFields.requirement);
-    state.requirement = { path: sessionFields.requirement, sha256: sha256(await readFile(requirement)) };
+    const requirementBytes = await readFile(requirement);
+    state.requirement = { path: sessionFields.requirement, sha256: sha256(requirementBytes) };
+    // 形 3 のまとまりの文書に結ぶ要求の文書（受入条件を持つ）も固定する。結ぶ文書が無い要件では欄を足さない（前の記録と同じ形）。
+    const documents = await requirementDocumentHashes(root, sessionFields.requirement, requirementBytes.toString("utf8"));
+    if (Object.keys(documents).length) state.requirement.documents = documents;
   }
   if (state.isolationEvidence) {
     if (provider === 'manual') throw new Error('Isolation: manual loops cannot declare headless isolation.');
@@ -468,8 +473,26 @@ async function assertIsolation(root, path, state, { required = false, branchProb
   }
 }
 
+// まとまりの文書（text はその文）に今結ぶ要求の文書の { パス: sha256 }（パスの順）。まとまりの文書でなければ空。
+async function requirementDocumentHashes(root, requirementPath, text) {
+  const hashes = {};
+  for (const document of await linkedRequirementDocuments(root, requirementPath, { text })) hashes[document] = sha256(await readFile(pathInside(root, document)));
+  return hashes;
+}
+
 async function assertPolicy(root, path, state) {
-  const changed = state.policyHash !== await policyHash(root) || (state.requirement && state.requirement.sha256 !== sha256(await readFile(pathInside(root, state.requirement.path))));
+  let changed = state.policyHash !== await policyHash(root);
+  if (!changed && state.requirement) {
+    const requirementBytes = await readFile(pathInside(root, state.requirement.path));
+    changed = state.requirement.sha256 !== sha256(requirementBytes);
+    // 結ぶ要求の文書の組と各 sha256 が初期化の時と同じか（足す・消す・書き換えるのどれでも止まる）。欄の無い前の記録は、結ぶ文書が無い組として比べる。
+    if (!changed) {
+      const recorded = state.requirement.documents ?? {};
+      const current = await requirementDocumentHashes(root, state.requirement.path, requirementBytes.toString("utf8"));
+      const keys = Object.keys(current);
+      changed = keys.length !== Object.keys(recorded).length || keys.some((document) => recorded[document] !== current[document]);
+    }
+  }
   if (!changed) return;
   state.status = "blocked";
   state.terminalReason = "Harness policy or accepted requirement changed after initialization; independent review and a new loop are required.";
@@ -494,6 +517,13 @@ async function approveLoopGateLocked(root, options, { path, state }) {
   }
   for (const [artifact, hash] of Object.entries(receipt.artifactHashes ?? {})) {
     if (sha256(await readFile(pathInside(root, artifact))) !== hash) throw new Error(`Approval is stale: ${artifact}`);
+  }
+  // 要件（形 3 のまとまりの文書）を固定した承認は、今そのまとまりに結ぶ要求の文書も全部固定していなければ古い（承認の後に足した要求の文書）。
+  const requirementPath = state.requirement?.path;
+  if (requirementPath && Object.hasOwn(receipt.artifactHashes ?? {}, requirementPath)) {
+    for (const document of await linkedRequirementDocuments(root, requirementPath)) {
+      if (!Object.hasOwn(receipt.artifactHashes, document)) throw new Error(`Approval is stale: ${document}`);
+    }
   }
   state.gate = { ...state.gate, status: "approved", evidence };
   state.updatedAt = timestamp();
