@@ -3,21 +3,30 @@
 // 0. 硬い上限。判定する文字列の長さが HARD_LIMIT_CHARS を超えたら、関門も細かい判定（worker を含む）も走らせず、対話でも無人でも deny。
 //    長さは元の長さと、判定の中で広げた後の長さ（NFKC と小文字。expandedLength）の両方で比べる。
 //    deny は最も厳しいので、上限の外で今までの hook（関門を組み込む前の hook）より緩くなる入力は構造上無い。値の根拠は HARD_LIMIT_CHARS の注記。
+//    apply_patch の本文（*** Begin Patch で始まる。JSON でない 1 つの文字列の引数を含む）は、判定する文字列に含めない（ファイルに書く中身。toolCallOf の前の注記）。
+//    この本文だけは、今までの hook がコマンドとして読んで止めていた形が通る（書き込み先の判定は変えず、書き込み先を読み切れないパッチは対話で ask・無人で deny）。
 //    案件の編集のツールでは、書き込み先の数（重複を除く）が HARD_LIMIT_TARGETS を超えた時と、書き込み先のどれかのパスが HARD_LIMIT_TARGET_CHARS 字を
 //    超えた時も同じく deny（値の根拠はそれぞれの注記）。
 // 1. 関門（command-gate.mjs）。大きさの検査と、読み切れない書き方の承認。
 // 2. 今の細かい判定（hook-detailed.mjs の detailedJudgment）。関門と両方をかけて、厳しい方を採る（deny > ask > none）。
 //    今までの hook より緩くならないことを構造で保つため、大きさの上限の内でも外でも同じ関数を通す（関門が上限の外で deny の時だけ省く。deny が最も厳しい）。
+//    例外は 2 つだけ: apply_patch の本文（上の 0。関門にも細かい判定にもかけない）と、ハーネスの CLI の答えの旗の値（command-gate.mjs の HARNESS_ANSWER_FLAGS。関門だけが緩む）。
 //    上限の外は worker_threads で走らせ、締め切り（DETAILED_DEADLINE_MS）を過ぎたら deny（長すぎて判定できない。分けて実行する）。
 // 3. 管理ファイルの直接編集（productEditDenial）と、自律ループの保護対象。
 // 4. 要件の承認の前の製品の編集（editApprovalCheck。対話は ask、無人は deny、作業記録の ID のある drive の子は判定しない）。関門の deny の後、関門の ask の前。
+//    同じ所で、別の会話が未コミットで編集中のファイルとの重なり（overlapCheck。対話は ask、無人は deny）も見る。
 // 配備の記録は、全部の判定の後で最終が通す時だけ書く。書けなければ止める。
+// このファイルの末尾に、hook の各事件で会話の持ち主の台帳（work-claims.mjs）を更新する補助も置く。
 // 時間の予算: 0〜3 の判定の全体（policyJudgment）を子プロセス（tools/lib/hook-judge.mjs）で走らせ、
 // hook の起動から POLICY_BUDGET_MS を過ぎたら子を kill して deny にする（policyWithinBudget。値と形の理由はその注記）。
 // 配備の記録は、判定が全部終わって none と決まった後に、hook の main の側で書く。
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { startJudge } from "./hook-judge-spawn.mjs";
+import { atomicWrite, parseFrontmatter } from "./shared.mjs";
+import { bindConversation, conversationFromHookInput, dirtyIndexOfOthers, lastRecordOf, markRecorded, readClaims, seenLabel, touchConversation } from "./work-claims.mjs";
 import { isProduct, productChangeNames, productEditDenial } from "./edit-records.mjs";
 import { recordDeployments } from "./platform.mjs";
 import { gateOfShells } from "./command-gate.mjs";
@@ -29,6 +38,7 @@ const MALFORMED = "ツール呼出しの形式を確認できないため、安�
 export const PROTECTED_LOOP_REASON = "自律ループは、自身の方針・評価・承認の仕組みを変更できません。別途レビューするハーネス保守として行ってください。";
 // 入力の長さの硬い上限。見る長さは判定する文字列（コマンド: command・cmd・script を改行でつないだもの。
 // シェルのツールと SQL のツールでは query・sql・statement の SQL も足す）。Write などの本文（content）は関門も細かい判定も通らないので数えない。
+// apply_patch の本文（*** Begin Patch で始まる。JSON でない文字列の引数で渡る形も）も判定する文字列に含めない（toolCallOf の前の注記）。
 // 値の根拠（この PC で hook 全体を一時のコピーで起動して測った。試験は tests/hook-gate.test.mjs）:
 // - 上限の内側の時間 ≒ 起動と入力の読み取り（約 0.3 秒）＋関門の上限の外の走査（command-gate.mjs の oversized。案件で凍結の読めない承認があれば 2 回、
 //   端末ツールは 3 つの読み方）＋細かい判定の worker（締め切り DETAILED_DEADLINE_MS の 2.5 秒で打ち切る）。関門は NFKC で広げた文字列を走査するので、
@@ -174,8 +184,71 @@ export async function commandGate(root, command, shells, unattended) {
   return frozen.length ? gateOfShells(command, { shells, product: { frozen }, unattended }) : first;
 }
 
+// ---- apply_patch の本文（コマンドとして読まない）----
+// GitHub Copilot CLI の apply_patch は、パッチの本文を JSON でない 1 つの文字列で渡す（toolCallOf はそれを command の欄にする）。
+// 本文はファイルに書く中身で、シェルが実行する文字列ではない（Write の content と同じ）。道具が apply_patch で、本文（patch・input・command の欄のうち
+// 書き込み先を読む欄。JSON でない文字列の引数は command の欄）が前後の空白を除いて「*** Begin Patch」で始まる時は、本文をコマンドにしない
+// （関門・細かい判定・硬い上限の文字の長さにかけない）。書き込み先の読み取りと判定（守る場所・loop の保護・承認前の製品の編集・書き込み先の数とパスの上限）は変えない。
+// 「*** Begin Patch」で始まらない文字列と、シェル・SQL の道具の名前にも当たる道具は、今までどおりコマンドとして判定する。cmd・script の欄も今までどおり。
+const PATCH_TOOL = /apply_patch/;
+const PATCH_BEGIN = "*** Begin Patch";
+const PATCH_FIELDS = ["patch", "input", "command"];
+function patchBodyOf(tool, args) {
+  if (!PATCH_TOOL.test(tool) || SHELL_TOOL.test(tool) || sqlTool(tool)) return null;
+  // 本文は、patch・input・command の順で最初に値のある欄（書き込み先は 3 つの欄の全部から読む。toolCallOf）。
+  const field = PATCH_FIELDS.find((name) => args[name] !== undefined && args[name] !== null);
+  const body = field ? args[field] : null;
+  return typeof body === "string" && body.trim().startsWith(PATCH_BEGIN) ? { field, body } : null;
+}
+// 書き込み先を読み切れないパッチ（本文をコマンドとして読まない代わりに締める所）。次のどれかなら、対話では ask、無人では deny:
+// - 書き込み先（*** Add File: ・*** Update File: ・*** Delete File: ・*** Move to: の行）を 1 件も読めない。
+// - 行頭が *** の行が、決まった形（PATCH_LINE）に厳密に合わない（小文字、File: の後に空白なし、パスの前後の余分な空白、後ろに字の続く Begin Patch など）。
+//   パッチの中身の行は行頭が + ・- ・空白なので、行頭が *** の行は見出しの位置にしか無い。
+// - 行頭に空白・制御の字・書式の字（PATCH_LEADING。全角の空白・NBSP・BOM・ゼロ幅の字・NUL など）があり、それを除くと *** で始まって、見出しらしい行
+//   （PATCH_HEADING_LIKE。大文字と小文字・空白の数を区別しない）か、一覧に無い見出しの形の行（PATCH_UNKNOWN_HEADING。*** と空白の後ろに英字の語と :）。
+//   行頭に空白のある見出しを受け付けるパッチの道具があるため。Update の文脈の行（空白で始まる）の Markdown の ***（強調・水平線）は当たらない。
+//   限界: 文脈の行に見出しと同じ文（「 *** Add File: x」「 *** Note: x」）を含むパッチ（パッチの書き方を説明する文書の編集など）は ask になる（止めすぎの側）。
+// - 改行（LF・CRLF）でない行の区切りの字（PATCH_ODD_BREAK。単独の CR・VT・FF・U+001C〜U+001E・U+0085・U+2028・U+2029）のすぐ後ろ（上の字を除く）が *** で始まる、
+//   または見出しの行の中にその字がある（その字で行を分けるパッチの道具では、ここで読めない見出しになる）。
+// - *** End Patch の行の後ろに、空でない行がある（パッチの後ろに別の文字列・コマンド・2 つ目のパッチが続く形）。
+// - patch・input・command の欄のうち 2 つ以上に、空でない文字列がある（どの欄が使われるかを読み切れない。toolCallOf）。
+// 行末の CR（CRLF の本文）は 1 つだけ除いて比べる。
+const PATCH_LINE = /^\*\*\* (?:Begin Patch|End Patch|End of File|(?:(?:Add|Update|Delete) File|Move to): \S(?:.*\S)?)$/;
+const PATCH_END = "*** End Patch";
+const PATCH_HEADING_LIKE = /^\*\*\*\s*(?:begin\s*patch|end\s*patch|end\s*of\s*file|(?:add|update|delete)\s*file|move\s*to)/i;
+const PATCH_UNKNOWN_HEADING = /^\*\*\*\s+[A-Za-z][A-Za-z ]*:/;
+const PATCH_LEADING = /^[\s\p{Cc}\p{Cf}]+/u;
+const PATCH_ODD_BREAK = /[\r\x0B\x0C\x1C-\x1E\x85\p{Zl}\p{Zp}]/u;
+const PATCH_TARGET = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm;
+function patchUnreadable(body, targets) {
+  if (!targets) return true;
+  let ended = false;
+  for (const raw of body.trim().split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (PATCH_ODD_BREAK.test(line)) {
+      if (line.startsWith("***")) return true;
+      const pieces = line.split(PATCH_ODD_BREAK);
+      for (let index = 1; index < pieces.length; index += 1) if (pieces[index].replace(PATCH_LEADING, "").startsWith("***")) return true;
+    }
+    if (ended) { if (line.trim()) return true; continue; }
+    if (line.startsWith("***")) {
+      if (!PATCH_LINE.test(line)) return true;
+      if (line === PATCH_END) ended = true;
+      continue;
+    }
+    const stripped = line.replace(PATCH_LEADING, "");
+    if (stripped.length !== line.length && stripped.startsWith("***") && (PATCH_HEADING_LIKE.test(stripped) || PATCH_UNKNOWN_HEADING.test(stripped))) return true;
+    // 中身の行は + ・- ・空白・@@ で始まるか、空の行。ほかの字で始まる行（見出しの後ろに書いたコマンドなど）は、パッチの行として読めない。
+    if (line && !PATCH_CONTENT.test(line)) return true;
+  }
+  return false;
+}
+const PATCH_CONTENT = /^(?:[+\- ]|@@)/;
+export const patchUnreadableReason = (unattended) => `パッチの書き込み先を読み切れない（*** で始まる行が決まった形でない、パッチの行として読めない行がある、*** End Patch の後ろに行が続く、本文の欄が 2 つ以上ある、または書き込み先の行が 1 件も無い）ため、${unattended ? "無人の実行では止めます" : "承認を求めます"}。見出しの行を行頭から決まった形（*** Add File: パス・*** Update File: パス・*** Delete File: パス・*** Move to: パス）で書き直せば自動で判定できます。`;
+
 // ツールの呼び出しの形（ツール名・引数・コマンド・編集の対象）。形が壊れていれば { malformed: 理由 }。
 // 時間の予算を過ぎた時の main の側でも使う（正規表現は行頭に固定した 1 回の走査で、長さに比例する）。
+// patchUnreadable: apply_patch の本文（コマンドにしない形）で、書き込み先を読み切れない時だけ true。
 export function toolCallOf(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return { malformed: MALFORMED };
   let args = input.toolArgs ?? input.tool_input;
@@ -183,7 +256,12 @@ export function toolCallOf(input) {
   if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = { command: args }; } }
   if (!tool || !args || typeof args !== "object" || Array.isArray(args)) return { malformed: MALFORMED };
   if (/bash|powershell|terminal|execute/.test(tool) && ![args.command, args.cmd, args.script, args.query, args.sql, args.statement].some((value) => typeof value === "string" && value.trim())) return { malformed: "シェルのコマンドが空、または文字列ではありません。" };
-  const command = commandFromInput({ toolArgs: args });
+  // apply_patch の本文が command の欄（JSON でない文字列の引数を含む）にある時は、その欄をコマンドに数えない。
+  const patch = patchBodyOf(tool, args);
+  // patch・input・command の欄のうち 2 つ以上に空でない文字列がある時は、どの欄が使われるかを読み切れない（本文でない欄は、今までどおりコマンドとしても判定する）。
+  const several = PATCH_FIELDS.filter((name) => typeof args[name] === "string" && args[name].trim()).length > 1;
+  const unreadable = Boolean(patch) && (several || patchUnreadable(patch.body, [...patch.body.matchAll(PATCH_TARGET)].length));
+  const command = commandFromInput({ toolArgs: patch?.field === "command" ? { ...args, command: undefined } : args });
   const targets = [args.file_path, args.filePath, args.path, args.filename, args.fileName, args.notebook_path, args.notebookPath].filter((value) => typeof value === "string");
   for (const collection of [args.replacements, args.edits, args.files]) {
     if (Array.isArray(collection)) for (const item of collection) {
@@ -191,9 +269,12 @@ export function toolCallOf(input) {
       else if (item && typeof item === "object") targets.push(...[item.file_path, item.filePath, item.path].filter(value => typeof value === "string"));
     }
   }
-  if (/apply_patch/.test(tool)) for (const match of String(args.patch ?? args.input ?? args.command ?? "").matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) targets.push(match[1]);
+  // apply_patch の書き込み先は、patch・input・command の欄の全部から読む（道具がどの欄を使っても、守る場所への書き込みを見落とさない）。
+  if (PATCH_TOOL.test(tool)) for (const name of PATCH_FIELDS) {
+    if (args[name] !== undefined && args[name] !== null) for (const match of String(args[name]).matchAll(PATCH_TARGET)) targets.push(match[1]);
+  }
   // 書き込み先は重複を除き、最初に出た順に並べる（管理ファイルの判定は先頭から調べるので、止める理由は除く前と同じ。書き込み先の数の上限もこの数で見る）。
-  return { tool, args, command, targets: [...new Set(targets)] };
+  return { tool, args, command, targets: [...new Set(targets)], patchUnreadable: unreadable };
 }
 
 // 要件の承認の前の製品の編集の確認の理由（止めないなら null）。編集ツール（EDIT_TOOL）で、書き込み先の 1 つでも製品の変更なら工程を読む。
@@ -285,7 +366,12 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
   // 書き込み先を先に分け、製品の変更（案件の中で docs/・work/ の外）がある時だけ工程を読む（普段の編集・案件でない時は読まない）。
   const driveSession = Boolean(env.HARNESS_DRIVE_ID && env.HARNESS_SESSION_ID);
   const pendingEdit = await editApprovalCheck(root, tool, targets, input, unattended, { driveSession });
-  if (pendingEdit) return result(unattended ? "deny" : "ask", pendingEdit);
+  // 別の会話が未コミットで編集中のファイルとの重なり（overlapCheck）。保護パス・凍結・案件の外・関門の deny の後で見る。
+  // 要件の承認の前の確認と両方に当たった時は、重なりの理由を先にして両方を出す（どちらも対話は ask、無人は deny）。
+  const overlap = await overlapCheck(root, tool, targets, input, { unattended });
+  // 書き込み先を読み切れない apply_patch（toolCallOf の patchUnreadable）。読めた書き込み先の守る場所・loop の保護の deny の後で、対話は ask、無人は deny。
+  const unreadablePatch = call.patchUnreadable ? patchUnreadableReason(unattended) : null;
+  if (overlap || pendingEdit || unreadablePatch) return result(unattended ? "deny" : "ask", [overlap, pendingEdit, unreadablePatch].filter(Boolean).join("\n"));
   if (gate?.action === "ask") return result("ask", gate.reason);
   // 配備の記録は、全部の判定（大きさ・細かい判定・関門・管理ファイル・loop の保護対象）の後で、最終が通す時だけ書く（finishDecision）。
   return result("none", null, { deployment: detailed.deployment });
@@ -339,7 +425,8 @@ export function budgetFallback(root, input, env, budget = POLICY_BUDGET_MS) {
   const decision = { ...base, tool: call.tool, targets: call.targets, command: call.command };
   const judged = judgedTexts(call.tool, call.args, call.command).some((value) => typeof value === "string" && value.trim());
   const product = existsSync(join(root, "product.config.json"));
-  if (product || env.HARNESS_LOOP_ID || env.HARNESS_DRIVE_ID || judged) return { ...decision, action: "deny", reason: budgetReason(budget) };
+  // 書き込み先を読み切れない apply_patch は、コマンドが無くても続けない（判定の側では対話で ask。予算を過ぎた時は確かめられないので止める）。
+  if (product || env.HARNESS_LOOP_ID || env.HARNESS_DRIVE_ID || judged || call.patchUnreadable) return { ...decision, action: "deny", reason: budgetReason(budget) };
   return { ...decision, action: "none", warnings: [`hookの判定が時間の予算（${budget / 1000} 秒）の内に終わりませんでした（ハーネス本体の対話で、コマンドの無いツールのため続行）。`] };
 }
 
@@ -472,4 +559,218 @@ export async function policyWithinBudget(root, input, { env = process.env, budge
     return { ...fallback, budgetExceeded: false, action: "none", warnings: ["hookの判定で内部エラー（ハーネス本体のため続行）: " + outcome.error] };
   }
   return finishDecision(root, outcome.decision);
+}
+
+// ---- 会話の持ち主----
+// hook の各事件で、会話の持ち主の台帳（work-claims.mjs）を更新する補助と、別の会話の未コミットの編集との重なりの確認。
+// 案件（product.config.json がある）だけで動く（setup していない案件・ハーネス本体では台帳を書かない。編集の追跡と同じ範囲）。
+// どれも例外を投げない（失敗した時は何もしない。hook の今の出力を変えない）。
+const productRoot = (root) => existsSync(join(root, "product.config.json"));
+const foldName = process.platform === "win32" ? (value) => value.toLowerCase() : (value) => value;
+// 作業記録の ID（work/sessions/ のファイル名から .md を除いた物）として受け付ける形。パスの区切りと . / .. は受け付けない。
+const SESSION_NAME = /^(?!\.{1,2}$)[^\\/:*?"<>|\0\r\n]{1,200}$/;
+// 重なりの確認の git の上限。開始時の文の git の 1 回の上限（work-state.mjs の GIT_CALL_TIMEOUT）と同じ水準。
+const OVERLAP_GIT_MS = 2500;
+const STATE_LABEL = { responding: "応答中", idle: "応答を終えた", stale: "止まっている" };
+
+function sessionNames(root) {
+  try {
+    return readdirSync(join(root, "work", "sessions")).filter((name) => name.endsWith(".md") && name.toLowerCase() !== "readme.md")
+      .map((name) => name.slice(0, -3)).filter((name) => SESSION_NAME.test(name));
+  } catch { return []; }
+}
+function sessionFields(root, name) {
+  if (!SESSION_NAME.test(String(name ?? ""))) return {};
+  try { return parseFrontmatter(readFileSync(join(root, "work", "sessions", `${name}.md`), "utf8")); } catch { return {}; }
+}
+function sessionModified(root, name) {
+  try { return statSync(join(root, "work", "sessions", `${name}.md`)).mtimeMs; } catch { return -1; }
+}
+// その作業記録が、会話の id が同じ会話（provider は問わない。Copilot の 2 か所の hook）に既に結ばれているか。
+function ownedBySameConversation(root, workSession, id) {
+  const ledger = readClaims(root);
+  const owner = ledger.sessions[workSession]?.owner;
+  return Boolean(owner && ledger.conversations[owner]?.id === id);
+}
+async function bindHook(root, conversation, workSession, via, now) {
+  if (ownedBySameConversation(root, workSession, conversation.id)) {
+    // 記録の書き込みを確かめた時（via: hook）は、結び付けは変えずに最後に記録を書いた会話だけ残す（別の会話の予定の確定が奪わないように）。
+    if (via === "hook") await markRecorded(root, { ...conversation, workSession, now });
+    return { workSession, bound: false };
+  }
+  await bindConversation(root, { ...conversation, workSession, via, now });
+  return { workSession, bound: true };
+}
+
+// 会話の状態を更新する（state: "responding" | "idle"）。会話の ID が無い・案件でない時は何もしない。
+export async function touchHookConversation(root, input, state, { now } = {}) {
+  try {
+    const conversation = conversationFromHookInput(input);
+    if (!conversation || !productRoot(root)) return null;
+    return await touchConversation(root, { ...conversation, state, now });
+  } catch { return null; }
+}
+
+// 依頼の文に、進行中の作業記録の ID（ファイル名から .md を除いた物）がそのまま含まれていれば、その会話をその作業記録に結ぶ（via: "prompt"）。
+// ID の前後が英数字・_・- に続く時（別の ID の一部）は数えない。部分一致・題名では結ばない。当たる進行中の作業記録が 1 つでない時は結ばない
+// （長い ID に含まれる短い ID は、長い方が当たっていれば数えない）。git は起動しない。
+export function promptSessionIds(text, names) {
+  const source = String(text ?? "");
+  const edge = /[A-Za-z0-9_-]/;
+  const occurs = (name) => {
+    for (let at = source.indexOf(name); at >= 0; at = source.indexOf(name, at + 1)) {
+      const before = source[at - 1], after = source[at + name.length];
+      if (!(before && edge.test(before)) && !(after && edge.test(after))) return true;
+    }
+    return false;
+  };
+  const found = names.filter((name) => name && occurs(name));
+  return found.filter((name) => !found.some((other) => other !== name && other.includes(name)));
+}
+export async function bindFromPrompt(root, input, prompt, { now } = {}) {
+  try {
+    const conversation = conversationFromHookInput(input);
+    if (!conversation || !productRoot(root) || !String(prompt ?? "").trim()) return null;
+    const active = promptSessionIds(prompt, sessionNames(root)).filter((name) => sessionFields(root, name).status === "active");
+    if (active.length !== 1) return null;
+    return await bindHook(root, conversation, active[0], "prompt", now);
+  } catch { return null; }
+}
+
+// ---- 結ぶ予定（環境に会話の ID が無い provider（Copilot など）と、CLI 自身は結ばない intake create）----
+// 予定は環境の会話の ID の有無に依らず残す。CLI が環境から結んだ後の確定は、同じ会話の結び付けなので何もしない（bindHook）。
+// PreToolUse で、実行しようとするコマンドが記録の CLI（session start・checkpoint・close・claim、intake create）なら、
+// その会話の「結ぶ予定」（種類・ID・時刻）を .harness/runtime/claims/pending/ に残す。次の hook の事件（同じ会話の PreToolUse・Stop・依頼）で、
+// 作業記録が予定の後に更新された（--id があればそのファイル、start・intake create なら予定の後に新しく作られた作業記録が 1 つだけ）のを確かめてから結ぶ（via: "hook"）。
+// claim も成功のたびに作業記録へ「引継ぎ」の塊を足すので、他と同じく更新時刻だけで確かめる（失敗した claim では結ばない）。
+// 確かめられない時は結ばない。Stop・依頼の事件では予定を消す（応答が終わり、コマンドは終わっている）。PreToolUse では PLAN_TTL_MS まで残す
+// （並べて呼んだツールの PreToolUse が、コマンドの実行より先に来ることがあるため）。
+const PLAN_TTL_MS = 10 * 60 * 1000;
+const PLAN_EXISTING_LIMIT = 5000;
+const planFile = (root, id) => join(root, ".harness", "runtime", "claims", "pending", `${createHash("sha256").update(id).digest("hex").slice(0, 32)}.json`);
+const RECORD_CLI = /(?:^|[\s;&|(])node(?:\.exe)?\s+(?:\.[\\/])?tools[\\/]harness\.mjs\s+(?:session\s+(start|checkpoint|close|claim)|intake\s+(create))(?=\s|$)([^\n;&|]*)/;
+// コマンドから結ぶ予定の形を読む。当たらなければ null。--id の要る操作で --id が無い・形が違う時も null。
+export function bindingPlanOf(command) {
+  const match = RECORD_CLI.exec(String(command ?? ""));
+  if (!match) return null;
+  const verb = match[1] ?? "intake-create";
+  if (verb === "start" || verb === "intake-create") return { kind: "new", verb };
+  const id = /(?:^|\s)--id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/.exec(match[3] ?? "");
+  const value = id ? (id[1] ?? id[2] ?? id[3]).trim() : "";
+  return value && SESSION_NAME.test(value) ? { kind: "session", verb, id: value } : null;
+}
+export async function noteBindingPlan(root, input, command, { now } = {}) {
+  try {
+    const conversation = conversationFromHookInput(input);
+    const plan = bindingPlanOf(command);
+    if (!conversation || !plan || !productRoot(root)) return null;
+    const at = new Date(now ?? Date.now()).toISOString();
+    const content = { schemaVersion: 1, ...plan, at, ...(plan.kind === "new" ? { existing: sessionNames(root).slice(0, PLAN_EXISTING_LIMIT) } : {}) };
+    await atomicWrite(planFile(root, conversation.id), `${JSON.stringify(content)}\n`);
+    return content;
+  } catch { return null; }
+}
+// 予定の後に書かれた作業記録の ID（確かめられなければ null）。
+function plannedTarget(root, plan, atMs) {
+  const written = (name) => sessionModified(root, name) >= atMs - 50;
+  const names = sessionNames(root);
+  if (plan.kind === "session") {
+    if (typeof plan.id !== "string" || !SESSION_NAME.test(plan.id)) return null;
+    // CLI と同じく、完全一致が無ければ前方一致が 1 つだけの時に当てる。
+    const matches = names.includes(plan.id) ? [plan.id] : names.filter((name) => name.startsWith(plan.id));
+    if (matches.length !== 1) return null;
+    return written(matches[0]) ? matches[0] : null;
+  }
+  if (plan.kind === "new") {
+    const before = new Set(Array.isArray(plan.existing) ? plan.existing : []);
+    const created = names.filter((name) => !before.has(name) && written(name));
+    return created.length === 1 ? created[0] : null;
+  }
+  return null;
+}
+// 予定の後の書き込みが、別の会話（会話の id が違う）の記録だった時に真。台帳で作業記録に最後に記録を書いた会話がほかの会話で、
+// その記録が予定の後で、作業記録のファイルがその記録より後に変わっていない時（この会話の記録の CLI は失敗し、別の会話の記録だけが書いた）。
+// 確かめられない（台帳に最後の記録が無い）時は今のまま（予定の後の書き込みで結ぶ）。
+function writtenByOther(root, target, conversation, atMs) {
+  const last = lastRecordOf(readClaims(root), target);
+  if (!last || last.id === conversation.id) return false;
+  const recordedMs = Date.parse(last.at);
+  return Number.isFinite(recordedMs) && recordedMs >= atMs - 50 && sessionModified(root, target) <= recordedMs + 5;
+}
+// event: "policy" | "stop" | "route"。戻り値は結んだ時 { workSession, bound }、それ以外は null。
+export async function confirmBindingPlan(root, input, { event = "policy", now } = {}) {
+  try {
+    const conversation = conversationFromHookInput(input);
+    if (!conversation || !productRoot(root)) return null;
+    const file = planFile(root, conversation.id);
+    let plan;
+    try { plan = JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+    const drop = () => { try { unlinkSync(file); } catch { /* 既に消えている */ } };
+    const atMs = Date.parse(plan?.at ?? "");
+    const target = Number.isFinite(atMs) && plan && typeof plan === "object" ? plannedTarget(root, plan, atMs) : null;
+    if (!target) {
+      if (event !== "policy" || !Number.isFinite(atMs) || new Date(now ?? Date.now()).getTime() - atMs > PLAN_TTL_MS) drop();
+      return null;
+    }
+    drop();
+    if (writtenByOther(root, target, conversation, atMs)) return null;
+    return await bindHook(root, conversation, target, "hook", now);
+  } catch { return null; }
+}
+
+// ---- 別の会話の未コミットの編集との重なり（決めること 4）----
+// 編集ツールの書き込み先のうち製品の変更（案件の中で docs/・work/ の外。productChangeNames）が、台帳で別の会話の未コミットの一覧にあり、
+// 今も git の作業ツリーで変更がある時、理由の文を返す（止めないなら null）。台帳は 1 回だけ読み、書き込み先は集合で引く（dirtyIndexOfOthers）。
+// 台帳に当たらない編集では git を起動しない。当たった時だけ git status を 1 回呼ぶ。
+// git が時間内に終わらない（上限 OVERLAP_GIT_MS）時は、「今も未コミット」を確かめられないまま台帳に当たっているので、止める側に倒す
+// （対話は ask、無人は deny。理由の文に確かめられなかったことを書く）。黙って通すと、負荷の高い時に限って別の会話の編集を上書きしうるため。
+// git が無い・git の管理外・git が失敗した時は止めない（git を読めない案件では台帳の未コミットの一覧が減らず、確かめようが無いため。今のまま）。
+// 同じ会話（id が同じ。provider は問わない）は数えない。
+// options.runGit(argv, { timeout }) で git の呼び出しを差し替えられる（試験用。戻り値は spawnSync の形 { error, status, signal, stdout }）。
+const defaultOverlapGit = (argv, { timeout }) => {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?:DIR|WORK_TREE|INDEX_FILE)$/i.test(key)));
+  return spawnSync("git", argv, { encoding: "utf8", env, timeout, windowsHide: true, shell: false });
+};
+// 戻り値: { dirty: 変更のある相対パス（畳んだ形）の配列 } か { timedOut: true } か null（git を読めない）。
+function gitDirtyPaths(root, names, runGit = defaultOverlapGit) {
+  let result;
+  try { result = runGit(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--", ...names], { timeout: OVERLAP_GIT_MS }); }
+  catch { return null; }
+  if (/ETIMEDOUT/.test(String(result?.error?.code ?? result?.error ?? "")) || (result?.signal && result?.status === null)) return { timedOut: true };
+  if (!result || result.error || result.status !== 0) return null;
+  return { dirty: String(result.stdout ?? "").split("\0").filter((token) => token.length >= 4).map((token) => foldName(token.slice(3))) };
+}
+function overlapReason(root, hits, { unconfirmed = false } = {}) {
+  const names = [...new Set(hits.map((hit) => hit.name))];
+  const shown = names.slice(0, 3).join("、") + (names.length > 3 ? ` ほか${names.length - 3}件` : "");
+  const other = hits[0].other;
+  const owners = new Set(hits.map((hit) => hit.other.key));
+  const title = other.workSession ? (String(sessionFields(root, other.workSession).title ?? "").trim() || other.workSession) : null;
+  const who = other.workSession ? `作業記録「${title}」（${other.workSession}）を持つ会話` : "作業記録を持たない会話";
+  const more = owners.size > 1 ? `（ほか${owners.size - 1}つの会話）` : "";
+  const take = other.workSession ? `node tools/harness.mjs session claim --id ${other.workSession} で引き継ぐ` : "相手の会話で作業記録に記録してから引き継ぐ";
+  return [
+    `別の会話が未コミットで編集中のファイルです（${shown}）。相手: ${who}・${STATE_LABEL[other.state] ?? "状態不明"}・最後に見えた ${seenLabel(other.lastSeen)}${more}。`,
+    ...(unconfirmed ? [`git が ${OVERLAP_GIT_MS / 1000} 秒以内に終わらず、今も未コミットかを確かめられませんでした（台帳では未コミット）。`] : []),
+    `取りうる手: 相手の会話で続ける／${take}／作業記録ごとに worktree を分ける。`,
+  ].join("\n");
+}
+export async function overlapCheck(root, tool, targets, input, { now, runGit } = {}) {
+  try {
+    const names = await productChangeNames(root, tool, targets, input);
+    if (!names.length) return null;
+    const othersOf = dirtyIndexOfOthers(readClaims(root), conversationFromHookInput(input) ?? {}, now);
+    const hits = [];
+    for (const name of new Set(names)) for (const other of othersOf(name)) hits.push({ name, other });
+    if (!hits.length) return null;
+    const status = gitDirtyPaths(root, [...new Set(hits.map((hit) => hit.name))], runGit);
+    if (!status) return null;
+    if (status.timedOut) return overlapReason(root, hits, { unconfirmed: true });
+    const exact = new Set(status.dirty);
+    const live = hits.filter((hit) => {
+      const name = foldName(hit.name);
+      return exact.has(name) || status.dirty.some((path) => path.endsWith(`/${name}`));
+    });
+    return live.length ? overlapReason(root, live) : null;
+  } catch { return null; }
 }

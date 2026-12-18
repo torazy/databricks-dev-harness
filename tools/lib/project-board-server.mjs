@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { redact } from './shared.mjs';
 import { readProductDocument, readProjectBoardState, REQUIREMENT_VIEWS_WITHHELD_NOTE } from './project-board-state.mjs';
 import { answerGate, decisionPageData, gateActions } from './project-board-gates.mjs';
-import { readActivity } from './project-board-activity.mjs';
+import { readActivity, unboundConversations } from './project-board-activity.mjs';
+import { readClaims } from './work-claims.mjs';
 import { BoardAnswerError, createRequirementAnswers } from './project-board-answers.mjs';
 import { ANSWER_PAGE_ASSETS } from './requirements-views.mjs';
 
@@ -119,7 +120,11 @@ export async function startProjectBoard(root, { port = DEFAULT_BOARD_PORT, host 
   function activity() {
     const now = Date.now();
     if (activityCache && now - activityCache.at < ACTIVITY_CACHE_MS) return activityCache.value;
-    const value = readActivity(root, { claudeProjectsDir, now });
+    const read = readActivity(root, { claudeProjectsDir, now });
+    // 結び付いていない会話（board の会話の一覧と台帳の Copilot の会話のうち、どの作業記録にも結び付かず最後の 30 分に動いた物）。
+    let unbound = [];
+    try { unbound = unboundConversations(readClaims(root), read.claude, now); } catch { /* 台帳を読めなければ出さない */ }
+    const value = { ...read, unbound };
     activityCache = { at: now, value };
     return value;
   }
@@ -296,6 +301,10 @@ const BOARD_HTML = `<!doctype html>
 </header>
 <p id="notice" class="notice" hidden></p>
 <main id="content" hidden>
+<section id="unbound-section" class="band" aria-labelledby="unbound-title" hidden>
+<h2 id="unbound-title">結び付いていない会話</h2>
+<div id="unbound"></div>
+</section>
 <section id="waiting" class="band" aria-labelledby="waiting-title">
 <h2 id="waiting-title">人の判断待ち</h2>
 <div id="answer-results"></div>
@@ -507,6 +516,7 @@ function boardClient() {
   function render(data) {
     if (!ui.form) renderWaiting(data);
     renderResults();
+    renderUnbound(data.activity);
     renderSessions(data);
     renderActivity(data.activity);
     renderDocuments(data.documents || [], data.requirements);
@@ -694,10 +704,45 @@ function boardClient() {
           ...row('task', (tasks.total || 0) + ' 件' + (counts ? '（' + counts + '）' : '')),
           ...row('最大の risk', tasks.maxRisk), ...row('触る範囲', (tasks.touches || []).join('、')),
           ...row('今', session.current), ...row('次', session.next), ...row('止まっている理由', session.blocker),
+          ...ownershipRows(session.ownership),
         ]),
       ]));
     }
     fill('sessions', nodes);
+  }
+
+  // 番・持ち主の会話・記録の時と今の枝と HEAD・記録の後のこの作業のコミット（数と、最大 5 件の SHA と件名）と未コミット・重なり・結び付けの履歴の最後の 1 行。
+  function ownershipRows(own) {
+    if (!own) return [];
+    const p = own.position;
+    const owner = own.owner || {};
+    const turn = own.turn ? own.turn.label + (['human', 'handoff-risk'].includes(own.turn.kind) ? '（' + own.turn.next + '）' : '') : null;
+    const rows = [...row('番', turn),
+      ...row('持ち主', owner.provider ? owner.provider + '・' + owner.stateLabel + '・最後に見えた ' + owner.lastSeenLabel : owner.stateLabel || '無し')];
+    if (p) {
+      rows.push(...row('記録の時の枝', p.recordBranch + ' ' + (p.recordHead || '—')), ...row('今の枝', p.currentHead ? p.currentBranch + ' ' + p.currentHead : '確認できません'));
+      const dirty = p.dirty === null || p.dirty === undefined ? '未コミットは確認できません' : '未コミット ' + p.dirty + ' 件（誰の物か分からない ' + p.unknownDirty + ' 件）';
+      const after = p.inBranch === true ? 'この作業のコミット ' + p.commits + ' 件（それ以外 ' + p.otherCommits + ' 件）・' + dirty
+        : p.inBranch === false ? '記録の時の HEAD が今の枝に無い・' + dirty : 'コミットは数えられません・' + dirty;
+      rows.push(...row('記録の後', after));
+      const listed = Array.isArray(p.commitList) ? p.commitList.slice(0, 5) : [];
+      if (listed.length) rows.push(el('dt', { text: 'この作業のコミット' }),
+        el('dd', null, listed.map(commit => el('div', { text: String(commit.sha || '').slice(0, 7) + ' ' + (commit.subject || '（件名なし）') }))));
+    }
+    for (const overlap of own.overlaps || []) rows.push(el('dt', { text: '重なり' }), el('dd', null, [el('span', { className: 'badge warn', text: '注意' }), overlap]));
+    if (own.lastBinding) rows.push(...row('結び付け', own.lastBinding));
+    return rows;
+  }
+
+  // ---- 結び付いていない会話 ----
+  function renderUnbound(activity) {
+    const list = (activity && activity.unbound) || [];
+    byId('unbound-section').hidden = !list.length;
+    const STATE = { responding: '応答中', idle: '応答を終えた' };
+    fill('unbound', list.length ? [
+      el('p', { className: 'muted', text: 'どの作業記録にも結び付いていない会話です（最後の 30 分に動いた物）。続きの作業なら、その会話で session claim --id で作業記録を結びます。' }),
+      el('ul', null, list.map(item => el('li', { text: item.provider + ' ' + item.id + ': ' + (CLAUDE_STATE[item.state] || STATE[item.state] || item.state) + '・最後に動いた ' + item.lastSeen }))),
+    ] : []);
   }
 
   // ---- 動作状況 ----

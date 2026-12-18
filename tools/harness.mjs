@@ -17,18 +17,19 @@ import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { connectDatabricks, doctorDatabricks } from "./lib/databricks.mjs";
 import { assertSetupEntry } from './lib/project-creation.mjs';
-import { createIntake, answerIntake, approveIntake, showIntake, addIntakeQuestion } from "./lib/intake.mjs";
+import { createIntake, answerIntake, approveIntake, showIntake, addIntakeQuestion, setIntakeBrief, removeIntakeBrief, showIntakeBrief, setIntakeBriefOutline, showIntakeBriefOutline, expandIntake } from "./lib/intake.mjs";
 import { allocateRequirementIds, createRequirementDocument } from "./lib/product-documents.mjs";
 import { documentFormat } from "./lib/document-format.mjs";
 import { REQUIREMENTS_SET_DIRECTORY, importAnswerExport } from "./lib/requirements-import.mjs";
 import { answerHoldNotice, checkRequirementSet, compareRequirementViews, writeRequirementViews } from "./lib/requirements-views.mjs";
-import { requirementsNextSteps } from "./lib/requirements-next-steps.mjs";
+import { BEFORE_BRIEF_ONLY_NOTE, requirementsNextSteps, SET_WITHOUT_INTAKE_CODE, setWithoutIntakeLine, setWithoutIntakeStep, unownedPending } from "./lib/requirements-next-steps.mjs";
 import { approvalScopeErrors } from "./lib/requirements-approval.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
 import * as memory from "./lib/memory.mjs";
 import { sessionRecords as readSessionRecords } from "./lib/session-state.mjs";
-import { workState, renderWorkState, writeStatus } from "./lib/work-state.mjs";
+import { seenLabel } from "./lib/work-claims.mjs";
+import { workState, renderWorkState, writeStatus, overlapNotices } from "./lib/work-state.mjs";
 import { createTask, updateTask, noteTask, listTasks, taskRecords, taskProofCommand, taskCoverage } from "./lib/tasks.mjs";
 import { appendWorkLog } from './lib/edit-records.mjs';
 import { checkIntegration } from './lib/integration-contract.mjs';
@@ -136,6 +137,14 @@ async function intakeCreateTier(root, options) {
   if (!form2.length) return { ...options, tier: "2" };
   console.error(`この案件には形 2 か旧形式の要件定義（${form2.slice(0, 3).join("、")}${form2.length > 3 ? " ほか" : ""}）があるので、今までどおり形 2 で作ります。新しい製品・機能の要件を回答の画面で聞く形 3 へ移すことを利用者に提案してください（移すのは了承の後。docs/harness/operations/REQUIREMENTS_MIGRATION.md）。`);
   return options;
+}
+
+// intake create の骨子の段を CLI の層で決める（道具の内部 createIntake の既定は、今までどおりすぐに要件の文書を作る）。
+// 段 2・3（形 3）で作る依頼は骨子の段から始める: 依頼の記録と作業記録だけを作り、要件の正本の組は骨子の合意の後に intake expand が作る。
+// --tier 1 と形 2 の案件（段を書かない依頼）は今までどおり。CLI から同じ名前の引数を渡されても、ここで決め直す。
+async function intakeCreateOptions(root, options) {
+  const { briefStage, brief_stage, ...resolved } = await intakeCreateTier(root, options);
+  return resolved.tier === undefined ? resolved : { ...resolved, briefStage: true };
 }
 
 async function listFiles(base, current = base) {
@@ -619,7 +628,7 @@ Commands:
         (公式 skill の台帳 harness/databricks-official-skills.json を上流の manifest と CLI の cli-compat から作る。--write が無ければ標準出力。手で持つ notes は残す)
   official-skills ledger --check   (台帳の報告。古さ・同梱にあって上流に無い skill は警告だけ。読めない・workloads が experimental を引くと終了 1)
   official-skills recheck [--skills-dir DIR] [--json]   (公式の誤りへの上書きごとに、公式の skill に目印が残るかを示す。既定は ~/.databricks/aitools/skills。読むだけで終了 0)
-  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3|1（段 2・3 は要件を形 3 の正本の組に作る。1 は形 2（小さな修正）。省くと、形 2・旧形式の要件定義が無い案件は段 2、ある案件は形 2 と形 3 へ移す提案）]
+  intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3|1（段 2・3 は骨子の段から始め、依頼の記録と作業記録だけを作る。要件の形 3 の正本の組は、骨子の合意の後に intake expand が作る。1 は形 2（小さな修正）。省くと、形 2・旧形式の要件定義が無い案件は段 2、ある案件は形 2 と形 3 へ移す提案）]
   requirements id --kind G|REQ|BR|NF|FN|UI|RP|BT|IF|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
   requirements new --unit まとまり --title "要求の文"   # 要求の番号と受入条件の番号を採り（requirements id と同じ番号の記録）、雛形から要求の文書 docs/product/requirements/要求/REQ-NN-<題>.md を作る
   design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title "題" [--session S]   # 21 にある ID の設計の文書（docs/product/functions|ui|interfaces/<ID>-<題>.md）を雛形から作る。採番しない。承認済みで要確認でない作るものの決定の取り出しにある ID だけ（形 3 の正本の組がある案件だけ）。--session で作業記録の設計の文書の組（designs:）に足す（その作業記録の決定の取り出しにある ID だけ。既にある文書は作らずに足す）
@@ -628,9 +637,16 @@ Commands:
   requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]   # 回答の画面の書き出しを回答の記録に足す（版が違えば断る。同じ書き出しは 2 回足さない。経路は screen（file の控え）、--board-receipt がある時は screen（board）で受領と照らし合わせる。足した後に表示を作り直す）
   requirements prototype set --screen UI-NN --url http://localhost:PORT/PATH | clear | show   # 試作の画面の URL を画面ごとに記録（.harness/runtime/prototype-links.json。Git の外。board の回答の頁の「試作の画面を開く」に出る）。許すのは http・https で host が localhost・127.0.0.1・[::1] の URL だけ（利用者名・?・#・2,048 字超は断る）。形 3 の正本の組がある案件だけ
   intake show --id ID
+  intake brief set --id ID --file docs/product/intake/ID/answers.json   (骨子の台帳に根拠（人の言葉・資料）を、何件でも 1 回で書く。答えのファイルは { "rows": [ { "item": "B-04", "quote": "人の言葉そのまま" }, { "item": "B-06", "key": "語", "quote": "…", "answer": "…" }, { "item": "B-07", "key": "題", "via": "agent", "answer": "AI の補い" } ] } の形で、編集の道具で書く（Bash のヒアドキュメントで書かない）。行の欄は item・quote・answer・key・ask・via・source・actor。quote のある行は人の言葉で、今の会話の記録の人の発言と照らす（answer を省くと答えは引用の文）。資料から読んだ行は "via": "agent" と answer と source、AI の補いは "via": "agent" と answer で、どちらも人の言葉として数えない。言葉の意味・仮定と未決は key で行を分ける。「分からない」は "answer": "分からない" と "ask": "聞く相手"。全部の行が通った時だけ記録し、記録の後に道具がファイルを消す。出力の quoteKind は引用の種類、notQuoted は人の発言のうちどの行にも引いていない文。AI が整理した文は intake brief outline で記録する。項目は B-01 目的・B-02 使う人と場面・B-03 範囲・B-04 データ・B-05 成功の姿・B-06 言葉の意味・B-07 仮定と未決の ID か名前)
+  intake brief set --id ID --item 項目 [--answer TEXT] --via chat --quote "人の言葉そのまま" [--key 語・題] [--ask 聞く相手] [--actor 表示の名]   (1 件だけの時の控え。--answer を省くと答えは引用の文。資料から読んだ物・AI の補いは --answer TEXT --via agent [--source 資料のパス])
+  intake brief remove --id ID --item 項目 [--key 語・題]
+  intake brief outline --id ID --file docs/product/intake/ID/outline.json   (整理した骨子を記録する。AI が「こう受け取った」をまとめた JSON: headline・flow・scope が必須、sketch・items・assumptions・concerns・open は任意。open の 1 件に item（と key）を付けると、台帳の「分からない」の行の言い直しになる。形が合わなければ、どこが違うかを 1 件ずつ言って断る。人の言葉としては数えない。台帳の版に入る)
+  intake brief outline --id ID --show   (今の整理した骨子、頁の項目の ID（S-01 ひとこと・S-02 あら絵・B-NN・A-NN 仮定・C-NN 気になった点）、形と上限、足りない物)
+  intake brief show --id ID   (項目ごとの内容・出どころ、出どころの無い項目、整理した骨子の有無、骨子の合意の状態、次の手)
+  intake expand --id ID   (骨子の合意の後に、要件の正本の組と実行計画を作る。今の台帳への有効な骨子の合意が無い・古い時は断る)
   intake question add --id ID --question TEXT [--owner human|agent] [--issue ISS-NN] [--category 小文字]   # 質問台帳に問いを後から足す（足した問いの ID を stdout の JSON の added に出す。答えは intake answer で記録する）
-  intake answer --id ID --question Q-01 --answer TEXT --via chat --quote "人の言葉そのまま" [--actor 表示の名]   (人が会話で答えた時。原文を今の会話の記録の人の発言と照らす)
-  intake answer --id ID --question Q-01 --answer TEXT --via agent   (AI が資料・調査・推測で埋めた案。actor は agent)
+  intake answer --id ID --file docs/product/intake/ID/answers.json   (問いの答えを、何件でも 1 回で記録する。答えのファイルは { "rows": [ { "question": "Q-01", "answer": "答え", "quote": "人の言葉そのまま" }, { "question": "Q-06", "answer": "AI の案", "via": "agent" } ] } の形で、編集の道具で書く。quote のある行は人が会話で答えた時で、原文を今の会話の記録の人の発言と照らす。"via": "agent" の行は AI が資料・調査・推測で埋めた案（actor は agent）。全部の行が通った時だけ記録し、記録の後に道具がファイルを消す)
+  intake answer --id ID --question Q-01 --answer TEXT --via chat --quote "人の言葉そのまま" [--actor 表示の名]   (1 件だけの時の控え。AI が資料・調査・推測で埋めた案は --via agent で、actor は agent)
   intake approve --id ID --via chat --quote "人の承認の言葉そのまま" [--actor 表示の名] [--evidence 補足]   (--via board は board のボタンだけが使う)
         (人の判断の問いは、人が言った言葉か、人に見せて了承された案だけを人の答えにする。資料・推測で埋めた物は --via agent の案として記録し、承認の前にまとめて人に見せる。AI の案は 1 行ずつ「Q-20 の案: 答えの文」の形で見せ、包括の了承で記録できるのは問いの ID の行で示した案だけ（問いの文そのものは答えにならない）。人の答えが箇条書きなら、その行全体か文 1 つを引く。駆動役・ループの中では --via chat は使えない)
   scaffold plan --kind app|api|analysis|data-update|genie|metric-view|local-db --name NAME [--feature FEATURE] [--set KEY=VALUE]
@@ -665,6 +681,9 @@ Commands:
   approval create --session ID --gate GATE --via chat --quote "人の承認の言葉そのまま" --check 項目ID=答え (repeat) [--actor 表示の名] [--evidence 補足] [--artifact PATH (repeat)]   (会話の承認。先に approval page --write で控えの頁を作り、人に開いてもらう。人の言葉は頁を作った後の物だけ。--check は頁の項目ごとに 1 つ: 確かめた項目は ok、選ぶ項目は選んだ値。駆動役・ループの中では使えない)
                   [--ui-contract docs/product/ui/FILE.json] (required for ui-mock; verdict-contract は work/verdict/ID.json の baseline と要件・テスト仕様・検査ファイルを固定する)
   approval page --session ID --gate GATE [--artifact PATH (repeat)] [--ui-contract docs/product/ui/FILE.json] [--write]   # 関門の判断の頁（見せる物は承認が固定する物と同じ組・頁の版・確かめる項目）。--write で読むだけの控えの頁と見せる物の指定を work/evidence/decision-pages/ に書き、無ければ要約の JSON だけを出す
+  approval page --session ID --gate brief --write   # 骨子の 1 枚（骨子の合意。intake create の段 2・3 の依頼だけ）。AI の整理（intake brief outline の整理した骨子）と根拠（骨子の台帳の人の言葉・資料）を分けて、道具が作る。人は頁の中で選び、「答えをまとめる」でできた文（改行の無い 1 行。項目の区切りは「 ｜ 」）を会話に貼る。○ の項目の直しの欄に書いた時は合意にならず、AI が反映して見せ直す。出力の path が頁の場所（相対パス）、tell が人にそのまま伝える文（頁の場所は絶対パス）、next がその後の手。目的・使う人と場面・範囲に人の言葉も資料の出どころも無い時と、整理した骨子が無い・足りない時は作らずに断る。記録は approval create --gate brief --via chat --from-reply か、board の「確かめて答える: 骨子の合意」。work/approvals/ID/brief.json を書く（作業記録の関門の欄は変えない）
+  approval create --session ID --gate brief --via chat --from-reply   (人が骨子の 1 枚の答えを会話に貼った後に打つ。道具が今の会話の記録の人の発言から「骨子の確認の答え（」で始まる一番新しい文を読む（1 行の文も、項目ごとに行を分けた前の形も読む）。AI は ○× を書き写さない。版が違えば断る。全部 ○ で合意の行があれば合意を記録し、× か ？ か未回答・○ の項目の直しの文・人が足した文があれば合意にせず、項目と直しの文と次の手を出す。合意の後に同じ頁へ合意でない答えが貼られた時は、前の合意を取り消す（board の同じ頁で差し戻した時も取り消す。合意と同じ答えに文を足して貼り直しただけの時は取り消さない）)
+  approval create --session ID --gate brief --via chat --quote "人の合意の言葉そのまま" --check S-01=ok --check B-02=ok ... --check A-01=ok --check C-01=2   (会話に文で答えた時。--check は頁の項目ごとに 1 つ: 確かめる項目（S・B・A）は ok、気になった点（C）は選んだ選択肢の番号（1 から。最後の番号が「分からない・ほかの人に聞く」）。項目の ID は intake brief outline --show の pageItems。人が頁の答えの文を会話に貼っている時は断るので、--from-reply を使う。今の頁へ貼られた一番新しい答えが合意でない間は、後の言葉でも断る)
   approval page --session ID --gate requirement-scope --write   # 承認した範囲の確かめ（共有の正本の行だけの差で要確認の作るものの決定。完了した作業記録でも作る）。項目は差の行ごと。記録は approval create --gate requirement-scope --via chat --quote ... --check row-...=ok だけ（board のボタンは無い）。product-intent.json と作業記録は書き換えず work/approvals/ID/requirement-scope-時刻.json を書く
   approval-scope record --id ID --session ID --request PATH --actor PERSON --evidence PATH --expires-at UTC
   approval-scope check --id ID --session ID --request PATH (read-only; not execution permission)
@@ -684,6 +703,7 @@ Commands:
                 [--verifier-evidence RECEIPT]
   session list
   session resume --id ID --expected-revision SHA256 --summary TEXT --owner-stopped [--correct-completion]
+  session claim --id ID   (進行中の作業記録に今の会話を結ぶだけ。状態・resume_epoch は変えない。閉じた作業記録は resume)
   knowledge add --scope product|harness --title TITLE --body TEXT
                 --source PATH --applies-to SCOPE --confidence high|medium|low
                 [--kind fact|decision|pattern|pitfall] [--review-after YYYY-MM-DD]
@@ -789,17 +809,58 @@ try {
     if (result.stdout) console.log(result.stdout);
     process.exitCode = result.exitCode;
   }
-  else if (command === "session" && subcommand === "start") await memory.startSession(root, options);
+  else if (command === "session" && subcommand === "start") {
+    const started = await memory.startSession(root, options);
+    // 触る範囲の重なり（ほかの会話が持つ作業記録の task の touches と）があれば、パスの行の後に出す。止めない。
+    for (const line of await overlapNotices(root, started.id)) console.log(line);
+  }
   else if (command === "session" && subcommand === "checkpoint") {
     // 1 回分の欄の長さを入口で検査し、超えたら作業記録を書かずに拒む（駆動役の直接の呼び出しには掛けない）。
     memory.assertCheckpointTextLimits(options);
-    await memory.checkpointSession(root, options);
+    const recorded = await memory.checkpointSession(root, options);
+    for (const line of await overlapNotices(root, recorded.id)) console.log(line);
   }
   else if (command === "session" && subcommand === "close") await memory.closeSession(root, options);
   else if (command === 'session' && subcommand === 'resume') console.log(JSON.stringify(await memory.resumeSession(root,options),null,2));
+  // 進行中の作業記録に今の会話を結ぶだけ（状態・resume_epoch は変えない）。前の持ち主が応答中なら、出力の先頭に注意を置く。
+  else if (command === 'session' && subcommand === 'claim') {
+    if (options._.length || Object.keys(options).some(key => !['_', 'id'].includes(key))) throw new Error('session claim で指定できるのは --id だけです。');
+    if (typeof options.id !== 'string' || !options.id.trim()) throw new Error('session claim には --id <作業記録 ID> が要ります。');
+    const claimed = await memory.claimSession(root, { id: options.id.trim() });
+    const former = claimed.claim?.previousOwner;
+    const notice = former?.state === 'responding' ? `注意: 前の持ち主の会話（${former.provider}）は応答中です（最後に見えた ${seenLabel(former.lastSeen)}）。同じファイルを同時に書かないよう、前の会話を止めるか、作業記録ごとに worktree を分けてください。` : null;
+    const overlaps = await overlapNotices(root, claimed.id);
+    console.log(JSON.stringify({ ...(notice ? { notice } : {}), ...claimed, ...(overlaps.length ? { overlaps } : {}), path: relative(root, claimed.path).replaceAll('\\', '/') }, null, 2));
+  }
   else if (command === "session" && subcommand === "list") await listSessions();
   else if (command === "knowledge" && subcommand === "add") await memory.addKnowledge(root, options);
-  else if (command === "intake" && subcommand === "create") await createIntake(root, await intakeCreateTier(root, options));
+  else if (command === "intake" && subcommand === "create") await createIntake(root, await intakeCreateOptions(root, options));
+  // 骨子の台帳（intake brief set / remove / show）と、骨子の合意の後の展開（intake expand）。
+  else if (command === "intake" && subcommand === "brief") {
+    const action = options._[0];
+    const allowed = { set: ["id", "item", "answer", "via", "quote", "source", "key", "ask", "actor", "file"], remove: ["id", "item", "key"], show: ["id"], outline: ["id", "file", "show"] }[action];
+    if (options._.length !== 1 || !allowed) throw new Error("intake brief は set・remove・show・outline のどれかです（intake brief set --id ID --file docs/product/intake/ID/answers.json、intake brief outline --id ID --file docs/product/intake/ID/outline.json、intake brief show --id ID）。");
+    const unknown = Object.keys(options).filter((key) => !["_", ...allowed].includes(key));
+    if (unknown.length) throw new Error(`intake brief ${action} で指定できるのは ${allowed.map((key) => `--${key}`).join("・")} だけです（知らない引数: ${unknown.map((key) => `--${key.replaceAll("_", "-")}`).join("、")}）。`);
+    if (typeof options.id !== "string" || options.id === "") throw new Error(`intake brief ${action} には --id <依頼の ID> を 1 つ指定してください。`);
+    const { _, ...input } = options;
+    if (action === "outline") {
+      // 整理した骨子: --file <JSON のパス>（記録する）か --show（読む）のどちらか 1 つ。
+      if (options.show !== undefined && options.show !== true) throw new Error("intake brief outline の --show は値を取りません。");
+      if ((options.show === true) === (options.file !== undefined)) throw new Error("intake brief outline には --file <JSON のパス>（記録する）か --show（読む）のどちらか 1 つを指定してください（例: intake brief outline --id ID --file docs/product/intake/ID/outline.json）。");
+      if (options.show === true) await showIntakeBriefOutline(root, { id: input.id });
+      else await setIntakeBriefOutline(root, { id: input.id, file: input.file });
+    }
+    else if (action === "set") await setIntakeBrief(root, input);
+    else if (action === "remove") await removeIntakeBrief(root, input);
+    else await showIntakeBrief(root, input);
+  }
+  else if (command === "intake" && subcommand === "expand") {
+    const unknown = [...options._, ...Object.keys(options).filter((key) => !["_", "id"].includes(key)).map((key) => `--${key.replaceAll("_", "-")}`)];
+    if (unknown.length) throw new Error(`intake expand で指定できるのは --id だけです（知らない引数: ${unknown.join("、")}）。`);
+    if (typeof options.id !== "string" || options.id === "") throw new Error("intake expand には --id <依頼の ID> を 1 つ指定してください。");
+    await expandIntake(root, { id: options.id });
+  }
   else if (command === "intake" && subcommand === "answer") await answerIntake(root, options);
   else if (command === "intake" && subcommand === "approve") await approveIntake(root, options);
   else if (command === "intake" && subcommand === "show") await showIntake(root, options);
@@ -846,13 +907,34 @@ try {
     if (!["2", "3"].includes(String(options.tier))) throw new Error(`requirements ${subcommand} には --tier 2 か --tier 3 を 1 つだけ指定してください（依頼の段。点検の結果の表示も段で変わる）。`);
     const tier = Number(options.tier);
     const dir = join(root, REQUIREMENTS_SET_DIRECTORY);
-    if (subcommand !== "import" && !(await exists(dir))) throw new Error(`要件の正本の組（${REQUIREMENTS_SET_DIRECTORY}）がありません。requirements ${subcommand} は形 3 の正本の組がある案件だけで使えます。`);
+    // 骨子の合意の前の依頼がある案件で、要件の正本の組がまだ無い時（骨子の合意の後に intake expand が作る）: 組を作らせる断りではなく、
+    // 合意の前に書かれた文書（設計の文書・実行計画）の失敗と、骨子の段の次の手を出す。
+    let beforeSet = false;
+    if (subcommand === "check" && !(await exists(dir))) {
+      const { writtenBeforeBrief } = await import("./lib/intake-brief.mjs");
+      const brief = await writtenBeforeBrief(root);
+      if (brief.intakes.length) {
+        beforeSet = true;
+        console.log(JSON.stringify({ errors: brief.errors, notices: [] }, null, 2));
+        console.error(`要件の正本の組（${REQUIREMENTS_SET_DIRECTORY}）はまだありません（骨子の合意の後に intake expand が作る）。${brief.errors.length ? `骨子の合意の前に書かれた文書: 失敗 ${brief.errors.length} 件（written-before-brief）。` : ""}`);
+        for (const line of requirementsNextSteps(brief.errors.map((entry) => entry.code), tier, { brief: brief.intakes })) console.error(line);
+        if (brief.errors.length) process.exitCode = 1;
+      }
+    }
+    if (beforeSet) { /* 上で骨子の段の次の手を出した（組がまだ無いので、組の点検はしない） */ }
+    else if (subcommand !== "import" && !(await exists(dir))) throw new Error(`要件の正本の組（${REQUIREMENTS_SET_DIRECTORY}）がありません。requirements ${subcommand} は形 3 の正本の組がある案件だけで使えます。`);
     if (subcommand === "views" && options.write !== undefined && options.write !== true) throw new Error("requirements views の --write は値を取りません。");
-    if (subcommand === "views" && options.write) {
+    if (beforeSet) { /* 済み */ }
+    else if (subcommand === "views" && options.write) {
       const result = await writeRequirementViews(dir, { tier });
       console.log(JSON.stringify({ written: result.written.length, removed: result.removed }, null, 2));
+      // 出どころの分からない文書が残る間（骨子の合意と展開の前）: stderr の先頭にその次の手を出し、下の止めの知らせから
+      // 雛形を埋める手と「回答の画面はまだ渡さない」を外す（表示を作ること自体と終了コードは変えない。読めない時は今までの文のまま）。
+      let unowned = null;
+      try { unowned = (await (await import("./lib/intake-brief.mjs")).writtenBeforeBrief(root)).unowned ?? null; } catch { /* 知らせの失敗では止めない */ }
+      if (unownedPending(unowned)) console.error(setWithoutIntakeLine(unowned));
       // 回答の画面の止め（AI が埋める物が残るまとまりの問いを出さなかった）。終了コードは 0 のまま（views --write; check の順を保つ）。
-      for (const line of answerHoldNotice(result.held, tier)) console.error(line);
+      for (const line of answerHoldNotice(result.held, tier, { unowned })) console.error(line);
     } else if (subcommand === "views") {
       const difference = await compareRequirementViews(dir, { tier });
       console.log(JSON.stringify(difference, null, 2));
@@ -861,16 +943,34 @@ try {
         process.exitCode = 1;
       }
     } else if (subcommand === "check") {
-      const result = await checkRequirementSet(dir, { tier });
+      // 骨子の合意の前に書かれた文書（written-before-brief）。依頼の記録と work/approvals を読むので、ここで足す（表示/ と 点検の結果.md には入れない）。
+      const { writtenBeforeBrief } = await import("./lib/intake-brief.mjs");
+      const brief = await writtenBeforeBrief(root);
+      // 製品の 1 件目で合意の前に書いた文書がある時は、組の点検（雛形・表示・文法）を走らせず、その失敗と次の手を出さない
+      // （会話の終わりの点検と同じ。合意の前の文書を埋めて点検を通す向きの文を、骨子の次の手と一緒に出さない）。終了コードは 1 のまま。
+      const briefOnly = brief.first && brief.errors.length > 0;
+      const result = briefOnly ? { errors: [], notices: [] } : await checkRequirementSet(dir, { tier });
       // 承認の要確認（承認した取り出しが承認の後に変わった）。work/approvals を読むので、表示/ と 点検の結果.md には入れず、ここで足す。
-      result.errors.push(...await approvalScopeErrors(root));
+      if (!briefOnly) result.errors.push(...await approvalScopeErrors(root));
+      result.errors.unshift(...brief.errors);
+      // 出どころの分からない組（依頼の記録も承認も無い形 3 の文書が、骨子の段の依頼を作った時に既にあった）がある間: 知らせ（失敗ではない）を
+      // notices の先頭に足し、stderr の先頭にその次の手を出す。雛形を埋める次の手は出さない（失敗の一覧と終了コードは今までどおり）。
+      const unowned = brief.unowned ?? null;
+      if (unowned) {
+        result.notices.unshift({ code: SET_WITHOUT_INTAKE_CODE, document: null, line: null, id: null, intake: unowned.intake, detail: setWithoutIntakeStep(unowned.count) });
+      }
       console.log(JSON.stringify(result, null, 2));
+      if (unowned) console.error(setWithoutIntakeLine(unowned));
       if (result.errors.length) {
         const codes = [...new Set(result.errors.map((entry) => entry.code))];
         console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${codes.join("、")}）。`);
-        // code のまとまりごとの次の手（AI が埋める物が残る時は「回答の画面はまだ渡さない」も）。
-        for (const line of requirementsNextSteps(codes, tier)) console.error(line);
+        // code のまとまりごとの次の手（骨子の合意の前の依頼がある時は「骨子の問いを人に出して止まる」を先に。AI が埋める物が残る時は「回答の画面はまだ渡さない」も）。
+        for (const line of requirementsNextSteps(codes, tier, { brief: brief.intakes, unowned })) console.error(line);
+        if (briefOnly) console.error(BEFORE_BRIEF_ONLY_NOTE);
         process.exitCode = 1;
+      } else {
+        // 失敗が無くても、骨子の合意の前の依頼がある時は次の手を知らせる（終了コードは 0 のまま）。
+        for (const line of requirementsNextSteps([], tier, { brief: brief.intakes, unowned })) console.error(line);
       }
     } else {
       if (typeof options.file !== "string" || options.file === "") throw new Error("requirements import には --file <回答の画面の書き出しの JSON> を 1 つ指定してください。");
@@ -970,7 +1070,16 @@ try {
       omitted: page.files.filter((file) => file.text === null).length, items: page.items.length, path });
     if (options.write) {
       const written = await writeDecisionPage(root, pageOptions);
-      console.log(JSON.stringify({ ...summary(written.page, written.path), spec: written.specPath, written: true }, null, 2));
+      // 骨子の 1 枚: tell は人にそのまま伝える文（頁の場所・答え方・かなり初期の「やることの確認」であることの 3 つ。手順の文書には同じ文を持たず、ここだけに置く）。
+      // AI への決まり（tell だけを伝えて止まる・会話に ○× を書かせない）と、貼られた後の手は next に出す。
+      // tell の頁の場所は、人がそのままブラウザーで開ける絶対パス（出力の path は、案件の根からの相対パスのまま）。
+      const briefNext = written.page.gate === "brief" ? { tell: [
+        `骨子の 1 枚を作りました。次のファイルをブラウザーで開いてください: ${resolve(root, written.path)}`,
+        "頁の中で項目ごとに選び、一番下の「答えをまとめる」と「コピー」を押して、できた文（1 行）をそのままこの会話に貼ってください。",
+        "これは、かなり初期の「やることの確認」です。合意の後に、細かい要件を、選んで答える画面で確かめます。",
+      ].join("\n"),
+        next: `tell の文だけを人に伝えて止まる（文を足さない。会話に ○× を書かせない。頁の中身を会話に写さない）。人が答えを会話に貼ったら approval create --session ${written.page.session} --gate brief --via chat --from-reply（道具が人の発言から読む。AI は ○× を書き写さない）。` } : {};
+      console.log(JSON.stringify({ ...summary(written.page, written.path), spec: written.specPath, written: true, ...briefNext }, null, 2));
     } else {
       const page = await buildDecisionPage(root, pageOptions);
       console.log(JSON.stringify({ ...summary(page, decisionPagePath(page.session, page.gate, page.version)), written: false }, null, 2));

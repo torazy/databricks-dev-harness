@@ -690,7 +690,9 @@ test("board の待ち受けの画面の文と hook の product-intent の案内�
   assert.match(server, /intake answer --via chat/);
   assert.doesNotMatch(server, /エージェントとの会話か intake answer で記録します/);
   const hook = await readFile(join(repository, "tools/agent-hook.mjs"), "utf8");
-  assert.match(hook, /"product-intent": "[^"]*intake answer --via chat --quote[^"]*--via agent[^"]*"/);
+  // 経路の決まりは intake answer と intake brief set の両方に当たるので、案内はコマンドの名前を付けずに経路の選択肢で言う。
+  assert.match(hook, /"product-intent": "[^"]*--via chat --quote は人の言葉か了承された案だけ[^"]*資料・推測は --via agent[^"]*"/);
+  assert.doesNotMatch(hook, /"product-intent": "[^"]*intake answer --via chat --quote[^"]*"/, "展開の前は intake answer を使わないので、入口の案内で名指ししない");
 });
 
 test("board の受領のファイルは推測できない id で、schemaVersion・gate・intakeId・session・createdAt だけを持つ", async (t) => {
@@ -709,4 +711,47 @@ test("board の受領のファイルは推測できない id で、schemaVersion
   await writeJson(join(root, BOARD_DECISIONS_DIRECTORY, `${first}.json`), { schemaVersion: 1, gate: "ui-mock", intakeId: m.id, session: m.sessionId, createdAt: new Date().toISOString() });
   await answerAll(root, m);
   assert.match(approve(root, m, ["--via", "board", "--board-receipt", first]).stderr, /この依頼の作るものの決定の物ではありません/);
+});
+
+test("intake answer --file: 2 問が 1 回で入り、1 行が断られたら台帳は変わらない。台帳の行に quoteKind が残り、agent で答え直すと消える", async (t) => {
+  const { root, m, manifestPath } = await project(t);
+  const file = `docs/product/intake/${m.id}/answers.json`;
+  const [first, second] = humanQuestions(m);
+  const quote = "はい、どちらもその案でお願いします。";
+  await appendHumanTurn(root, { shown: `${first} の案: 合成の回答 A\n${second} の案: 合成の回答 B`, quote });
+  const write = (rows) => writeFile(join(root, file), JSON.stringify({ rows }, null, 2));
+  const run = (...rest) => cli(root, ["intake", "answer", "--id", m.id, "--file", file, ...rest]);
+  const before = await readFile(manifestPath, "utf8");
+  // 1 行が断られたら（見せていない答え）、台帳は変わらず、答えのファイルは残る。
+  await write([{ question: first, answer: "合成の回答 A", quote }, { question: second, answer: "見せていない答え", quote }]);
+  const refused = run();
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /intake answer --file を記録できません: 1 行が断られました。台帳は変えていません。/);
+  assert.ok(refused.stderr.includes(`- 行 2（${second}）: 答えの文が、照合した人の発言にも`), refused.stderr);
+  assert.equal(await readFile(manifestPath, "utf8"), before);
+  assert.ok(await exists(join(root, file)));
+  // 答えの旗と一緒の形は断る。
+  assert.match(run("--question", first).stderr, /intake answer の --file は、答えの旗（--question）と一緒には書けません/);
+  assert.equal(await readFile(manifestPath, "utf8"), before);
+  // 2 問が 1 回で入り、道具が答えのファイルを消す。
+  await write([{ question: first, answer: "合成の回答 A", quote }, { question: second, answer: "合成の回答 B", quote }]);
+  const recorded = run();
+  assert.equal(recorded.status, 0, recorded.stderr);
+  const output = JSON.parse(recorded.stdout);
+  assert.deepEqual(output.recorded, [{ row: 1, question: first, via: "chat", quoteKind: "full" }, { row: 2, question: second, via: "chat", quoteKind: "full" }]);
+  assert.equal(output.file.deleted, true);
+  assert.ok(!await exists(join(root, file)));
+  const after = await readJson(manifestPath);
+  const questionOf = (manifest, id) => manifest.questions.find((item) => item.id === id);
+  for (const [id, text] of [[first, "合成の回答 A"], [second, "合成の回答 B"]]) {
+    assert.equal(questionOf(after, id).answer, text);
+    assert.equal(questionOf(after, id).quote, quote);
+    assert.equal(questionOf(after, id).quoteKind, "full");
+    assert.equal(questionOf(after, id).answerSource, "assistant");
+  }
+  // agent で答え直すと、前の照合の欄（quoteKind を含む）は消える。
+  assert.equal(answer(root, m, first, "AI の案", ["--via", "agent"]).status, 0);
+  const again = questionOf(await readJson(manifestPath), first);
+  assert.equal(again.answeredVia, "agent");
+  assert.ok(!("quoteKind" in again) && !("quote" in again));
 });

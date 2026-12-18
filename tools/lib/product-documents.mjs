@@ -394,6 +394,13 @@ export async function firstRequirementDocument(manifest, layout, ids) {
 export async function createRequirementDocument(root, { unit, title } = {}) {
   if (typeof unit !== 'string' || !unit.trim()) throw new Error('requirements new には --unit <まとまり> を指定してください。');
   if (typeof title !== 'string' || !requirementTitle(title)) throw new Error('requirements new には --title "<要求の文>" を指定してください。');
+  // 骨子の合意の無い依頼のまとまりでは作らない（要件の文書は、骨子の合意の後に intake expand が作ってから足す）。
+  const { beforeBriefNextStep, intakeBeforeBriefForUnit } = await import('./intake-brief.mjs');
+  const beforeBrief = await intakeBeforeBriefForUnit(root, unit);
+  if (beforeBrief) {
+    throw new Error([`requirements new を実行できません: まとまり「${unit.trim()}」は、骨子の合意の前の依頼（${beforeBrief.id}「${beforeBrief.title}」）のまとまりです。要求の文書は、骨子の合意と展開（intake expand）の後に作ります。文書は作っていません。`,
+      `次の手: ${beforeBriefNextStep(beforeBrief)}`].join('\n'));
+  }
   let entries;
   try { entries = await readdir(pathInside(root, REQUIREMENT_SET_DIRECTORY), { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') entries = []; else throw error; }

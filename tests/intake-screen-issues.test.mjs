@@ -13,7 +13,7 @@ import { ANSWER_EXPORT_FORMAT } from '../tools/lib/requirements-import.mjs';
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
 import { VIEW_RECORD_NAME, renderRequirementViews, writeRequirementViews } from '../tools/lib/requirements-views.mjs';
 import { HEAVY_NON_FUNCTIONAL_ASPECTS } from '../tools/lib/requirements-weight.mjs';
-import { fillRequirementTemplate, humanApprovalOptions } from './helpers/intake-human.mjs';
+import { expandBriefIntake, fillRequirementTemplate, humanApprovalOptions } from './helpers/intake-human.mjs';
 import { NEXT_STEPS } from '../tools/lib/requirements-approval.mjs';
 import { AI_FILL_CODES, PREPARING_REQUEST } from '../tools/lib/requirements-next-steps.mjs';
 import { spawnSync } from 'node:child_process';
@@ -139,13 +139,23 @@ async function installedProject(t) {
   const run = (...args) => spawnSync(process.execPath, [join(root, 'tools/harness.mjs'), ...args], { cwd: root, encoding: 'utf8', shell: false, timeout: 120_000 });
   return { root, run };
 }
+// CLI の intake create（段 2・3）は骨子の段で作る。作った依頼を、骨子を記録 → 合意 → expand まで進める
+// （展開の後は、今までの intake create の直後と同じ正本の組がある）。返すのは展開の出力（stdout の JSON）。
+async function expandCreated(root, created) {
+  const output = JSON.parse(created.stdout);
+  assert.equal(output.stage, 'brief', 'CLI の intake create --tier 2 は骨子の段で作る');
+  assert.ok(output.next.includes('要件の文書はまだ書かない'), '骨子の段の次の手');
+  await expandBriefIntake(root, JSON.parse(await readFile(join(root, output.intake), 'utf8')));
+  return JSON.parse(console.log.mock.calls.at(-1).arguments[0]);
+}
 
-test('回答の画面の止め: intake create --tier 2 → requirements views --tier 2 --write → requirements check --tier 2 の順では回答の画面が準備中で問いを含まず、intake create の next と views --write の stderr に次の手が出る', async t => {
+test('回答の画面の止め: intake create --tier 2 → 骨子の合意 → intake expand → requirements views --tier 2 --write → requirements check --tier 2 の順では回答の画面が準備中で問いを含まず、展開の next と views --write の stderr に次の手が出る', async t => {
   const { root, run } = await installedProject(t);
   const created = run('intake', 'create', '--title', '地域別の売り上げ分析', '--summary', '地域別の売り上げ分析アプリを作りたい。', '--workload', 'api', '--tier', '2');
   assert.equal(created.status, 0, created.stderr);
-  const output = JSON.parse(created.stdout);
-  assert.equal(typeof output.next, 'string', 'intake create の出力に next');
+  // 雛形を埋める次の手は、骨子の合意の後の展開（intake expand）の出力に出る（前は intake create の出力）。
+  const output = await expandCreated(root, created);
+  assert.equal(typeof output.next, 'string', '展開の出力に next');
   assert.match(output.next, /雛形の行を AI の案で埋める → requirements views --tier 2 --write → requirements check --tier 2 の AI が埋める物/);
   assert.match(output.next, /回答の画面を人に渡して止まる$/);
   const views = run('requirements', 'views', '--tier', '2', '--write');
@@ -164,7 +174,9 @@ test('回答の画面の止め: intake create --tier 2 → requirements views --
 
 test('回答の画面の止め: 同じ案件で雛形を埋めた後の views --write で問いの出る画面ができ、AI が埋める物が 0 件で、承認の止めの stopping が空でない（重い問いは人に残る）', async t => {
   const { root, run } = await installedProject(t);
-  assert.equal(run('intake', 'create', '--title', '地域別の売り上げ分析', '--summary', '地域別の売り上げ分析アプリを作りたい。', '--workload', 'api', '--tier', '2').status, 0);
+  const created = run('intake', 'create', '--title', '地域別の売り上げ分析', '--summary', '地域別の売り上げ分析アプリを作りたい。', '--workload', 'api', '--tier', '2');
+  assert.equal(created.status, 0);
+  await expandCreated(root, created);
   assert.equal(run('requirements', 'views', '--tier', '2', '--write').status, 0);
   const before = (await sheetFor(root).catch(() => null));
   assert.equal(before, null, '埋める前は画面のデータが無い（準備中）');

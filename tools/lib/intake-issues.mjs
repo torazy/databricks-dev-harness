@@ -8,6 +8,8 @@
 // - ほかの人の問いは軽い問いにし、仮の答え（おすすめ）を置く（承認の列は「止めない」。重さは道具の判定に従う）。
 // 依頼の台帳の問いを閉じるのは、照合の通った画面からの取り込みに、その問いの未決への答える人の決まった答えがある時だけ
 // （screenAnsweredQuestions。未決の行の状態を「決定」に書き換えただけでは閉じない）。
+// 骨子の段を通る依頼の目的・範囲（Q-01・Q-02）は、展開（intake expand）が骨子の合意で閉じてから渡すので、ここでは行にならない
+// （humanQuestions に入らない。閉じ方と承認の時の確かめは intake.mjs）。
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateIds, REQUIREMENTS_DIRECTORY } from './product-documents.mjs';
@@ -50,6 +52,11 @@ const cell = value => String(value ?? '').replace(/\r?\n/g, ' ').replaceAll('|',
 export const INTAKE_QUESTION_MARK = '（依頼の問い）';
 export const INTAKE_ASPECT_MARK = '（非機能の観点）';
 const marked = text => [INTAKE_QUESTION_MARK, INTAKE_ASPECT_MARK].some(mark => String(text ?? '').includes(mark));
+// 骨子の合意で「分からない」とした項目から、展開（intake expand）が立てた未決の行の印。
+export const BRIEF_UNKNOWN_MARK = '（骨子の未決）';
+const briefUnknownName = entry => entry.name ?? `${entry.label}${entry.key ? `「${entry.key}」` : ''}`;
+// 未決の一覧の表の見出しの行（雛形の未決の行が無い組で、行を表の終わりに足す時に探す）。
+const ISSUE_TABLE_HEADER = /^\| 決めること \| 未決ID \|[^\n]*\n\|[-| :]+\|[ \t]*$/m;
 
 /**
  * intake create（段 2・3）の作成の中で呼ぶ。正本の組の未決の一覧が雛形のまま（雛形の未決の行がある）時だけ、依頼の人の問いと
@@ -58,14 +65,39 @@ const marked = text => [INTAKE_QUESTION_MARK, INTAKE_ASPECT_MARK].some(mark => S
  * @param {string} root
  * @param {object} manifest  作成中の依頼記録（この後に書かれる）
  * @param {{ id: string, question: string }[]} humanQuestions  intakeWork の humanDecisionTopics
+ * @param {{ briefUnknowns?: { label?: string, name?: string, key?: string, ask?: string|null, title?: string, trouble?: string }[] }} [brief]  展開（intake expand）の時だけ。骨子で「分からない」と
+ *   した項目を、承認を止める未決の行にする（雛形の未決の行が無い 2 件目からの依頼でも、表の終わりに足す）。manifest.briefIssues に未決 ID を書く。
  */
-export async function writeIntakeIssues(root, manifest, humanQuestions) {
+export async function writeIntakeIssues(root, manifest, humanQuestions, brief = undefined) {
   const issuesPath = pathInside(root, ISSUES_PATH);
   const overallPath = pathInside(root, OVERALL_PATH);
   if (!await exists(issuesPath) || !await exists(overallPath)) return;
   const issuesText = await readFile(issuesPath, 'utf8');
-  if (!TEMPLATE_ISSUE_ROW.test(issuesText)) return;
   const unit = cell(manifest.title);
+  const briefPlan = (Array.isArray(brief?.briefUnknowns) ? brief.briefUnknowns : []).map(entry => ({
+    question: null, brief: true, stops: true, recommendation: '—',
+    // title のある物は、骨子の 1 枚で「分からない・ほかの人に聞く」を選んだ気になった点と、整理した骨子の「まだ決まっていないこと」（展開が文を作る）。
+    title: entry.title ? `${entry.title}${BRIEF_UNKNOWN_MARK}`
+      // 名前は、骨子の 1 枚の「まだ決まっていないこと」に出した名前と同じ（intake-brief.mjs の unknownName。台帳の言い回しのままにしない）。
+      // 記録の無い項目（データ・成功の姿。台帳の状態の text が「記録なし」）は、人が「分からない」と答えた物ではないので、そう書かない。
+      : `骨子の${briefUnknownName(entry)}: ${entry.text === '記録なし' ? '骨子ではまだ聞いていない' : '骨子の合意で「分からない」とした'}（聞く相手: ${entry.ask || '未定'}）${BRIEF_UNKNOWN_MARK}`,
+    trouble: entry.trouble ?? `${briefUnknownName(entry)}が決まらないと、作るものを決められない`,
+  }));
+  const issueRow = (entry, id) => `| ${cell(entry.title)} | ${id} | ${entry.stops ? `止める（${unit}）` : '止めない'} | 戻せる | ${INTAKE_ANSWERER} | 作る前 | ${cell(entry.trouble)} | — | ${INTAKE_ANSWERER} | ${cell(entry.recommendation)} | 作る前 | — | 未決 |`;
+  if (!TEMPLATE_ISSUE_ROW.test(issuesText)) {
+    // 既に未決の行がある組（2 件目からの依頼）。依頼の問いと観点は重ねて立てず、骨子の未決の行だけを表の終わりに足す。
+    if (!briefPlan.length) return;
+    const header = ISSUE_TABLE_HEADER.exec(issuesText);
+    if (!header) throw new Error(`未決の一覧（${ISSUES_PATH}）の表が見つからず、骨子の未決の行を足せません。`);
+    const lines = issuesText.slice(header.index + header[0].length).split('\n');
+    let count = 0;
+    while (count + 1 < lines.length && lines[count + 1].startsWith('|')) count += 1;
+    const end = header.index + header[0].length + lines.slice(0, count + 1).join('\n').length;
+    const { ISS: briefIds } = await allocateIds(root, { ISS: briefPlan.length });
+    await atomicWrite(issuesPath, `${issuesText.slice(0, end)}\n${briefPlan.map((entry, index) => issueRow(entry, briefIds[index])).join('\n')}${issuesText.slice(end)}`);
+    manifest.briefIssues = briefIds;
+    return;
+  }
   const asked = (Array.isArray(humanQuestions) ? humanQuestions : []).filter(item => typeof item?.id === 'string');
   const askedIds = new Set(asked.map(item => item.id));
   const plan = [];
@@ -81,9 +113,11 @@ export async function writeIntakeIssues(root, manifest, humanQuestions) {
     const question = entry?.question && askedIds.has(entry.question) ? entry.question : null;
     plan.push({ question, aspect, title: `非機能の観点「${aspect}」: ${entry?.text ?? aspect}${INTAKE_ASPECT_MARK}`, stops: true, trouble: `${aspect}が決まらないと、作る前に決める非機能が埋まらない`, recommendation: '—' });
   }
+  plan.push(...briefPlan);
   if (!plan.length) return;
   const { ISS: ids } = await allocateIds(root, { ISS: plan.length });
-  const rows = plan.map((entry, index) => `| ${cell(entry.title)} | ${ids[index]} | ${entry.stops ? `止める（${unit}）` : '止めない'} | 戻せる | ${INTAKE_ANSWERER} | 作る前 | ${cell(entry.trouble)} | — | ${INTAKE_ANSWERER} | ${cell(entry.recommendation)} | 作る前 | — | 未決 |`);
+  const rows = plan.map((entry, index) => issueRow(entry, ids[index]));
+  if (briefPlan.length) manifest.briefIssues = plan.map((entry, index) => (entry.brief ? ids[index] : null)).filter(Boolean);
   await atomicWrite(issuesPath, issuesText.replace(TEMPLATE_ISSUE_ROW, rows.join('\n')));
   // 観点の行の「未決」の列（最後の列）に、その観点の未決の ID を書く（雛形の行の「未確定」の時だけ）。
   let overall = await readFile(overallPath, 'utf8');

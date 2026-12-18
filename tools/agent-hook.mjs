@@ -40,7 +40,7 @@ catch (error) { deny(provider, error.message); process.exit(0); }
 
 // Copilot（CLI・VS Code）は .github/hooks/harness.json（--provider copilot）と .claude/settings.json（--provider claude）の hook を両方走らせる。
 // 後の置き場（.claude 側）と見分けた時（tools/lib/session-usage.mjs の copilotMirroredHook）は、先の置き場が同じ入力で済ませているので、
-// 起動の時・依頼の時・停止は何もせず {} を返して抜ける（文脈・記録・停止時の確認をしない）。道具の前は判定を今のとおり返し、記録の補助だけを書かない。
+// 起動の時・依頼の時・停止は何もせず {} を返して抜ける（文脈・記録・停止時の確認をしない）。道具の前は判定を今のとおり返し、記録の補助と会話の持ち主の台帳を書かない。
 // 要約の前・失敗の後は見分けず、今のとおり動く。
 let copilotMirrored = false;
 if (provider === "claude" && process.env.COPILOT_CLI) {
@@ -60,10 +60,11 @@ const [
   { trackBaseline, trackEdits, trackCommand, stopRecordCheck, requirementsChanged, REQUIREMENTS_CHANGED_STOP_MS },
   { rememberPromptLanguage, languageStopReason },
   { platformStatusLine },
-  { RECORD_DEADLINE_MS, policyWithinBudget },
+  { RECORD_DEADLINE_MS, policyWithinBudget, touchHookConversation, bindFromPrompt, noteBindingPlan, confirmBindingPlan },
   { SHELL_TOOL },
   { recordConversationPointer },
   { STOP_HOOK_BUDGET_MS },
+  { conversationFromHookInput },
 ] = await Promise.all([
   import("./lib/loop.mjs"),
   import("./lib/shared.mjs"),
@@ -76,6 +77,7 @@ const [
   import("./lib/hook-detailed.mjs"),
   import("./lib/human-route.mjs"),
   import("./lib/document-format.mjs"),
+  import("./lib/work-claims.mjs"),
 ]);
 
 const responseLanguage = "回答・進捗・質問・レビューは日本語。明示的な別言語指定はその出力に限る。コード・ログ・引用は原文。英語の資料やツール出力に合わせて回答言語を変えない。";
@@ -83,7 +85,9 @@ const responseLanguage = "回答・進捗・質問・レビューは日本語。
 const GATE_HINT = {
   // 小さな修正の依頼にも付くので短く保つ（段 1 の依頼の差し込みの字数を増やさない。tests/route-focus.test.mjs が上限を確かめる）。
   // 承認の基準は intake approve（会話の「いいよ」を承認と読まない）。
-  "product-intent": "最初の関門は「作るもの（要件）の決定」。intake approve まで新機能・API・データ・権限を雛形も含めて実装を始めず、define-work で問い、答えを待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  // 新しい製品の依頼の順（言い直しと問いで止まる → 答えを記録 → 骨子の合意 → 展開 → 残りを埋めて回答の画面）の入口だけを言う。順の全体は define-work が持つ。
+  // --via chat --quote の決まりは intake answer と intake brief set の両方に当たるので、コマンドの名前を付けない。
+  "product-intent": "最初の関門は「作るもの（要件）の決定」。intake approve まで新機能・API・データ・権限を雛形も含めて実装を始めず、define-work で言い直しと問いで止まり、要件は骨子の合意の後。--via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
   "ui-mock": "最初の関門は「画面の承認」。実際の部品と架空データの試作で承認を得るまで、本番のデータにつながない。",
   "production-deploy": "本番への反映は人が行う。エージェントは dev 環境までを確かめる。",
   "harness-policy-review": "ハーネス本体の変更は、要件・証拠・独立レビューを揃えてから行う。",
@@ -92,8 +96,8 @@ const GATE_HINT = {
 // 関門の名前の最初の 1 文を除く。要件定義・人の承認待ちのまとまりがあり実装・配備の依頼の時は、工程の行の後ろの文（承認の前に実装を始めない。
 // 表示・文言・設定値の小さな修正は直してよい）と重なる最後の 1 文も除く。工程の行が出ない時は GATE_HINT のまま（今の文を変えない）。
 const PHASE_GATE_HINT = {
-  plain: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work で問い、答えを待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
-  pending: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work で問い、答えを待つ。intake answer --via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。",
+  plain: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work で言い直しと問いで止まり、要件は骨子の合意の後。--via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。表示・文言・設定値の小さな修正は要件が無くても直してよい。",
+  pending: "intake approve まで新機能・API・データ・権限は雛形も含めて実装せず、define-work で言い直しと問いで止まり、要件は骨子の合意の後。--via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。",
 };
 // 実装・配備に当たる経路（要件定義・人の承認待ちのまとまりがある時、工程の 1 行に「承認の前に実装を始めない」を付ける。project-phase.mjs の buildNoticeNeeded）。
 // define（要件の相談）と調査・レビューは含めない。mock-ui（画面の試作）も含めない（試作は要件の承認の後に製品のコードに書いてよい）。
@@ -170,7 +174,7 @@ async function contextMessage() {
   // 案件の工程は作業の状況と並べて読む（上限 PHASE_TIMEOUT_MS。時間切れ・失敗の時は塊を足さない）。
   const phasing = readPhase();
   // additionalContextには上限があるため、状況表示は件数と文字数を絞る。
-  const state = await workState(root, { session: options.session || process.env.HARNESS_SESSION_ID, sessionLimit: 5, taskLimit: 5, textLimit: 200 });
+  const state = await workState(root, { session: options.session || process.env.HARNESS_SESSION_ID, sessionLimit: 5, taskLimit: 5, textLimit: 200, conversation: hookConversation });
   // 判断の台帳（有効な判断）・未整理の候補・compact の後の 1 行。読めない時は足さない（開始を妨げない）。
   // 前の会話（Stop が来なかった・記録が新しくなかった）の見直しは、持ち時間の上限（1.5 秒か、hook の起動から 6 秒までの短い方）で打ち切る。
   let decisions = { ledger: [], tail: [] };
@@ -240,7 +244,13 @@ function emitContext(event, message, written) {
   else console.log(text);
 }
 
+// 会話（provider と id。hook の入力の session_id / sessionId）。開始時の文・依頼ごとの抜き書き・区切りの案内へ options.conversation として渡す。
+let hookConversation = null;
+try { hookConversation = conversationFromHookInput(input); } catch { hookConversation = null; }
+
 if (action === "context") {
+  // 会話を「応答を終えた」で台帳に登録する（失敗しても開始時の文は変えない）。
+  await touchHookConversation(root, input, "idle");
   const { message, phaseTimedOut } = await contextMessage();
   // 工程の読み取りが時間切れの時は読み取りが残るので、出力を書き終えてから終わる（書き終えの合図が来なければ 3 秒で終わる）。
   emitContext("SessionStart", message, phaseTimedOut ? () => process.exit(0) : undefined);
@@ -250,12 +260,17 @@ if (action === "context") {
   // 言語指定の有無だけを残す（発言本文は保存しない）。失敗しても案内は続ける。
   try { await rememberPromptLanguage(root, input); } catch { /* 補助記録のため無視 */ }
   // 人の言葉の照合のため、会話の記録の場所と時刻だけを残す（本文は残さない。失敗は中で握りつぶす）。
-  await recordConversationPointer(root, input);
+  await recordConversationPointer(root, input, { provider });
+  // 会話の持ち主の台帳: 前の応答の結ぶ予定を確かめ、依頼の文の作業記録の ID で結び、会話を「応答中」にする。
+  // 抜き書きがこの会話の持つ作業記録を見るので、抜き書きより前に行う。git は起動しない。失敗しても案内は変えない（中で握りつぶす）。
+  await confirmBindingPlan(root, input, { event: "route" });
+  await bindFromPrompt(root, input, prompt);
+  await touchHookConversation(root, input, "responding");
   // 案件の工程（上限 PHASE_TIMEOUT_MS。抜き書きと並べて読む）。失敗・時間切れ・例外の時は何も足さない。
   const phasing = readPhase();
   // 注目する作業記録の抜き書き。上限 2 秒。失敗・時間切れ・例外の時は何も足さない。
   let focusTimer, focusTimedOut = false;
-  const focus = await Promise.race([routeFocus(root, { session: options.session || process.env.HARNESS_SESSION_ID }),
+  const focus = await Promise.race([routeFocus(root, { session: options.session || process.env.HARNESS_SESSION_ID, conversation: hookConversation }),
     new Promise((resolve) => { focusTimer = setTimeout(() => { focusTimedOut = true; resolve(null); }, 2000); })]).catch(() => null).finally(() => clearTimeout(focusTimer));
   let focusLine = "";
   try { focusLine = renderRouteFocus(focus); } catch { focusLine = ""; }
@@ -300,8 +315,8 @@ if (action === "context") {
   // 判定は tools/lib/hook-policy.mjs（関門と今の細かい判定を両方かけて厳しい方。大きさの上限の外は締め切り付き。配備の記録は最終が通す時だけ）。
   // 判定の全体を子プロセスで走らせ、hook の起動から時間の予算（POLICY_BUDGET_MS）を過ぎたら子を kill して deny。
   // 判定より先に、会話の記録の場所と時刻だけを残す（deny の時も残る。本文は残さない。失敗は中で握りつぶす）。
-  // Copilot の後の置き場（.claude 側）では、場所と下の記録の補助を書かない（先の置き場が同じ操作を記録済み）。判定は今のとおり返す。
-  if (!copilotMirrored) await recordConversationPointer(root, input);
+  // Copilot の後の置き場（.claude 側）では、場所と下の記録の補助と会話の持ち主の台帳を書かない（先の置き場が同じ操作を記録済み）。判定は今のとおり返す。
+  if (!copilotMirrored) await recordConversationPointer(root, input, { provider });
   const decision = await policyWithinBudget(root, input, { judge });
   for (const warning of decision.warnings) console.error(warning);
   if (decision.action === "deny") deny(provider, decision.reason);
@@ -318,18 +333,34 @@ if (action === "context") {
     } catch { /* 記録の補助。失敗しても操作は止めない */ }
     if (provider === "copilot" && decision.action !== "ask") console.log("{}");
   }
+  // 会話の持ち主の台帳。判定と出力の後、記録の補助と同じ締め切りの内で行う（予算を過ぎて止めた時は行わない）。
+  // 前の結ぶ予定を確かめ、記録の CLI を実行するシェルのコマンドなら結ぶ予定を残し（止める時は残さない）、会話を「応答中」にする。失敗しても判定は変えない。
+  // Copilot の後の置き場（.claude 側）では行わない。先の置き場が同じ会話を provider copilot で台帳に載せているので、
+  // ここで書くと 1 つの会話が provider claude と copilot の 2 件で台帳に載る（入力の session_id を provider claude と読むため）。
+  if (!copilotMirrored && !decision.timedOut && !decision.budgetExceeded && performance.now() < RECORD_DEADLINE_MS) {
+    await confirmBindingPlan(root, input, { event: "policy" });
+    if (decision.action !== "deny" && decision.tool && SHELL_TOOL.test(decision.tool)) await noteBindingPlan(root, input, decision.command);
+    await touchHookConversation(root, input, "responding");
+  }
   // 予算を過ぎて止めた判定の子は kill して待たない。出力を書き終えたら終わる（書き終えの合図が来なければ 1 秒で終わる）。
   if (decision.timedOut || decision.budgetExceeded) { process.stdout.write("", () => process.exit(0)); setTimeout(() => process.exit(0), 1000).unref(); }
 } else if (action === "stop") {
   const continuing = Boolean(input.stop_hook_active || input.stopHookActive);
   const reasons = [];
+  // 人の言葉の照合のため、停止の時にも会話の記録の場所と時刻だけを残す（Copilot の入力は、停止の時だけ場所を持つ。本文は残さない。失敗は中で握りつぶす）。
+  // Copilot の後の置き場（.claude 側）では書かない（道具の前と同じ扱い）。止める条件と理由は変えない。
+  if (!copilotMirrored) await recordConversationPointer(root, input, { provider });
   // この応答で形 3 の要件の正本の組が変わったか。記録は下の stopRecordCheck が消すので先に読む。続きの停止では点検しない。
   // 今の指紋を取り直す時間は、REQUIREMENTS_CHANGED_STOP_MS と stop の持ち時間（hook の起動から STOP_HOOK_BUDGET_MS）の残りの短い方（過ぎたら編集の印だけで判定する）。
   let requirementsTouched = false;
   const fingerprintDeadline = Date.now() + Math.min(REQUIREMENTS_CHANGED_STOP_MS, STOP_HOOK_BUDGET_MS - performance.now());
   if (!continuing) try { requirementsTouched = await requirementsChanged(root, input, { deadline: fingerprintDeadline }); } catch { /* 判定できない時は点検しない */ }
   try { const reason = await languageStopReason(root, input); if (reason) reasons.push(reason); } catch { /* 判定できない時は止めない */ }
+  // 会話の持ち主の台帳: この応答の結ぶ予定を、応答の終わりの帰属（stopRecordCheck）より前に確かめる（結んだ作業記録にこの応答のコミットを帰属させるため）。
+  await confirmBindingPlan(root, input, { event: "stop" });
   try { const reason = await stopRecordCheck(root, input); if (reason) reasons.push(reason); } catch { /* 記録の補助。失敗しても停止は妨げない */ }
+  // 編集の追跡のファイルが無い応答（stopRecordCheck が台帳を更新しない応答）でも、会話を「応答を終えた」にする。失敗しても停止は妨げない。
+  await touchHookConversation(root, input, "idle");
   // 組が変わった時だけ、点検を 1 回走らせて失敗を同じ理由にまとめる（点検のモジュールはこの時だけ読む。時間切れ・例外・段が決まらない時は止めない）。
   if (requirementsTouched) {
     try {
@@ -365,7 +396,7 @@ if (action === "context") {
   try {
     const { stopGuidance } = await import("./lib/session-usage.mjs");
     const remaining = STOP_HOOK_BUDGET_MS - performance.now() - 500;
-    guidance = await stopGuidance(root, input, { blocking, blockReason: blocking ? reasons.join("\n\n") : null, provider, decisionStats, deadline: Date.now() + Math.max(0, Math.min(1500, remaining)) });
+    guidance = await stopGuidance(root, input, { blocking, blockReason: blocking ? reasons.join("\n\n") : null, provider, decisionStats, conversation: hookConversation, deadline: Date.now() + Math.max(0, Math.min(1500, remaining)) });
   } catch { guidance = null; }
   console.log(blocking ? JSON.stringify({ decision: "block", reason: reasons.join("\n\n") })
     : guidance ? JSON.stringify({ systemMessage: guidance }) : "{}");

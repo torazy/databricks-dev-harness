@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": { "const": 1 },
     "sessionId": { "type": "string", "minLength": 1 },
-    "gate": { "enum": ["product-intent", "ui-mock", "verdict-contract", "sensitive-data-or-permission-change", "destructive-migration", "production-deploy", "requirement-scope"] },
+    "gate": { "enum": ["product-intent", "ui-mock", "verdict-contract", "sensitive-data-or-permission-change", "destructive-migration", "production-deploy", "requirement-scope", "brief"] },
     "basedOn": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "previousConfirmation": {
       "type": ["object", "null"],
@@ -55,11 +55,77 @@
         "quoteSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
         "verifiedAt": { "type": "string", "format": "date-time" },
         "boardReceipt": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
-        "boardReceiptCreatedAt": { "type": "string", "format": "date-time" }
+        "boardReceiptCreatedAt": { "type": "string", "format": "date-time" },
+        "fromReply": { "const": true, "description": "骨子の合意（gate: brief）で、人が頁の「答えをまとめる」でできた文を会話に貼り、道具が会話の記録の人の発言から読んだ時（quote はその文）" }
       },
       "additionalProperties": false
     },
     "pageVersion": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "intakeId": { "type": "string", "minLength": 1, "description": "骨子の合意（gate: brief）の依頼の ID" },
+    "briefVersion": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "骨子の合意が固定した版（骨子の台帳の中身の sha256）" },
+    "brief": {
+      "type": "array",
+      "description": "合意した骨子の中身（項目ごとの内容と出どころ）",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "rows"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^B-[0-9]{2}$" },
+          "name": { "type": "string", "minLength": 1 },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["text", "provenance", "provenanceText", "unknown"],
+              "properties": {
+                "text": { "type": "string", "minLength": 1 },
+                "provenance": { "enum": ["human", "source", "agent"] },
+                "provenanceText": { "type": "string", "minLength": 1 },
+                "unknown": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "briefSheet": {
+      "type": "object",
+      "description": "骨子の合意で人が確かめた整理（AI が整理した文と、○ の仮定・気になった点の答え）",
+      "required": ["headline", "flow", "scope", "received", "assumptions", "concerns", "open"],
+      "properties": {
+        "headline": { "type": "string", "minLength": 1 },
+        "flow": { "type": "object" },
+        "sketch": { "type": "object" },
+        "scope": { "type": "object" },
+        "received": {
+          "type": "array",
+          "items": { "type": "object", "required": ["id", "text"], "properties": { "id": { "type": "string", "pattern": "^B-[0-9]{2}$" }, "text": { "type": "string", "minLength": 1 } }, "additionalProperties": false }
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "text", "why", "confirmed"],
+            "properties": { "id": { "type": "string", "pattern": "^A-[0-9]{2}$" }, "text": { "type": "string", "minLength": 1 }, "why": { "type": "string" }, "from": { "enum": ["outline", "ledger"] }, "confirmed": { "type": "string", "minLength": 1 } },
+            "additionalProperties": false
+          }
+        },
+        "concerns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "question", "answer", "label", "ask", "chosen"],
+            "properties": { "id": { "type": "string", "pattern": "^C-[0-9]{2}$" }, "question": { "type": "string", "minLength": 1 }, "answer": { "type": "string", "minLength": 1 }, "label": { "type": "string", "minLength": 1 },
+              "ask": { "type": "boolean" }, "note": { "type": "string" }, "chosen": { "type": "string", "minLength": 1 } },
+            "additionalProperties": false
+          }
+        },
+        "open": { "type": "array", "items": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string", "minLength": 1 }, "ask": { "type": ["string", "null"] } }, "additionalProperties": false } }
+      },
+      "additionalProperties": false
+    },
     "gitHead": { "type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
     "checks": {
       "type": "array",
@@ -81,7 +147,10 @@
         "required": ["question", "via"],
         "properties": {
           "question": { "type": "string", "minLength": 1 },
-          "via": { "enum": ["chat", "board", "screen", "agent", "none"] },
+          "via": { "enum": ["chat", "board", "screen", "brief", "agent", "none"] },
+          "item": { "type": "string", "pattern": "^B-[0-9]{2}$", "description": "via: brief の時。問いを閉じた骨子の項目（目的 B-01・範囲 B-03）" },
+          "briefVersion": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "via: brief の時。承認の時に確かめた骨子の合意の版（展開した版と同じ）" },
+          "receipt": { "type": "string", "minLength": 1, "description": "via: brief の時。確かめた骨子の合意の受領証の場所" },
           "entryId": { "type": "string", "minLength": 1 },
           "quoteSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "answerSource": { "enum": ["human", "assistant"] },

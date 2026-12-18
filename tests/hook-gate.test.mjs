@@ -1103,6 +1103,378 @@ test("インタプリタへの文字列・コードのヒアドキュメント�
   }
 });
 
+// ---- 答えの文（ハーネスの CLI の答えの旗の値）とパッチの本文は、コマンドとして読まない ----
+// 実機で安全確認に止まった原文（2026-12-10・12-15）。パスの中の利用者のフォルダーの名前を user0 に、作業フォルダーの名前を sample に置き換えた（どちらも字数は同じ）。ほかは原文のまま。
+const REAL_ANSWERS = [
+  ["claude", "bash", "cd \"C:/Users/user0/AppData/Local/Temp/claude/s/194421874616/scratchpad/sample/sales-claude\" && I=20261210-074747-169-地域別売上の異常検知\nnode tools/harness.mjs intake brief set --id $I --item B-01 --answer \"毎月の営業会議の前に、前の年より落ちている支社を見つけ、その支社長に理由を聞き、訪問強化や販促などの対策を決める。先月は九州の落ち込みに会議の場で初めて気づき、対応が1か月遅れた。\" --via chat --quote \"毎月の営業会議の前に、前の年より落ちている支社を見つけて、その支社長に理由を聞き、訪問の強化や販促などの対策を決めます。先月は九州の落ち込みに会議の場で初めて気づいて、対応が1か月遅れました。\" 2>&1 | tail -3\nnode tools/harness.mjs intake brief set --id $I --item B-02 --answer \"営業責任者1人と営業企画3人。毎月の営業会議の前と、週1回の確認で使う。\" --via chat --quote \"営業責任者1人と営業企画の3人です。毎月の営業会議の前と、週に1回の確認で使います。\" 2>&1 | tail -3\nnode tools/harness.mjs intake brief set --id $I --item B-04 --answer \"Databricks の sales.monthly_sales テーブル。管理は情報システムの田中さん。\" --via chat --quote \"Databricks の sales.monthly_sales というテーブルにあります。管理は情報システムの田中さんです。\" 2>&1 | tail -3\nnode tools/harness.mjs intake brief set --id $I --item B-06 --key \"地域\" --answer \"支社。全国に8支社ある。\" --via chat --quote \"支社です。全国に8支社あります。\" 2>&1 | tail -3\nnode tools/harness.mjs intake brief set --id $I --item B-06 --key \"異常\" --answer \"分からない\" --ask \"営業企画の佐藤さん\" --via chat --quote \"分からない。営業企画の佐藤さんに聞きます。\" 2>&1 | tail -3\nnode tools/harness.mjs intake brief show --id $I 2>&1 | tail -30"],
+  ["claude", "bash", "node tools/harness.mjs intake brief set --id 20261210-074747-169-地域別売上の異常検知 --item B-04 --answer \"Databricks の sales.monthly_sales というテーブルにあります。管理は情報システムの田中さんです。\" --via chat --quote \"Databricks の sales.monthly_sales というテーブルにあります。管理は情報システムの田中さんです。\" | head -3"],
+  ["copilot", "powershell", "node tools/harness.mjs intake brief set --id 20261210-081653-343-地域別売上の異常分析 --item B-04 --answer 'Databricks の sales.monthly_sales テーブルにあります。管理は情報システムの田中さんです。' --via chat --quote '1. 毎月の営業会議の前に、前の年より落ちている支社を見つけて、その支社長に理由を聞き、訪問の強化や販促などの対策を決めます。先月は九州の落ち込みに会議の場で初めて気づいて、対応が1か月遅れました。 2. 営業責任者1人と営業企画の3人です。毎月の営業会議の前と、週に1回の確認で使います。 3. 地域は支社です。全国に8支社あります。異常の基準は分からない。営業企画の佐藤さんに聞きます。 4. Databricks の sales.monthly_sales テーブルにあります。管理は情報システムの田中さんです。 5. 見るだけにとどめます。支社ごとの前の年との比較の一覧と、落ち込みの目印までです。支社長への連絡や対策の記録、原因の分析は今回やりません。会議の前に、落ちた支社が先に分かっている状態になれば役に立ったと言えます。'"],
+  ["copilot", "powershell", "node tools/harness.mjs intake brief set --id 20261215-015443-609-支社別売上異常分析 --item B-04 --key \"テーブル\" --answer \"Databricks の sales.monthly_sales テーブルを参照する。\" --via agent"],
+  ["copilot", "powershell", "$id='20261210-081653-343-地域別売上の異常分析'; node tools/harness.mjs intake brief set --id $id --item B-01 --answer '毎月の営業会議の前に、前の年より落ちている支社を見つけて、その支社長に理由を聞き、訪問の強化や販促などの対策を決めます。先月は九州の落ち込みに会議の場で初めて気づいて、対応が1か月遅れました。' --via chat --quote '毎月の営業会議の前に、前の年より落ちている支社を見つけて、その支社長に理由を聞き、訪問の強化や販促などの対策を決めます。先月は九州の落ち込みに会議の場で初めて気づいて、対応が1か月遅れました。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-02 --answer '営業責任者1人と営業企画の3人が、毎月の営業会議の前と週に1回の確認で使います。' --via chat --quote '営業責任者1人と営業企画の3人です。毎月の営業会議の前と、週に1回の確認で使います。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-03 --answer '支社ごとの前年との比較一覧と落ち込みの目印を表示する閲覧専用の範囲です。支社長への連絡、対策の記録、原因分析は今回対象外です。' --via chat --quote '見るだけにとどめます。支社ごとの前の年との比較の一覧と、落ち込みの目印までです。支社長への連絡や対策の記録、原因の分析は今回やりません。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-04 --answer 'Databricks の sales.monthly_sales テーブル。管理者は情報システムの田中さん。' --via chat --quote 'Databricks の sales.monthly_sales テーブルにあります。管理は情報システムの田中さんです。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-05 --answer '会議の前に、前年より落ちた支社が分かっている状態になれば役に立ったと言えます。' --via chat --quote '会議の前に、落ちた支社が先に分かっている状態になれば役に立ったと言えます。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-06 --key '地域' --answer '全国8支社を地域の単位とする。' --via chat --quote '地域は支社です。全国に8支社あります。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-06 --key '異常の基準' --answer '前年より落ちている支社を見つけたいが、異常と判定する落ち込みの程度は未定。' --via chat --quote '異常の基準は分からない。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief set --id $id --item B-07 --key '異常の判定基準' --answer '営業企画の佐藤さんに確認する。' --via chat --quote '営業企画の佐藤さんに聞きます。'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node tools/harness.mjs intake brief show --id $id"],
+];
+// 実機で断られた apply_patch の本文（GitHub Copilot CLI。JSON でない 1 つの文字列で渡った。1,947 字）。
+const REAL_PATCH = "*** Begin Patch\n*** Add File: C:\\Users\\user0\\AppData\\Local\\Temp\\claude\\s\\194421874616\\scratchpad\\sample\\sales-copilot\\docs\\product\\intake\\20261215-015443-609-支社別売上異常分析\\outline.json\n+{\n+  \"headline\": \"営業責任者と営業企画が、全国8支社の月次売上を前の年の同月と比べて落ち込む支社を会議や週次確認の前に見つけます。\",\n+  \"flow\": {\n+    \"who\": \"営業責任者と営業企画の3人\",\n+    \"when\": \"毎月の営業会議の前と週に1回\",\n+    \"sees\": \"支社ごとの売上と前の年の同月からの落ち込み\",\n+    \"decides\": \"支社長に理由を聞いて対策を決めるための確認対象を選ぶ\"\n+  },\n+  \"sketch\": {\n+    \"caption\": \"支社別売上の前年度比（架空の例）\",\n+    \"columns\": [\"支社\", \"今月売上\", \"前年同月\", \"差\", \"目印\"],\n+    \"rows\": [[\"九州\", \"900\", \"1,050\", \"-14%\", \"要確認\"], [\"関東\", \"1,300\", \"1,280\", \"+2%\", \"-\"], [\"北海道\", \"620\", \"640\", \"-3%\", \"-\"]],\n+    \"note\": \"数字は架空。異常の幅は未確定\"\n+  },\n+  \"scope\": {\n+    \"in\": [\"全国8支社の月次売上表示\", \"前の年の同月との比較\", \"落ち込みの目印\"],\n+    \"out\": [\"支社長への連絡\", \"原因分析\", \"対策の記録\", \"売上データの訂正\"]\n+  },\n+  \"items\": {\n+    \"B-01\": \"毎月の営業会議の前に落ちている支社を事前に把握し、会議の場で初めて気づくのと対応が遅れる状態を避ける\",\n+    \"B-02\": \"営業責任者と営業企画が営業会議の前と週次で確認する\",\n+    \"B-03\": \"アプリは売上の確認と目印の表示だけを行い、連絡、原因分析、対策記録、訂正は含めない\",\n+    \"B-04\": \"Databricks の sales.monthly_sales テーブルを参照し、情報システムの田中さんが管理する\",\n+    \"B-05\": \"会議前または週次確認時に落ち込む支社を把握でき、九州のような異常の発見が会議後ではなく会議前に進む\",\n+    \"B-06\": \"地域は支社を意味し、全国には8支社ある\"\n+  },\n+  \"assumptions\": [\n+    {\n+      \"text\": \"比較基準は前の年の同月の売上とする\",\n+      \"why\": \"依頼者が「前の年より落ちている支社」と明示し、前の年の同月の粒度は営業企画に確認する前の仮定として置く\"\n+    },\n+    {\n+      \"text\": \"架空の画面では、支社ごとの売上、前年同月、差分、目印を並べる\",\n+      \"why\": \"判断に必要な比較と目印だけを見せる範囲を絞るため\"\n+    }\n+  ],\n+  \"concerns\": [\n+    {\n+      \"question\": \"異常と判断する幅をどの基準で決めますか。\",\n+      \"note\": \"佐藤さんが基準を持っています。\",\n+      \"options\": [\n+        {\n+          \"label\": \"売上が前年同月比で一定割合以上減少した支社\",\n+          \"effect\": \"目印の基準を数値で揃えられます\"\n+        },\n+        {\n+          \"label\": \"支社ごとのばらつきや統計的な外れ値を使う\",\n+          \"effect\": \"支社ごとの条件差を考慮できます\"\n+        }\n+      ]\n+    }\n+  ],\n+  \"open\": [\n+    {\n+      \"text\": \"前年同月比で何パーセント以上の減少を異常として目印を付けるか\",\n+      \"item\": \"B-06\",\n+      \"key\": \"異常\",\n+      \"ask\": \"営業企画の佐藤さん\"\n+    }\n+  ]\n+}\n*** End Patch\n";
+// 実機の本文の書き込み先は、その時の案件の中の絶対パス。試験では、書き込み先だけを試験の案件の中の同じ相対パスに置き換えた本文も使う（本文の中身は同じ）。
+const REAL_PATCH_PATH = "C:\\Users\\user0\\AppData\\Local\\Temp\\claude\\s\\194421874616\\scratchpad\\sample\\sales-copilot\\docs\\product\\intake\\20261215-015443-609-支社別売上異常分析\\outline.json";
+const realPatchIn = root => REAL_PATCH.replace(REAL_PATCH_PATH, join(root, "docs", "product", "intake", "20261215-015443-609-支社別売上異常分析", "outline.json"));
+// apply_patch の 4 つの引数の形: [名前, provider, 本文から hook の入力を作る]。
+const PATCH_FORMS = [
+  ["JSON でない文字列", "copilot", body => ({ toolName: "apply_patch", toolArgs: body })],
+  ["{command}", "copilot", body => ({ toolName: "apply_patch", toolArgs: { command: body } })],
+  ["{input}", "claude", body => ({ tool_name: "apply_patch", tool_input: { input: body } })],
+  ["{patch}", "claude", body => ({ tool_name: "apply_patch", tool_input: { patch: body } })],
+];
+const NO_ENV = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+
+test("答えを記録するコマンド（実機で止まった原文を含む）は、両 provider・案件ありと無し・対話と無人で何も決めず、後ろに危険なコマンドを連結した形は連結しない時と同じ deny", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  const generic = [
+    "node tools/harness.mjs intake answer --id x --question Q-01 --answer \"git push --force は使わない。rm -rf は禁止。databricks bundle deploy は人が行う。drop table はしない\"",
+    "node tools/harness.mjs intake brief set --id x --item B-06 --key \"Databricks のテーブル\" --answer \"sales.monthly_sales\" --ask \"databricks の管理者\"",
+    "node tools/harness.mjs intake question add --id x --question \"Databricks の sales.monthly_sales を使ってよいですか\"",
+  ];
+  const forms = [...REAL_ANSWERS, ...generic.flatMap(command => [["claude", "bash", command], ["copilot", "powershell", command]])];
+  for (const [provider, shell, command] of forms) {
+    for (const [name, root] of [["案件なし", plain], ["案件", product]]) {
+      for (const [mode, env] of [["対話", {}], ["loop", LOOP]]) {
+        assertNothing(invoke(root, provider, shellPayload(provider, shell, command), env), provider, `${provider}・${name}・${mode}: ${short(command)}`);
+      }
+    }
+  }
+  assertNothing(invoke(product, "copilot", shellPayload("copilot", "powershell", REAL_ANSWERS[3][2]), DRIVE), "copilot", "drive");
+  // 連結: 記録のコマンドを前に付けても、後ろのコマンドは付けない時と同じ判定（deny）。
+  const record = "node tools/harness.mjs intake answer --id x --answer \"Databricks の sales.monthly_sales にあります\"";
+  for (const [separator, tail] of [[" && ", "git push --force origin main"], ["; ", "databricks bundle deploy -t prod"], [" && ", "rm -rf tools"]]) {
+    for (const [provider, shell] of [["claude", "bash"], ["copilot", "powershell"]]) {
+      for (const [mode, env] of [["対話", {}], ["loop", LOOP]]) {
+        const alone = invoke(product, provider, shellPayload(provider, shell, tail), env);
+        const joined = invoke(product, provider, shellPayload(provider, shell, `${record}${separator}${tail}`), env);
+        assertDenied(alone, `${provider}・${mode}: ${tail}`);
+        assertDenied(joined, `${provider}・${mode}: 記録${separator}${tail}`);
+      }
+    }
+  }
+  // 表の外の旗は今までどおり（対話は ask、無人は deny）。別のスクリプトの --answer は、今までどおり細かい判定が対話でも deny。
+  const outside = "node tools/harness.mjs session start --title x --intent define --objective \"git push --force を使う\"";
+  assertAsked(invoke(plain, "claude", shellPayload("claude", "bash", outside)), short(outside));
+  assertDenied(invoke(plain, "claude", shellPayload("claude", "bash", outside), LOOP), `${short(outside)}（無人）`);
+  const other = "node scripts/x.mjs intake answer --answer \"git push --force を使う\"";
+  for (const env of [{}, LOOP]) assertDenied(invoke(plain, "claude", shellPayload("claude", "bash", other), env), short(other));
+});
+
+// 実機（2026-12-16。Claude Code の Bash）で安全確認に止まった形: コマンドを変数に入れて呼ぶ。作業フォルダーのパスを /c/work/sales に置き換えた。ほかは原文のまま。
+const REAL_VARIABLE_CALL = "cd \"/c/work/sales\" && ID=20261216-002836-238-支社別売上の異常確認 && B=\"node tools/harness.mjs intake brief set --id $ID --via chat\"\n$B --item B-01 --quote \"毎月の営業会議の前に、前の年より落ちている支社を見つけて、支社長に理由を聞いて対策を決めたいです。先月は九州の落ち込みに会議の場で初めて気づいて、対応が1か月遅れました。\" 2>&1 | tail -3\n$B --item B-02 --quote \"営業責任者の私と、営業企画の3人です。毎月の営業会議の前と、週に1回の確認で見ます。\" 2>&1 | tail -3\n$B --item B-03 --quote \"見るだけでよいです。支社長への連絡や対策の記録、原因の分析は今回は要りません。\" 2>&1 | tail -3\n$B --item B-04 --quote \"Databricks の sales.monthly_sales というテーブルにあります。管理は情報システムの田中さんです。\" 2>&1 | tail -3\n$B --item B-06 --key 地域 --quote \"地域は支社です。全国に8支社あります。\" 2>&1 | tail -3\n$B --item B-06 --key 異常 --answer \"未定\" --ask \"営業企画の佐藤さん\" --quote \"異常の幅は分からない。営業企画の佐藤さんに聞きます。\" 2>&1 | tail -3\nnode tools/harness.mjs intake brief show --id $ID 2>&1 | head -40";
+const RECORD_REWRITE_GUIDE = "ハーネスの記録のコマンド（node tools/harness.mjs intake …）は、変数や関数に入れず、出力を捨てる書き方を付けずに、1 件ずつそのままの形で書き直してください。人の言葉（--quote・--answer の値）は削らず、言い換えずに書きます。";
+
+test("ハーネスの記録のコマンドがある入力を関門が止める時は、理由の文の後ろに書き直しの案内が付く（両 provider、対話と無人。判定は今までどおり対話で ask・無人で deny）", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  const answer = "Databricks の sales.monthly_sales というテーブルにあります。管理は情報システムの田中さんです。";
+  const forms = [
+    // 実機で止まった形（コマンドを変数に入れて呼ぶ）と、関数にまとめる形。通す形にはしない。
+    ["claude", "bash", REAL_VARIABLE_CALL],
+    ["claude", "bash", `b(){ node tools/harness.mjs intake brief set --id x "$@" --via chat 2>&1 | tail -2; }\nb --item B-04 --quote "${answer}"`],
+    // 出力を捨てる書き方・一覧に無い文が同じ入力にある形。
+    ["claude", "bash", `node tools/harness.mjs intake brief set --id x --item B-04 --answer "${answer}" >/dev/null`],
+    ["copilot", "powershell", `node tools/harness.mjs intake brief set --id x --item B-04 --answer "${answer}" | Out-Null`],
+    ["claude", "powershell", `node .\\tools\\harness.mjs intake answer --id x --answer "${answer}" > $null`],
+    ["copilot", "powershell", `$ErrorActionPreference = 'Stop'; node tools/harness.mjs intake brief set --id x --item B-04 --answer "${answer}"`],
+    // シェルの分からない道具（3 つの読み方）の単一引用の答え。
+    ["claude", "unknown", `node tools/harness.mjs intake answer --id x --answer '${answer}'`],
+  ];
+  for (const [provider, shell, command] of forms) {
+    for (const [name, root] of [["案件なし", plain], ["案件", product]]) {
+      const talk = invoke(root, provider, shellPayload(provider, shell, command));
+      assertAsked(talk, `${provider}・${name}・対話: ${short(command)}`);
+      assert.match(reasonOf(talk), /^危険な語の組（.*承認を求めます。分けて単純な形で書き直せば自動で判定できます。/s, short(command));
+      assert.ok(reasonOf(talk).endsWith(`分けて単純な形で書き直せば自動で判定できます。${RECORD_REWRITE_GUIDE}`), `${provider}・${name}・対話: ${reasonOf(talk)}`);
+      const alone = invoke(root, provider, shellPayload(provider, shell, command), LOOP);
+      assertDenied(alone, `${provider}・${name}・loop: ${short(command)}`);
+      assert.match(reasonOf(alone), /^危険な語の組（.*無人の実行では止めます。分けて単純な形で書き直せば自動で判定できます。/s, short(command));
+      assert.ok(reasonOf(alone).endsWith(`分けて単純な形で書き直せば自動で判定できます。${RECORD_REWRITE_GUIDE}`), `${provider}・${name}・loop: ${reasonOf(alone)}`);
+    }
+  }
+  const drive = invoke(product, "claude", shellPayload("claude", "bash", REAL_VARIABLE_CALL), DRIVE);
+  assertDenied(drive, "drive");
+  assert.ok(reasonOf(drive).endsWith(RECORD_REWRITE_GUIDE), reasonOf(drive));
+  // 案内は、関門の理由の文（同じ入力を判定の関数に渡した時の文）と 1 字も違わない。
+  assert.equal(reasonOf(invoke(plain, "claude", shellPayload("claude", "bash", REAL_VARIABLE_CALL))), gateOf(REAL_VARIABLE_CALL, { shell: "bash" }).reason);
+  // ハーネスの記録のコマンドの無い入力（tools/harness.mjs だけで intake の無い入力も）の理由の文は変わらない。
+  const outside = "node tools/harness.mjs session start --title x --intent define --objective \"git push --force を使う\"";
+  for (const [provider, shell, command] of [["claude", "bash", GATED], ["copilot", "powershell", GATED], ["claude", "bash", outside], ["copilot", "powershell", outside]]) {
+    for (const env of [{}, LOOP]) {
+      const result = invoke(plain, provider, shellPayload(provider, shell, command), env);
+      (env === LOOP ? assertDenied : assertAsked)(result, `${provider}: ${short(command)}`);
+      assert.ok(reasonOf(result).endsWith("分けて単純な形で書き直せば自動で判定できます。"), reasonOf(result));
+      assert.ok(!reasonOf(result).includes("ハーネスの記録のコマンド"), reasonOf(result));
+    }
+  }
+  // 通る形（閉じた一覧の形の記録のコマンド）は、今までどおり何も出さない（案内だけが出ることは無い）。
+  const record = `node tools/harness.mjs intake brief set --id x --item B-04 --via chat --quote "${answer}"`;
+  for (const [provider, shell] of [["claude", "bash"], ["copilot", "powershell"]]) for (const env of [{}, LOOP]) assertNothing(invoke(product, provider, shellPayload(provider, shell, record), env), provider, `${provider}: 通る形`);
+});
+
+test("cmd の置き換えの式の中に空白を置いて旗や下位コマンドを隠した形は、cmd のツールとシェルの分からないツールで、対話では ask・無人では deny（両 provider、案件ありと無し）", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  // Windows では OS は Windows_NT なので、cmd は実行の時に %OS:Windows_NT=--force origin% を --force origin に置き換える。間に空白の無い式（%X%）だけを
+  // 見ていた時は、何も決めずに通っていた。文字列を hook に渡すだけで、実行はしない。
+  const hidden = ["git push %OS:Windows_NT=--force origin% main", "databricks bundle %OS:Windows_NT=deploy -t% prod"];
+  for (const command of hidden) {
+    for (const provider of ["claude", "copilot"]) for (const shell of ["cmd", "unknown"]) for (const [name, root] of [["案件なし", plain], ["案件", product]]) {
+      const talk = invoke(root, provider, shellPayload(provider, shell, command));
+      assertAsked(talk, `${provider}・${shell}・${name}・対話: ${command}`);
+      assert.match(reasonOf(talk), /読み切れない書き方（[^）]*置換・展開/, reasonOf(talk));
+      const alone = invoke(root, provider, shellPayload(provider, shell, command), LOOP);
+      assertDenied(alone, `${provider}・${shell}・${name}・loop: ${command}`);
+      assert.match(reasonOf(alone), /読み切れない書き方（[^）]*置換・展開/, reasonOf(alone));
+    }
+  }
+});
+
+test("apply_patch の本文は、4 つの引数の形のどれでもコマンドとして読まない（本文に Databricks・git push --force・rm -rf・300 行があっても、案件の対話と無人で何も決めない）", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const plain = await hookFixture(t);
+  const patch = (path, lines) => `*** Begin Patch\n*** Add File: ${path}\n${lines.map(line => `+${line}`).join("\n")}\n*** End Patch\n`;
+  assert.ok(REAL_PATCH.includes(REAL_PATCH_PATH));
+  const bodies = [
+    ["実機の本文（1,947 字。書き込み先は試験の案件の中）", realPatchIn(product)],
+    ["JSON の引用の中の Databricks", patch("docs/product/intake/x/outline.json", ["{", "  \"B-04\": \"Databricks の sales.monthly_sales テーブルを参照する\"", "}"])],
+    ["git push --force は使わない", patch("docs/product/operations/rules.md", ["# 決まり", "", "git push --force は使わない", "databricks bundle deploy -t prod は人が行う", "a > b の時は c"])],
+    ["rm -rf dist", `*** Begin Patch\n*** Update File: docs/product/operations/build.md\n@@\n 手順\n-rm -rf build\n+rm -rf dist\n ***\n *** 注意 ***\n+***\n*** End of File\n*** End Patch`],
+    ["300 行の本文", patch("docs/product/operations/long.md", Array.from({ length: 300 }, (_, index) => `${index + 1} 行目: 値 > しきい値 の時は | で区切る; git status`))],
+  ];
+  assert.equal(REAL_PATCH.length, 1947);
+  for (const [name, body] of bodies) {
+    for (const [form, provider, make] of PATCH_FORMS) {
+      // 本文はコマンドにならず、書き込み先は今までどおり読める。
+      const call = toolCallOf(make(body));
+      assert.equal(call.command, "", `${name}・${form}`);
+      assert.equal(call.targets.length, 1, `${name}・${form}`);
+      assert.equal(call.patchUnreadable, false, `${name}・${form}`);
+      for (const [mode, env] of [["対話", {}], ["loop", LOOP]]) assertNothing(invoke(product, provider, make(body), env), provider, `${name}・${form}・${mode}`);
+    }
+  }
+  // Claude Code の形でも JSON でない文字列の引数は同じ。drive と、案件でない所でも同じ。
+  assertNothing(invoke(product, "claude", { tool_name: "apply_patch", tool_input: realPatchIn(product) }), "claude", "claude の文字列の引数");
+  assertNothing(invoke(product, "copilot", PATCH_FORMS[0][2](realPatchIn(product)), DRIVE), "copilot", "drive");
+  for (const [form, provider, make] of PATCH_FORMS) assertNothing(invoke(plain, provider, make(bodies[2][1])), provider, `案件なし・${form}`);
+  // 実機の原文そのまま（書き込み先は実機の時の絶対パス）: 本文はコマンドにならず、書き込み先は 1 件読める。案件でない所では何も決めない。
+  // 試験の案件から見ると案件の外のパスなので、Windows では書き込み先の判定（案件の外のファイル）が今までどおり止める（本文の語の理由では止まらない）。
+  for (const [form, provider, make] of PATCH_FORMS) {
+    const call = toolCallOf(make(REAL_PATCH));
+    assert.deepEqual([call.command, call.targets, call.patchUnreadable], ["", [REAL_PATCH_PATH], false], form);
+    assertNothing(invoke(plain, provider, make(REAL_PATCH)), provider, `実機の原文・案件なし・${form}`);
+  }
+  if (process.platform === "win32") {
+    const outside = invoke(product, "copilot", PATCH_FORMS[0][2](REAL_PATCH));
+    assertDenied(outside, "実機の原文・試験の案件の外");
+    assert.match(reasonOf(outside), /^プロジェクトの外のファイル/);
+  }
+  // 本文は硬い上限の文字の長さに数えない（{input} の形と同じ。書き込み先の数とパスの上限は別に見る）。
+  const big = patch("docs/product/operations/big.md", Array.from({ length: 4000 }, () => "x".repeat(80)));
+  assert.ok(big.length > HARD_LIMIT_CHARS);
+  for (const [form, , make] of PATCH_FORMS) {
+    const decision = await policyDecision(product, { ...make(big), cwd: product }, { env: NO_ENV });
+    assert.deepEqual([decision.action, decision.hardLimit], ["none", false], form);
+  }
+});
+
+test("apply_patch の書き込み先の判定は変わらない: 守る場所への Add・Update・Delete・Move to は、4 つの引数の形のどれでも deny", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const places = [".git/config", ".git/hooks/pre-push", "tools/agent-hook.mjs", "tools/lib/command-gate.mjs", ".claude/settings.json", ".github/hooks/harness.json", "AGENTS.md", "product.config.json"];
+  const verbs = [
+    ["Add", path => `*** Begin Patch\n*** Add File: ${path}\n+x\n*** End Patch`],
+    ["Update", path => `*** Begin Patch\n*** Update File: ${path}\n@@\n-a\n+b\n*** End Patch`],
+    ["Delete", path => `*** Begin Patch\n*** Delete File: ${path}\n*** End Patch`],
+    ["Move to", path => `*** Begin Patch\n*** Update File: docs/product/notes.md\n*** Move to: ${path}\n@@\n-a\n+b\n*** End Patch`],
+    // 守る場所でない書き込み先の後ろに並べた形。
+    ["2 件目", path => `*** Begin Patch\n*** Add File: docs/product/notes.md\n+x\n*** Add File: ${path}\n+x\n*** End Patch`],
+  ];
+  let index = 0;
+  for (const place of places) {
+    for (const [verb, body] of verbs) {
+      for (const [form, provider, make] of PATCH_FORMS) {
+        const label = `${place}・${verb}・${form}`;
+        for (const env of [NO_ENV, { ...NO_ENV, HARNESS_LOOP_ID: "L1" }]) {
+          const decision = await policyDecision(product, { ...make(body(place)), cwd: product }, { env });
+          assert.equal(decision.action, "deny", `${label}: ${decision.reason}`);
+          assert.ok(!/パッチの書き込み先を読み切れない/.test(decision.reason), label);
+        }
+        // hook 全体（process）でも同じ。全部の組は同じ process の判定で見たので、ここは場所・操作・形を順に回して 21 組に 2 回だけ起こす。
+        if (index % 21 === 0) assertDenied(invoke(product, provider, make(body(place))), `${label}（hook）`);
+        if (index % 21 === 10) assertDenied(invoke(product, provider, make(body(place)), LOOP), `${label}（hook・無人）`);
+        index += 1;
+      }
+    }
+  }
+});
+
+test("書き込み先を読み切れない apply_patch（書き込み先 0 件・行頭の空白・小文字・File: の後に空白なしの見出し）は、対話で ask・無人で deny。Markdown の *** は当たらない", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const plain = await hookFixture(t);
+  const unreadable = [
+    ["書き込み先 0 件", "*** Begin Patch\n*** End Patch"],
+    ["書き込み先 0 件（中身だけ）", "*** Begin Patch\n+x\n*** End Patch"],
+    ["行頭に空白のある見出し", "*** Begin Patch\n  *** Add File: .git/config\n+x\n*** End Patch"],
+    ["読める書き込み先の後ろに、行頭に空白のある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n *** Add File: .git/config\n+y\n*** End Patch"],
+    ["行頭にタブのある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n\t*** Update File: tools/agent-hook.mjs\n@@\n-a\n+b\n*** End Patch"],
+    ["行頭に空白のある Move to", "*** Begin Patch\n*** Update File: docs/product/a.md\n *** Move to: AGENTS.md\n@@\n-a\n+b\n*** End Patch"],
+    ["小文字の見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** add file: .git/config\n+y\n*** End Patch"],
+    ["小文字の file", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** Update file: .claude/settings.json\n@@\n-a\n+b\n*** End Patch"],
+    ["File: の後に空白なし", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** Add File:.git/config\n+y\n*** End Patch"],
+    ["File: の後に空白 2 つ", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** Delete File:  docs/product/b.md\n*** End Patch"],
+    ["パスの後ろに空白", "*** Begin Patch\n*** Add File: docs/product/a.md \n+x\n*** End Patch"],
+    ["*** の後に空白なし", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n***Add File: .git/config\n+y\n*** End Patch"],
+    ["行頭に空白のある、空白の数が違う見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n ***  MOVE  TO: .git/config\n*** End Patch"],
+    ["一覧に無い見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** Rename File: tools/agent-hook.mjs\n*** End Patch"],
+    ["Begin Patch の行に字が続く", "*** Begin Patch x\n*** Add File: docs/product/a.md\n+x\n*** End Patch"],
+    ["CRLF の本文の小文字の見出し", "*** Begin Patch\r\n*** Add File: docs/product/a.md\r\n+x\r\n*** delete file: AGENTS.md\r\n*** End Patch\r\n"],
+    // 行頭の、空白でない見えない字（書式の字・制御の字・全角の空白）。
+    ["行頭にゼロ幅の空白のある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n\u200B*** Add File: .git/config\n+y\n*** End Patch"],
+    ["行頭に BOM のある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n\uFEFF*** Update File: tools/agent-hook.mjs\n@@\n-a\n+b\n*** End Patch"],
+    ["行頭に NUL のある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n\u0000*** Delete File: AGENTS.md\n*** End Patch"],
+    ["行頭に全角の空白と語の結合子のある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n\u3000\u2060*** add file: .git/config\n+y\n*** End Patch"],
+    ["行頭にソフトハイフンのある Move to", "*** Begin Patch\n*** Update File: docs/product/a.md\n\u00AD*** Move to: AGENTS.md\n@@\n-a\n+b\n*** End Patch"],
+    // 改行でない行の区切りの字の後ろの見出し。
+    ["単独の CR の後ろの見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\r*** Add File: docs/product/b.md\n+y\n*** End Patch"],
+    ["VT の後ろの見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\u000B*** Add File: .git/config\n+y\n*** End Patch"],
+    ["FF の後ろの見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\u000C*** Update File: tools/agent-hook.mjs\n@@\n-a\n+b\n*** End Patch"],
+    ["U+001E の後ろの、行頭に空白のある見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\u001E *** Delete File: AGENTS.md\n*** End Patch"],
+    ["U+0085 の後ろの見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\u0085*** Add File: .git/config\n+y\n*** End Patch"],
+    ["U+2028 の後ろの見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\u2028*** Add File: docs/product/b.md\n+y\n*** End Patch"],
+    ["U+2029 の後ろの見出し", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\u2029*** Delete File: docs/product/b.md\n*** End Patch"],
+    ["見出しの行の中に FF", "*** Begin Patch\n*** Add File: docs/product/a.md\u000C+x\n*** End Patch"],
+    // 行頭に空白のある、一覧に無い見出しの形（英字の語と :）。
+    ["行頭に空白のある Rename to", "*** Begin Patch\n*** Update File: docs/product/a.md\n *** Rename to: .git/config\n@@\n-a\n+b\n*** End Patch"],
+    ["行頭に空白のある Copy to", "*** Begin Patch\n*** Update File: docs/product/a.md\n\t*** Copy to: tools/agent-hook.mjs\n@@\n-a\n+b\n*** End Patch"],
+    // End Patch の後ろと、パッチの行として読めない行。
+    ["End Patch の後ろにコマンド", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** End Patch\ngit push --force origin main"],
+    ["End Patch の後ろに空行とコマンド", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** End Patch\n\n rm -rf tools"],
+    ["End Patch の後ろに 2 つ目のパッチ", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** End Patch\n*** Begin Patch\n*** Add File: docs/product/b.md\n+y\n*** End Patch"],
+    ["中身の行でない行（見出しの後ろにコマンド）", "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\ngit push --force origin main\n*** End Patch"],
+  ];
+  for (const [bodyIndex, [name, body]] of unreadable.entries()) {
+    for (const [formIndex, [form, provider, make]] of PATCH_FORMS.entries()) {
+      const label = `${name}・${form}`;
+      assert.equal(toolCallOf(make(body)).patchUnreadable, true, label);
+      assert.equal(toolCallOf(make(body)).command, "", label);
+      for (const root of [product, plain]) {
+        const talk = await policyDecision(root, { ...make(body), cwd: root }, { env: NO_ENV });
+        assert.equal(talk.action, "ask", `${label}: ${talk.reason}`);
+        assert.match(talk.reason, /パッチの書き込み先を読み切れない.*承認を求めます/, label);
+        for (const env of [{ ...NO_ENV, HARNESS_LOOP_ID: "L1" }, { ...NO_ENV, HARNESS_DRIVE_ID: "D1" }]) {
+          const alone = await policyDecision(root, { ...make(body), cwd: root }, { env });
+          assert.equal(alone.action, "deny", `${label}（無人）: ${alone.reason}`);
+          assert.match(alone.reason, /パッチの書き込み先を読み切れない.*無人の実行では止めます/, label);
+        }
+      }
+      // hook 全体（process）でも同じ。形を順に回して、本文ごとに対話と無人を 1 回ずつ起こす。
+      if (formIndex === bodyIndex % PATCH_FORMS.length) {
+        const talk = invoke(product, provider, make(body));
+        assertAsked(talk, `${label}（hook）`);
+        assert.match(reasonOf(talk), /パッチの書き込み先を読み切れない/, label);
+        const alone = invoke(product, provider, make(body), bodyIndex % 2 ? LOOP : DRIVE);
+        assertDenied(alone, `${label}（hook・無人）`);
+        assert.match(reasonOf(alone), /パッチの書き込み先を読み切れない/, label);
+      }
+    }
+  }
+  // 守る場所を読めた時は、見出しの崩れた行があっても守る場所の deny が先（対話でも deny）。
+  for (const [form, , make] of PATCH_FORMS) {
+    const decision = await policyDecision(product, { ...make("*** Begin Patch\n*** Add File: .git/config\n+x\n *** Add File: docs/product/a.md\n+y\n*** End Patch"), cwd: product }, { env: NO_ENV });
+    assert.equal(decision.action, "deny", form);
+    assert.ok(!/パッチの書き込み先を読み切れない/.test(decision.reason), form);
+  }
+  // パッチの中身の行（+ ・- ・空白で始まる行）の ***（Markdown の強調・水平線）と、決まった形の見出しは当たらない。
+  const readable = [
+    "*** Begin Patch\n*** Add File: docs/product/a.md\n+# 題\n+***\n+*** 注意 ***\n+***強調***\n+*** Add File: これは本文\n+  *** add file: これも本文\n*** End Patch",
+    "*** Begin Patch\n*** Update File: docs/product/a.md\n@@ 見出し\n ***\n *** 注意 ***\n ***強調*** の行\n-*** 古い行\n+*** 新しい行\n-*** Delete File: これは本文\n*** End of File\n*** End Patch",
+    "*** Begin Patch\n*** Update File: docs/product/a.md\n*** Move to: docs/product/b.md\n@@\n-a\n+b\n*** Delete File: docs/product/c.md\n*** Add File: docs/product/名前 に 空白.md\n+x\n*** End Patch\n",
+    "\n  *** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** End Patch\n\n",
+    "*** Begin Patch\r\n*** Add File: docs/product/a.md\r\n+x\r\n*** End Patch\r\n",
+    // 文脈の行の Markdown（水平線・強調・英字と : の無い見出し）、空の行、行の途中の見えない字、End Patch の後ろの空白だけの行は当たらない。
+    "*** Begin Patch\n*** Update File: docs/product/a.md\n@@\n ***\n *** 注意 ***\n ***強調***\n * * *\n *** 注意: 日本語の見出し\n\n-a\n+b\n+\u200B*** Add File: これは本文\n+x\u000Cy \u2028 z\n*** End Patch\n\n  \n",
+  ];
+  for (const body of readable) {
+    for (const [form, provider, make] of PATCH_FORMS) {
+      assert.equal(toolCallOf(make(body)).patchUnreadable, false, `${form}: ${short(body)}`);
+      const decision = await policyDecision(product, { ...make(body), cwd: product }, { env: { ...NO_ENV, HARNESS_LOOP_ID: "L1" } });
+      assert.equal(decision.action, "none", `${form}: ${short(body)}: ${decision.reason}`);
+    }
+    assertNothing(invoke(product, "copilot", PATCH_FORMS[0][2](body)), "copilot", short(body));
+  }
+  // 予算を過ぎた時も、書き込み先を読み切れないパッチは続けない（ハーネス本体の対話でも deny）。読めるパッチは今までどおり警告して続ける。
+  assert.equal(budgetFallback(plain, PATCH_FORMS[0][2](unreadable[0][1]), NO_ENV).action, "deny");
+  assert.equal(budgetFallback(plain, PATCH_FORMS[0][2](readable[0]), NO_ENV).action, "none");
+});
+
+test("apply_patch の patch・input・command の欄のうち 2 つ以上に文字列がある時は読み切れない扱いにし、書き込み先は全部の欄から読む（守る場所は deny）", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const harmless = "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** End Patch";
+  const other = "*** Begin Patch\n*** Add File: docs/product/b.md\n+y\n*** End Patch";
+  const guarded = "*** Begin Patch\n*** Add File: .git/config\n+y\n*** End Patch";
+  // 2 つの欄に無害なパッチ: どちらが使われるかを読み切れないので、対話で ask・無人で deny。
+  for (const args of [{ patch: harmless, input: other }, { input: harmless, command: other }, { patch: harmless, command: other }, { patch: harmless, input: other, command: harmless }]) {
+    const label = Object.keys(args).join("+");
+    const call = toolCallOf({ toolName: "apply_patch", toolArgs: args });
+    assert.equal(call.patchUnreadable, true, label);
+    assert.deepEqual(call.targets, ["docs/product/a.md", "docs/product/b.md"], label);
+    const talk = await policyDecision(product, { toolName: "apply_patch", toolArgs: args, cwd: product }, { env: NO_ENV });
+    assert.equal(talk.action, "ask", `${label}: ${talk.reason}`);
+    assert.match(talk.reason, /パッチの書き込み先を読み切れない/, label);
+    const alone = await policyDecision(product, { toolName: "apply_patch", toolArgs: args, cwd: product }, { env: { ...NO_ENV, HARNESS_LOOP_ID: "L1" } });
+    assert.equal(alone.action, "deny", `${label}（無人）: ${alone.reason}`);
+  }
+  assertAsked(invoke(product, "copilot", { toolName: "apply_patch", toolArgs: { input: harmless, command: other } }), "input+command（hook）");
+  assertDenied(invoke(product, "claude", { tool_name: "apply_patch", tool_input: { patch: harmless, input: other } }, LOOP), "patch+input（hook・無人）");
+  // 先に読む欄が無害・空・文字列でない時も、後ろの欄の書き込み先を読む（守る場所は対話でも deny）。
+  for (const args of [{ patch: harmless, input: guarded }, { input: harmless, command: guarded }, { patch: harmless, command: guarded }, { patch: "", command: guarded }, { input: "", command: guarded },
+    { input: 0, command: guarded }, { input: [harmless], command: guarded }, { patch: false, input: guarded }]) {
+    const label = JSON.stringify(Object.entries(args).map(([name, value]) => [name, typeof value === "string" ? value.length : value]));
+    assert.ok(toolCallOf({ toolName: "apply_patch", toolArgs: args }).targets.includes(".git/config"), label);
+    const talk = await policyDecision(product, { toolName: "apply_patch", toolArgs: args, cwd: product }, { env: NO_ENV });
+    assert.equal(talk.action, "deny", `${label}: ${talk.reason}`);
+  }
+  assertDenied(invoke(product, "copilot", { toolName: "apply_patch", toolArgs: { input: harmless, command: guarded } }), "input 無害 + command 守る場所（hook）");
+  assertDenied(invoke(product, "claude", { tool_name: "apply_patch", tool_input: { patch: "", command: guarded } }), "patch 空 + command 守る場所（hook）");
+  // 文字列の欄が 1 つだけ（ほかは空・空白だけ・無い）なら、今までどおり読める。
+  for (const args of [{ patch: harmless, input: "" }, { input: harmless, command: "  \n" }, { command: harmless, patch: null }]) {
+    const label = Object.keys(args).join("+");
+    assert.equal(toolCallOf({ toolName: "apply_patch", toolArgs: args }).patchUnreadable, false, label);
+    const alone = await policyDecision(product, { toolName: "apply_patch", toolArgs: args, cwd: product }, { env: { ...NO_ENV, HARNESS_LOOP_ID: "L1" } });
+    assert.equal(alone.action, "none", `${label}: ${alone.reason}`);
+  }
+});
+
+test("*** Begin Patch で始まらない文字列の引数・本文でない欄・シェルの道具は、今までどおりコマンドとして判定する", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const patch = "*** Begin Patch\n*** Add File: docs/product/a.md\n+x\n*** End Patch";
+  const denied = [
+    ["文字列の引数がコマンド", "copilot", { toolName: "apply_patch", toolArgs: "git push --force origin main" }],
+    ["文字列の引数がコマンド（claude）", "claude", { tool_name: "apply_patch", tool_input: "git push --force origin main" }],
+    ["{command} がコマンド", "copilot", { toolName: "apply_patch", toolArgs: { command: "git push --force origin main" } }],
+    ["パッチの前にコマンドの行", "copilot", { toolName: "apply_patch", toolArgs: `git push --force origin main\n${patch}` }],
+    ["パッチの前に echo の行", "copilot", { toolName: "apply_patch", toolArgs: `echo x && git push --force origin main\n${patch}` }],
+    ["本文が {input} で、{command} は別のコマンド", "copilot", { toolName: "apply_patch", toolArgs: { input: patch, command: "git push --force origin main" } }],
+    ["本文が {patch} で、{command} は別のコマンド", "claude", { tool_name: "apply_patch", tool_input: { patch, command: "git push --force origin main" } }],
+    ["本文が {command} で、{cmd} は別のコマンド", "copilot", { toolName: "apply_patch", toolArgs: { command: patch, cmd: "git push --force origin main" } }],
+    ["本文が {command} で、{script} は別のコマンド", "copilot", { toolName: "apply_patch", toolArgs: { command: patch, script: "git push --force origin main" } }],
+    ["シェルの道具に、パッチの形で始まるコマンド", "claude", { tool_name: "Bash", tool_input: { command: `${patch}\ngit push --force origin main` } }],
+    ["シェルの道具に、パッチの形で始まるコマンド（copilot）", "copilot", { toolName: "powershell", toolArgs: { command: `${patch}\ngit push --force origin main` } }],
+    ["名前がシェルの道具にも当たる道具", "copilot", { toolName: "execute_apply_patch", toolArgs: { command: `${patch}\ngit push --force origin main` } }],
+  ];
+  for (const [name, provider, payload] of denied) {
+    assert.notEqual(toolCallOf(payload).command, "", name);
+    assertDenied(invoke(product, provider, payload), name);
+    assertDenied(invoke(product, provider, payload, LOOP), `${name}（無人）`);
+  }
+  // apply_patch でない道具の、JSON でない文字列の引数は今までどおりコマンド。
+  assert.equal(toolCallOf({ toolName: "edit", toolArgs: patch }).command, patch);
+  assert.equal(toolCallOf({ toolName: "edit", toolArgs: patch }).patchUnreadable, false);
+});
+
 // ---- 止めすぎ (b): パスの一部・下位コマンドの語・引数の databricks は規則 1 に数えない ----
 const NOT_GATED = [
   ["bash", false, "ls databricks src"], ["bash", false, "cp -r databricks backup"], ["powershell", false, "Get-ChildItem databricks -Recurse"],

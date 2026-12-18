@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AUTONOMOUS_ENV_KEYS, HUMAN_ROUTES, recordConversationPointer, reverifyHumanQuote, verifyHumanQuote } from '../tools/lib/human-route.mjs';
+import { AUTONOMOUS_ENV_KEYS, HUMAN_ROUTES, humanQuoteKind, recordConversationPointer, reverifyHumanQuote, verifyHumanQuote } from '../tools/lib/human-route.mjs';
 import { claudeAssistant, claudeHuman, copilotAssistant, copilotHuman, setupHumanConversation, writeConversationPointer, writeTranscript } from './helpers/human-route-fixture.mjs';
 
 const ENV = {}; // 駆動役・ループの環境変数が無い会話
@@ -340,6 +340,113 @@ test('recordConversationPointer は場所と時刻だけを書き、本文を残
   await recordConversationPointer(file, { transcript_path: 'x.jsonl' });
 });
 
+// Copilot の hook の入力は、停止（agentStop）だけが会話の記録の場所（transcriptPath）を持ち、依頼の時（userPromptSubmitted）と
+// 道具の前（preToolUse）は持たない。入力の形は実物のとおり（sessionId・timestamp・cwd と、prompt か toolCallId・toolName・toolArgs）。
+const COPILOT_SESSION = '6b1f0c2a-1111-4222-8333-444455556666';
+const copilotPrompt = (root, sessionId = COPILOT_SESSION) => ({ sessionId, timestamp: Date.now(), cwd: root, prompt: '人の秘密の依頼文' });
+const copilotTool = (root, sessionId = COPILOT_SESSION) => ({ sessionId, timestamp: Date.now(), cwd: root, toolCallId: 'call-1', toolName: 'powershell', toolArgs: { command: 'git status' } });
+const copilotStop = (root, transcriptPath, sessionId = COPILOT_SESSION) => ({ cwd: root, sessionId, stopReason: 'end_turn', stop_hook_active: false, timestamp: Date.now(), transcriptPath });
+
+test('recordConversationPointer は、Copilot の停止の入力で場所を残し、場所の無い依頼の時・道具の前の入力では、同じ会話の場所の記録の時刻だけを新しくする', async (t) => {
+  const root = await project(t);
+  const { mkdir, readFile, readdir } = await import('node:fs/promises');
+  const directory = join(root, '.harness/runtime/conversation');
+  const file = join(directory, `${sha(COPILOT_SESSION)}.json`);
+  const io = { provider: 'copilot', env: { COPILOT_HOME: join(root, 'copilot-home') } };
+  // 場所の記録も Copilot の置き場のファイルも無い間は、何も書かない。
+  await recordConversationPointer(root, copilotPrompt(root), io);
+  await recordConversationPointer(root, copilotTool(root), io);
+  await assert.rejects(readdir(directory), /ENOENT/);
+  // 停止の入力（場所を持つ）で場所が残る。置き場の決まった場所と違うパスでも、入力のパスをそのまま残す。
+  const transcript = join(root, 'elsewhere', 'events.jsonl');
+  await recordConversationPointer(root, copilotStop(root, transcript), io);
+  const first = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual({ provider: first.provider, transcriptPath: first.transcriptPath }, { provider: 'copilot', transcriptPath: transcript });
+  // 場所の無い入力: 同じ会話の記録の場所はそのままで、時刻だけが新しくなる（依頼の時・道具の前のどちらでも）。
+  for (const input of [copilotTool(root), copilotPrompt(root)]) {
+    await writeFile(file, `${JSON.stringify({ ...first, recordedAt: '2026-12-01T00:00:00.000Z' }, null, 2)}\n`);
+    const before = Date.now();
+    await recordConversationPointer(root, input, io);
+    const text = await readFile(file, 'utf8');
+    const renewed = JSON.parse(text);
+    assert.deepEqual(Object.keys(renewed).sort(), ['provider', 'recordedAt', 'schemaVersion', 'transcriptPath']);
+    assert.deepEqual({ provider: renewed.provider, transcriptPath: renewed.transcriptPath }, { provider: 'copilot', transcriptPath: transcript });
+    assert.ok(Date.parse(renewed.recordedAt) >= before - 1000, renewed.recordedAt);
+    assert.ok(!text.includes('秘密') && !text.includes('git status'), '入力の本文を残さない');
+  }
+  assert.deepEqual(await readdir(directory), [`${sha(COPILOT_SESSION)}.json`], '一時ファイルを残さない');
+  // provider が copilot と渡されない時（Claude Code の hook・引数なし）は、場所の無い入力で何も書かない（今までどおり）。
+  await writeFile(file, `${JSON.stringify({ ...first, recordedAt: '2026-12-01T00:00:00.000Z' }, null, 2)}\n`);
+  for (const other of [{}, { provider: 'claude', env: io.env }, { env: io.env }]) await recordConversationPointer(root, copilotTool(root), other);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).recordedAt, '2026-12-01T00:00:00.000Z');
+  // 別の会話（場所の記録が無い）の時刻は作らない。Claude Code の形の記録（provider が claude）は、Copilot の入力で引き継がない。
+  await recordConversationPointer(root, copilotTool(root, 'another-session'), io);
+  await writeFile(join(directory, `${sha('claude-shaped')}.json`), `${JSON.stringify({ schemaVersion: 1, provider: 'claude', transcriptPath: transcript, recordedAt: '2026-12-01T00:00:00.000Z' })}\n`);
+  await recordConversationPointer(root, copilotTool(root, 'claude-shaped'), io);
+  assert.deepEqual((await readdir(directory)).sort(), [`${sha(COPILOT_SESSION)}.json`, `${sha('claude-shaped')}.json`].sort());
+  assert.equal(JSON.parse(await readFile(join(directory, `${sha('claude-shaped')}.json`), 'utf8')).recordedAt, '2026-12-01T00:00:00.000Z');
+  // Claude Code の形（transcript_path）と、transcriptPath がある時の動きは、provider を渡しても今までどおり。
+  await mkdir(join(root, 'claude'), { recursive: true });
+  await recordConversationPointer(root, { session_id: 's-claude', transcript_path: join(root, 'claude', 't.jsonl') }, { provider: 'claude' });
+  assert.deepEqual({ ...JSON.parse(await readFile(join(directory, `${sha('s-claude')}.json`), 'utf8')), recordedAt: null },
+    { schemaVersion: 1, provider: 'claude', transcriptPath: join(root, 'claude', 't.jsonl'), recordedAt: null });
+  const count = (await readdir(directory)).length;
+  for (const input of [{ session_id: 's-none' }, { session_id: 's-none', transcript_path: '' }, { sessionId: COPILOT_SESSION, transcriptPath: '' }]) await recordConversationPointer(root, input, { provider: 'claude' });
+  await recordConversationPointer(root, { sessionId: 'x-empty', transcriptPath: '' }, io);
+  assert.equal((await readdir(directory)).length, count, '場所が空・文字列でない入力では書かない');
+});
+
+test('recordConversationPointer は、Copilot の場所の記録が無い時、会話の識別子が安全な形で Copilot の置き場の events.jsonl が実在する時だけ場所を残す（本文は読まない）', async (t) => {
+  const root = await project(t);
+  const { mkdir, readFile, readdir } = await import('node:fs/promises');
+  const directory = join(root, '.harness/runtime/conversation');
+  const home = join(root, 'copilot-home');
+  const io = { provider: 'copilot', env: { COPILOT_HOME: home } };
+  const events = join(home, 'session-state', COPILOT_SESSION, 'events.jsonl');
+  // ファイルが無い・フォルダーである時は何も書かない。
+  await recordConversationPointer(root, copilotPrompt(root), io);
+  await mkdir(events, { recursive: true });
+  await recordConversationPointer(root, copilotPrompt(root), io);
+  await assert.rejects(readdir(directory), /ENOENT/);
+  await rm(events, { recursive: true });
+  // 識別子が不正な形（パスの区切り・上の階層・空白・長すぎる・英数字とハイフン以外）の時は、その先にファイルがあっても書かない。
+  await mkdir(join(home, 'x'), { recursive: true });
+  await writeFile(join(home, 'x', 'events.jsonl'), '{}\n');
+  await mkdir(join(home, 'session-state', 'a', 'b'), { recursive: true });
+  await writeFile(join(home, 'session-state', 'a', 'b', 'events.jsonl'), '{}\n');
+  for (const id of ['../x', '..', 'a/b', 'a\\b', 'a b', 'a.b', 'ａ', '', 'a'.repeat(129)]) {
+    await recordConversationPointer(root, copilotPrompt(root, id), io);
+    await recordConversationPointer(root, copilotTool(root, id), io);
+  }
+  for (const id of [1, null, undefined]) await recordConversationPointer(root, { ...copilotTool(root), sessionId: id }, io);
+  await assert.rejects(readdir(directory), /ENOENT/);
+  // 実在するファイルなら、その場所を残す（依頼の時の入力）。本文は読まない（JSON でない中身でも残す）ので、入力の本文も残らない。
+  await mkdir(join(home, 'session-state', COPILOT_SESSION), { recursive: true });
+  await writeFile(events, 'JSON でない行\n');
+  const before = Date.now();
+  await recordConversationPointer(root, copilotPrompt(root), io);
+  const text = await readFile(join(directory, `${sha(COPILOT_SESSION)}.json`), 'utf8');
+  const pointer = JSON.parse(text);
+  assert.deepEqual({ ...pointer, recordedAt: null }, { schemaVersion: 1, provider: 'copilot', transcriptPath: events, recordedAt: null });
+  assert.ok(Date.parse(pointer.recordedAt) >= before - 1000);
+  assert.ok(!text.includes('秘密'));
+  // COPILOT_HOME が無い時は <home>/.copilot。相対の COPILOT_HOME は使わない。
+  const other = await project(t);
+  const userHome = join(other, 'home');
+  const defaultEvents = join(userHome, '.copilot', 'session-state', COPILOT_SESSION, 'events.jsonl');
+  await mkdir(join(userHome, '.copilot', 'session-state', COPILOT_SESSION), { recursive: true });
+  await writeFile(defaultEvents, '{}\n');
+  await recordConversationPointer(other, copilotTool(other), { provider: 'copilot', env: { COPILOT_HOME: 'relative-home' }, home: userHome });
+  await assert.rejects(readdir(join(other, '.harness/runtime/conversation')), /ENOENT/);
+  await recordConversationPointer(other, copilotTool(other), { provider: 'copilot', env: {}, home: userHome });
+  assert.equal(JSON.parse(await readFile(join(other, '.harness/runtime/conversation', `${sha(COPILOT_SESSION)}.json`), 'utf8')).transcriptPath, defaultEvents);
+  // 書き込みは 1 回だけ（使用中でも再試行しない）。
+  let calls = 0;
+  await recordConversationPointer(other, copilotTool(other), { provider: 'copilot', env: {}, home: userHome, rename: async () => { calls += 1; throw Object.assign(new Error('使用中'), { code: 'EBUSY' }); } });
+  assert.equal(calls, 1);
+  assert.deepEqual(await readdir(join(other, '.harness/runtime/conversation')), [`${sha(COPILOT_SESSION)}.json`]);
+});
+
 // (A): 人の答えが番号付きの行の時（実モデルの評価の h5・h2 の形）。
 test('AC-04: 番号付きの行の人の答えは、印を外した行全体・印を外した文 1 つ・印つきの行全体で通り、文の一部・行をまたぐ引用は partial', async (t) => {
   const answerTurn = claudeHuman('1. 足りない物があります。締めの操作は経理がします。\n2. パソコンのブラウザーだけで使います。倉庫でもタブレットやスマートフォンは使いません。');
@@ -403,6 +510,155 @@ test('AC-04: 箇条の印（- ・ (1) ① 1) （1） 1．）は 1 件ずつ外�
     const { root } = await conversation(t, [claudeHuman(`前置きの行です。\n${text}`)]);
     assert.equal((await verify(root, quote)).code, 'quote-partial', quote);
     assert.equal((await verify(root, text)).quoteKind, 'line', text);
+  }
+});
+
+// 続いた文の引用: 人が 1 行に「1. A。B。 2. C。D。」と答えた時、AI が項目 1 つ分（続いた 2 文）を引けるようにする。
+// 通す形を 1 つ足すだけで、文の途中で切った引用・間を飛ばした引用・行をまたぐ引用・言い換えは、今までどおり断る。
+test('続いた文の引用: 同じ行の中の、続いた 2 文・3 文のまとまり（最初の文の頭から、最後の文の終わりまで）は通る（quoteKind: sentences）。1 行に並んだ項目の番号の印は、付けても外してもよい', async (t) => {
+  const answer = claudeHuman('1. 営業責任者の私と、営業企画の3人です。毎月の会議の前に見ます。 2. 見るだけでよいです。連絡は要りません。原因の分析も要りません。 3. 田中さんが管理しています。\nほかにはありません。追加があれば連絡します。');
+  const { root } = await conversation(t, [claudeAssistant('1. 誰が使いますか。 2. 範囲はどこまでですか。 3. データは誰が管理していますか。'), answer]);
+  for (const [quote, kind] of [
+    // 行頭の項目（番号の印を外した形・付けた形）。
+    ['営業責任者の私と、営業企画の3人です。毎月の会議の前に見ます。', 'sentences'],
+    ['1. 営業責任者の私と、営業企画の3人です。毎月の会議の前に見ます。', 'sentences'],
+    // 行の途中の項目: 続いた 2 文・3 文（番号の印を外した形・付けた形。末尾の句点は問わない）。
+    ['見るだけでよいです。連絡は要りません。', 'sentences'],
+    ['2. 見るだけでよいです。連絡は要りません。', 'sentences'],
+    ['見るだけでよいです。連絡は要りません。原因の分析も要りません。', 'sentences'],
+    ['2. 見るだけでよいです。連絡は要りません。原因の分析も要りません。', 'sentences'],
+    ['見るだけでよいです。連絡は要りません。原因の分析も要りません', 'sentences'],
+    // 項目の途中の文から始まっても、文の頭から文の終わりまでの続いたまとまりなら通る。
+    ['連絡は要りません。原因の分析も要りません。', 'sentences'],
+    // 項目をまたぐ時は、間の番号の印を含めて、発言の字のまま続いている物だけが通る。
+    ['毎月の会議の前に見ます。 2. 見るだけでよいです。', 'sentences'],
+    // 行の途中の項目が 1 文の時も、番号の印は付けても外してもよい（1 文の全体）。
+    ['3. 田中さんが管理しています。', 'sentence'],
+    ['田中さんが管理しています。', 'sentence'],
+    // 今までの形は、今までの種類のまま。
+    ['ほかにはありません。追加があれば連絡します。', 'line'],
+    ['見るだけでよいです。', 'sentence'],
+  ]) {
+    const result = await verify(root, quote);
+    assert.equal(result.ok, true, `${quote}: ${JSON.stringify(result)}`);
+    assert.equal(result.quoteKind, kind, quote);
+    assert.equal(result.entryId, answer.uuid, quote);
+  }
+  // 照らし直し（reverifyHumanQuote）も同じ種類を通す。
+  const again = await reverifyHumanQuote(root, { entryId: answer.uuid, quote: '見るだけでよいです。連絡は要りません。', env: ENV });
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.equal(again.quoteKind, 'sentences');
+  // Copilot の記録でも同じ。
+  const copilot = await conversation(t, [copilotHuman('1. 経理の担当者です。月末に使います。 2. 見るだけです。登録はしません。')], { provider: 'copilot', name: 'events.jsonl' });
+  assert.equal((await verify(copilot.root, '見るだけです。登録はしません。')).quoteKind, 'sentences');
+  assert.equal((await verify(copilot.root, '経理の担当者です。月末に使います。')).quoteKind, 'sentences');
+});
+
+test('続いた文の引用: 文の途中から始まる・文の途中で終わる引用、間の文を飛ばした引用、2 行にまたがる引用、言い換えは、今までどおり断る。答えの文（--answer）の決まりは変わらない', async (t) => {
+  const answer = claudeHuman('1. 営業責任者の私と、営業企画の3人です。毎月の会議の前に見ます。 2. 見るだけでよいです。連絡は要りません。原因の分析も要りません。 3. 田中さんが管理しています。\nほかにはありません。追加があれば連絡します。');
+  const { root } = await conversation(t, [claudeAssistant('1. 誰が使いますか。 2. 範囲はどこまでですか。 3. データは誰が管理していますか。'), answer]);
+  for (const [label, quote, code] of [
+    ['文の途中から始まる（2 文）', '営業企画の3人です。毎月の会議の前に見ます。', 'quote-partial'],
+    ['文の途中から始まる（1 文目の後ろ半分と 2 文目）', 'よいです。連絡は要りません。', 'quote-partial'],
+    ['文の途中で終わる', '見るだけでよいです。連絡は', 'quote-partial'],
+    ['文の途中で終わる（3 文目の途中）', '見るだけでよいです。連絡は要りません。原因の分析も', 'quote-partial'],
+    ['間の文を飛ばす', '見るだけでよいです。原因の分析も要りません。', 'quote-not-found'],
+    ['項目の間の番号の印を飛ばしてつなぐ', '毎月の会議の前に見ます。見るだけでよいです。', 'quote-not-found'],
+    ['文の順を入れ替える', '連絡は要りません。見るだけでよいです。', 'quote-not-found'],
+    ['2 行にまたがる（改行を空白にして引く）', '田中さんが管理しています。 ほかにはありません。', 'quote-partial'],
+    ['2 行にまたがる（改行を詰めて引く）', '田中さんが管理しています。ほかにはありません。', 'quote-partial'],
+    ['2 行にまたがる（3 文）', '3. 田中さんが管理しています。 ほかにはありません。追加があれば連絡します。', 'quote-partial'],
+    ['言い換え', '見るだけで十分です。連絡は要りません。', 'quote-not-found'],
+    ['要約', '見るだけで、連絡も分析も要りません。', 'quote-not-found'],
+    ['別の項目の番号の印を付ける', '3. 見るだけでよいです。連絡は要りません。', 'quote-not-found'],
+  ]) {
+    const result = await verify(root, quote);
+    assert.equal(result.ok, false, `${label}: ${quote}`);
+    assert.equal(result.code, code, `${label}: ${JSON.stringify(result)}`);
+    const again = await reverifyHumanQuote(root, { entryId: answer.uuid, quote, env: ENV });
+    assert.equal(again.ok, false, `照らし直しでも断る: ${label}`);
+    assert.equal(again.cause, 'quote-mismatch', label);
+  }
+  // 断りの文は、通る形（続いた文のまとまり）も言う。
+  const partial = await verify(root, '見るだけでよいです。連絡は');
+  assert.match(partial.reason, /文の途中から始まる引用・文の途中で終わる引用・間の文を飛ばした引用・行をまたぐ引用は通りません/);
+  assert.match(partial.next, /同じ行の中の続いた文のまとまり（最初の文の頭から、最後の文の終わりまで）/);
+  // 行の途中の印として外すのは番号だけ（数字の続く 1.5 と、- などの記号は印にしない）。
+  for (const [text, quote, passing] of [
+    ['まず数字です。1.5 倍にします。在庫は毎日見ます。', '5 倍にします。在庫は毎日見ます。', '1.5 倍にします。在庫は毎日見ます。'],
+    ['まず温度です。 - 5 度で保管します。冷凍庫を使います。', '5 度で保管します。冷凍庫を使います。', '- 5 度で保管します。冷凍庫を使います。'],
+  ]) {
+    const single = await conversation(t, [claudeHuman(text)]);
+    assert.equal((await verify(single.root, quote)).code, 'quote-partial', quote);
+    assert.equal((await verify(single.root, passing)).quoteKind, 'sentences', passing);
+  }
+  // 答えの文（--answer）の決まりは変わらない: 続いた文の引用が通っても、答えが人の発言にも AI の案の行にも無ければ断る。
+  const shown = await verify(root, '見るだけでよいです。連絡は要りません。', { answer: '閲覧だけにして、通知は付けない', questionId: 'B-03' });
+  assert.equal(shown.ok, false);
+  assert.equal(shown.code, 'answer-not-shown');
+  const inWords = await verify(root, '見るだけでよいです。連絡は要りません。', { answer: '見るだけでよいです。連絡は要りません。', questionId: 'B-03' });
+  assert.equal(inWords.ok, true, JSON.stringify(inWords));
+  assert.equal(inWords.answerSource, 'human');
+});
+
+// 行の途中の番号の印を外すのは、1 行に番号つきの項目が並ぶ形（「1. A。B。 2. C。D。」）の項目の頭だけ。ほかの文頭の数字を印として外すと、
+// 人が言った文の一部（「なら承認します。」など）が、1 文の全体として通ってしまう。
+test('続いた文の引用: 行の途中の番号の印を外すのは、番号の印で始まる行の、同じ書き方・続き番号・後ろに空白のある項目の頭だけ。ほかの文頭の数字は印として外さない（一部として断る）', async (t) => {
+  for (const [text, quote] of [
+    ['バージョンを決めました。2.x 系にします。', 'x 系にします。'],
+    ['どれにするか考えました。3) の案にします。', 'の案にします。'],
+    ['条件は 2 つです。1) なら承認します。2) なら承認しません。', 'なら承認します。'],
+    ['案は 2 つあります。(1) ではなく (2) にします。', 'ではなく (2) にします。'],
+    ['倍率を決めます。1. 5 倍にします。', '5 倍にします。'],
+    ['予算を言います。100. 万円までです。', '万円までです。'],
+  ]) {
+    assert.equal(humanQuoteKind(quote, text), 'partial', `${text} → ${quote}`);
+    const { root } = await conversation(t, [claudeHuman(text)]);
+    assert.equal((await verify(root, quote)).code, 'quote-partial', `${text} → ${quote}`);
+    // 数字を付けた形（発言の字のまま。2 文目から終わりまで）は、今までどおり通る。
+    const whole = text.slice(text.indexOf('。') + 1);
+    assert.ok(['sentence', 'sentences'].includes(humanQuoteKind(whole, text)), whole);
+  }
+  // 番号の印で始まる行でも、書き方が違う・続き番号でない・印の後に空白が無い物は外さない。
+  for (const [text, quote] of [
+    ['1. 条件を言います。2) なら承認します。', 'なら承認します。'],
+    ['1. 条件を言います。(2) なら承認します。', 'なら承認します。'],
+    ['1. 倍率を決めます。5. 倍にはしません。', '倍にはしません。'],
+    ['1. 版を決めます。2.x 系にします。', 'x 系にします。'],
+    ['1. 版を決めます。2.の案にします。', 'の案にします。'],
+    ['2. 条件を言います。2. なら承認します。', 'なら承認します。'],
+    ['・条件を言います。2. なら承認します。', 'なら承認します。'],
+    // 続き番号が 1 つ飛んだ後ろの印も外さない（2 の次は 3）。
+    ['1. 最初です。 2. 次です。 4. 飛んでいます。', '飛んでいます。'],
+  ]) assert.equal(humanQuoteKind(quote, text), 'partial', `${text} → ${quote}`);
+  // 項目の頭は、今までどおり、印を付けても外しても通る（1. ／ 1) ／ (1) の書き方ごと。行頭が 1 でなくても、行頭からの続き番号なら通る）。
+  for (const [text, quotes] of [
+    ['1. 使うのは経理です。月末に使います。 2. 見るだけです。登録はしません。', [['見るだけです。登録はしません。', 'sentences'], ['見るだけです。', 'sentence'], ['2. 見るだけです。登録はしません。', 'sentences'], ['2. 見るだけです。', 'sentence']]],
+    ['1) 使うのは経理です。 2) 見るだけです。登録はしません。 3) 田中さんが管理します。', [['見るだけです。登録はしません。', 'sentences'], ['田中さんが管理します。', 'sentence'], ['3) 田中さんが管理します。', 'sentence']]],
+    ['（１） 使うのは経理です。 （２） 見るだけです。登録はしません。', [['見るだけです。登録はしません。', 'sentences'], ['(2) 見るだけです。登録はしません。', 'sentences']]],
+    ['3. 使うのは経理です。 4. 見るだけです。登録はしません。', [['見るだけです。登録はしません。', 'sentences']]],
+  ]) for (const [quote, kind] of quotes) assert.equal(humanQuoteKind(quote, text), kind, `${text} → ${quote}`);
+});
+
+test('続いた文の引用: 改行の無い 1 行に 1000 文・2000 文が続く発言でも、照合は短い時間で終わる（文を足すたびに全文を正規化しない・引用の長さを越えたら伸ばさない）', () => {
+  const quote = 'この骨子で合意します。お願いします。';
+  for (const count of [1000, 2000]) {
+    const sentences = Array.from({ length: count }, (_, index) => `項目 ${index} の値は ${index * 7} で問題ありません。`);
+    const text = sentences.join('');
+    const started = performance.now();
+    const missing = humanQuoteKind(quote, text);
+    const run = humanQuoteKind(sentences.slice(count - 3).join(''), text);
+    const middle = humanQuoteKind(sentences.slice(count / 2, count / 2 + 2).join(''), text);
+    const skipped = humanQuoteKind(`${sentences[10]}${sentences[12]}`, text);
+    const numbered = humanQuoteKind('値は問題ありません。確かめました。', `1. ${text} 2. 値は問題ありません。確かめました。`);
+    const elapsed = performance.now() - started;
+    assert.equal(missing, null, `${count} 文`);
+    assert.equal(run, 'sentences', `${count} 文`);
+    assert.equal(middle, 'sentences', `${count} 文`);
+    assert.equal(skipped, null, `${count} 文`);
+    assert.equal(numbered, 'sentences', `${count} 文`);
+    // 直す前は 1000 文で約 25 秒。今は数ミリ秒〜数十ミリ秒（上限は、負荷のある時にも落ちない幅）。
+    assert.ok(elapsed < 1000, `${count} 文: ${Math.round(elapsed)}ms`);
   }
 });
 

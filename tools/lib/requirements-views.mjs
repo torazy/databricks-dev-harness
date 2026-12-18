@@ -1092,15 +1092,16 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
  * 回答の画面の止めの知らせ（requirements views --write の stderr に出す行。止めた問いが無ければ空の配列）。
  * @param {object[]} sheets  作った記録の answerSheets
  * @param {2|3|null} tier
+ * @param {{ unowned?: object|null }} [options]  unowned は出どころの分からない組（骨子の合意の前。その間は、雛形を埋める手と「回答の画面はまだ渡さない」を出さない）
  * @returns {string[]}
  */
-export function answerHoldNotice(sheets, tier) {
+export function answerHoldNotice(sheets, tier, { unowned = null } = {}) {
   const held = sheets.filter(sheet => sheet.held);
   if (!held.length) return [];
   const codes = [...new Set(held.flatMap(sheet => Object.keys(sheet.held.reasons)))];
   return [
     `回答の画面の止め: AI が埋める物が残るまとまりの問いを出していません（${held.map(sheet => `${sheet.answerer} ${sheet.held.questions} 件${sheet.held.preparing ? '・準備中' : ''}`).join('、')}）。`,
-    ...requirementsNextSteps(codes, tier),
+    ...requirementsNextSteps(codes, tier, { unowned }),
   ];
 }
 

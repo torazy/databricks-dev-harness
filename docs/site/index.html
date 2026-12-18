@@ -19,10 +19,10 @@
 <section id="overview" class="hero">
   <p class="eyebrow">BUILD WITH CONFIDENCE</p>
   <h1>やりたいことから、<br><em>確かめられる</em>成果へ。</h1>
-  <p class="lead">要件を伝えたら、AIが設計・モック・実装・検証を進める。<br>人は、業務の意味と重要な決定に集中する。</p>
+  <p class="lead">1 行で頼めば、AIがまず聞き、骨子を合わせてから設計・モック・実装・検証を進める。<br>人は、業務の意味と重要な決定に集中する。</p>
   <div class="hero-actions"><a class="button" href="#setup">セットアップを始める <span aria-hidden="true">→</span></a><a class="text-link" href="#workflow">普段の使い方を見る</a></div>
   <div class="summary-strip"><div><span class="small-label">TARGET</span><strong>Databricks</strong></div><div><span class="small-label">AGENTS</span><strong>Claude Code / GitHub Copilot</strong></div><div><span class="small-label">DISTRIBUTION</span><strong>固定版から案件生成・差分更新</strong></div></div>
-  <div class="note"><strong>人が判断するところを残して、自動化します。</strong> 通常作業は進め、作る前に決める要件の問い（回答の画面で聞く）・画面承認・機密権限・破壊的変更・本番反映で止まります。エディターは固定しません。利用するCLI・IDE等でinstructions・Skills・Hooksの読込確認が必要です。</div>
+  <div class="note"><strong>人が判断するところを残して、自動化します。</strong> 通常作業は進め、新しい製品の骨子の合意・作る前に決める要件の問い（回答の画面で聞く）・画面承認・機密権限・破壊的変更・本番反映で止まります。エディターは固定しません。利用するCLI・IDE等でinstructions・Skills・Hooksの読込確認が必要です。</div>
   <p class="setup-intro">仕組みを詳しく知りたい方へ：<a href="./developer.html">ハーネスの構造と開発運用</a>。エージェント・Skills・Hooks、工程ごとの文書、テスト結果、知識の蓄積、他のハーネスとの比較を別ページにまとめています。</p>
 </section>
 <section id="setup">
@@ -83,15 +83,21 @@ npm run setup -- --project-name sales-operations --skip-agent-skills</code></pre
   <details><summary>生成やsetupが途中で止まったら？</summary><p>preparing markerがある出力はsetupしません。出力を削除せず原因確認後、別の未作成先へ生成します。生成完了後にsetupだけが失敗した場合は、その案件内でsetupを再実行します。詳細は<a href="../harness/operations/NEW_PROJECT.md">新規生成と回復</a>へ。権限不足をtoken貼付で回避しません。</p></details>
   <h3>最後に、同じ案件フォルダーでエージェントへ</h3>
   <blockquote>この案件のAGENTS.mdとactive sessionを確認して。profileはharness-dev、開発はdevのUsers配下。営業データの分析アプリを作りたい。要件と設計から始め、架空データのモックを見せて。本データ接続・権限変更・deployは承認を待って。</blockquote>
+  <p>新しい製品の依頼は 1 行でかまいません。AIはまず、依頼の言い直しと 3〜5 問を会話で返して止まります。</p>
   <p>CLIのprofileは本人が決めた名前に合わせます。Claude CodeとCopilotは同じ案件repoを開いて利用し、切替時は先の作業をcheckpointしてから記録を引き継ぎます。</p>
   <a class="text-link" href="../harness/operations/SETUP_WALKTHROUGH.md">取得元・設定先・失敗時の再開を含む実践ガイド全文 →</a>
 </section>
 <section id="workflow">
   <div class="section-heading"><span>03 / DAILY WORK</span><h2>特別な呪文は、いりません。</h2></div>
-  <p>資料をrepoに置き、目的・利用者・制約を普通に伝えます。エージェントが既存記録を探し、適切な手順と必要なSkillsを読み込みます。</p>
-  <blockquote>営業責任者が地域別の売上異常を見つけるアプリを作って。資料はdocs/product/intakeに置いた。まず架空データで操作できるモックを見せて。要件と設計から進めて。</blockquote>
-  <div class="flow" aria-label="開発の流れ"><div><b>01</b><strong>意図を固める</strong><span>資料・質問・受入条件</span></div><div class="human"><b>HUMAN</b><strong>要件・モック承認</strong><span>重要な意味と画面を確認</span></div><div><b>02</b><strong>小さく作る</strong><span>実装・テスト・修正</span></div><div><b>03</b><strong>別の目で確かめる</strong><span>独立検証・証拠・記録</span></div></div>
-  <div class="split"><div><h3>AIが進めること</h3><p>既存調査、要件・設計のドラフト、fixtureモック、承認済み範囲の実装、機械チェック、失敗修正、checkpoint、知識の整理。</p></div><div><h3>人が決めること</h3><p>業務上の正しさ・対象範囲、未確定の重要事項、モック、機密データと権限、破壊的変更、本番反映。</p></div></div>
+  <p>新しい製品の依頼は 1 行でかまいません。エージェントが既存記録と資料を読み、適切な手順と必要なSkillsを読み込みます。</p>
+  <blockquote>営業責任者が地域別の売上異常を見つけるアプリを作って。</blockquote>
+  <ul>
+    <li>AIはまず、依頼の言い直しと 3〜5 問を会話で返して止まります。番号で短く答えます。「分からない」も答えになります。</li>
+    <li>資料を<code>docs/product/intake/</code>に置くと、資料で分かることは聞かれないので問いが減ります。</li>
+    <li>答えた後、AI が答えを整理した骨子の 1 枚（何を作るかのひとこと・使われ方・今回やること・やらないこと・AI が置いた仮定・AI が気になった点）を作ります。頁の中で ○ × ？ を選び、まとめた文を会話に貼って合意します。合意してから、要件の文書ができます。</li>
+  </ul>
+  <div class="flow" aria-label="開発の流れ"><div><b>01</b><strong>意図を固める</strong><span>言い直しと問い・骨子の合意・受入条件</span></div><div class="human"><b>HUMAN</b><strong>要件・モック承認</strong><span>重要な意味と画面を確認</span></div><div><b>02</b><strong>小さく作る</strong><span>実装・テスト・修正</span></div><div><b>03</b><strong>別の目で確かめる</strong><span>独立検証・証拠・記録</span></div></div>
+  <div class="split"><div><h3>AIが進めること</h3><p>既存調査、言い直しと最初の問い、骨子の合意の後の要件・設計のドラフト、fixtureモック、承認済み範囲の実装、機械チェック、失敗修正、checkpoint、知識の整理。</p></div><div><h3>人が決めること</h3><p>目的・使う人・範囲（骨子）、業務上の正しさ、未確定の重要事項、モック、機密データと権限、破壊的変更、本番反映。</p></div></div>
   <p class="caption">「調べるだけ」「レビューだけ」の依頼から、勝手に実装・デプロイへ進むことはありません。</p>
 </section>
 <section id="stack">

@@ -403,6 +403,34 @@ async function focusedSession(root, env) {
   return records.sort((a, b) => (Date.parse(b.last_checkpoint || '') || 0) - (Date.parse(a.last_checkpoint || '') || 0))[0] ?? null;
 }
 
+// この会話（{ provider, id }）が台帳で持つ進行中の作業記録。持っていない・読めない時は null（推測で選ばない）。
+// 記録の後にこの作業のコミットか未コミットの変更があるかも返す（台帳だけで見る。git は呼ばない）。
+async function claimedSession(root, conversation) {
+  try {
+    const { boundConversation, readClaims } = await import('./work-claims.mjs');
+    const { isSafeSessionId, ledgerCommitsAfter } = await import('./work-state.mjs');
+    const ledger = readClaims(root);
+    // 結び付けは同じ会話の id の別の provider の項目にもありうる（Copilot の 2 か所の hook）。
+    const entry = boundConversation(ledger, conversation?.provider, conversation?.id);
+    const key = entry?.key;
+    const id = entry?.workSession;
+    if (!key || !id || ledger.sessions[id]?.owner !== key || !isSafeSessionId(id)) return null;
+    const { parseFrontmatter } = await import('./shared.mjs');
+    const handle = await open(join(root, 'work/sessions', `${id}.md`), 'r');
+    let text;
+    try {
+      const buffer = Buffer.alloc(SESSION_HEAD_BYTES);
+      const { bytesRead } = await handle.read(buffer, 0, SESSION_HEAD_BYTES, 0);
+      text = buffer.subarray(0, bytesRead).toString('utf8');
+    } finally { await handle.close(); }
+    const fields = parseFrontmatter(text);
+    if (fields.id !== id || fields.status !== 'active') return null;
+    const changed = ledgerCommitsAfter(fields, ledger.sessions[id]?.commits ?? []).length > 0 || (entry.dirtyFiles?.length ?? 0) > 0
+      || (ledger.sessions[id]?.dirtyFiles?.length ?? 0) > 0;
+    return { ...fields, changedAfterRecord: changed };
+  } catch { return null; }
+}
+
 async function defaultPendingCandidates(root) {
   let module;
   try { module = await import('./decision-ledger.mjs'); } catch { return []; }
@@ -456,7 +484,9 @@ function exceededThresholds(usage, thresholds) {
 }
 
 // activeDecisions: 台帳の有効な判断の件数（数えられない時は null）。0 件・不明の時は「記録済み」と書かず、decision add で残す旨を書く。
-export function guidanceText(usage, title, activeDecisions = null) {
+// claim: この会話が持つ作業記録（{ id, changedAfterRecord }）。ある時、再開の文は「<作業記録 ID> の続き」にし、
+// 記録の後にこの作業のコミットか未コミットの変更があれば「先に checkpoint する」を添える。無い時（hook の外からの呼び出し）は今の文（題名）。
+export function guidanceText(usage, title, activeDecisions = null, claim = null) {
   const context = plainObject(usage.context) ?? {};
   const parts = [];
   // 閾値と同じく今の値（最後の値）を書く。測り方を添える: statusLine・記録の usage は「実測」、記録の大きさからは「推定」。
@@ -474,8 +504,11 @@ export function guidanceText(usage, title, activeDecisions = null) {
   // 人の発言の回数も添える。記録の途中を読み飛ばした時（大きすぎる差分）は数え漏れがあるので「以上」と書く。
   const turns = finite(usage.transcript?.humanTurns);
   if (turns !== null) parts.push(`人の発言 ${turns} 回${usage.transcript?.approximate === true ? '以上' : ''}`);
-  const name = typeof title === 'string' && title.trim() ? title.trim().slice(0, 120) : '作業記録';
-  const resume = `新しい会話で『${name} の続き』と送ると、そこから再開できます。`;
+  const name = typeof claim?.id === 'string' && claim.id ? claim.id.slice(0, 160)
+    : typeof title === 'string' && title.trim() ? title.trim().slice(0, 120) : '作業記録';
+  const checkpointFirst = claim?.changedAfterRecord
+    ? `記録の後にこの作業のコミットか未コミットの変更があるので、先に node tools/harness.mjs session checkpoint --id ${name} で記録してから、` : '';
+  const resume = `${checkpointFirst}新しい会話で『${name} の続き』と送ると、そこから再開できます。`;
   const count = finite(activeDecisions);
   const ledger = count !== null && count > 0
     ? `決まったことは台帳に ${count} 件あります（次の会話の始めに渡ります）。${resume}`
@@ -557,8 +590,11 @@ export async function stopGuidance(root, input, options = {}) {
   // 始めたばかりの会話では勧めない（人の発言が下限に満たない。数えられない時も 0 回とみなす）。compact の合図が来た会話は窓が本当に埋まったので除く。
   const compacted = (finite(usage.compact?.count) ?? 0) > 0;
   if (!compacted && (finite(usage.transcript?.humanTurns) ?? 0) < settings.thresholds.minHumanTurns) return suppress('few-turns');
-  const session = await focusedSession(root, env);
-  if (!session) return suppress('no-session');
+  // hook が会話（{ provider, id }）を渡した時は、その会話が台帳で持つ作業記録だけを勧め先にする（持っていなければ勧めない）。
+  // 渡らない時（hook の外からの呼び出し）は今の選び方（注目の作業記録か、最後の checkpoint が新しい物）。
+  const conversation = plainObject(options.conversation);
+  const session = conversation ? await claimedSession(root, conversation) : await focusedSession(root, env);
+  if (!session) return suppress(conversation ? 'no-claim' : 'no-session');
   // 人の判断待ち（作るものの決定・要件の問いの答え待ちなど）の間は会話を移らせない。関門を越えた後の区切りで勧める。
   if (session.gate_status === 'pending') return suppress('gate-pending');
   // 作っただけの作業記録（最後の checkpoint が作った時刻より後でない）は、次の会話へ渡す「次」がまだ無い。
@@ -593,5 +629,5 @@ export async function stopGuidance(root, input, options = {}) {
   }, { provider, now }).catch(() => {});
   let active = null;
   try { active = await activeDecisionCount(root); } catch { active = null; }
-  return guidanceText(usage, session?.title, active);
+  return guidanceText(usage, session?.title, active, conversation ? { id: session.id, changedAfterRecord: session.changedAfterRecord === true } : null);
 }

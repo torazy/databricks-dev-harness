@@ -155,7 +155,7 @@ get-statusは存在・参照可否の確認で、書込権限の証明ではあ�
 
 | やりたいこと | フォルダー・ログイン以外に必要なこと |
 |---|---|
-| 要件整理・設計 | workspace未接続でも開始可。資料は案件の`docs/product/intake/`へ |
+| 要件整理・設計 | workspace未接続でも開始可。依頼は 1 行でよく、AI はまず言い直しと 3〜5 問を会話で返す。資料を案件の`docs/product/intake/`へ置くと問いが減る。骨子の 1 枚で合意してから要件の文書ができる |
 | AppKitの架空データモック | このハーネスが使うCLI初期化には明示dev profile/hostとOAuthが必要。業務データは不要 |
 | Delta登録・更新処理 | 対象Catalog/Schema、入力データ、主キー・更新順、実行compute。読込はUSE CATALOG/USE SCHEMA/SELECT、書込は対象に必要なMODIFY等。新規tableならCREATE TABLE等を確認 |
 | 集計グラフの分析アプリ | 既存SQL warehouseとID、対象table/metric view。warehouse CAN USEと必要なデータ権限 |

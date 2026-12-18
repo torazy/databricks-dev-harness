@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import test from 'node:test';
 import { readProductDocument, readProjectBoardState, splitMermaidBlocks } from '../tools/lib/project-board-state.mjs';
+import { spawnSync } from 'node:child_process';
+import { startSession } from '../tools/lib/memory.mjs';
+import { workState } from '../tools/lib/work-state.mjs';
+import { bindConversation, recordResponseEnd } from '../tools/lib/work-claims.mjs';
 
 const PREFIX = 'harness-board-state-';
 
@@ -359,4 +363,117 @@ test('形 3 の要求ごとのテスト仕様: 要求と属するまとまりを
     'docs/product/tests/demo-テスト仕様.md': [null, null],
   });
   assert.ok(state.tests.specs.every(item => !('text' in item)), '本文は渡さない');
+});
+
+// ---- 番・持ち主・現在地・重なり・結び付けの履歴（進行中の作業記録のカード） ----
+const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0;
+const gitEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?:DIR|WORK_TREE|INDEX_FILE)$/i.test(key))), ...extra });
+function git(root, ...args) {
+  const result = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitEnv() });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+function withConversation(t, id) {
+  const keys = ['HARNESS_CONVERSATION_ID', 'HARNESS_CONVERSATION_PROVIDER', 'CLAUDE_CODE_SESSION_ID', 'HARNESS_SESSION_ID'];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  for (const key of keys) delete process.env[key];
+  t.after(() => { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  return value => { if (value) process.env.HARNESS_CONVERSATION_ID = value; else delete process.env.HARNESS_CONVERSATION_ID; };
+}
+
+// 進行中の作業記録 2 件（会話 A の S1・会話 B の後に Copilot の会話 C へ移った S2）と、S1 の記録の後のコミット 1 件・未コミット 1 件。
+async function ownershipProject(t) {
+  const asConversation = withConversation(t);
+  const root = await temporary(t);
+  await put(root, 'harness/router.json', { routes: [{ id: 'build' }, { id: 'define' }, { id: 'mock-ui' }, { id: 'improve-harness' }] });
+  await put(root, 'product.config.json', { schemaVersion: 1, name: 'demo', displayName: 'demo', initializedAt: '2026-01-01T00:00:00Z' });
+  await put(root, '.gitignore', '.harness/runtime/\n');
+  await put(root, 'src/app.js', 'export const a = 1;\n');
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.name', 'harness-test'], ['user.email', 'harness-test@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(root, 'config', key, value);
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'init');
+  asConversation('conv-a');
+  const s1 = await startSession(root, { title: 'order update', intent: 'improve-harness', objective: '注文' });
+  asConversation('conv-b');
+  const s2 = await startSession(root, { title: 'stock screen', intent: 'improve-harness', objective: '在庫' });
+  asConversation(null);
+  await put(root, `work/tasks/TV-11.md`, task('TV-11', { sessionId: s1.id, status: 'planned', risk: 'low', touches: ['src/order/**'] }));
+  await put(root, `work/tasks/TV-12.md`, task('TV-12', { sessionId: s2.id, status: 'planned', risk: 'low', touches: ['src/order/stock.js'] }));
+  const recordHead = git(root, 'rev-parse', 'HEAD');
+  await put(root, 'src/order.js', 'v1\n');
+  git(root, 'add', '--', 'src/order.js');
+  git(root, 'commit', '-q', '-m', '注文の検証を足す');
+  const sha = git(root, 'rev-parse', 'HEAD');
+  await put(root, 'src/draft.js', 'draft\n');
+  const later = new Date(Date.now() + 2000);
+  await recordResponseEnd(root, { provider: 'claude', id: 'conv-a', commits: [{ sha, subject: '注文の検証を足す' }], dirtyFiles: ['src/draft.js'], now: later });
+  // 会話 C（Copilot）が S2 を引き継ぐ（結び付けの履歴に 1 行）。
+  await bindConversation(root, { provider: 'copilot', id: 'conv-c', workSession: s2.id, via: 'claim', now: later });
+  return { root, s1, s2, recordHead, sha };
+}
+
+test('進行中の作業記録のカードに、番・持ち主の会話・記録の時と今の枝と HEAD・記録の後のこの作業のコミットと未コミット・重なり・結び付けの履歴の最後の 1 行が入る', { skip: gitAvailable ? false : 'git がありません' }, async t => {
+  t.mock.method(console, 'log', () => {});
+  const { root, s1, s2, recordHead, sha } = await ownershipProject(t);
+  const state = await readProjectBoardState(root);
+  assert.deepEqual(state.errors, []);
+  const one = state.sessions.find(card => card.id === s1.id).ownership;
+  assert.equal(one.turn.kind, 'handoff-risk');
+  assert.equal(one.turn.label, '引継ぎ漏れの恐れ');
+  assert.equal(one.owner.provider, 'claude');
+  assert.equal(one.owner.stateLabel, '応答を終えた');
+  assert.match(one.owner.lastSeenLabel, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/, 'seenLabel の形');
+  assert.equal(one.position.recordBranch, 'main');
+  assert.equal(one.position.recordHead, recordHead.slice(0, 7));
+  assert.equal(one.position.currentHead, sha.slice(0, 7));
+  assert.equal(one.position.inBranch, true);
+  assert.equal(one.position.commits, 1);
+  assert.equal(one.position.commitList[0].sha, sha.slice(0, 7));
+  assert.equal(one.position.dirty, 1);
+  assert.deepEqual(one.overlaps.length, 1);
+  assert.ok(one.overlaps[0].startsWith('重なり: stock screen（' + s2.id + '）と '), one.overlaps[0]);
+  assert.equal(one.lastBinding, null, '持ち主が移っていない作業記録は履歴なし');
+  const two = state.sessions.find(card => card.id === s2.id).ownership;
+  assert.equal(two.owner.provider, 'copilot');
+  assert.equal(two.owner.stateLabel, '応答中');
+  assert.match(two.lastBinding, /claude の会話から copilot の会話へ移った（claim）/);
+  assert.equal(JSON.stringify(state).includes('conv-a'), false, '会話の ID はカードに出さない');
+});
+
+test('board のプロセスの環境に進行中でない HARNESS_SESSION_ID があっても、カードの番・持ち主・現在地の欄は消えない', { skip: gitAvailable ? false : 'git がありません' }, async t => {
+  t.mock.method(console, 'log', () => {});
+  const { root, s1, s2 } = await ownershipProject(t);
+  // 環境は ownershipProject の中の withConversation が試験の後で戻す。
+  process.env.HARNESS_SESSION_ID = 'S-20991231-000000-000-no-such-record';
+  await assert.rejects(workState(root, { all: true }), '既定の workState は環境の注目を読む（今の振る舞いのまま）');
+  const state = await readProjectBoardState(root);
+  assert.deepEqual(state.errors, []);
+  for (const id of [s1.id, s2.id]) {
+    const own = state.sessions.find(card => card.id === id).ownership;
+    assert.ok(own && own.turn && own.owner && own.position, id + ' の欄が出る');
+  }
+  assert.equal(state.sessions.find(card => card.id === s1.id).ownership.position.commits, 1);
+});
+
+test('board の読み直しは done の task の完了の検証を省き、省いてもカードの番・持ち主・位置・重なり・結び付けは変わらない', { skip: gitAvailable ? false : 'git がありません' }, async t => {
+  t.mock.method(console, 'log', () => {});
+  const { root, s1, s2 } = await ownershipProject(t);
+  await put(root, 'work/tasks/TV-13.md', task('TV-13', { sessionId: s1.id, status: 'done', risk: 'low', touches: [] }));
+  const checked = await workState(root, { all: true, ignoreEnvSession: true });
+  const skipped = await workState(root, { all: true, ignoreEnvSession: true, skipTaskVerification: true });
+  const doneOf = state => state.sessions.find(session => session.id === s1.id).tasks.find(entry => entry.id === 'TV-13');
+  assert.notEqual(doneOf(checked).verification, 'not checked', '既定では検証する');
+  assert.equal(doneOf(skipped).verification, 'not checked', '省いた時は検証の結果を作らない');
+  const cardFields = session => ({ turn: session.turn, owner: session.owner, position: session.position, overlaps: session.overlaps, lastBinding: session.lastBinding });
+  for (const id of [s1.id, s2.id]) {
+    const a = checked.sessions.find(session => session.id === id), b = skipped.sessions.find(session => session.id === id);
+    assert.deepEqual(cardFields(b), cardFields(a), id + ' のカードの値は同じ');
+  }
+  const state = await readProjectBoardState(root);
+  assert.deepEqual(state.errors, []);
+  const one = state.sessions.find(card => card.id === s1.id).ownership;
+  assert.equal(one.turn.kind, 'handoff-risk');
+  assert.equal(one.position.commits, 1);
+  assert.equal(one.overlaps.length, 1);
 });

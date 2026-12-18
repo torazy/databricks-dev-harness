@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { claudeAssistant, claudeHuman, copilotAssistant, copilotHuman } from './helpers/human-route-fixture.mjs';
 import { blockReasonDigest, markCompacted, readUsage, statusLine, statusLineValues, stopGuidance, endsWithQuestion, DEFAULT_THRESHOLDS, TRANSCRIPT_BYTES_PER_TOKEN } from '../tools/lib/session-usage.mjs';
+import { bindConversation } from '../tools/lib/work-claims.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SESSION = 'b7f3c2a0-1d2e-4f00-9a11-000000000001';
@@ -718,6 +719,8 @@ test('Stop の hook: 案内は systemMessage の 1 つの JSON で返し、止�
   for (const provider of ['claude', 'copilot']) {
     const root = await fixture(t, { tools: true });
     const input = await longConversation(root, { provider });
+    // 決めること 7: hook は会話を渡し、勧め先はその会話が台帳で持つ作業記録だけ。前提としてこの会話を作業記録に結ぶ。
+    await bindConversation(root, { provider, id: SESSION, workSession: 'S-20261207-demo' });
     const result = hook(root, 'stop', { ...input, last_assistant_message: '集計を直しました。' }, { provider });
     assert.equal(result.status, 0, result.stderr);
     const output = JSON.parse(result.stdout.trim());
@@ -734,6 +737,8 @@ test('Stop の hook: 案内は systemMessage の 1 つの JSON で返し、止�
 test('Stop の hook: block の理由がある時は block を優先し案内を出さない。壊れた受領でも止めない', async (t) => {
   const root = await fixture(t, { tools: true });
   const input = await longConversation(root);
+  // 決めること 7: 勧め先は会話が台帳で持つ作業記録だけ。前提としてこの会話を作業記録に結ぶ。
+  await bindConversation(root, { provider: 'claude', id: SESSION, workSession: 'S-20261207-demo' });
   // 英語だけの回答（英単語 25 語以上）は言語の理由で block される。
   const english = 'I have fixed the aggregation logic and updated all of the related tests in the project so that the totals now match the expected values for every region and every month in the report.';
   const blocked = hook(root, 'stop', { ...input, last_assistant_message: english });

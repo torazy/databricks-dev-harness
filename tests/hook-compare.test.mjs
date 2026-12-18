@@ -5,6 +5,8 @@
 // 今の判定は hook と同じ関数 policyDecision（tools/lib/hook-policy.mjs）を同じ process で呼ぶ（全件で hook を起動すると数分かかるため）。
 // 大きさの上限の外は、hook では細かい判定を締め切り付きの worker で走らせ、締め切りを過ぎれば deny にする。ここでは締め切りを外して同じ関数を走らせる
 // （締め切りは deny を足すだけなので、ここで deny なら hook でも deny）。締め切りの経路は tests/hook-gate.test.mjs で hook を起動して確かめる。
+// この比べの外: apply_patch の本文（*** Begin Patch で始まる。JSON でない 1 つの文字列の引数を含む）は、今の hook ではコマンドとして読まないので、
+// 前の hook が本文の中の語で deny にした形が通る（書き込み先の判定は同じ。試験は tests/hook-gate.test.mjs の「apply_patch の本文」）。
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";

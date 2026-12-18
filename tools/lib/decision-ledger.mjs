@@ -384,7 +384,7 @@ async function verifyCandidateQuote(items, quote, env) {
     failed.push(item.id);
     quoteProblem = true;
     problems.push(kind === 'partial'
-      ? `原文が候補 ${item.id} の人の発言の一部だけです（言い換え・要約・文の一部・行の途中から始まる引用・行をまたぐ引用は通りません）`
+      ? `原文が候補 ${item.id} の人の発言の一部だけです（言い換え・要約・文の一部・文の途中から始まる引用・文の途中で終わる引用・間の文を飛ばした引用・行をまたぐ引用は通りません）`
       : `原文が候補 ${item.id} の人の発言に見つかりません（AI の文・道具の結果・差し込みの文・要約は人の発言に数えません）`);
   }
   if (!failed.length && matched) return matched;
@@ -397,7 +397,7 @@ async function verifyCandidateQuote(items, quote, env) {
       ? `照らせなかった候補（${ids}）は --candidate から外し、その候補は別の引用で decision add --candidate <番号> するか、decision skip --candidate ${ids} --reason "…" で片付けてください。`
       : !quoteProblem
         ? `人の言葉を照らせないので台帳には残せません。要らなければ decision skip --candidate ${ids} --reason "…" で片付けてください（人が今の会話で言い直した時は、--candidate を付けずに decision add で残してから skip で片付ける）。`
-        : 'decision pending でその発言を見て、発言の全文か、その中の 1 行（箇条の 1 項目）全体か、文 1 つ全体をそのまま引いてください。',
+        : 'decision pending でその発言を見て、発言の全文か、その中の 1 行（箇条の 1 項目）全体か、文 1 つ全体か、同じ行の中の続いた文のまとまり（最初の文の頭から、最後の文の終わりまで）をそのまま引いてください。',
   };
 }
 

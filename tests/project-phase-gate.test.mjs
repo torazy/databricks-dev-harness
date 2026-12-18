@@ -99,6 +99,9 @@ test("編集ツールの形の違い: MultiEdit・NotebookEdit・Copilot の edi
     ["Copilot edit", "copilot", { toolName: "edit", toolArgs: { path: "apps/sales/src/App.tsx", old_str: "a", new_str: "b" } }, "ask"],
     ["apply_patch・docs と製品の混在", "copilot", { toolName: "apply_patch", toolArgs: { input: "*** Begin Patch\n*** Update File: docs/product/requirements/x.md\n@@\n-a\n+b\n*** Add File: src/new.ts\n+x\n*** End Patch" } }, "ask"],
     ["apply_patch・docs と work だけ", "copilot", { toolName: "apply_patch", toolArgs: { input: "*** Begin Patch\n*** Update File: docs/product/requirements/x.md\n@@\n-a\n+b\n*** Add File: work/sessions/n.md\n+x\n*** End Patch" } }, "none"],
+    // Copilot の apply_patch は本文を JSON でない 1 つの文字列で渡す。本文はコマンドとして読まず、書き込み先だけで同じ判定をする。
+    ["apply_patch・文字列の引数・docs と製品の混在", "copilot", { toolName: "apply_patch", toolArgs: "*** Begin Patch\n*** Update File: docs/product/requirements/x.md\n@@\n-a\n+b\n*** Add File: src/new.ts\n+x\n*** End Patch" }, "ask"],
+    ["apply_patch・文字列の引数・docs だけ（本文に Databricks）", "copilot", { toolName: "apply_patch", toolArgs: "*** Begin Patch\n*** Add File: docs/product/intake/x/outline.json\n+{ \"B-04\": \"Databricks の sales.monthly_sales テーブルを参照する\" }\n*** End Patch" }, "none"],
   ];
   for (const [name, provider, payload, expected] of forms) {
     const result = invoke(root, provider, payload);

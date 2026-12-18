@@ -406,6 +406,33 @@ function sessionState(s, now, subagents) {
   return "stalled";
 }
 
+// ---- 結び付いていない会話 ----
+// board の会話の一覧（Claude Code の記録）と、会話の持ち主の台帳（work-claims.mjs の readClaims の形。呼び手が渡す）に載った Claude Code 以外の
+// 会話（Copilot。ハーネスの CLI か hook を通った物）のうち、どの作業記録にも結び付いていない会話で、最後の UNBOUND_MS に動いた物。
+// 結び付きは会話の id で見る（Copilot は 2 か所の hook を同じ id で走らせ、どちらの provider の項目が持ってもよい）。
+// 返すのは { provider, id（先頭 8 文字）, state, lastSeen } だけ（新しい順、MAX_SESSIONS 件まで）。
+export const UNBOUND_MS = 30 * 60 * 1000;
+export function unboundConversations(ledger, claude, now = Date.now()) {
+  const conversations = isObject(ledger?.conversations) ? Object.values(ledger.conversations).filter(isObject) : [];
+  const holds = (c) => typeof c.workSession === "string" && c.workSession && ledger.sessions?.[c.workSession]?.owner === c.key;
+  const bound = new Set(conversations.filter(holds).map((c) => c.id));
+  const recent = (iso) => { const at = Date.parse(iso ?? ""); return Number.isFinite(at) && now - at <= UNBOUND_MS && at - now <= UNBOUND_MS; };
+  const shortId = (id) => String(id).slice(0, 8);
+  const list = [];
+  const listed = new Set();
+  for (const s of Array.isArray(claude?.sessions) ? claude.sessions : []) {
+    listed.add(s.id);
+    if (!recent(s.updatedAt) || bound.has(s.id)) continue;
+    list.push({ provider: "claude", id: shortId(s.id), state: typeof s.state === "string" ? s.state : "unknown", lastSeen: s.updatedAt });
+  }
+  for (const c of conversations) {
+    if (typeof c.id !== "string" || c.provider === "claude" || listed.has(c.id) || bound.has(c.id) || !recent(c.lastSeen)) continue;
+    listed.add(c.id);
+    list.push({ provider: String(c.provider || "unknown").slice(0, 40), id: shortId(c.id), state: c.state === "responding" ? "responding" : "idle", lastSeen: c.lastSeen });
+  }
+  return list.sort((a, b) => String(b.lastSeen).localeCompare(String(a.lastSeen))).slice(0, MAX_SESSIONS);
+}
+
 // 動作中の数: セッション（active・background）、そのうち裏の実行の数、動作中のサブエージェントの種類ごとの数。
 function runningOf(list) {
   const subagents = { investigator: 0, implementer: 0, reviewer: 0, other: 0 };

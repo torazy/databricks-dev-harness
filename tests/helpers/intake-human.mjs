@@ -2,9 +2,13 @@
 // 一時の案件に合成の会話の記録を書き足し、hook が残す場所の記録を今の時刻で書いてから、
 // answerIntake・approveIntake を --via chat --quote で呼ぶ。期待値（何が通り何が失敗するか）は呼ぶ側の試験のまま。
 // 答えは、直前の AI の文に「Q-NN の案: 答え」の行で見せ、人が 1 回了承した形にする（答えの字面は AI の文の、問いの ID の行にある）。
-import { appendFile, mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { answerIntake, approveIntake } from '../../tools/lib/intake.mjs';
+import { answerIntake, approveIntake, createIntake, expandIntake, setIntakeBrief, setIntakeBriefOutline } from '../../tools/lib/intake.mjs';
+import { createApproval } from '../../tools/lib/approval.mjs';
+import { writeDecisionPage } from '../../tools/lib/decision-page.mjs';
+import { BRIEF_GATE, briefSheet, briefStatus } from '../../tools/lib/intake-brief.mjs';
+import { OUTLINE_ITEM_IDS } from '../../tools/lib/intake-brief-outline.mjs';
 import { claudeAssistant, claudeHuman, writeConversationPointer } from './human-route-fixture.mjs';
 
 let counter = 0;
@@ -55,6 +59,95 @@ export async function answerAsHuman(root, options) {
 // 人が会話で言った承認の言葉で承認する（options は approveIntake と同じ）。
 export async function approveAsHuman(root, options) {
   return approveIntake(root, await humanApprovalOptions(root, options));
+}
+
+// ---- 骨子の段（CLI の入口の intake create の段 2・3 と同じ道） ----
+// 骨子の 1 枚を作った時刻。合成の会話の発言（human-route-fixture の時刻は 2026-12-05 から）より前に置き、頁を見た後の言葉にする。
+export const BRIEF_SHOWN_AT = '2026-12-04T00:00:00.000Z';
+// 骨子の答えの既定（目的・使う人と場面・範囲・データ・成功の姿を人の言葉で記録する。「分からない」の項目は無い）。
+export const BRIEF_ANSWERS = Object.freeze({
+  'B-01': '営業責任者が地域別の売上の落ち込みに早く気づいて手を打てるようにする',
+  'B-02': '営業責任者 3 人が毎週月曜の会議の前に使う',
+  'B-03': '今回は売上を見るだけにして、登録と通知はやらない',
+  'B-04': '売上は販売管理の表にあり、持ち主は営業企画',
+  'B-05': '落ち込んだ地域を会議の前に 5 分で挙げられる',
+});
+
+// CLI の入口と同じく、骨子の段で依頼を作る（依頼の記録と作業記録だけ。要件の正本の組は作らない）。
+export function createBriefIntake(root, options) {
+  return createIntake(root, { ...options, briefStage: true });
+}
+
+// 骨子の項目の答えを、人が会話で言った言葉として記録する（答えは人の発言の字面にある）。options は intake brief set と同じ（id・item・answer・key・ask）。
+export async function setBriefAsHuman(root, options) {
+  counter += 1;
+  const quote = `${options.answer}（骨子の答え ${counter}）`;
+  await appendHumanTurn(root, { quote });
+  return setIntakeBrief(root, { ...options, via: 'chat', quote });
+}
+
+// 依頼の記録（今の中身）を読む。
+export const readIntakeManifest = async (root, id) => JSON.parse(await readFile(join(root, 'docs/product/intake', id, 'intake.json'), 'utf8'));
+
+// 整理した骨子（outline）の既定。今の台帳から作る（AI の整理の役。根拠の行がある項目にだけ、整理した文を置く）。仮定・気になった点は無い。
+export function defaultBriefOutline(manifest) {
+  const status = briefStatus(manifest);
+  const items = {};
+  for (const id of OUTLINE_ITEM_IDS) {
+    const item = status.items.find((entry) => entry.id === id);
+    if (item?.rows.some((row) => row.provenance !== 'agent' && !row.unknown)) items[id] = `${item.label}の整理: ${item.rows.find((row) => row.provenance !== 'agent' && !row.unknown).text}`.slice(0, 380);
+  }
+  // 道具が出す未決の行（台帳の「分からない」の行と、記録の無いデータ・成功の姿）は、open で item（と key）を付けて言い直す（言い直していないと頁を作れない）。
+  const open = status.unknowns.map((entry) => ({ text: `${entry.name}がまだ決まっていない`.slice(0, 190), item: entry.item, ...(entry.key ? { key: entry.key } : {}), ...(entry.ask ? { ask: String(entry.ask).slice(0, 80) } : {}) }));
+  return {
+    headline: `${String(manifest.title).slice(0, 80)}を作る。使う人が、決まった場面で見て、次の手を決められるようにする。`,
+    flow: { who: '依頼した人が挙げた使う人', when: '依頼した人が挙げた場面', sees: '依頼の中身', decides: '次の手' },
+    scope: { in: ['依頼の中身を見られるようにする'], out: [] },
+    ...(Object.keys(items).length ? { items } : {}),
+    ...(open.length ? { open } : {}),
+  };
+}
+
+// 整理した骨子を、依頼の記録のフォルダーの outline.json に書いて記録する（intake brief outline --file と同じ道）。
+export async function recordBriefOutline(root, manifest, outline = null) {
+  const current = await readIntakeManifest(root, manifest.id);
+  const file = `docs/product/intake/${manifest.id}/outline.json`;
+  await writeFile(join(root, file), `${JSON.stringify(outline ?? defaultBriefOutline(current), null, 2)}\n`);
+  return setIntakeBriefOutline(root, { id: manifest.id, file });
+}
+
+// 頁の項目の全部に答える --check（確かめる項目は ok、選ぶ項目は choice の値。既定は 1 つ目の選択肢）。
+export const briefChecks = (page, choice = '1') => page.items.map((item) => `${item.id}=${item.kind === 'choice' ? choice : 'ok'}`);
+
+// 骨子の 1 枚（控えの頁）を作り、その後の人の言葉で骨子の合意を記録する（全部の項目が ○。会話に文で答えた形: --quote と --check）。
+// 整理した骨子（outline）が無い・今の台帳と合わない時は、既定の整理（defaultBriefOutline）を記録してから頁を作る。
+export async function agreeBriefAsHuman(root, manifest, { outline = null, choice = '1' } = {}) {
+  const options = { session: manifest.sessionId, gate: BRIEF_GATE };
+  const current = await readIntakeManifest(root, manifest.id);
+  if (outline || briefSheet(current).problems.length) await recordBriefOutline(root, manifest, outline);
+  const written = await writeDecisionPage(root, options, { now: BRIEF_SHOWN_AT });
+  counter += 1;
+  const quote = `この骨子で合意します（確認 ${counter}）。`;
+  await appendHumanTurn(root, { shown: '骨子の 1 枚を作りました。開いて確かめてください。', quote });
+  return createApproval(root, { ...options, via: 'chat', quote, check: briefChecks(written.page, choice) });
+}
+
+// create → 骨子を記録 → 合意 → expand まで進め、展開の後の依頼の記録を返す。展開の後の文書の組は、内部の createIntake（段 2・3）が
+// 作る物と同じ（00-製品 の 3 節と最初の要求の文書の説明に骨子の文が入り、目的と範囲の問いが閉じている所だけが違う）。
+// answers: 項目 ID → 人の言葉の答え。extra: 追加の行（intake brief set の引数。via: 'agent' の行はそのまま、ほかは人の言葉で記録する）。
+export async function createThroughBrief(root, options, brief = {}) {
+  const created = await createBriefIntake(root, options);
+  return expandBriefIntake(root, created, brief);
+}
+
+// 骨子の段で作った依頼（CLI の intake create --tier 2|3 が作った物。manifest は { id, sessionId } を持つ依頼の記録）を、
+// 骨子を記録 → 合意 → expand まで進め、展開の後の依頼の記録を返す。「intake create が正本の組を作る」前提だった試験が、
+// CLI で作った後にこれを呼んでから、今までと同じ事を確かめる。
+export async function expandBriefIntake(root, manifest, { answers = BRIEF_ANSWERS, extra = [] } = {}) {
+  for (const [item, answer] of Object.entries(answers)) await setBriefAsHuman(root, { id: manifest.id, item, answer });
+  for (const entry of extra) await (entry.via === 'agent' ? setIntakeBrief(root, { id: manifest.id, ...entry }) : setBriefAsHuman(root, { id: manifest.id, ...entry }));
+  await agreeBriefAsHuman(root, manifest);
+  return expandIntake(root, { id: manifest.id });
 }
 
 // ---- 形 3 の雛形を AI が埋めた形にする（雛形の「未確定」の行が残る組は承認しない） ----

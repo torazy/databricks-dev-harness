@@ -768,7 +768,8 @@ test("形 3 の設計の文書は ID ごとの 1 件 1 文書で、文書の決�
   // skill: define-work の設計の段、build-work の凍結と承認の取り直し、mock-ui の画面の文書、update-harness の旧い設計書。
   const define = await read("harness/skills/define-work/SKILL.md");
   const designStage = section(define, "### 形 3 の設計の文書（要件の承認の後）");
-  for (const phrase of ["依頼のたびに設計書を作らない", "`intake create` は設計の文書もテスト仕様も作らない", "`node tools/harness.mjs design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title \"<題>\" [--session <作業記録>]`", "採番はしない", "`designs:`", "`node tools/harness.mjs testspec draft --id REQ-NN`", "要求の文書の `機能` で同じ機能に結ぶ（21 の行は足さない）"]) assert.ok(designStage.includes(phrase), `define-work の設計の段: ${phrase}`);
+  // intake create（段 2・3）は依頼の記録と作業記録だけを作り、骨子の合意の後の intake expand が要件の正本の組を作る。どちらも ID ごとの設計の文書とテスト仕様は作らない。
+  for (const phrase of ["依頼のたびに設計書を作らない", "`intake create`（段 2・3）が作るのは依頼の記録と作業記録だけ。", "骨子の合意の後の `intake expand` が、要件の正本の組・最初の要求の文書・ベンチマーク・実行計画と、製品に 1 つの文書（全体設計・データ設計・環境設計・運用手順。無い時だけ）を作る。", "どちらも ID ごとの設計の文書とテスト仕様は作らない。", "作るものの決定（`intake approve`）が固定するのは要件とベンチマークだけ。", "`node tools/harness.mjs design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title \"<題>\" [--session <作業記録>]`", "採番はしない", "`designs:`", "`node tools/harness.mjs testspec draft --id REQ-NN`", "要求の文書の `機能` で同じ機能に結ぶ（21 の行は足さない）"]) assert.ok(designStage.includes(phrase), `define-work の設計の段: ${phrase}`);
   assert.match(define, /要求 → 機能は要求の文書の front matter の `機能` に[^\n]*21 の機能の行に要求の列を持たない/);
   const build = await read("harness/skills/build-work/SKILL.md");
   assert.match(build, /審判の検査のファイル（`checks\[\]\.files`）は、作業記録が終わった後も凍結が続く。後の依頼は、同じ機能を扱う時でも先の依頼の試験のファイルに書き足さず、新しい試験のファイルを作って自分の審判に登録する。/);
@@ -1140,8 +1141,8 @@ test("define-work に形 3 の要件定義の節があり、工程 1〜8・画�
   assert.ok(section, "define-work: 形 3 の要件定義の節がある");
   assert.match(section, /^### 工程（要件で言う段 1〜8。依頼の大きさの段とは別）$/m);
   assert.match(section, /^### 人が画面で答える$/m);
-  // 工程 1〜8 は「- 工程 N 名前:」の箇条で、要件の段の名前の順に並ぶ。
-  const names = ["依頼", "候補の全体", "聞き取り", "書くたびの検査", "批評", "試作と文書の分け", "承認", "承認の後の変更"];
+  // 工程 1〜8 は「- 工程 N 名前:」の箇条で、要件の段の名前の順に並ぶ（番号は変えず、工程 1 は「依頼と骨子」）。
+  const names = ["依頼と骨子", "候補の全体", "聞き取り", "書くたびの検査", "批評", "試作と文書の分け", "承認", "承認の後の変更"];
   assert.deepEqual(section.split("\n").filter(line => /^- 工程 \d /.test(line)).map(line => line.match(/^- 工程 (\d) ([^:]+):/)?.slice(1).join(" ")), names.map((name, index) => `${index + 1} ${name}`));
   // 段 1 は形 3 を使わず、段 2・3 は --tier で作る。
   assert.match(section, /段 1 は小さな修正[^\n]*形 3 を使わない/);
@@ -1160,16 +1161,19 @@ test("define-work に形 3 の要件定義の節があり、工程 1〜8・画�
   assert.match(change, /`docs\/product\/requirements\/変更\/NNNN-<題>\.md`[^\n]*`part: 変更`[^\n]*`## 依頼の原文`・`## 何を変えるか`・`## 触れる ID`/);
   assert.match(change, /`表示\/取り出し-<まとまり>\.md`/);
   assert.match(change, /承認済みの決定と新しい依頼が食い違ったら、依頼を古い決定に黙って合わせず、止まって、どちらを変えるか人に聞く/);
-  // 画面で答える節: 画面の作り方・渡し方（主の道と控えの道）・取り込んだ後の反映と点検。会話で重い問いに答えさせない。
+  // 画面で答える節: 画面の作り方・渡し方（主の道と控えの道）・取り込んだ後の反映と点検。
+  // 骨子の問いだけは会話で聞いてよく、骨子の合意と展開の後の問いは画面で行う。展開の後の重い問いは会話で答えさせない（止めは残す）。
   const screen = section.split(/^### 人が画面で答える$/m)[1] ?? "";
   for (const heading of ["- 画面の作り方:", "- 渡し方（主の道）:", "- 渡し方（控えの道）:", "- 取り込んだ後の反映と点検:"]) assert.ok(screen.includes(heading), `画面で答える節: ${heading}`);
-  assert.match(screen, /会話で重い問いに答えさせない/);
+  const keep = screen.split("\n").find(line => line.startsWith("- 守ること:")) ?? "";
+  assert.ok(keep.includes("骨子の問いは会話で聞いてよく、骨子の合意と、展開の後の問いは画面で行う。展開の後の重い問いは会話で答えさせない。会話で聞いた答えも、画面で本人に確かめてから正にする"), "画面で答える節の守ること");
   assert.match(screen, /書き出しや受領を AI が作らない/);
   // 形 2 の手で写す指示は残し、形 3 では取り込みの CLI が回答の記録へ足すと続ける。
   assert.match(define, /`intake answer` は回答を[^\n]*質問台帳[^\n]*本文の該当箇所[^\n]*書き換えて反映[^\n]*形 3 の要件では、人の答えは取り込みの CLI（`requirements import`）が回答の記録へ足し/);
   // --tier の案内は define-work だけが持つ。orchestrate-work は段 1 の依頼でも読むので、形 3 の話を足さない（段 1 の手順の案内の字数を増やさない）。
   const orchestrate = await read("harness/skills/orchestrate-work/SKILL.md");
-  assert.match(orchestrate, /intake create --title "\.\.\." --summary "\.\.\."` で要件の問いを出して答えを待つ。問いを出したらそのターンを終え/);
+  const entry = orchestrate.split("\n").find(line => line.startsWith("- 新しい製品・機能のざっくりした依頼:")) ?? "";
+  assert.match(entry, /`define-work` で要件の問いを出して答えを待つ（依頼は 1 行でよい）。[^\n]*依頼の記録は `node tools\/harness\.mjs intake create --title "\.\.\." --summary "\.\.\."` で作り[^\n]*問いを出したらそのターンを終え/);
   assert.doesNotMatch(orchestrate, /--tier|形 3|doc_format/);
   // 生成物（Claude Code・Copilot 用の写し）も同じ節を持つ。
   for (const path of [".claude/skills/define-work/SKILL.md", ".github/skills/define-work/SKILL.md"]) {
@@ -1188,13 +1192,17 @@ test("define-work・orchestrate-work・build-work・AGENTS.md・Copilot の入�
     assert.match(text, /そのターンを終え/, `${path}: 問いを出したらターンを終える`);
     assert.match(text, /答えの前に[^\n]*機能設計・画面設計・テスト仕様/, `${path}: 答えの前に設計の中身を書かない`);
   }
-  // define-work は手順 4 と形 3 の工程 3 の両方に書き、設計の雛形はそのまま、要件の正本の組の雛形の行は回答の画面を渡す前に埋めると書く。
+  // define-work は手順 4 と形 3 の工程 3 の両方に書き、設計の雛形はそのまま、要件の正本の組の雛形の行は（骨子の合意と展開の後）回答の画面を渡す前に埋めると書く。
+  // 止まる所は 2 つ（骨子の問いを会話に出した時・回答の画面を渡した時）。
   const define = await read("harness/skills/define-work/SKILL.md");
   const step4 = define.split(/^4\. /m)[1].split(/^5\. /m)[0];
-  const fillBracket = "（機能設計・画面設計・テスト仕様の雛形はそのまま。要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋め、`requirements check` の AI が埋める物を 0 件にする）";
-  assert.ok(step4.includes(`問いを出したら（回答の画面を渡したら）そのターンを終える。答えの前に、機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`), "define-work 手順 4 の括弧");
+  const fillBracket = "（機能設計・画面設計・テスト仕様の雛形はそのまま。要件の正本の組の雛形の行は、骨子の合意と展開の後、回答の画面を渡す前に AI の案で埋め、`requirements check` の AI が埋める物を 0 件にする）";
+  const stopSentence = `問いを出したら（骨子の問いを会話に出したら・回答の画面を渡したら）そのターンを終える。答えの前に、機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`;
+  assert.ok(step4.includes(stopSentence), "define-work 手順 4 の括弧");
+  assert.ok(step4.includes("骨子の合意の前は、要件の正本の組・設計の文書・実行計画を書かない。"), "define-work 手順 4: 骨子の合意の前に書かない");
   const process3 = define.split("\n").find(line => line.startsWith("- 工程 3 聞き取り:")) ?? "";
-  assert.ok(process3.includes(`問いを出したら（回答の画面を渡したら）そのターンを終える。答えの前に、機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`), "define-work 工程 3 の括弧");
+  assert.ok(process3.includes(stopSentence), "define-work 工程 3 の括弧");
+  for (const path of ["harness/skills/define-work/SKILL.md", "harness/skills/orchestrate-work/SKILL.md"]) assert.ok(!(await read(path)).includes("要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋め、"), `${path}: 骨子の合意の無い前の括弧が残らない`);
   assert.ok((await read("harness/skills/orchestrate-work/SKILL.md")).includes(`答えの前に機能設計・画面設計・テスト仕様・審判の中身を書かない${fillBracket}`), "orchestrate-work の括弧");
   for (const path of ["harness/skills/define-work/SKILL.md", "harness/skills/orchestrate-work/SKILL.md"]) assert.doesNotMatch(await read(path), /`intake create` が作る雛形はそのまま/, `${path}: 前の括弧が残らない`);
   // 工程 7（承認）も、人に聞く物と、回答の画面を渡す前に AI が埋める物を分けて書く（止める物をまとめて「AI が埋めない」と書かない）。
@@ -1203,7 +1211,7 @@ test("define-work・orchestrate-work・build-work・AGENTS.md・Copilot の入�
   assert.ok(!process7.includes("止める物を AI が埋めず"), "define-work 工程 7 に前の文が残らない");
   // 常に読まれる入口（AGENTS.md・Copilot の入口）にも、回答の画面を渡す前に雛形を埋める 1 句。
   for (const path of ["AGENTS.md", ".github/copilot-instructions.md"]) {
-    assert.ok((await read(path)).includes("要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋める（`requirements check` の AI が埋める物を 0 件にする）。"), `${path}: 雛形を埋めてから渡す`);
+    assert.ok((await read(path)).includes("骨子の合意と展開の後、要件の正本の組の雛形の行は、回答の画面を渡す前に AI の案で埋める（`requirements check` の AI が埋める物を 0 件にする）。"), `${path}: 骨子の合意と展開の後に、雛形を埋めてから渡す`);
   }
   // 問いを減らす向きではなく、落とさず負荷を下げる向きの文。いつ画面で聞くかの基準（未決 3 件以上・重い問い・見比べる物）。
   for (const text of [step4, process3]) assert.match(text, /軽い問いに仮の答え（おすすめ）を置く・重い順に並べる・回を分ける、で下げる/);
@@ -1227,6 +1235,218 @@ test("define-work・orchestrate-work・build-work・AGENTS.md・Copilot の入�
       for (const pattern of reducing) assert.doesNotMatch(copy, pattern, `${provider}: ${skill}: ${pattern}`);
     }
   }
+});
+
+// 新しい製品の要件定義は、骨子を人と決めてから文書にする: 手順・入口の文・hook の案内・調査の索引の文が同じ順を書き、
+// 先に全部書かせる元の文（「聞く前に…全部書き出す」）と、会話で聞く道を閉じる元の文（「必ず画面で聞く」）が残っていない。
+test("define-work・orchestrate-work・AGENTS.md・Copilot の入口・hook の案内・調査の索引の文は、言い直しと問いで止まる → 答えを記録 → 骨子の合意 → 展開 → 残りを埋めて回答の画面の順を書き、聞く前に全部書き出す・必ず画面で聞くの元の文を持たない", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  const order = "言い直しと問いで止まる → 答えを記録 → 骨子の合意 → 展開 → 残りを埋めて回答の画面";
+  const chatThenScreen = "骨子の問いは会話で聞いてよく、骨子の合意と、展開の後の問いは画面で行う";
+  for (const path of ["harness/skills/define-work/SKILL.md", "harness/skills/orchestrate-work/SKILL.md", "AGENTS.md", ".github/copilot-instructions.md", "docs/harness/operations/OPERATING_MODEL.md"]) {
+    const text = await read(path);
+    assert.ok(text.includes(order), `${path}: 順`);
+    assert.ok(text.includes(chatThenScreen), `${path}: 骨子の問いは会話、合意と展開の後の問いは画面`);
+  }
+  // 常に読まれる入口: 1 行の依頼でよく、最初の応答は言い直しと 3〜5 問で止まり、想像で埋めず、要件の文書はまだ書かない。合意の後に道具が文書を作る。
+  for (const path of ["AGENTS.md", ".github/copilot-instructions.md"]) {
+    const text = await read(path);
+    for (const phrase of ["依頼は 1 行でよい。", "最初の応答は依頼の言い直しと 3〜5 問を会話に出してそのターンを終える。", "人しか知らないこと（目的・使う人・範囲）を想像で埋めず、要件の文書はまだ書かない。", "人の答えを骨子の台帳に記録し、骨子の 1 枚で人が合意してから、道具が要件の文書を作る。"]) assert.ok(text.includes(phrase), `${path}: ${phrase}`);
+  }
+  // orchestrate-work: 入口の 1 項に、最初の応答と、要件のとおりのコマンドの名前。
+  const entry = (await read("harness/skills/orchestrate-work/SKILL.md")).split("\n").find(line => line.startsWith("- 新しい製品・機能のざっくりした依頼:")) ?? "";
+  for (const phrase of ["最初の応答は、依頼の言い直しと 3〜5 問を会話に出してそのターンを終える（要件の文書はまだ書かない）。", "`intake brief set`", "`approval page --gate brief`", "`intake expand`", "項目は `B-01`〜`B-07`。台帳は `intake brief show --id <依頼>` で読む", "展開の前は `intake answer`・`intake question add` を使わない。",
+    // 骨子の 1 枚の作り直し: 人の言葉は根拠、AI の整理は intake brief outline、頁を作ったら出力の tell を伝えて止まり、貼られた答えは --from-reply で取り込む。
+    "人の言葉を根拠として `intake brief set` で記録し", "AI が整理した骨子を `intake brief outline` で入れ", "出力の `tell` の文を伝えて止まる", "`approval create --gate brief --via chat --from-reply` で取り込み", "（会話に ○ × を書いてもらわない）"]) assert.ok(entry.includes(phrase), `orchestrate-work: ${phrase}`);
+  // define-work: 手順 1・4、description、骨子の段の節。
+  const define = await read("harness/skills/define-work/SKILL.md");
+  assert.match(define, /^description: [^\n]*まず言い直しと少数の問いを会話に出して骨子を人と決めてから文書にする/m);
+  assert.match(define, /^1\. [^\n]*資料に無いことを想像で埋めない。人しか知らないこと（目的・使う人と場面・範囲）は、まず聞く。$/m);
+  const step4 = define.split(/^4\. /m)[1].split(/^5\. /m)[0];
+  assert.ok(step4.includes(`新しい製品・新しいまとまりの依頼（段 2・3）は骨子の段から始める（下の「骨子の段」）。${chatThenScreen}`), "define-work 手順 4");
+  const briefStart = define.search(/^### 骨子の段（[^\n]*$/m);
+  assert.ok(briefStart >= 0, "define-work: 骨子の段の節がある");
+  const brief = define.slice(briefStart).split(/^### 工程（/m)[0];
+  assert.ok(briefStart < define.search(/^### 工程（/m), "骨子の段は工程の前にある");
+  for (const phrase of [
+    // 入口と止め
+    "依頼は 1 行でよい。", "想像で埋めず、まず聞く。", "骨子の合意の前は、要件の正本の組・設計の文書・実行計画を書かない", "段 1 の依頼と形 2 の案件は骨子の段を通らない。",
+    // 最初の応答の 3 つ
+    "次の 3 つだけを会話に書いてそのターンを終える。道具を打つ前に書いてよい", "  - 言い直し: 依頼から分かったこと（人の言葉と資料から）と、分からないこと。", "  - 最初の問い: 3〜5 問。答えで作る物が変わり、資料に答えが無いことだけを聞く。",
+    "  - 答え方: 番号で短く答えてよいこと、「分からない」「ほかの人に聞く」も答えになること、「ここまでで進めて」と言えること。",
+    // 問いの形
+    "1 問目は目的と判断の開いた問いにし、選択肢・おすすめ・例文を付けない", "使う人と場面、依頼の語の意味", "データの場所と持ち主、今回やらないことを聞く。", "AI の案を「例」として付けてよい。案には「どれでもない」「分からない」を必ず添え、おすすめの印と既定の選択を付けない。",
+    "2 往復目からは、前の答えに積む問いを 1〜3 問にする。問いの往復は 3 回までにし、残った物は未決として骨子に載せる。",
+    // 答えの記録（人の言葉は根拠。主の例は答えのファイルの形で、人の答えの文をコマンドの行に載せない。quote だけの行が主で、
+    // 答えの文を引用と別に持つ形は「分からない」と案への了承の時だけ。旗の形は「1 件だけの時」の控え）
+    "答えを JSON のファイル（`docs/product/intake/<依頼>/answers.json`）に書き、`node tools/harness.mjs intake brief set --id <依頼> --file docs/product/intake/<依頼>/answers.json` で記録する（何件でも 1 回。全部の行が通った時だけ記録され、記録の後に道具がファイルを消す。断られた時は、ファイルを直して同じコマンドを打ち直す）。",
+    "形の例: `{ \"rows\": [ { \"item\": \"B-04\", \"quote\": \"人の言葉そのまま\" }, ",
+    "`quote` だけの行は、引用の文がそのまま根拠になる。整理した文はここに書かず、下の「整理した骨子」に書く。",
+    "答えの文を引用と別に持つ時（「分からない」と、AI の案への了承）だけ、行に `answer` を足す。",
+    "1 件だけの時は `node tools/harness.mjs intake brief set --id <依頼> --item <項目> --via chat --quote \"人の言葉そのまま\"` でもよい（旗の形。", "`--via agent --source <パス>`", "AI の補いは人の言葉に数えない", "台帳は道具だけが書く。", "`intake brief show`",
+    // 記録の書き方の 4 つ（変数や関数の書き方の説明は持たない）
+    "  - 答えのファイルは編集の道具（Write・create など）で書く。Bash のヒアドキュメントで書かない（承認の問いになる）。", "  - 人の言葉は削らず、言い換えない（人の言葉が欠けると、骨子と要件から事実が欠ける）。",
+    "  - 出力の `notQuoted`（人の発言のうち、どの行にも引いていない文）を読んで、落とした答えが無いか確かめる。", "  - `notQuoted` の文を作業記録やほかのファイルに写さない。",
+    // 実物の CLI の形: 項目の ID、「分からない」の書き方、行を分ける key、消し方、AI の案の見せ方、展開の前に使わないコマンド
+    "項目は `B-01`〜`B-07`（下の 7 項目の順。名前でも指定できる）。", "「分からない」は `answer` に「分からない」か「未定」と書き、聞く相手を `ask` で添える。", "言葉の意味（B-06）と仮定と未決（B-07）は `key`（語・題）で行を分ける。",
+    "`intake brief remove --id <依頼> --item <項目>`", "1 行ずつ「B-04 の案: 答えの文」の形で見せる", "展開の前は `intake answer`・`intake question add` を使わない（断られる）。", "`intake brief show --id <依頼>` の台帳を読んで続ける。",
+    // 骨子の 7 項目と進める条件
+    "目的（誰が、どの判断・業務を、今よりどう良くするか。困った具体の場面）", "使う人と場面（役割・人数、何をきっかけに、どの頻度で）", "範囲（今回やること・やらないこと）", "データ（何のデータか、どこにあるか、持ち主。無い時は見本で始めるか）",
+    "成功の姿（何がどう変われば使えると言えるか）", "言葉の意味（依頼の中の曖昧な語）", "仮定と未決（AI が置いた仮定、まだ決まっていないことと誰に聞くか）",
+    "目的・使う人と場面・範囲は、人の言葉か資料の出どころが無いと合意へ進めない（AI の補いだけの時は聞く）。", "`30-未決` の行（承認を止める）", "機能の一覧・画面の詳細・非機能の細目は骨子に載せない。",
+    // 資料が濃い時
+    "薄いか濃いかを AI が判定しない。`intake brief show` の「出どころの無い項目」に従い", "0〜2 問になることがある", "その時も骨子の合意は省かない。",
+    // 骨子の合意と展開
+    "`node tools/harness.mjs approval page --session <作業記録> --gate brief --write` が台帳から骨子の 1 枚を作る（AI が HTML を書かない）。", "人は項目ごとに ○ × ？ を付け、全体の合意を 1 回押す", "頁を作る時と合意を記録する時に、道具が台帳の人の言葉の行を会話の記録で照らし直す", "目的と範囲の問い（Q-01・Q-02）は骨子の合意で閉じるので、回答の画面で聞き直さない。",
+    // 骨子の位置づけと流れ（骨子の 1 枚の作り直し）: 写しではなく AI の整理。人は頁の中で選び、まとめた文を会話に 1 回貼る。
+    "骨子は、かなり初期の「やることの確認」。細かい要件は、合意の後に回答の画面で確かめる。", "骨子の 1 枚は人の答えの写しではなく、AI が「こう受け取った」を整理して、人と話を合わせる 1 枚にする。",
+    "  4. 人が頁の中で ○ × ？ と選択肢を選び、「答えをまとめる」でできた文をコピーして、会話に 1 回貼る。", "  5. AI は `approval create --session <作業記録> --gate brief --via chat --from-reply` を打つ（貼られた文は道具が読む）。",
+    // 整理した骨子: 置き場とコマンド、写さない、言っていない事は assumptions、気になった点、あら絵、整理と根拠のそろえ方（gaps）、打ち直し
+    "`node tools/harness.mjs intake brief outline --id <依頼> --file docs/product/intake/<依頼>/outline.json` で台帳に入れる", "頁の項目の一覧 `pageItems`、足りない物 `gaps` は `intake brief outline --id <依頼> --show` で読む",
+    "直す時は、ファイルを直して同じコマンドを打ち直す（ファイルを直しただけでは台帳は変わらない）。", "整理した骨子の文は AI の整理で、人の言葉には数えない。",
+    "  - 写さない。人の言葉は根拠で、整理した骨子はその受け取りのまとめ。", "  - 人が言っていない事を整理の文に混ぜない。言っていない事は全部 `assumptions`（AI が置いた仮定）に、置いた理由（`why`）を付けて出す。",
+    "`items` に書けるのは、根拠の行（人の言葉・資料）が台帳にある項目だけ。根拠の行が無い項目の整理した文があると、骨子の 1 枚を作れない（人が言っていない事は `assumptions` へ出す。",
+    "逆に、根拠の行がある項目（「分からない」の行だけの項目は除く）の整理した文が無い時も作れない。足りない物は `intake brief outline` の出力の `gaps` に出るので、空になるまで直す。",
+    "`concerns`（AI が気になった点）に 1〜3 件出す。無理に作らず、無ければ出さない。", "`sketch`（画面のあら絵）は話を合わせるための絵で、画面の設計ではない。小さな表にし、数字は架空と `note` に書く。",
+    "必須は `headline`・`flow` の 4 つ・`scope.in` の 1 件以上。", "答えの ID（`S-01` ひとこと・`S-02` あら絵・`A-01`… 仮定・`C-01`… 気になった点）は道具が並びの順に振る。",
+    // 骨子の 1 枚を渡す: 人に伝える文は道具の出力の tell（skill に同じ文を持たない）。会話に ○ × を書いてもらわない。
+    "整理した骨子の必須の物が無い時と、`gaps` が残る時は、頁を作らずに断る（人の言葉の写しだけの頁は作らない）。", "出力の `tell`（人に伝える文。頁の場所・答え方・かなり初期の「やることの確認」であることの 3 つが入っている）をそのまま会話に書いてそのターンを終える。",
+    "頼む操作はこの 1 通りだけにし、ほかの答え方を並べない。会話に ○ × を書いてもらわない。頁の中身を会話に写さない。",
+    // 貼られた答えの取り込み: --from-reply と出力の読み方
+    "`node tools/harness.mjs approval create --session <作業記録> --gate brief --via chat --from-reply` を打つ。", "AI は ○ × を書き写さず、`--quote`・`--check` を付けない（AI が書いた同じ形の文では合意にならない）。",
+    "出力は JSON で、`agreed` が true なら合意が記録されている。false の時は、`revise`（× か ？ の項目と直しの文）を直して見せ直し、`unanswered`（答えていない項目）だけの時は直さずに、同じ頁で選び直して貼り直してもらう（AI が代わりに選ばない）。どちらの時も次の手は `next` に出る。",
+    "版が違うと断られた時も、骨子の 1 枚を作り直して見せ直す（頁を作る前の発言と、前の版の答えは使えない）。",
+    // 人が伝えた × や直しを、合意のまま通り抜けさせない: ○ に添えた直しの文・足した文は合意にしない、合意の後の貼り直しは前の合意を取り消す、
+    // 貼られた答えがある時は言葉の道（--quote・--check）で記録できない。
+    "○ の項目の直しの欄に文がある時と、人が答えの文の前後や行の間に文を足した時も、合意にならない（○ に添えた文や足した文は、合意の後どこにも入らないため。気になった点の補足は合意を止めず、選んだ答えと一緒に記録される）。",
+    "`revise` には ○ なのに直しの文がある項目も出て、人が足した文は `otherLines` に出るので、どちらも整理した骨子に反映して見せ直す（足された文を AI が削って合意にしない）。",
+    "合意の後に、人が同じ頁へ合意でない答えを貼り直した時は、前の合意は取り消され（出力の `revoked`。`intake expand` は断る）、直して見せ直す。",
+    "人が頁の答えの文（「骨子の確認の答え（」で始まる文）を貼っている時は、この形では記録できない（照合した発言か、それより新しい人の発言に貼られた答えがあると断られる。`--from-reply` で取り込む。貼られた答えの 1 行を合意の言葉として引かない）。",
+    "board でも、○ の項目か全体に書き添えがあると合意にならない（直しは × で差し戻してもらう）。", "合意が取り消されている時も断る。",
+    // 整理の書き方: 台帳の「分からない」の行の言い直し（open の item・key）、頁の答えの文の形を壊す文と見えない字は断られる、tell の頁の場所は絶対パス
+    // （道具が出す未決の行は必ず言い直す。言い直していないと頁を作れない）
+    "道具が出す未決の行（台帳に「分からない」と記録した行と、まだ聞いていないデータ B-04・成功の姿 B-05）は、必ず `open` で言い直す。その 1 件に `item`（台帳の項目の ID。言葉の意味 B-06・仮定と未決 B-07 は `key` に行の語・題も）を付けて、何が決まっていないかを人が読める文で書く",
+    "言い直していない行があると頁を作れない（`gaps` に、足す形と一緒に 1 行ずつ出る。言い直しが要る行は `intake brief outline --id <依頼> --show` の `restate` にもある）。`item` を付けずに同じ事を書くと、同じ問いが 2 回出る。当たる未決の行が台帳に無い `item`・`key` は断られる",
+    "仮定の文・気になった点の問い・選択肢の文に「骨子の確認の答え」（頁の答えの文の見出しの字）がある時も断られるので、言い換える。",
+    // 足した文つきの全部 ○ の貼り直しも取り消す。board の差し戻しの後・読めない貼り付けの後は、言葉で合意にしない。
+    "合意と同じ答え（全部 ○・合意の行つき）に文を足して貼り直した時も、前の合意は取り消される（道具は、足した文があいさつか直しかを見分けない）。",
+    "board で差し戻された後は、差し戻しより後に貼られた全部 ○ の答えか、board での答え直しだけが合意になる（差し戻しの前後の人の言葉と、差し戻しより前に貼られた答えでは合意にならない）。",
+    "今の頁を作った後の一番新しい貼り付けを今の版の答えとして読めない時（見出しの字が欠けた・版の字が違う）も、`--from-reply` と言葉の道の両方が断るので、頁でまとめた文を書き換えずに貼り直してもらう。",
+    "字数は改行を数えない。`concerns` の選択肢の文には「 / 」（空白・斜線・空白。頁の答えの文の区切り）と「（未回答）」を使えず、同じ気になった点の中で同じ文を重ねられない。サロゲートの片割れ・制御文字・ゼロ幅の字・向きを変える字のある文も断られる。",
+    "`tell` の頁の場所は、人がそのままブラウザーで開ける絶対パスで書かれている（出力の `path` は案件の根からの相対パス）。",
+    // 会話に文で答えてきた時: 項目の一覧は --show の pageItems で読み、確かめる項目は ok、気になった点は選んだ選択肢の番号
+    "`intake brief outline --id <依頼> --show` の `pageItems` で頁の項目の一覧を読み", "`approval create --session <作業記録> --gate brief --via chat --quote \"人の合意の言葉そのまま\" --check <項目ID>=<答え>`",
+    "`--check` は `pageItems` の項目ごとに 1 つで、確かめる項目（S・B・A）は `ok`、気になった点（C）は選んだ選択肢の番号（`pageItems` の `choices` の `value`。", "例 `--check S-01=ok --check B-02=ok --check B-03=ok --check B-01=ok --check A-01=ok --check C-01=2`",
+    "項目は骨子ごとに違う（`S-02` はあら絵がある時だけ、`B-04`〜`B-07` は根拠と整理した文がある時だけ、`A`・`C` は仮定と気になった点の数だけ。台帳の「AI の補い」の行も仮定に数える）。",
+    // 展開: 人が確かめた整理した文・○ の仮定・選んだ答えが入り、聞き直さない
+    "人が ○ を付けた AI が置いた仮定は確かめた前提として、AI が気になった点で人が選んだ答えは決まったこととして入る",
+    "× か ？ があれば合意にならないので、直して見せ直す。", "合意の後に台帳を変えると合意は古くなり、取り直す。", "この 1 枚で本人が確かめた時に正になる。",
+    "`node tools/harness.mjs intake expand --id <依頼>` が要件の正本の組を作る（有効な合意が無い・古い時は断る）。", "合意した骨子の文が入るので、AI が書き換えない。", "骨子で「分からない」とした項目は未決の行になる。",
+    // 無人の実行
+    "無人の実行（駆動役・ループ）は会話の答えを引けないので、骨子の合意の無い依頼では人の関門で止まる。",
+  ]) assert.ok(brief.includes(phrase), `define-work の骨子の段: ${phrase}`);
+  // 今の道具で通らない前の例（B-01〜B-07 の全部に ok を並べる形）が、手順とコマンド一覧に残っていない。
+  const cliReference = await read("docs/harness/operations/CLI_REFERENCE.md");
+  for (const [name, text] of [["define-work の骨子の段", brief], ["CLI_REFERENCE", cliReference]]) {
+    assert.doesNotMatch(text, /--check B-01=ok … --check B-07=ok/, `${name}: 前の --check の例（B-01〜B-07 を並べる形）が残っていない`);
+    assert.doesNotMatch(text, /B-01 は ○/, `${name}: 会話に ○ × を書いてもらう形が残っていない`);
+  }
+  // 人に伝える文は道具の出力の tell が持ち、手順に同じ文を持たない（同じ文を 2 か所に持たない）。tell には、頁の場所・答え方・位置づけの 3 つがある。
+  const cliEntry = await read("tools/harness.mjs");
+  const tellSentences = ["骨子の 1 枚を作りました。次のファイルをブラウザーで開いてください: ", "頁の中で項目ごとに選び、一番下の「答えをまとめる」と「コピー」を押して、できた文（1 行）をそのままこの会話に貼ってください。", "これは、かなり初期の「やることの確認」です。合意の後に、細かい要件を、選んで答える画面で確かめます。"];
+  for (const sentence of tellSentences) {
+    assert.ok(cliEntry.includes(sentence), `approval page --gate brief --write の出力の tell: ${sentence}`);
+    assert.ok(!define.includes(sentence), `define-work は tell と同じ文を持たない: ${sentence}`);
+  }
+  // コマンド一覧（CLI_REFERENCE）の骨子の段も、同じ欄・同じ出力・同じ --check の形を書く。
+  const cliLine = prefix => cliReference.split("\n").find(line => line.startsWith(prefix)) ?? "";
+  for (const phrase of ["`items`（`B-01`・`B-04`・`B-05`・`B-06` の整理した文。人が言った前提を `B-07` に根拠として記録した時は `B-07` も）", "出力の `gaps`（足りない物）",
+    "`intake brief outline --id ID --show` は、今の整理した骨子、頁の項目の一覧（`pageItems`。答えの ID・名前・選ぶ項目の選択肢の番号）、足りない物（`gaps`）、形と上限を出します。"]) assert.ok(cliLine("- `intake brief outline --id ID --file <JSON のパス>`:").includes(phrase), `CLI_REFERENCE の intake brief outline: ${phrase}`);
+  for (const phrase of ["出力の `path` が頁の場所、`tell` が人にそのまま伝える文（頁の場所・答え方・かなり初期の「やることの確認」であること）、`next` がその後の手です。", "人の言葉の写しだけの頁は作りません"]) assert.ok(cliLine("- `approval page --session ID --gate brief --write`:").includes(phrase), `CLI_REFERENCE の approval page --gate brief: ${phrase}`);
+  for (const phrase of ["`approval create --session ID --gate brief --via chat --from-reply`", "AI は ○ × を書き写しません", "出力は JSON で、`agreed`（合意を記録したか）と `next`（次の手）を持ち、合意にならなかった時は `revise`（× か ？ の項目と直しの文）と `unanswered`（答えていない項目）も持ちます。",
+    "`approval create --session ID --gate brief --via chat --quote \"人の合意の言葉そのまま\" --check 項目ID=答え`", "`intake brief outline --id ID --show` の `pageItems`", "気になった点（C）は選んだ選択肢の番号", "例 `--check S-01=ok --check B-02=ok --check B-03=ok --check B-01=ok --check A-01=ok --check C-01=2`"]) assert.ok(cliLine("- 骨子の合意の記録:").includes(phrase), `CLI_REFERENCE の骨子の合意の記録: ${phrase}`);
+  // コマンド一覧にも、合意のまま通り抜けさせない決まり（○ に添えた直しの文・足した文・合意の後の貼り直し・貼られた答えがある時の言葉の道）と、
+  // 整理した骨子の形の断り・open の item・tell の絶対パスを書く。
+  for (const phrase of ["`open`（まだ決まっていないこと。`text` と聞く相手 `ask`。道具が出す未決の行（台帳に「分からない」と記録した行と、まだ聞いていないデータ `B-04`・成功の姿 `B-05`）は、必ず `open` で言い直します。その 1 件に `item`（台帳の項目の ID。B-06・B-07 は `key` に行の語・題も）を付けます。",
+    "言い直していない行がある間は、出力の `gaps` に、足す形（例 `{ \"item\": \"B-05\", \"text\": \"何が決まっていないか\", \"ask\": \"誰に聞くか\" }`）と一緒に 1 行ずつ出て、骨子の 1 枚は作れません（`item` を付けずに同じ事を書くと、同じ問いが 2 回出るためです）。当たる未決の行が台帳に無い `item`・`key` は断ります",
+    "言い直しが要る行は `restate`（`item`・`key`・道具の行の文 `toolText`・`open` に足す形 `add`）に出ます", "仮定の `text`・気になった点の `question`・選択肢の `label` に「骨子の確認の答え」（頁の答えの文の見出しの字）がある時も、どの欄かを言って断ります",
+    "字数は改行を数えません。", "「 / 」（空白・斜線・空白。頁の答えの文で答えと補足を分ける区切り）を含む物、「（未回答）」と同じ物、道具が足す「分からない・ほかの人に聞く」と同じ物、同じ気になった点の中で重なる物は断ります", "サロゲートの片割れ・制御文字・ゼロ幅の字・向きを変える字（U+202E など）のある文も、どの欄かを言って断ります。"]) assert.ok(cliLine("- `intake brief outline --id ID --file <JSON のパス>`:").includes(phrase), `CLI_REFERENCE の intake brief outline: ${phrase}`);
+  for (const phrase of ["`path` は案件の根からの相対パスで、`tell` の中の頁の場所は、人がそのままブラウザーで開ける絶対パスです。", "○ の項目に直しを書いた時は合意の行を付けず、AI が反映して見せ直すと頁に出します。"]) assert.ok(cliLine("- `approval page --session ID --gate brief --write`:").includes(phrase), `CLI_REFERENCE の approval page --gate brief: ${phrase}`);
+  for (const phrase of ["○ の項目に直しの文がある時、人が答えの文の前（見出しより前）・項目の行の間・合意の行の後に文を足した時は合意にせず", "`revise` には ○ なのに直しの文がある項目も入り、人が足した文は `otherLines` に出ます。",
+    "合意の後に、人が同じ版の頁へ合意でない答えを貼り直した時（board で合意した後に会話で貼った時も）は、前の合意の受領証を取り消します（受領証の `decision` が `revoked` になり、出力に `revoked` が出ます。", "`intake expand` は断ります。",
+    "合意と同じ答え（全部 ○・合意の行つき）に文を足して貼り直した時も、前の合意を取り消します（道具は、足した文があいさつか直しかを見分けません）。",
+    "board で差し戻した後は、差し戻しより後に貼られた全部 ○ の答え（`--from-reply`）か、board での答え直しだけを合意にします",
+    "今の頁を作った後の一番新しい貼り付けを今の版の答えとして読めない時（見出しの字が欠けた・版の字が 12 桁でない・別の版）は、`--from-reply` も、その後の人の言葉（`--quote`）も断り、頁でまとめた文を書き換えずに貼り直してもらいます。",
+    "○ の項目か全体に書き添えがある時は合意にせず、× で差し戻すか、書き添えを空にして押し直してもらいます。", "照合した発言か、それより新しい人の発言に、頁の答えの文（「骨子の確認の答え（」で始まる文）が貼られている時は断り、`--from-reply` へ回します。"]) assert.ok(cliLine("- 骨子の合意の記録:").includes(phrase), `CLI_REFERENCE の骨子の合意の記録: ${phrase}`);
+  assert.ok(cliLine("- `intake brief show --id ID`:").includes("骨子の合意の状態（`agreement.state`: none・valid・stale・broken・revoked。"), "CLI_REFERENCE の intake brief show: 合意の状態に revoked がある");
+  assert.ok(cliLine("- `intake expand --id ID`:").includes("今の台帳への有効な骨子の合意が無い・古い・取り消されている時は断り、次の手を出します。"), "CLI_REFERENCE の intake expand: 取り消された合意でも断る");
+  // 骨子の項目は 7 つ（1 行に「、」で並べる）。
+  const items = brief.split("\n").find(line => line.startsWith("- 骨子の 7 項目:")) ?? "";
+  const positions = ["目的（誰が", "、使う人と場面（", "、範囲（", "、データ（", "、成功の姿（", "、言葉の意味（", "、仮定と未決（"].map(name => items.indexOf(name));
+  assert.ok(positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1])), `骨子の 7 項目が決めた順に並ぶ: ${positions.join(",")}`);
+  // 工程 1 は骨子の段へ送り、工程 2 は骨子の合意の後に書き出す。工程 3 は展開の後の問いで、目的・範囲・利用者を聞き直さない。工程 7 は骨子の文の節を AI が埋めない。
+  const lineOf = prefix => define.split("\n").find(line => line.startsWith(prefix)) ?? "";
+  assert.ok(lineOf("- 工程 1 依頼と骨子:").includes("新しい製品・新しいまとまりの依頼は、上の「骨子の段」で骨子を人と決めてから工程 2 へ進む。"), "工程 1");
+  assert.ok(lineOf("- 工程 2 候補の全体:").startsWith("- 工程 2 候補の全体: 骨子の合意の後に、展開した正本の組へ、目標・要求・業務の決まり・非機能・機能・画面・データ・例・未決の候補を表の行に全部書き出す（広さは AI が出す。目的・範囲・利用者は合意した骨子の文のままにする）。"), "工程 2");
+  assert.ok(lineOf("- 工程 3 聞き取り:").startsWith("- 工程 3 聞き取り: 展開の後の問いを聞く（目的・範囲・利用者は骨子の合意で決まっているので聞き直さない）。"), "工程 3");
+  assert.ok(lineOf("- 工程 7 承認:").includes("`00-製品` の「背景と目的」「範囲」「利用者と関係者」は合意した骨子の文が入る所で、AI が想像で埋めない（空の時は骨子の段に戻って聞く）。骨子の段を通る依頼は、骨子の合意が無いと承認できない。"), "工程 7");
+  assert.ok(lineOf("- 新しい製品・機能:").includes("段 2・3 の `intake create` が作るのは依頼の記録と作業記録だけで、要件の正本の組は骨子の合意の後に `intake expand --id <依頼>` が作る"), "コマンドの節");
+  // hook の案内（3 つの文）と調査の索引の文。処理は変えず、文字列だけ。
+  const hook = await read("tools/agent-hook.mjs");
+  assert.equal(hook.split("define-work で言い直しと問いで止まり、要件は骨子の合意の後。--via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。").length - 1, 3, "hook の案内の 3 つの文");
+  assert.ok((await read("tools/lib/workloads.mjs")).includes("新しい製品・新しいまとまりの依頼では、人しか知らないこと（目的・使う人・範囲）を想像で埋めず、まず言い直しと3〜5問を会話に出して止まり、答えを記録し、骨子の1枚で人が合意してから要件の文書を作ります。"), "調査の索引の文");
+  // 元の文が残っていない（正本・入口・運用の文書・案内の文書・hook・生成物）。
+  const old = [/聞く前に[^\n]*全部書き出す/, /必ず画面で聞く/, /会話で重い問いに答えさせない/, /define-work で問い、答えを待つ/, /`intake create` は依頼の要約から最初の 1 件を作る/];
+  const targets = ["harness/skills/define-work/SKILL.md", "harness/skills/orchestrate-work/SKILL.md", "harness/skills/build-work/SKILL.md", "AGENTS.md", ".github/copilot-instructions.md",
+    "docs/harness/operations/OPERATING_MODEL.md", "docs/harness/operations/DOCUMENTATION_STANDARD.md", "docs/harness/operations/SETUP_WALKTHROUGH.md", "docs/harness/operations/PROJECT_BOARD.md",
+    "docs/USAGE.md", "docs/site/index.html", "docs/site/developer.html", "tools/agent-hook.mjs", "tools/lib/workloads.mjs",
+    ...[".claude", ".github"].flatMap(provider => ["define-work", "orchestrate-work", "build-work"].map(skill => `${provider}/skills/${skill}/SKILL.md`))];
+  for (const path of targets) {
+    const text = await read(path);
+    for (const pattern of old) assert.doesNotMatch(text, pattern, `${path}: ${pattern}`);
+  }
+  // 生成物（Claude Code・Copilot 用の写し）も同じ骨子の段と入口の 1 項を持つ（agent-assets:sync で作る）。
+  for (const provider of [".claude", ".github"]) {
+    const copy = await read(`${provider}/skills/define-work/SKILL.md`);
+    const copyStart = copy.search(/^### 骨子の段（[^\n]*$/m);
+    assert.ok(copyStart >= 0, `${provider}: 骨子の段の節がある`);
+    assert.equal(copy.slice(copyStart).split(/^### 工程（/m)[0], brief, `${provider}: 骨子の段が正本と同じ`);
+    assert.ok((await read(`${provider}/skills/orchestrate-work/SKILL.md`)).includes(entry), `${provider}: orchestrate-work の入口の 1 項が正本と同じ`);
+  }
+});
+
+// 人向けの案内: 1 行の依頼でよい／AI はまず言い直しと 3〜5 問を返す／資料を docs/product/intake/ に置くと問いが減る／骨子の 1 枚で合意してから文書ができる。
+// 運用の文書も同じ順。採否の表の行と、前の要件に改めた旨は開発元だけにある（案件には配らない）ので、開発元だけの試験で確かめる。
+test("案内の文書（USAGE・site・README）に 1 行の依頼・言い直しと 3〜5 問・資料で問いが減る・骨子の 1 枚で合意してから文書の 4 点があり、運用の文書が同じ順を書く", async () => {
+  const read = path => readFile(join(root, path), "utf8");
+  const source = await isHarnessSource(root);
+  const four = [
+    [/新しい製品の依頼は 1 行でかまいません/, "1 行の依頼でよい"],
+    [/AI ?はまず、依頼の言い直しと 3〜5 問を会話で返して止まります/, "まず言い直しと 3〜5 問"],
+    [/資料を ?(?:<code>|`)docs\/product\/intake\/(?:<\/code>|`) ?に置くと、資料で分かることは聞かれないので、?問いが減ります/, "資料を置くと問いが減る"],
+    [/骨子の 1 枚[^\n]*合意してから、要件の文書ができます/, "骨子の 1 枚で合意してから文書ができる"],
+  ];
+  // README.md は案件の持ち物なので、開発元の時だけ確かめる。
+  for (const path of ["docs/USAGE.md", "docs/site/index.html", ...(source ? ["README.md"] : [])]) {
+    const text = await read(path);
+    for (const [pattern, label] of four) assert.match(text, pattern, `${path}: ${label}`);
+    assert.doesNotMatch(text, /HM-\d{4}|ADR-\d{4}/, `${path}: 配る案内に保守の項目の番号と内部の経緯を書かない`);
+  }
+  // 案内の例は 1 行の依頼で、「分からない」も答えになると書く。
+  const usage = await read("docs/USAGE.md");
+  assert.ok(usage.includes("「分からない」「ほかの人に聞く」も答えになります。要件の文書は、この時点ではまだ書きません。"), "USAGE: 答え方");
+  assert.ok(usage.includes("新しい製品の依頼では、まず言い直しと問いを会話に出してそのターンを終え、骨子の合意の後に要件の文書を作り、残りの問いを回答の画面で出してそのターンを終えます。"), "USAGE: 順");
+  const site = await read("docs/site/index.html");
+  assert.ok(site.includes("<blockquote>営業責任者が地域別の売上異常を見つけるアプリを作って。</blockquote>"), "site: 1 行の依頼の例");
+  // 開発者向けの頁と運用の文書も同じ順。
+  assert.ok((await read("docs/site/developer.html")).includes("AIがまず言い直しと 3〜5 問を会話で返して止まり、答えを記録し、骨子の 1 枚で人が合意してから要件の文書を作ります。"), "developer.html");
+  assert.match(await read("docs/site/developer.html"), /<th scope="row">要件<\/th><td>1 行の依頼・資料 → 言い直しと問い（会話）→ 人の答え → 骨子の 1 枚[^\n]*<td>骨子は人が画面で合意する。合意の前に要件の文書を書かない。/);
+  const operating = await read("docs/harness/operations/OPERATING_MODEL.md");
+  const policy = operating.split(/^## 質問の方針$/m)[1].split(/^## /m)[0];
+  for (const phrase of ["新しい製品・新しいまとまりの依頼は 1 行でよく、人しか知らないこと（目的・使う人と場面・範囲）を AI が想像で埋めない。", "最初の応答は依頼の言い直しと 3〜5 問を会話に出して止まり（1 問目は目的と判断を選択肢なしで聞く）、往復は 3 回までにする。"]) assert.ok(policy.includes(phrase), `OPERATING_MODEL: ${phrase}`);
+  assert.ok((await read("docs/harness/operations/PROJECT_BOARD.md")).includes("会話では答えない（新しい製品の最初の骨子の問いだけは会話で答えてよい。骨子の合意は関門の判断の頁の 1 枚で行い、要件の正本の組はその後にできるので、この頁が出るのは骨子の合意と展開の後）。"), "PROJECT_BOARD");
+  assert.match(await read("docs/harness/operations/SETUP_WALKTHROUGH.md"), /^\| 要件整理・設計 \| workspace未接続でも開始可。依頼は 1 行でよく、AI はまず言い直しと 3〜5 問を会話で返す。資料を案件の`docs\/product\/intake\/`へ置くと問いが減る。骨子の 1 枚で合意してから要件の文書ができる \|$/m);
+  assert.ok((await read("docs/harness/operations/DOCUMENTATION_STANDARD.md")).includes("資料に無い、人しか知らないこと（目的・使う人と場面・範囲）は想像で埋めず、まず言い直しと 3〜5 問を会話に出して止まり、答えを記録し、骨子の 1 枚で人が合意してから要件の文書を作る。"), "DOCUMENTATION_STANDARD");
 });
 
 // 運用の文書の形 3 の節: 案件の索引との関係、更新での扱い、board の回答の頁の守り、コマンド一覧。
@@ -1294,7 +1514,7 @@ test("要件定義を形 3 へ移す手順書に節があり、作り直しの�
   assert.match(update, skillLink);
   assert.match(update, /形 3 の正本の組へ移す道もある[^\n]*更新の中では移さず、別の作業として利用者に提案する/);
   const define = await read("harness/skills/define-work/SKILL.md");
-  assert.match(define, /^- 工程 1 依頼: [^\n]*既存の機能の要件定義が旧形式か形 2 なら[^\n]*形 3 へ移すこと[^\n]*REQUIREMENTS_MIGRATION\.md[^\n]*別の作業として利用者に提案する/m);
+  assert.match(define, /^- 工程 1 依頼と骨子: [^\n]*既存の機能の要件定義が旧形式か形 2 なら[^\n]*形 3 へ移すこと[^\n]*REQUIREMENTS_MIGRATION\.md[^\n]*別の作業として利用者に提案する/m);
   assert.match(define, skillLink);
 });
 
@@ -1312,7 +1532,7 @@ test("試作の画面の渡し方: mock-ui・define-work・文書標準・画面
   const define = await read("harness/skills/define-work/SKILL.md");
   const screen = define.split(/^### 人が画面で答える$/m)[1] ?? "";
   const choose = screen.split("\n").find(line => line.startsWith("- HTML と会話の使い分け:")) ?? "";
-  for (const phrase of ["人と認知を合わせること", "1 件だけの単純な問いで文字で足りる物は、会話で聞いてよい", "重い問いは除く", "形 3 では、会話で聞いた答えも正本に入れる前に画面で本人に確かめる（下の守ること）", "取り違えやすい物", "入力の手間", "見比べる物は HTML で聞く", "業務の流れ・画面の移り変わりの図", "比べる絵"]) assert.ok(choose.includes(phrase), `define-work の使い分け: ${phrase}`);
+  for (const phrase of ["人と認知を合わせること", "1 件だけの単純な問いで文字で足りる物は、会話で聞いてよい", "重い問いは除く", "形 3 では、会話で聞いた答えも正本に入れる前に画面で本人に確かめる（下の守ること）", "新しい製品・新しいまとまりの依頼では、骨子の問いは会話で聞いてよく、骨子の合意と、展開の後の問いは画面で行う。", "取り違えやすい物", "入力の手間", "見比べる物は HTML で聞く", "業務の流れ・画面の移り変わりの図", "比べる絵"]) assert.ok(choose.includes(phrase), `define-work の使い分け: ${phrase}`);
   const prototype = screen.split("\n").find(line => line.startsWith("- 試作を見て決める問い:")) ?? "";
   for (const phrase of ["回答の頁から試作を開けるようにする", "`node tools/harness.mjs requirements prototype set --screen UI-NN --url http://localhost:ポート/経路`", "「試作の画面を開く」", "Markdown のリンク"]) assert.ok(prototype.includes(phrase), `define-work の試作のリンク: ${phrase}`);
   // 文書標準: 言葉に使い分け、画面設計の行に画面ごとの経路。
@@ -1369,4 +1589,92 @@ test("承認した範囲の確かめ: 関門 requirement-scope を CLI の案内
   const { BUTTON_GATES } = await import("../tools/lib/project-board-gates.mjs");
   const { PAGE_GATES } = await import("../tools/lib/approval.mjs");
   assert.ok(PAGE_GATES.includes("requirement-scope") && !BUTTON_GATES.includes("requirement-scope"));
+});
+
+// 人の答えをコマンドの行に載せずに記録する: 人の答えの記録の案内は、主の例が答えのファイルの形（--file）。
+// 旗の形（--quote "人の言葉そのまま"）は「1 件だけの時」の控えとして、置き換える場所ごとに 1 つだけ残る。
+test("人の答えの記録の案内は答えのファイルの形が主の例で、旗の形は控えの 1 つだけ（ヘルプ・次の手・使い方・define-work・CLI_REFERENCE）", async () => {
+  const FLAG = "--quote \"人の言葉そのまま\"";
+  const count = (text, part) => text.split(part).length - 1;
+  // 主の例が --file で、旗の形はその後ろに 1 つだけ。
+  const fileFirst = (text, label) => {
+    assert.ok(text.includes("--file "), `${label}: 答えのファイルの形（--file）がある`);
+    assert.equal(count(text, FLAG), 1, `${label}: 旗の形は控えの 1 つだけ`);
+    assert.ok(text.indexOf("--file ") < text.indexOf(FLAG), `${label}: 主の例（--file）が旗の形より前にある`);
+    assert.ok(text.slice(0, text.indexOf(FLAG)).includes("1 件だけの時"), `${label}: 旗の形は「1 件だけの時」の控えとして書く`);
+  };
+  // 次の手の文（記録・合意し直し）。
+  const { BRIEF_STEPS } = await import("../tools/lib/intake-brief.mjs");
+  fileFirst(BRIEF_STEPS.record, "BRIEF_STEPS.record");
+  fileFirst(BRIEF_STEPS.reagreed, "BRIEF_STEPS.reagreed");
+  assert.ok(BRIEF_STEPS.record.includes("intake brief set --id <依頼> --file <そのパス> で記録する"));
+  assert.ok(BRIEF_STEPS.reagreed.includes("intake answer --id <依頼> --file <そのパス> で答え直してください"));
+  // 断りの文の中の使い方。
+  const intake = await readFile(join(root, "tools/lib/intake.mjs"), "utf8");
+  for (const name of ["ANSWER_USAGE", "BRIEF_SET_USAGE"]) {
+    const line = intake.split("\n").find(entry => entry.startsWith(`const ${name} = `)) ?? "";
+    fileFirst(line, name);
+  }
+  // 次の手の文（人に聞く問い・聞き直す問い・確かめ直す問い・台帳から消えた問い・骨子の行の照らし直し・intake show の指示）は、
+  // 記録の仕方を 2 つの定数から取る。定数は答えのファイルの形が主の例で、旗の形は控えの 1 つだけ。
+  for (const [name, uses] of [["answerFileNext", 5], ["briefFileNext", 1]]) {
+    const line = intake.split("\n").find(entry => entry.startsWith(`const ${name} = `)) ?? "";
+    fileFirst(line, name);
+    assert.ok(line.includes("何件でも 1 回"), `${name}: 何件でも 1 回で記録できると書く`);
+    assert.equal(count(intake, `\${${name}(`), uses, `${name}: 次の手の文が使う数`);
+  }
+  for (const [phrase, name] of [["人に聞かずに AI が埋めないでください。", "answerFileNext"], ["前の答えをまとめて案として人に見せ、人の 1 回の了承をもらって、", "answerFileNext"],
+    ["取り直せない時（展開の後に台帳を変えた時など）は、", "answerFileNext"], ["台帳から消えた問いを人に聞いて記録し直してください", "answerFileNext"],
+    ["人が会話で答えた言葉は、", "answerFileNext"], ["骨子の 1 枚を作り直してください。", "briefFileNext"]]) {
+    const line = intake.split("\n").find(entry => entry.includes(phrase)) ?? "";
+    assert.ok(line.includes(`\${${name}(`) && !line.includes(FLAG), `次の手の文は定数 ${name} を使い、旗の形を自分では持たない: ${phrase}`);
+  }
+  // intake.mjs に残る旗の形は、上の 4 つの定数の控えと、旗の形の呼び出しを断る文（次の手の文ではない）だけ。
+  const flagHomes = ["ANSWER_USAGE", "BRIEF_SET_USAGE", "answerFileNext", "briefFileNext"].map(name => `const ${name} = `);
+  for (const line of intake.split("\n").filter(entry => entry.includes(FLAG))) {
+    assert.ok(flagHomes.some(home => line.startsWith(home)) || (line.includes("throw new Error(`") && !line.includes("次の手")), `旗の形が主の例の文が残っている: ${line.trim().slice(0, 120)}`);
+  }
+  // CLI のヘルプと、旗が足りない時の断りの文。
+  const harness = (await readFile(join(root, "tools/harness.mjs"), "utf8")).split("\n");
+  for (const command of ["intake brief set", "intake answer"]) {
+    const rows = harness.filter(line => line.startsWith(`  ${command} `));
+    assert.equal(rows.length, 2, `${command}: ヘルプは 2 行`);
+    assert.ok(rows[0].startsWith(`  ${command} --id ID --file docs/product/intake/ID/answers.json`) && !rows[0].includes("--quote"), `${command}: 1 行目は答えのファイルの形`);
+    assert.ok(count(rows[1], FLAG) === 1 && rows[1].includes("(1 件だけの時の控え。"), `${command}: 2 行目は控えの旗の形`);
+  }
+  const refusal = harness.find(line => line.includes("intake brief は set・remove・show・outline のどれかです")) ?? "";
+  assert.ok(refusal.includes("intake brief set --id ID --file docs/product/intake/ID/answers.json") && !refusal.includes("--quote"), "旗が足りない時の断りの文");
+  // skill define-work（正本）: 回答の記録と根拠の記録の箇条、記録の書き方の 4 つ（変数や関数の書き方の説明を持たない）。
+  const define = (await readFile(join(root, "harness/skills/define-work/SKILL.md"), "utf8")).split("\n");
+  const answerBullet = define.find(line => line.startsWith("- 回答の記録:")) ?? "";
+  const briefBullet = define.find(line => line.startsWith("- 根拠の記録:")) ?? "";
+  fileFirst(answerBullet, "define-work 回答の記録");
+  fileFirst(briefBullet, "define-work 根拠の記録");
+  assert.ok(answerBullet.includes("`node tools/harness.mjs intake answer --id <依頼> --file docs/product/intake/<依頼>/answers.json` で記録する"));
+  assert.ok(answerBullet.includes("形は `{ \"rows\": [ { \"question\": \"Q-01\", \"answer\": \"答え\", \"quote\": \"人の言葉そのまま\" }, { \"question\": \"Q-06\", \"answer\": \"AI の案\", \"via\": \"agent\" } ] }`。"));
+  const how = define.indexOf("- 記録の書き方（答えのファイル）:");
+  assert.ok(how >= 0, "define-work: 記録の書き方の箇条がある");
+  assert.deepEqual(define.slice(how + 1, how + 6).map(line => line.startsWith("  - ")), [true, true, true, true, false], "記録の書き方は 4 つ");
+  const defineText = define.join("\n");
+  for (const gone of ["コマンドを変数や関数に入れてまとめない", "記録のコマンドの書き方:", "`--id $I`", "| Out-Null"]) assert.ok(!defineText.includes(gone), `define-work に残っていない: ${gone}`);
+  // intake brief set・intake answer の旗の形の例は、上の 2 つの箇条の控えだけ（intake approve・approval create の例は範囲外）。
+  assert.equal(count(defineText, `intake brief set --id <依頼> --item <項目> --via chat ${FLAG}`), 1);
+  assert.equal((defineText.match(/intake (?:brief set|answer) --id [^`\n]*--quote "/g) ?? []).length, 2, "define-work: 旗の形の例は控えの 2 つだけ");
+  // CLI_REFERENCE: コマンドの例の行は --file の形。旗の形は、コマンドごとに控えの 1 つだけ。
+  const reference = await readFile(join(root, "docs/harness/operations/CLI_REFERENCE.md"), "utf8");
+  const examples = reference.split("\n").filter(line => /^node tools\/harness\.mjs intake (?:brief set|answer) /.test(line));
+  assert.deepEqual(examples.map(line => line.replace(/ --quote ".*$/, " --quote …")), ["node tools/harness.mjs intake answer --id INTAKE_ID --file docs/product/intake/INTAKE_ID/answers.json",
+    "node tools/harness.mjs intake answer --id INTAKE_ID --question Q-01 --answer \"運用担当の照合作業を短縮する\" --via chat --quote …",
+    "node tools/harness.mjs intake brief set --id INTAKE_ID --file docs/product/intake/INTAKE_ID/answers.json"]);
+  assert.ok(examples[1].endsWith("# 1 件だけの時の控え（AI の案は --via agent）"), "CLI_REFERENCE: intake answer の旗の形は控えの 1 行");
+  for (const command of ["intake brief set", "intake answer"]) {
+    assert.equal((reference.match(new RegExp(`${command} --id [^\`\\n]*--quote "`, "g")) ?? []).length, 1, `CLI_REFERENCE: ${command} の旗の形は控えの 1 つだけ`);
+  }
+  const fileBullet = reference.indexOf("- `intake brief set --id ID --file docs/product/intake/ID/answers.json`: ");
+  const flagBullet = reference.indexOf("- `intake brief set --id ID --item 項目 [--answer TEXT] --via chat --quote \"人の言葉そのまま\" [--key 語・題] [--ask 聞く相手]`: 1 件だけの時の旗の形です");
+  assert.ok(fileBullet >= 0 && flagBullet > fileBullet, "CLI_REFERENCE: 答えのファイルの形の箇条が、旗の形の箇条より前にある");
+  for (const phrase of ["{ \"question\": \"Q-01\", \"answer\": \"運用担当の照合作業を短縮する\", \"quote\": \"運用担当の照合作業を短縮する、でお願いします。\" }", "`quoteKind`（`full` 全文・`line` 1 行・`sentence` 文 1 つ・`sentences` 続いた文）", "`notQuoted`（今回の行が指した人の発言のうち、台帳のどの行の引用にも入っていない文。",
+    "記録できたら、道具が答えのファイルを消します", "記録できたら道具が答えのファイルを消します", "人の言葉の中の `\\` と `\"` は、JSON の決まりで `\\\\`・`\\\"` と書きます。", "1 件だけの時は、上の 2 行目の旗の形（`--question`・`--answer`・`--via chat --quote`。AI の案は `--via agent`）でも記録できます。"]) {
+    assert.ok(reference.includes(phrase), `CLI_REFERENCE: ${phrase}`);
+  }
 });

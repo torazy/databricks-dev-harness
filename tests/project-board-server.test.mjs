@@ -19,6 +19,8 @@ import { PROTOTYPE_LINKS_PATH, setPrototypeLink } from '../tools/lib/requirement
 import { writeDecisionPage } from '../tools/lib/decision-page.mjs';
 import { BOARD_DECISIONS_DIRECTORY } from '../tools/lib/intake.mjs';
 import { repository } from './helpers/workloads.mjs';
+import vm from 'node:vm';
+import { bindConversation, touchConversation } from '../tools/lib/work-claims.mjs';
 
 const PREFIX = 'harness-board-server-';
 const REQUIREMENT = 'docs/product/requirements/demo-要件定義.md';
@@ -837,4 +839,112 @@ test('静的に: board の回答の頁の処理は取り込みの書き込みの
   const callers = [...answers.matchAll(/await writeEvidenceFile\(root, ([^,]+),/g)].map(match => match[1].trim());
   assert.deepEqual(callers.sort(), ['`${folder}/${FIRST_ANSWERS_NAME}`', 'exportPath', 'receiptPath'].sort());
   assert.match(answers, /\['requirements', 'import', `--tier=\$\{found\.tier\}`, `--file=\$\{exportPath\}`, `--board-receipt=\$\{receiptPath\}`\]/);
+});
+
+// ---- 結び付いていない会話と、カードの番・持ち主の描画 ----
+// 画面の JS から関数の文字列を取り出し、最小の DOM の代わり（el は { tag, props, children } を返す）で動かして、出る文字を確かめる。
+function clientPart(pattern, label) {
+  const match = BOARD_ASSETS.js.match(pattern);
+  assert.ok(match, `画面の JS に ${label} がある`);
+  return match[0];
+}
+function sandbox() {
+  const nodes = {};
+  const context = {
+    nodes,
+    el: (tag, props, children) => ({ tag, props: props || {}, children: [].concat(children === undefined ? [] : children).filter(child => child !== null && child !== undefined && child !== false) }),
+    byId: id => (nodes[id] ??= { hidden: undefined, children: [] }),
+    fill: (id, list) => { (nodes[id] ??= { hidden: undefined }).children = list; },
+    empty: text => ({ tag: 'p', props: { text }, children: [] }),
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    clientPart(/const CLAUDE_STATE = [^\n]*\n/, 'CLAUDE_STATE'),
+    clientPart(/function row\(label, value\) \{[^\n]*\n/, 'row'),
+    clientPart(/function ownershipRows\(own\) \{[\s\S]*?\n {2}\}\n/, 'ownershipRows'),
+    clientPart(/function renderUnbound\(activity\) \{[\s\S]*?\n {2}\}\n/, 'renderUnbound'),
+    'globalThis.ownershipRows = ownershipRows; globalThis.renderUnbound = renderUnbound;',
+  ].join('\n'), context);
+  return context;
+}
+const textOf = node => typeof node === 'string' ? node : [node.props?.text ?? '', ...(node.children ?? []).map(textOf)].join('');
+
+test('/api/state の動作状況に、結び付いていない会話（Claude Code の記録と台帳の Copilot の会話のうち、どの作業記録にも結び付かず最後の 30 分に動いた物）が入り、画面の上部に出る', async t => {
+  const root = await project(t);
+  const claudeDir = join(root, '.claude-records');
+  const now = Date.now();
+  const line = JSON.stringify({ type: 'assistant', timestamp: new Date(now - 30000).toISOString(), message: { content: [{ type: 'text', text: '回答' }] } }) + '\n';
+  const free = 'aaaaaaaa-1111-2222-3333-444444444444', bound = 'bbbbbbbb-1111-2222-3333-444444444444', old = 'cccccccc-1111-2222-3333-444444444444';
+  for (const sid of [free, bound, old]) await put(claudeDir, `${sid}.jsonl`, line);
+  const { utimes } = await import('node:fs/promises');
+  const past = new Date(now - 40 * 60 * 1000);
+  await utimes(join(claudeDir, `${old}.jsonl`), past, past);
+  await bindConversation(root, { provider: 'claude', id: bound, workSession: 'quiet', via: 'claim' });
+  await touchConversation(root, { provider: 'copilot', id: 'dddddddd-copilot-free', state: 'responding' });
+  await bindConversation(root, { provider: 'copilot', id: 'eeeeeeee-copilot-bound', workSession: 'deploy', via: 'claim' });
+  const b = await startProjectBoard(root, { port: 0, claudeProjectsDir: claudeDir });
+  t.after(() => b.close());
+  const response = await api(b, '/api/state');
+  assert.equal(response.status, 200);
+  const unbound = response.json.activity.unbound;
+  assert.deepEqual(unbound.map(item => item.provider + ' ' + item.id).sort(), ['claude aaaaaaaa', 'copilot dddddddd'], JSON.stringify(unbound));
+  for (const item of unbound) assert.deepEqual(Object.keys(item).sort(), ['id', 'lastSeen', 'provider', 'state']);
+  // 作業記録のカードの番・持ち主（結び付いた quiet は claude の会話が持つ）。
+  const quiet = response.json.sessions.find(card => card.id === 'quiet');
+  assert.equal(quiet.ownership.owner.provider, 'claude');
+  assert.equal(quiet.ownership.turn.kind, 'ai-responding');
+  // 画面: 上部の欄に出し、無い時は隠す。
+  assert.match(BOARD_ASSETS.html, /<main id="content" hidden>\n<section id="unbound-section"[^>]*hidden>/, '人の判断待ちより上に置く');
+  const ui = sandbox();
+  ui.renderUnbound(response.json.activity);
+  assert.equal(ui.nodes['unbound-section'].hidden, false);
+  const shown = ui.nodes.unbound.children.map(textOf).join('\n');
+  assert.match(shown, /claude aaaaaaaa: 動作中・最後に動いた /, 'Claude Code の会話は記録の状態（2 分以内の更新は動作中）');
+  assert.match(shown, /copilot dddddddd: 応答中・最後に動いた /);
+  assert.match(shown, /session claim --id/);
+  ui.renderUnbound({ unbound: [] });
+  assert.equal(ui.nodes['unbound-section'].hidden, true);
+});
+
+test('作業記録のカードの描画: 番・持ち主・記録の時と今の枝・記録の後のコミットと未コミット・重なり・結び付けを出し、持ち主が無い時は「無し」', () => {
+  const ui = sandbox();
+  const own = {
+    turn: { kind: 'handoff-risk', label: '引継ぎ漏れの恐れ', next: '記録の後の変更を確かめて checkpoint する。次: 画面' },
+    owner: { provider: 'claude', state: 'idle', stateLabel: '応答を終えた', lastSeen: '2026-12-10T01:23:00.000Z', lastSeenLabel: '2026-12-10 01:23 UTC' },
+    position: { recordBranch: 'main', recordHead: 'abc1234', currentBranch: 'main', currentHead: 'def5678', inBranch: true, commits: 2, commitList: [], otherCommits: 1, dirty: 1, unknownDirty: 0, reason: null },
+    overlaps: ['重なり: stock screen（S-2）と src/order/**・src/order/stock.js'],
+    lastBinding: '2026-12-10 01:00 UTC に claude の会話から copilot の会話へ移った（claim）',
+  };
+  const text = ui.ownershipRows(own).map(textOf).join('\n');
+  for (const expected of ['番', '引継ぎ漏れの恐れ（記録の後の変更を確かめて checkpoint する。次: 画面）', 'claude・応答を終えた・最後に見えた 2026-12-10 01:23 UTC',
+    '記録の時の枝', 'main abc1234', '今の枝', 'main def5678', 'この作業のコミット 2 件（それ以外 1 件）・未コミット 1 件（誰の物か分からない 0 件）',
+    '重なり', '注意重なり: stock screen（S-2）と src/order/**', '結び付け', 'claude の会話から copilot の会話へ移った（claim）']) assert.ok(text.includes(expected), expected + '\n' + text);
+  const none = ui.ownershipRows({ turn: { kind: 'ai-no-owner', label: 'AI の番（持ち主なし）', next: 'n' }, owner: { provider: null, state: 'none', stateLabel: '無し' }, position: { recordBranch: 'main', recordHead: 'abc1234', currentBranch: 'main', currentHead: 'def5678', inBranch: false, dirty: 0, unknownDirty: 0 }, overlaps: [], lastBinding: null }).map(textOf).join('\n');
+  assert.ok(none.includes('持ち主\n無し'), none);
+  assert.ok(none.includes('記録の時の HEAD が今の枝に無い'), none);
+  assert.ok(!none.includes('結び付け'));
+  assert.equal(ui.ownershipRows(undefined).length, 0, '閉じた作業記録（ownership が無い）は何も足さない');
+});
+
+test('作業記録のカードの描画: 記録の後のこの作業のコミットを最大 5 件、SHA 7 文字と件名で出し、件名は文字として入れる', () => {
+  const ui = sandbox();
+  const commitList = [
+    { sha: '1111111', subject: '注文の検証を足す' }, { sha: '2222222aaaa', subject: '<b>在庫</b> の表示' }, { sha: '3333333', subject: 'c' },
+    { sha: '4444444', subject: 'd' }, { sha: '5555555', subject: 'e' }, { sha: '6666666', subject: '6 件目は出さない' },
+  ];
+  const own = {
+    turn: { kind: 'ai-responding', label: 'AI の番（応答中）', next: 'n' }, owner: { provider: 'claude', state: 'responding', stateLabel: '応答中', lastSeenLabel: '2026-12-10 01:23 UTC' },
+    position: { recordBranch: 'main', recordHead: 'abc1234', currentBranch: 'main', currentHead: 'def5678', inBranch: true, commits: 7, commitList, otherCommits: 0, dirty: 0, unknownDirty: 0, reason: null },
+    overlaps: [], lastBinding: null,
+  };
+  const rows = ui.ownershipRows(own);
+  const text = rows.map(textOf).join('\n');
+  assert.ok(text.includes('この作業のコミット 7 件（それ以外 0 件）'), text);
+  const index = rows.findIndex(node => node.tag === 'dt' && node.props.text === 'この作業のコミット');
+  assert.ok(index >= 0, 'コミットの一覧の欄がある\n' + text);
+  const lines = rows[index + 1].children.map(textOf);
+  assert.deepEqual(lines, ['1111111 注文の検証を足す', '2222222 <b>在庫</b> の表示', '3333333 c', '4444444 d', '5555555 e']);
+  for (const node of rows[index + 1].children) assert.deepEqual(Object.keys(node.props), ['text'], '件名は text（textContent）で入れ、HTML として入れない');
+  const without = ui.ownershipRows({ ...own, position: { ...own.position, commits: 0, commitList: [] } }).map(textOf).join('\n');
+  assert.ok(!without.includes('この作業のコミット\n'), '一覧が空の時は欄を出さない\n' + without);
 });

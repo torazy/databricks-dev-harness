@@ -14,6 +14,7 @@ import { claudeAssistant, claudeHuman, writeTranscript } from "./helpers/human-r
 import { writeRequirementViews } from "../tools/lib/requirements-views.mjs";
 import { hasFormat3Set, requirementsCheckWithin, requirementsStopReason } from "../tools/lib/requirements-stop.mjs";
 import { requirementsFingerprint } from "../tools/lib/edit-records.mjs";
+import { BEFORE_BRIEF_REMOVE, UNOWNED_LATER_NOTE } from "../tools/lib/requirements-next-steps.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -1208,6 +1209,134 @@ test("intake create --tier 2 の直後（雛形のまま・表示がまだ無い
   assert.doesNotMatch(after.output.reason ?? "", /要件の正本の組/);
 });
 
+// 骨子の合意の前に書かれた文書（written-before-brief。要件 2026-12-10 の決めること 8）。
+// 骨子の段を通る依頼（CLI の intake create --tier 2|3 が作る物。依頼の記録と作業記録だけで、骨子の台帳は空）がある案件。
+const BRIEF_PRODUCT = "---\nid: PRODUCT\ntitle: 製品\ndoc_format: 3\npart: 製品\nstatus: draft\n---\n\n# 製品\n\n## 背景と目的\n\n想像で書いた目的。\n";
+const briefUnit = title => `---\nid: UNIT\ntitle: ${title}\ndoc_format: 3\npart: まとまり\nstatus: draft\n---\n\n# ${title}\n\n依頼の要約: 想像で書いた要約。\n`;
+async function createBriefStageIntake(t, root, title) {
+  await installWorkloadCatalog(root);
+  if (!console.log.mock) t.mock.method(console, "log", () => {});
+  return createIntake(root, { title, summary: "合成の依頼。実資源へのアクセスはしない。", workload: ["api"], tier: "2", briefStage: true });
+}
+
+for (const provider of ["claude", "copilot"]) {
+  test(`${provider}: 骨子の合意の前の依頼がある案件で、要件の正本の組に文書を手で書いて止まると、written-before-brief で 1 回だけ止め、「骨子の問いを人に出して止まる」を出す`, async (t) => {
+    const root = await fixture(t);
+    await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+    const created = await createBriefStageIntake(t, root, "商品の管理");
+    assert.deepEqual(created.createdDocuments, [], "前提: 骨子の段の依頼は要件の文書を作らない");
+    // AI が骨子の合意の前に、製品の文書とまとまりの文書を編集ツールで書く。
+    await editThroughHook(root, provider, `${REQUIREMENTS_DIR}/00-製品.md`, BRIEF_PRODUCT);
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, briefUnit("商品の管理"));
+    const blocked = stopWith(root, provider);
+    assert.equal(blocked.status, 0, blocked.stderr);
+    assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
+    assert.match(blocked.output.reason, /要件の正本の組（docs\/product\/requirements）がこの応答で変わり、点検に失敗が 2 件あります（written-before-brief）。/);
+    assert.match(blocked.output.reason, /- written-before-brief（00-製品\.md）: 骨子の合意の前に書かれた文書/);
+    assert.match(blocked.output.reason, /- written-before-brief（10-商品の管理\.md）: 骨子の合意の前に書かれた文書/);
+    // 次の手は「骨子の問いを人に出して止まる」と、依頼ごとの骨子の段の手（台帳が空なので、依頼の言い直しと最初の問い）。
+    assert.match(blocked.output.reason, /次の手（written-before-brief）: 骨子の問いを人に出して止まる。骨子の合意と展開（intake expand）の前は、要件の正本の組・設計の文書・実行計画を書かない。/);
+    assert.ok(blocked.output.reason.includes(`- 依頼 ${created.id}「商品の管理」: 依頼の言い直しと最初の問いを会話に出して止まる（問いは 3〜5 問`), blocked.output.reason);
+    assert.match(blocked.output.reason, /要件の文書はまだ書かない/);
+    assert.match(blocked.output.reason, /骨子の問い（依頼の言い直しと、出どころの無い項目の問い）を会話に出してこの応答を終えてください/);
+    assert.match(blocked.output.reason, /利用者にコマンドの実行を頼まないでください/);
+    // 雛形を埋めて点検を通す向きの文（展開の後の手）は出さない。製品の 1 件目なので、組の点検（worker）の失敗も混ぜない。
+    assert.doesNotMatch(blocked.output.reason, /AI が雛形の「未確定」の行・節を中身で埋める|失敗が 0 件になったことを確かめてください|views-differ|template-row-left/);
+    // 知らせた後の停止では、文書が残っていても、もう止めない（1 連の停止で 1 回。止め続けて会話が終わらない形にしない）。
+    assertAllowed(stopWith(root, provider));
+  });
+
+  test(`${provider}: 骨子の合意の前に書かれた文書があっても、続きの停止（stop_hook_active）と、組を変えていない応答では止めない`, async (t) => {
+    const root = await fixture(t);
+    await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+    await createBriefStageIntake(t, root, "商品の管理");
+    // 前の応答までに書かれていた文書（この応答では組を変えていない）: 点検すれば失敗するが、止めない。
+    await put(root, `${REQUIREMENTS_DIR}/00-製品.md`, BRIEF_PRODUCT);
+    assert.match(await requirementsStopReason(root, { deadline: 30_000 }) ?? "", /written-before-brief/, "前提: 点検すれば失敗する");
+    assertAllowed(stopWith(root, provider));
+    // この応答で書いても、続きの停止では点検しない。
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, briefUnit("商品の管理"));
+    assertAllowed(stopWith(root, provider, provider === "claude" ? { stop_hook_active: true } : { stopHookActive: true }));
+  });
+
+  test(`${provider}: 製品の 2 件目の依頼が骨子の合意の前でも、前からある組の文書の変更は今までの点検だけで、既にある 00-製品 を written-before-brief にしない。2 件目のまとまりの文書を書いた時だけ足す`, async (t) => {
+    const root = await requirementsProject(t);
+    const second = await createBriefStageIntake(t, root, "在庫の照会");
+    // 前からあるまとまりの文書を直して表示と食い違う: 今までどおり views-differ だけ。
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, "\n追記した一文。\n");
+    const blocked = stopWith(root, provider);
+    assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
+    assert.match(blocked.output.reason, /views-differ/);
+    assert.doesNotMatch(blocked.output.reason, /written-before-brief|骨子の問いを人に出して止まる/);
+    assertAllowed(stopWith(root, provider));
+    // 2 件目のまとまりの文書を手で書くと、その文書だけが written-before-brief になり、今の点検の失敗と一緒に知らせる。
+    await editThroughHook(root, provider, `${REQUIREMENTS_DIR}/10-在庫の照会.md`, briefUnit("在庫の照会"));
+    const again = stopWith(root, provider);
+    assert.equal(again.output.decision, "block", JSON.stringify(again.output));
+    assert.match(again.output.reason, /- written-before-brief（10-在庫の照会\.md）/);
+    assert.doesNotMatch(again.output.reason, /written-before-brief（(?:00-製品|10-商品の管理)\.md）/);
+    assert.ok(again.output.reason.includes(`- 依頼 ${second.id}「在庫の照会」: 依頼の言い直しと最初の問いを会話に出して止まる`), again.output.reason);
+    assert.match(again.output.reason, /点検に失敗が \d+ 件あります（written-before-brief、[^）]*views-differ/);
+    assertAllowed(stopWith(root, provider));
+  });
+
+  test(`${provider}: 前からある形 3 の組（組を作った依頼の記録が無い案件）に骨子の段の依頼を足した後、既存のまとまりの文書を編集して止まっても、骨子の止め（written-before-brief・文書を消す案内）を出さず、今までの点検だけを知らせる`, async (t) => {
+    const root = await requirementsProject(t);
+    // 手で作った組・見本から写した組・依頼の記録が消えた案件: 組はあるが、組を作った依頼の記録が無い。
+    await rm(join(root, "docs/product/intake"), { recursive: true, force: true });
+    const created = await createBriefStageIntake(t, root, "在庫の照会");
+    assert.equal(created.briefStage.existing.format3Set, true, "前提: 作成の時に形 3 の組が既にあった");
+    await editThroughHook(root, provider, REQUIREMENT_SOURCE, "\n追記した一文。\n");
+    const blocked = stopWith(root, provider);
+    assert.equal(blocked.status, 0, blocked.stderr);
+    assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
+    assert.match(blocked.output.reason, /点検に失敗が \d+ 件あります（views-differ）。/);
+    // 無条件の消す案内（BEFORE_BRIEF_REMOVE の全文）と骨子の止めは出さない。条件つきの文（人に聞く前に書いた物なら…前からある正本なら…）は下で確かめる。
+    assert.doesNotMatch(blocked.output.reason, /written-before-brief|骨子の問いを人に出して止まる/);
+    assert.ok(!blocked.output.reason.includes(BEFORE_BRIEF_REMOVE), blocked.output.reason);
+    assert.ok(!blocked.output.reason.includes("骨子の合意の前に書いた文書は、消すか置き場の外へ移す"), blocked.output.reason);
+    assert.ok(BEFORE_BRIEF_REMOVE.startsWith("骨子の合意の前に書いた文書は、消すか置き場の外へ移す（"), "前提: 無条件の消す案内の文");
+    // 組を作った依頼の記録も承認の受領証も無い組なので、理由の先頭に知らせの次の手（前からある正本なら、そのままにして人に確かめる）が出る。
+    assert.match(blocked.output.reason, /^次の手（set-without-intake）: 依頼の記録の無い要件の文書が \d+ 本あります。この会話で人に聞く前に書いた物なら、消すか置き場の外へ移してから、[^\n]*前からある正本なら、そのままにして人に確かめる。[^\n]*\n要件の正本の組（docs\/product\/requirements）がこの応答で変わり、/);
+    // 前からある正本への編集かもしれないので、直し方（表示の作り直し）を但し書きつきで出し、締めの文は条件つきにする（無条件の「書き足さない」は出さない）。
+    const viewsStep = blocked.output.reason.split("\n").find((line) => line.startsWith("次の手（views-differ）: "));
+    assert.match(viewsStep ?? "", /^次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier \d --write で作り直す（表示を手で直さない）。/);
+    assert.ok(viewsStep.endsWith(`（表示を手で直さない）。${UNOWNED_LATER_NOTE}。`), viewsStep);
+    assert.match(blocked.output.reason, /前からある正本への編集は、今までどおり点検の失敗を直してかまいません（表示だけが古い時は node tools\/harness\.mjs requirements views --tier \d --write で作り直す。雛形の行を AI の案で埋めることは、骨子の合意の前にはしない）。この会話で人に聞く前に書いた文書には、書き足したり、雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。$/);
+    assert.ok(!blocked.output.reason.includes("要件の文書を書き足したり"), blocked.output.reason);
+    assert.doesNotMatch(blocked.output.reason, /AI が雛形の「未確定」の行・節を中身で埋める/);
+    assertAllowed(stopWith(root, provider));
+    // その依頼の名前のまとまりの文書を合意の前に書いた時は、その文書だけを骨子の止めにする（前からある文書は入れない）。
+    await editThroughHook(root, provider, `${REQUIREMENTS_DIR}/10-在庫の照会.md`, briefUnit("在庫の照会"));
+    const again = stopWith(root, provider);
+    assert.equal(again.output.decision, "block", JSON.stringify(again.output));
+    assert.match(again.output.reason, /- written-before-brief（10-在庫の照会\.md）/);
+    assert.doesNotMatch(again.output.reason, /written-before-brief（(?:00-製品|10-商品の管理)\.md）/);
+    assert.match(again.output.reason, /点検に失敗が \d+ 件あります（written-before-brief、[^）]*views-differ/);
+  });
+
+  test(`${provider}: 依頼を作る前に手で書いた形 3 の文書（組を作った依頼の記録も承認も無い）を、骨子の合意の前に編集して止まると、理由の先頭に「依頼の記録の無い要件の文書」の次の手を出し、雛形を埋める手と「失敗が 0 件になったことを確かめて」の締めの文を出さない（止めるのは 1 連の停止で 1 回）`, async (t) => {
+    const root = await fixture(t);
+    await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+    // 依頼を作る前に書かれた文書（この時点では依頼の記録も組も無い）。
+    await put(root, `${REQUIREMENTS_DIR}/00-製品.md`, BRIEF_PRODUCT);
+    await put(root, `${REQUIREMENTS_DIR}/10-売上の見える化.md`, briefUnit("売上の見える化"));
+    const created = await createBriefStageIntake(t, root, "商品の管理");
+    assert.equal(created.briefStage.existing.unowned, true, "前提: 出どころの分からない組の印が付く");
+    // この応答で組を変えていなければ止めない（止める条件は変えない）。
+    assertAllowed(stopWith(root, provider));
+    await editThroughHook(root, provider, `${REQUIREMENTS_DIR}/00-製品.md`, "\n想像で書き足した文。\n");
+    const blocked = stopWith(root, provider);
+    assert.equal(blocked.status, 0, blocked.stderr);
+    assert.equal(blocked.output.decision, "block", JSON.stringify(blocked.output));
+    assert.ok(blocked.output.reason.startsWith("次の手（set-without-intake）: 依頼の記録の無い要件の文書が 2 本あります。この会話で人に聞く前に書いた物なら、消すか置き場の外へ移してから、依頼の言い直しと最初の問いを会話に出して止まる。前からある正本なら、そのままにして人に確かめる。骨子の合意の前に、これらの文書の雛形の行を AI の案で埋めない。\n要件の正本の組（docs/product/requirements）がこの応答で変わり、点検に失敗が "), blocked.output.reason);
+    assert.doesNotMatch(blocked.output.reason, /AI が雛形の「未確定」の行・節を中身で埋める|回答の画面はまだ人に渡さない|失敗が 0 件になったことを確かめてください/);
+    assert.match(blocked.output.reason, /終了する前に、先頭の次の手のとおりにしてこの応答を終えてください[^\n]*雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。$/);
+    // 知らせた後の停止では、もう止めない（1 連の停止で 1 回）。
+    assertAllowed(stopWith(root, provider));
+  });
+}
+
 test("要件の点検は、段が決まらない・形 3 の文書が無い・案件でない時は走らない", async (t) => {
   const root = await requirementsProject(t);
   await put(root, REQUIREMENT_SOURCE, (await readFile(join(root, REQUIREMENT_SOURCE), "utf8")) + "\n追記した一文。\n");
@@ -1375,6 +1504,38 @@ test("hook が残した場所で、照合のモジュールが今の会話の人
   assert.equal(result.entryId, human.uuid);
 });
 
+// Copilot の hook の入力は、停止（agentStop）だけが会話の記録の場所を持つ（依頼の時・道具の前は持たない）。
+test("Copilot の停止の入力で会話の記録の場所が残り、場所の無い道具の前の入力では、同じ会話の場所の記録の時刻だけが新しくなる", async t => {
+  const root = await fixture(t);
+  const session = "3f2a9c1e-0000-4000-8000-00000000c0de";
+  const env = { COPILOT_HOME: join(root, "copilot-home") };
+  const transcript = join(root, "copilot-home", "session-state", session, "events.jsonl");
+  const file = join(root, ".harness/runtime/conversation", `${createHash("sha256").update(session).digest("hex")}.json`);
+  // 依頼の時の入力（場所を持たない）: 場所の記録も events.jsonl も無い間は、何も残さない。
+  assert.equal(invoke(root, "copilot", "route", { sessionId: session, timestamp: Date.now(), cwd: root, prompt: "売上の表を作って" }, env).status, 0);
+  await assert.rejects(readFile(file, "utf8"), /ENOENT/);
+  // 停止の入力（実物の形: cwd・sessionId・stopReason・stop_hook_active・timestamp・transcriptPath）で場所が残る。
+  const before = Date.now();
+  const stopped = invoke(root, "copilot", "stop", { cwd: root, sessionId: session, stopReason: "end_turn", stop_hook_active: false, timestamp: Date.now(), transcriptPath: transcript }, env);
+  assert.equal(stopped.status, 0, stopped.stderr);
+  const text = await readFile(file, "utf8");
+  const pointer = JSON.parse(text);
+  assert.deepEqual(Object.keys(pointer).sort(), ["provider", "recordedAt", "schemaVersion", "transcriptPath"]);
+  assert.deepEqual({ provider: pointer.provider, transcriptPath: pointer.transcriptPath }, { provider: "copilot", transcriptPath: transcript });
+  assert.ok(Date.parse(pointer.recordedAt) >= before - 1000);
+  // 道具の前の入力（場所を持たない）: 同じ会話の場所はそのままで、時刻だけが新しくなる。
+  await writeFile(file, `${JSON.stringify({ ...pointer, recordedAt: "2026-12-01T00:00:00.000Z" }, null, 2)}\n`);
+  const tool = invoke(root, "copilot", "policy", { sessionId: session, timestamp: Date.now(), cwd: root, toolCallId: "call-1", toolName: "powershell", toolArgs: { command: "git status" } }, env);
+  assert.equal(tool.status, 0, tool.stderr);
+  const renewed = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(renewed.transcriptPath, transcript);
+  assert.ok(Date.parse(renewed.recordedAt) >= before - 1000, renewed.recordedAt);
+  // Claude Code の hook（provider が claude）は、場所の無い入力で何も書かない（今までどおり）。
+  await writeFile(file, `${JSON.stringify({ ...pointer, recordedAt: "2026-12-01T00:00:00.000Z" }, null, 2)}\n`);
+  assert.equal(invoke(root, "claude", "policy", { ...commandPayload("claude", "git status"), session_id: session, cwd: root }, env).status, 0);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).recordedAt, "2026-12-01T00:00:00.000Z");
+});
+
 // ---- Copilot が読んだ .claude/settings.json の側（2 つの置き場の hook が両方走る時の後の置き場） ----
 // Copilot（CLI・VS Code）は .github/hooks/harness.json（--provider copilot）とリポジトリの .claude/settings.json（--provider claude）の
 // hook を両方走らせる。後の置き場は、環境の COPILOT_CLI・入力の timestamp・transcript_path が無いか events.jsonl・
@@ -1494,6 +1655,116 @@ test("Copilot の .claude 側の道具の前は、deny と ask を今のとお�
     await rm(join(root, ".harness"), { recursive: true, force: true });
     await rm(join(root, "work"), { recursive: true, force: true });
   }
+});
+
+// ---- 案件（product.config.json がある）での Copilot の .claude 側 ----
+// 会話の持ち主の台帳（.harness/runtime/claims/）は案件でだけ書く。上の試験の土台（mirrorFixture だけ）は案件でないので、台帳まで進まない。
+const CLAIMS_LEDGER = ".harness/runtime/claims/ledger.json";
+const mirrorProject = async (t) => mirrorFixture(t, await requirementsProject(t));
+const ledgerConversations = async (root) => Object.values(JSON.parse(await readFile(join(root, CLAIMS_LEDGER), "utf8")).conversations);
+const decisionOfOutput = (result) => result.output.permissionDecision ?? result.output.hookSpecificOutput?.permissionDecision ?? "none";
+
+test("案件で、Copilot の .claude 側の道具の前（deny・ask・通す。シェルと編集ツール）は、会話の持ち主の台帳を含めて何も書かず、判定は見分けない時と同じ", async (t) => {
+  const root = await mirrorProject(t);
+  const transcript = copilotTranscript(root);
+  const cases = [
+    ["シェル: deny", commandPayload("claude", "git push --force origin main"), "deny"],
+    ["シェル: ask", commandPayload("claude", askedVariants[0]), "ask"],
+    ["シェル: 通す", commandPayload("claude", "git status"), "none"],
+    // 記録の CLI は、見分けない時に結ぶ予定（claims/pending/）も残す形。
+    ["シェル: 記録の CLI（通す）", commandPayload("claude", "node tools/harness.mjs session checkpoint --id S-mirror --summary x"), "none"],
+    // 要件の承認の前の依頼（R-001）がある案件なので、製品のファイルの編集は ask、文書の編集は通す。
+    ["編集ツール: ask", editPayload("claude", "apps/sales/src/table.tsx"), "ask"],
+    ["編集ツール: 通す", editPayload("claude", "docs/product/notes.md"), "none"],
+    ["編集ツール: deny", editPayload("claude", "tools/agent-hook.mjs"), "deny"],
+  ];
+  const initial = await projectFiles(root);
+  for (const [label, payload, expected] of cases) {
+    const input = mirrorInput(root, "policy", { ...payload, tool_use_id: "toolu_mirror", transcript_path: transcript });
+    const mirrored = invoke(root, "claude", "policy", input, MIRROR_ENV);
+    assert.equal(mirrored.status, 0, mirrored.stderr);
+    assert.equal(decisionOfOutput(mirrored), expected, label);
+    if (expected === "deny") assertDenied(mirrored, label);
+    if (expected === "ask" && payload.tool_input.command === askedVariants[0]) assertAsked(mirrored, label);
+    if (expected === "none") assertAllowed(mirrored, label);
+    assert.deepEqual(await projectFiles(root), initial, `${label}: 台帳・結ぶ予定・記録の補助を書かない`);
+    // 判定と出力は見分けない時と同じ（止める力を変えない）。見分けない時は、この土台で台帳を書く（土台が台帳まで進むことの確かめ）。
+    const plain = invoke(root, "claude", "policy", input, { COPILOT_CLI: "" });
+    assert.deepEqual(mirrored.output, plain.output, label);
+    assert.equal(mirrored.stdout, plain.stdout, label);
+    assert.ok((await projectFiles(root)).includes(CLAIMS_LEDGER), `${label}: 見分けない時は台帳を書く`);
+    await rm(join(root, ".harness"), { recursive: true, force: true });
+    assert.deepEqual(await projectFiles(root), initial, `${label}: 次の場合の前に元の状態へ戻る`);
+  }
+});
+
+test("案件で、Copilot の .claude 側の起動・依頼・停止は {} を返し、会話の持ち主の台帳を書かない", async (t) => {
+  const root = await mirrorProject(t);
+  const transcript = copilotTranscript(root);
+  const initial = await projectFiles(root);
+  for (const action of ["context", "route", "stop"]) {
+    for (const extra of [{}, { transcript_path: transcript }]) {
+      const label = `${action}（transcript_path: ${extra.transcript_path ? "events.jsonl" : "なし"}）`;
+      assertEmptyObject(invoke(root, "claude", action, mirrorInput(root, action, extra), MIRROR_ENV), label);
+      assert.deepEqual(await projectFiles(root), initial, `${label}: 何も書かない`);
+    }
+    // 同じ入力で COPILOT_CLI だけを外すと、この土台では台帳に provider claude で載る（土台が台帳まで進むことの確かめ）。
+    const plain = invoke(root, "claude", action, mirrorInput(root, action), { COPILOT_CLI: "" });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.deepEqual((await ledgerConversations(root)).map((entry) => `${entry.provider}:${entry.id}`), [`claude:${MIRROR_SESSION}`], `${action}: 見分けない時は台帳を書く`);
+    await rm(join(root, ".harness"), { recursive: true, force: true });
+    await rm(join(root, "work"), { recursive: true, force: true });
+    assert.deepEqual(await projectFiles(root), initial, `${action}: 次の場合の前に元の状態へ戻る`);
+  }
+});
+
+test("案件で、Copilot の 1 つの会話が同じ製品のファイルを 2 回編集しても、台帳には provider copilot の 1 件だけが載り、重なりの理由は出ない", async (t) => {
+  // 承認待ちの依頼の無い案件（製品のファイルの編集が、重なりが無ければ通る土台）。
+  const root = await mirrorFixture(t);
+  await put(root, "product.config.json", { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" });
+  const path = "apps/sales/src/table.tsx";
+  await put(root, ".gitignore", ".harness/runtime/\n");
+  await put(root, path, "export const width = 120;\n");
+  const git = (...args) => {
+    const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  git("init", "-q");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "user.name", "test");
+  git("config", "core.autocrlf", "false");
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+  const transcript = copilotTranscript(root);
+  // 先の置き場（.github 側。Copilot の形の入力）と後の置き場（.claude 側。Claude の形の入力・COPILOT_CLI・timestamp）を、同じ会話の id で走らせる。
+  const github = (action, payload = {}) => invoke(root, "copilot", action, { sessionId: MIRROR_SESSION, timestamp: 1_765_000_000_000, cwd: root, ...payload });
+  const claudeSide = (action, payload = {}) => invoke(root, "claude", action, mirrorInput(root, action, { transcript_path: transcript, ...payload }), MIRROR_ENV);
+  const editOnce = async (label, content) => {
+    const outputs = [github("policy", editPayload("copilot", path, content)), claudeSide("policy", editPayload("claude", path, content))];
+    for (const [index, result] of outputs.entries()) {
+      const side = `${label}・${index === 0 ? ".github 側" : ".claude 側"}`;
+      assert.equal(result.status, 0, result.stderr);
+      assert.doesNotMatch(result.stdout, /別の会話が未コミットで編集中/, side);
+      assert.equal(decisionOfOutput(result), "none", `${side}: ${result.stdout}`);
+    }
+    await put(root, path, content);
+  };
+  await editOnce("1 回目", "export const width = 160;\n");
+  assert.match(git("status", "--porcelain"), /table\.tsx/, "1 回目の編集が未コミットで残っている");
+  // 応答の終わり（両方の置き場）。先の置き場が、この会話の未コミットの一覧に編集したファイルを残す。
+  assert.equal(github("stop", { stopReason: "end_turn", stop_hook_active: false, transcriptPath: transcript }).status, 0);
+  assertEmptyObject(claudeSide("stop"), "後の置き場の停止");
+  const afterStop = await ledgerConversations(root);
+  assert.deepEqual(afterStop.map((entry) => `${entry.provider}:${entry.id}`), [`copilot:${MIRROR_SESSION}`], "停止の後も 1 件");
+  assert.deepEqual(afterStop[0].dirtyFiles, [path], "未コミットの一覧に編集したファイルが載る（重なりの確認が見る物）");
+  await editOnce("2 回目", "export const width = 200;\n");
+  const conversations = await ledgerConversations(root);
+  assert.deepEqual(conversations.map((entry) => `${entry.provider}:${entry.id}`), [`copilot:${MIRROR_SESSION}`], "1 つの会話は台帳に 1 件（provider copilot）だけ");
+  // 土台が重なりを見つけられることの確かめ: 別の会話（id が違う）が同じファイルを書こうとすると、重なりの理由で ask になる。
+  const other = invoke(root, "claude", "policy", { session_id: "another-conversation", cwd: root, ...editPayload("claude", path) }, { COPILOT_CLI: "" });
+  assert.equal(decisionOfOutput(other), "ask");
+  assert.match(other.output.permissionDecisionReason, /^別の会話が未コミットで編集中のファイルです（apps\/sales\/src\/table\.tsx）/);
 });
 
 test("4 つの条件のどれかが欠ける時と --provider copilot の時は、Copilot の .claude 側と見なさず今のとおり動く", async (t) => {

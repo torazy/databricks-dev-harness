@@ -348,3 +348,27 @@ test("記録の場所の名前は root の絶対パスの英数字以外を - �
   assert.equal(key, process.platform === "win32" ? "D--projects-my-app" : "-home-u-projects-my-app");
   assert.ok(defaultClaudeProjectsDir(root, join("H", "home")).endsWith(join(".claude", "projects", key)));
 });
+
+test("結び付いていない会話: 結び付きは会話の id で見て（Copilot の 2 か所の hook の別の provider の項目が持つ時も結び付いている）、30 分より前の会話と、記録の一覧にある会話の台帳の重複は出さない", () => {
+  const { unboundConversations, UNBOUND_MS } = activityModule;
+  const at = Date.parse("2026-12-10T12:00:00.000Z");
+  const iso = (ms) => new Date(at - ms).toISOString();
+  const ledger = {
+    conversations: {
+      k1: { key: "k1", provider: "claude", id: "dual-hook-1", state: "responding", lastSeen: iso(1000), workSession: "S-1" },
+      k2: { key: "k2", provider: "copilot", id: "dual-hook-1", state: "responding", lastSeen: iso(1000), workSession: null },
+      k3: { key: "k3", provider: "copilot", id: "copilot-old", state: "idle", lastSeen: iso(UNBOUND_MS + 60000), workSession: null },
+      k4: { key: "k4", provider: "copilot", id: "copilot-free", state: "idle", lastSeen: iso(5000), workSession: "S-2" },
+      k5: { key: "k5", provider: "copilot", id: "claude-listed", state: "idle", lastSeen: iso(5000), workSession: null },
+    },
+    sessions: { "S-1": { owner: "k1" }, "S-2": { owner: "k9" } },
+  };
+  const claude = { sessions: [
+    { id: "claude-listed", updatedAt: iso(1000), state: "waiting" },
+    { id: "dual-hook-1", updatedAt: iso(1000), state: "active" },
+    { id: "claude-old-1", updatedAt: iso(UNBOUND_MS + 1000), state: "ended" },
+  ] };
+  const list = unboundConversations(ledger, claude, at);
+  assert.deepEqual(list.map((item) => `${item.provider} ${item.id} ${item.state}`), ["claude claude-l waiting", "copilot copilot- idle"]);
+  assert.deepEqual(unboundConversations(null, null, at), [], "台帳と記録が無ければ空");
+});

@@ -145,7 +145,46 @@ export function renderTrackedEvidenceChanges(result) {
   return lines.join('\n');
 }
 
-const TITLE = 'Git の状態（読み取りだけ。配備は止めません）';
+// ---- commit されていないファイル（置き場ごと） ----
+// 置き場（pathspecs。root からの相対パス）の下のファイルのうち、未追跡の物（無視の物は入れない。追跡されることが無いので手掛かりにならない）と、
+// HEAD から変わった物（変更・追加・型の変更。索引に足しただけの物を含む）を、root からの相対パスで返す。読むだけ。
+// 返り値は { paths: [...], reason: null }。git が無い・Git 管理外・HEAD が無い・失敗した時は例外にせず
+// { paths: [], reason: 'git-missing' | 'not-repository' | 'no-head' | 'error' } を返す（数えられない）。
+export function readUncommittedPaths(root, pathspecs, { runner = commandResult, timeout = 5_000 } = {}) {
+  const run = (args) => {
+    try { return runner('git', ['--no-optional-locks', ...args], { cwd: root, timeout, env: gitEnvironment() }); }
+    catch (error) { return { ok: false, status: null, stdout: '', stderr: '', error: error?.message ?? String(error) }; }
+  };
+  const empty = (reason) => ({ paths: [], reason });
+  const head = run(['rev-parse', '--verify', '-q', 'HEAD']);
+  if (!head.ok) {
+    if (failureKind(head) === 'missing') return empty('git-missing');
+    if (head.error) return empty('error');
+    if (/not a git repository/i.test(head.stderr)) return empty('not-repository');
+    return empty(head.status === 1 && !String(head.stderr ?? '').trim() ? 'no-head' : 'error');
+  }
+  const paths = new Set();
+  for (const args of [['ls-files', '-z', '--others', '--exclude-standard'], ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AMT', '--relative', 'HEAD']]) {
+    const listed = run([...args, '--', ...pathspecs]);
+    if (!listed.ok) return empty('error');
+    for (const path of String(listed.stdout ?? '').split('\0')) if (path) paths.add(path);
+  }
+  return { paths: [...paths].sort(), reason: null };
+}
+
+// ---- 追跡済みのファイル（置き場ごと） ----
+// 置き場（pathspecs。root からの相対パス）の下のファイルのうち、Git が追跡している物（索引にある物）を、root からの相対パスで返す。読むだけ。
+// 未追跡の物と無視の対象は入らない（無視の対象は、未追跡の一覧にも追跡済みの一覧にも出ない）。
+// 返り値は { paths: [...], reason: null }。読めなかった時は例外にせず { paths: [], reason: 'error' }（HEAD の有無は readUncommittedPaths が先に確かめる）。
+export function readTrackedPaths(root, pathspecs, { runner = commandResult, timeout = 5_000 } = {}) {
+  let listed;
+  try { listed = runner('git', ['--no-optional-locks', 'ls-files', '-z', '--', ...pathspecs], { cwd: root, timeout, env: gitEnvironment() }); }
+  catch { return { paths: [], reason: 'error' }; }
+  if (!listed?.ok) return { paths: [], reason: 'error' };
+  return { paths: String(listed.stdout ?? '').split('\0').filter(Boolean).sort(), reason: null };
+}
+
+const TITLE ='Git の状態（読み取りだけ。配備は止めません）';
 // 判断を求めるのは本番など人が行う反映の時だけ。dev への配備は hook が work/ に記録を書き続けて未コミットがほぼ常にあるので、
 // 毎回聞き直さず、件数と HEAD を記録に残すだけにする。
 const ASK = '本番など人が行う反映では、どの版を出すか（コミットしてから HEAD を出す／未コミットを含めるなら範囲を明示する／見送る）を利用者に決めてもらってください。';

@@ -3,6 +3,7 @@
 // （intake approve か approval create）を子のプロセスで呼んで、CLI に受領証を作らせる。受領証の形は CLI で作ったものと同じ。
 // approval create の関門 6 つは、判断の頁（buildDecisionPage。控えの頁と同じ中身）で人が項目ごとに答える。
 // 依頼（intake）から作った要件の作るものの決定だけは、今までどおり intake approve のボタンと判断の文で答える。
+// 骨子の合意の差し戻しだけは、今の版への有効な合意の受領証があれば、approval.mjs の関数で取り消す（承認は作らない。止める側の動きだけ）。
 // actor は本人確認しない（受領証の provenance と同じ）。シェルは使わず、引数は配列で渡す。
 import { execFile } from "node:child_process";
 import { readFile, readdir, rm } from "node:fs/promises";
@@ -11,7 +12,8 @@ import process from "node:process";
 import { assertNoSecrets, atomicWrite, cleanInline, exists, parseFrontmatter, pathInside, readJson, redact, SESSION_ID } from "./shared.mjs";
 import { validateUiContract } from "./ui-contract.mjs";
 import { BOARD_DECISIONS_DIRECTORY, writeBoardDecision } from "./intake.mjs";
-import { DECISION_GATES, GIT_HEAD } from "./approval.mjs";
+import { BRIEF_GATE, DECISION_GATES, GIT_HEAD, revokeBriefAgreementByReturn } from "./approval.mjs";
+import { BRIEF_OUTLINE_MISSING_CODE, hasBriefLedger, intakeForSession } from "./intake-brief.mjs";
 import { buildDecisionPage, GATE_LABELS, readLatestDecisionSpec } from "./decision-page.mjs";
 
 // 「確かめて答える」を出す関門（approval create の関門 6 つ全部）。
@@ -44,9 +46,16 @@ function checkSessionId(session) {
   return session;
 }
 
+// 骨子の合意（brief）は、骨子の台帳を持つ依頼の作業記録だけで「確かめて答える」を出す（BUTTON_GATES には入れない。ほかの作業記録の欄は今までどおり）。
 function checkGate(gate) {
-  if (!BUTTON_GATES.includes(gate)) throw new Error(`board で応答できる関門は ${BUTTON_GATES.join("・")} だけです。`);
+  if (gate !== BRIEF_GATE && !BUTTON_GATES.includes(gate)) throw new Error(`board で応答できる関門は ${[...BUTTON_GATES, BRIEF_GATE].join("・")} だけです。`);
   return gate;
+}
+
+// その作業記録の依頼が骨子の段を通る依頼か（骨子の台帳を持つ）。
+async function briefIntake(root, session) {
+  const manifest = await intakeForSession(root, session);
+  return manifest && hasBriefLedger(manifest) ? manifest : null;
 }
 
 // 作業記録を読み、frontmatter の id が要求の session と完全に一致することを確かめる。
@@ -158,6 +167,8 @@ const KNOWN_REASONS = [
   [/material questions are open/i, "依頼の重要な質問に未回答のものがあります。"],
   [/人に聞く問い:/, "人の判断の問いに、人が会話で答えた記録がありません。問いを人に見せ、人の言葉で記録してから押してください。"],
   [/人に聞き直す問い:/, "記録した人の答えを、答えを記録した会話の記録で照らし直せません（会話の記録が消えた・別の PC など）。前の答えを人に見せ、人の了承で記録し直してから押してください。"],
+  [/人に確かめ直す問い:/, "骨子の合意で閉じた目的・範囲の問いを、骨子の合意の受領証と版で確かめられません。骨子の合意を取り直すか、その問いを人の言葉で記録し直してから押してください。"],
+  [/骨子の台帳の「あなたの言葉」の行を/, "骨子の台帳の人の言葉の行を、答えを記録した会話の記録で確かめられません。AI がその項目を聞き直して記録し直してから、頁を開き直してください。"],
   [/見た後に変わった/, "頁を開いた後に、承認が固定するファイルが変わりました。頁を開き直して確かめ直してください。"],
   [/board の受領を使えません/, "ボタンの押下の受領を使えません。もう一度押してください。"],
   [/Intake not found/i, "依頼の記録が見つかりません。"],
@@ -179,8 +190,19 @@ function pageFailure(error) {
 
 // 頁を開けるか（開ける時は頁も返す）。作業記録の状態 → 経路 → 見せる物 → 頁の順に確かめる。ファイルは書かない。
 // 返り値: { ok: true, page, artifact, uiContract? } か { ok: false, error, next? }。
-async function openPage(root, session, gate, fields) {
+async function openPage(root, session, gate, fields, { listing = false } = {}) {
   if (fields.status !== "active") return { ok: false, error: inactiveReason(fields) };
+  // 骨子の合意: 見せる物は道具が骨子の台帳から決める。作業記録の関門の欄（作るものの決定の判断待ち）は見ない。
+  // 台帳の人の言葉の行の照らし直し（会話の記録を読む）は、人が頁を開く時と答える時に行う。欄の一覧（listing。board が状態を描くたびに呼ぶ）では省く。
+  if (gate === BRIEF_GATE) {
+    if (!await briefIntake(root, session)) return { ok: false, error: "この作業記録の依頼に骨子の台帳がありません（骨子の合意は、骨子の段を通る依頼だけにあります）。" };
+    try { return { ok: true, page: await buildDecisionPage(root, { session, gate }, listing ? { reverifyBrief: false } : {}), artifact: [] }; }
+    catch (error) {
+      // 整理した骨子（outline）が無い・足りない時は、AI が整理を書くのが次の手（人の言葉の写しだけの頁は作らない）。
+      const next = error?.code === BRIEF_OUTLINE_MISSING_CODE ? "AI が整理した骨子（intake brief outline）を書いて記録してから、頁を開き直してください。" : "AI が出どころの無い項目を会話で聞いて記録し直してから、頁を開き直してください。";
+      return { ok: false, error: pageFailure(error), next };
+    }
+  }
   if (pendingOther(fields, gate)) return { ok: false, error: pendingReason(fields) };
   if (gate === "product-intent") {
     const route = await productIntentRoute(root, fields);
@@ -218,7 +240,16 @@ export async function gateActions(root, session) {
       ...(opened.ok ? { version: opened.page.version } : opened.next ? { next: opened.next } : {}),
       command: commandLine({ session, gate, artifacts, uiContract }), ...(note ? { note } : {}) });
   }
-  const commands = (await humanGates(root)).filter((gate) => !BUTTON_GATES.includes(gate))
+  // 骨子の段を通る依頼の作業記録には、骨子の合意の「確かめて答える」を先頭に足す。
+  if (await briefIntake(root, session)) {
+    const opened = await openPage(root, session, BRIEF_GATE, fields, { listing: true });
+    buttons.unshift({ gate: BRIEF_GATE, label: label(BRIEF_GATE), route: "decision page", available: opened.ok, reason: opened.ok ? null : opened.error,
+      ...(opened.ok ? { version: opened.page.version } : opened.next ? { next: opened.next } : {}),
+      // 会話の道は、人が頁の「答えをまとめる」でできた文を会話に貼り、道具がその発言を読む（--from-reply）。会話に文で答えた時は --quote と --check（確かめる項目は ok、選ぶ項目は選択肢の番号）。
+      command: `node tools/harness.mjs approval create --session ${session} --gate ${BRIEF_GATE} --via chat --from-reply`,
+      commandByWords: `node tools/harness.mjs approval create --session ${session} --gate ${BRIEF_GATE} --via chat --quote ${QUOTE_PLACEHOLDER} --check <項目ID>=ok（選ぶ項目は --check <項目ID>=<選択肢の番号>）` });
+  }
+  const commands = (await humanGates(root)).filter((gate) => !BUTTON_GATES.includes(gate) && gate !== BRIEF_GATE)
     .map((gate) => ({ gate, label: label(gate), command: `node tools/harness.mjs approval create --session ${session} --gate ${gate} --via chat --quote ${QUOTE_PLACEHOLDER}` }));
   return { session, gate: fields.gate ?? null, gateStatus: fields.gate_status ?? null, buttons, commands };
 }
@@ -236,7 +267,7 @@ export async function decisionPageData(root, session, gate) {
   const opened = await openPage(root, session, gate, fields);
   if (!opened.ok) return opened;
   const { page } = opened;
-  return { ok: true, session: page.session, gate: page.gate, label: page.label, version: page.version, files: page.files, items: page.items, note: page.note,
+  return { ok: true, session: page.session, gate: page.gate, label: page.label, version: page.version, files: page.files, items: page.items, note: page.note, ...(page.brief ? { brief: { intakeId: page.brief.intakeId, request: page.brief.request } } : {}),
     gitHead: page.gitHead ?? null, ...(gate === "production-deploy" ? { deployNote: `${label(gate)}の承認は${DEPLOY_NOTE}。配備は別の手順で人が行う。` } : {}) };
 }
 
@@ -458,6 +489,15 @@ async function answerDecision(root, input, fields, at, actor) {
     if (entries.some(isSkip)) return { ok: false, error: "本番に出す版で「見送る」を選んだので、承認しません。見送る時は差し戻してください。" };
     const concerns = entries.filter((entry) => !isOk(entry)).map((entry) => entry.item.id);
     if (concerns.length) return { ok: false, error: `○ でない項目があります: ${concerns.join("、")}。× か ？ がある時は差し戻してください。` };
+    // 骨子の合意: ○ の項目の書き添えと、全体の書き添えは、合意の後どこにも入らない（要件の文書に入るのは、確かめた整理の文と選んだ答えだけ）。
+    // 書き添えがある時は合意にしない（会話に貼る答えの文と同じ扱い。気になった点の補足は、選んだ答えと一緒に記録するので止めない）。
+    if (gate === BRIEF_GATE) {
+      const noted = entries.filter((entry) => entry.note && entry.item.kind !== "choice").map((entry) => entry.item.id);
+      if (noted.length || note) {
+        return { ok: false, error: `${noted.length ? `○ の項目に書き添えがあります: ${noted.join("、")}。` : "全体の書き添えがあります。"}書き添えた事は合意の後どこにも入らないので、合意を記録しません。何も記録していません。`,
+          next: "直しがある項目は × を選んで（直しの文を書き添えて）差し戻してください。AI が直して見せ直します。○ のままでよければ、書き添えを空にして承認してください（気になった点の補足は、そのままで構いません）。" };
+      }
+    }
   } else if (!entries.some(isConcern)) {
     return { ok: false, error: "差し戻す項目（× か ？、または本番に出す版の「見送る」）がありません。全部 ○ なら承認してください。" };
   }
@@ -471,7 +511,15 @@ async function answerDecision(root, input, fields, at, actor) {
     evidencePath = await writeEvidence(root, { session, gate, at, content, suffix: decision === "return" ? "-return" : "" });
   } catch (error) { return { ok: false, error: `証拠のファイルを書けません: ${redact(error.message)}` }; }
   if (decision === "return") {
-    return { ok: true, decision: "return", evidencePath, message: `${label(gate)}を差し戻しました。答えと書き添えを証拠のファイルに残しました（受領証は作っていません）。` };
+    // 骨子の合意: 今の版への有効な合意（board の合意でも会話の合意でも）がある時の差し戻しは、会話に × を貼った時と同じく、その受領証を取り消す
+    // （一番新しい人の答えが合意でない時は、同じ版の前の合意を使えなくする。取り消した後、intake expand は断る）。
+    let revoked = null;
+    if (gate === BRIEF_GATE) {
+      try { revoked = await revokeBriefAgreementByReturn(root, { session, version: page.version, evidencePath }); }
+      catch (error) { return { ok: false, error: `差し戻しの証拠は残しましたが、前の骨子の合意の受領証を取り消せません: ${redact(error.message)}`, next: "もう一度差し戻してください。直らない時は、AI に、会話でこの頁の「答えをまとめる」でできた文を貼って伝えてください。", evidencePath }; }
+    }
+    return { ok: true, decision: "return", evidencePath, ...(revoked ? { revoked } : {}),
+      message: `${label(gate)}を差し戻しました。答えと書き添えを証拠のファイルに残しました（受領証は作っていません）。${revoked ? `前の合意は取り消しました（同じ版の前の${label(gate)}の受領証 ${revoked}。AI が直して見せ直すまで、要件の文書は作られません）。` : ""}` };
   }
   // 承認は、人の押下ごとに使い捨ての受領（頁の版・項目ごとの答え）を書き、CLI（approval create --via board）がそれを確かめて消す。
   const answered = entries.map((entry) => ({ id: entry.item.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) }));

@@ -19,7 +19,7 @@ import { AUTONOMOUS_ENV_KEYS } from '../tools/lib/human-route.mjs';
 import { approvalScopeStatus } from '../tools/lib/requirements-approval.mjs';
 import { parseFrontmatter } from '../tools/lib/shared.mjs';
 import { freshTemplateFixture } from './helpers/initialization.mjs';
-import { fillRequirementTemplate, humanAnswerOptions, humanApprovalOptions } from './helpers/intake-human.mjs';
+import { expandBriefIntake, fillRequirementTemplate, humanAnswerOptions, humanApprovalOptions } from './helpers/intake-human.mjs';
 import { boardRouteArgs } from './helpers/approval-route.mjs';
 import { repository } from './helpers/workloads.mjs';
 
@@ -68,10 +68,14 @@ async function edit(root, path, change) {
   await writeFile(join(root, path), after);
 }
 
-// intake create（形 3）→ 人の答え（会話）→ 雛形を埋める。依頼の記録と、最初の要求の文書（要求/REQ-NN-<題>.md）を返す。
+// intake create（形 3。骨子の段）→ 骨子を記録 → 骨子の合意 → intake expand → 人の答え（会話）→ 雛形を埋める。
+// 依頼の記録と、最初の要求の文書（要求/REQ-NN-<題>.md）を返す。CLI の intake create（段 2・3）は依頼の記録と作業記録だけを作り、
+// 要件の正本の組は骨子の合意の後の展開が作る。
 async function requestOf(root, ok, title, summary) {
   const created = json(ok('intake', 'create', '--title', title, '--summary', summary, '--workload', 'api', '--tier', '2'));
-  const manifest = JSON.parse(await read(root, created.intake));
+  assert.equal(created.stage, 'brief', 'CLI の intake create --tier 2 は骨子の段で作る');
+  assert.equal(JSON.parse(await read(root, created.intake)).documentLayout, 'per-id', '形 3 の新しい依頼の印');
+  const manifest = await expandBriefIntake(root, JSON.parse(await read(root, created.intake)));
   assert.equal(manifest.documentLayout, 'per-id', '形 3 の新しい依頼の印');
   for (const question of manifest.questions) {
     const options = await humanAnswerOptions(root, { id: manifest.id, question: question.id, answer: `合成の回答（${question.id}）` });

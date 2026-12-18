@@ -3,12 +3,14 @@ import { readFile, readdir, unlink } from "node:fs/promises";
 import process from "node:process";
 import { cleanInline, compactTimestamp, exists, optionList, pathInside, readJson, sha256, timestamp, writeJson, parseFrontmatter, replaceFrontmatterField, atomicWrite, withFileLock, assertNoSecrets } from "./shared.mjs";
 import { fileHash } from "./evidence.mjs";
-import { verifyHumanQuote } from "./human-route.mjs";
+import { ACCEPTED_QUOTE_KINDS, findHumanMessage, humanQuoteKind, verifyHumanQuote } from "./human-route.mjs";
 import { readGateBoardDecision, removeGateBoardDecision } from "./intake.mjs";
 import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
 import { validateUiContract, validateUiApproval } from "./ui-contract.mjs";
 import { validateVerdictContract } from "./verdict.mjs";
 import { readGitState } from "./git-state.mjs";
+import { BRIEF_GATE, briefReceiptPath, intakeForSession } from "./intake-brief.mjs";
+import { BRIEF_REPLY_HEAD, BRIEF_REPLY_VERSION_LENGTH, briefReplyVersions, judgeBriefReply, looksLikeBriefReply, parseBriefReply } from "./intake-brief-reply.mjs";
 
 // 判断の頁（decision-page.mjs）を作れる関門のうち、固定する組を approvalTargets で決め、approval create が <gate>.json に記録する 6 つ
 // （案件の harness.config.json の humanGates の関門。board のボタンの関門と同じ）。
@@ -17,8 +19,12 @@ export const DECISION_GATES = Object.freeze(["product-intent", "ui-mock", "verdi
 // 会話だけで答え、完了した作業記録でも受ける。受領証は work/approvals/<作業記録>/requirement-scope-<時刻>.json（requirement-scope.mjs）。
 // humanGates（案件の設定）には無く、いつも人の関門として扱う。board のボタンの関門には入れない。
 export const REQUIREMENT_SCOPE_GATE = "requirement-scope";
-// 判断の頁（approval page）を作れる関門の全部（DECISION_GATES と承認した範囲の確かめ）。
-export const PAGE_GATES = Object.freeze([...DECISION_GATES, REQUIREMENT_SCOPE_GATE]);
+// 骨子の合意（要件定義の骨子の 1 枚を人が確かめる関門）。骨子の台帳を持つ依頼の作業記録だけにある。
+// humanGates（案件の設定）には無く、いつも人の関門として扱う（前からある案件の設定を変えなくても働く）。board のボタンと会話の両方で答える。
+// 受領証は work/approvals/<作業記録>/brief.json で、作業記録の関門の欄（gate / gate_status）は書き換えない（作るものの決定の判断待ちのまま）。
+export { BRIEF_GATE };
+// 判断の頁（approval page）を作れる関門の全部（DECISION_GATES と承認した範囲の確かめと骨子の合意）。
+export const PAGE_GATES = Object.freeze([...DECISION_GATES, REQUIREMENT_SCOPE_GATE, BRIEF_GATE]);
 // 控えの頁（読むだけの静的な HTML）と、見せる物の指定（同じ名前の .json）の置き場。
 export const DECISION_PAGE_DIRECTORY = "work/evidence/decision-pages";
 // 本番への反映で、あれば固定する組に入れるファイル。運用手順書（release-work の手順 2 と同じ既定の場所）と基盤の決め事（platform.mjs の PLATFORM_FILE と同じ）。
@@ -180,7 +186,7 @@ function headChangedAfterShown(options, via, shown, current) {
 export function assertBoardChecks(gate, items, checks, via = "board") {
   const chat = via === "chat";
   const next = chat
-    ? "\n次の手: 控えの頁の項目 ID ごとに人の答えをもらい、全部の項目を --check 項目ID=答え で渡してください（確かめた項目は ok、選ぶ項目は選んだ選択肢の値）。× か ？ の項目があれば承認を記録せず、直して頁を見せ直してください。"
+    ? `\n次の手: 控えの頁の項目 ID ごとに人の答えをもらい、全部の項目を --check 項目ID=答え で渡してください（確かめた項目は ok、選ぶ項目は選んだ選択肢の値）。× か ？ の項目があれば承認を記録せず、直して頁を見せ直してください。${gate === BRIEF_GATE ? "骨子の 1 枚の気になった点（C-01 など）の値は、選んだ選択肢の番号です（1 から。最後の番号が「分からない・ほかの人に聞く」。例: --check C-01=2）。人が頁の「答えをまとめる」でできた文を会話に貼った時は、--quote・--check を書かずに --from-reply で取り込みます。" : ""}`
     : "\n次の手: board の判断の頁を開き直し、全部の項目を確かめて答えてから、承認のボタンを押し直してください。";
   const fail = (reason) => new Error(`${chat ? "会話の答え（--check）" : "board の受領の答え"}が頁の項目と合いません: ${reason}。承認しません。${next}`);
   const byId = new Map(items.map((item) => [item.id, item]));
@@ -224,7 +230,11 @@ export async function shownSpec(root, options, page) {
   if (options.gate === "production-deploy" && (!Object.hasOwn(spec, "gitHead") || (spec.gitHead !== null && !GIT_HEAD.test(String(spec.gitHead))))) {
     throw new Error(`今の版の見せる物の指定（${specPath}）に、出す版の HEAD（gitHead）がありません。承認しません。${remake}`);
   }
-  return { specPath, createdAt, createdAtText: spec.createdAt, gitHead: spec.gitHead ?? null };
+  // 骨子の 1 枚は、同じ版の頁を作り直しても createdAt（最初に作った時刻）を保ち、作り直した時刻を remadeAt に残す（decision-page.mjs の writeDecisionPage）。
+  // lastShownAt は、一番新しく頁を作った時刻（作り直していなければ createdAt と同じ）。
+  const remadeAt = typeof spec.remadeAt === "string" ? Date.parse(spec.remadeAt) : Number.NaN;
+  const remade = !Number.isNaN(remadeAt) && remadeAt > createdAt;
+  return { specPath, createdAt, createdAtText: spec.createdAt, lastShownAt: remade ? remadeAt : createdAt, lastShownAtText: remade ? spec.remadeAt : spec.createdAt, gitHead: spec.gitHead ?? null };
 }
 
 // 会話の道: 照合した人の発言が、今の版の控えの頁を作った後の物か。時刻が分からない時も断る（頁を見る前の言葉を使い回さない）。
@@ -282,11 +292,15 @@ export function chatEvidenceText(options, route, version, page, checks = []) {
 
 export async function createApproval(root, options) {
   assertNoSecrets(JSON.stringify(options));
+  // 会話に貼られた答えを道具が読む旗（--from-reply）は、骨子の合意だけにある。
+  if (options?.from_reply !== undefined && options?.gate !== BRIEF_GATE) throw new Error(`approval create の --from-reply は、骨子の合意（--gate ${BRIEF_GATE}）だけで使います。ほかの関門は --via chat --quote "人の承認の言葉そのまま" --check 項目ID=答え で記録します。`);
   // 承認した範囲の確かめは専用の枝（humanGates・進行中だけ・判断待ちの別の関門・<gate>.json・作業記録の front matter を通らない）。
   if (options?.gate === REQUIREMENT_SCOPE_GATE) {
     const { createRequirementScopeApproval } = await import("./requirement-scope.mjs");
     return createRequirementScopeApproval(root, options);
   }
+  // 骨子の合意も専用の枝（humanGates・作業記録の関門の欄を通らない。人が答えた経路の検査は同じ）。
+  if (options?.gate === BRIEF_GATE) return createBriefApproval(root, options);
   const input = routeInput(options);
   for (const key of ["session", "gate"]) if (!options[key]) throw new Error(`approval create requires --${key}.`);
   const config = await readJson(join(root, "harness.config.json"));
@@ -380,6 +394,394 @@ export async function createApproval(root, options) {
     await writeJson(output, receipt);
     await atomicWrite(sessionPath, session);
   });
+  console.log(output);
+  return receipt;
+}
+
+// ---- 骨子の合意（approval create --gate brief） ----
+
+function briefChangedAfterShown(options, via, shown, current) {
+  const next = via === "board"
+    ? "board の骨子の 1 枚を開き直し、今の台帳で確かめ直してから合意のボタンを押し直してください。"
+    : `${pageCommand(options)} で頁を作り直し、人に見せ直してから、人の合意の言葉で記録し直してください。`;
+  return new Error(`見た後に変わった: 人に見せた骨子の 1 枚の後に、骨子の台帳が変わりました（見せた版 ${String(shown).slice(0, 16)}、今の版 ${String(current).slice(0, 16)}）。合意を記録しません。\n次の手: ${next}`);
+}
+
+const FROM_REPLY_USAGE = "使い方: approval create --session ID --gate brief --via chat --from-reply（人が頁の「答えをまとめる」でできた文を会話に貼った後に打つ。道具が会話の記録の人の発言から読むので、--quote・--check は書かない。AI は ○× を書き写さない）。";
+// 依頼の記録の台帳に残す、貼られた答えの記録の数の上限（古い物から捨てる）。
+const BRIEF_REPLY_RECORD_LIMIT = 20;
+// 人が答えの前後に足した文を、出力と台帳に残す上限（行の数と、1 行の字数）。
+const BRIEF_REPLY_ADDED_LIMIT = 20;
+const BRIEF_REPLY_ADDED_LENGTH = 400;
+
+// --from-reply の引数を確かめる。作業記録・会話の記録を読む前に断る。
+function fromReplyInput(options) {
+  if (options.from_reply !== true) throw new Error(`approval create の --from-reply は値を取りません。${FROM_REPLY_USAGE}`);
+  const via = cleanInline(singleOption(options, "via", "--via")).toLowerCase();
+  if (via !== "chat") throw new Error(`--from-reply は --via chat と一緒に使います（人が会話に貼った答えを読みます）。${FROM_REPLY_USAGE}`);
+  for (const [key, flag] of [["quote", "--quote"], ["check", "--check"], ["board_receipt", "--board-receipt"]]) {
+    if (options[key] !== undefined) throw new Error(`--from-reply の時は ${flag} を指定しません（道具が会話の記録の人の発言から答えを読みます。AI は ○× を書き写しません）。${FROM_REPLY_USAGE}`);
+  }
+  return { via: "chat", fromReply: true };
+}
+
+// board の判断の頁の差し戻しの証拠のファイル（project-board-gates.mjs が書く。名前は <時刻>-<作業記録>-<関門>-return[-連番].md で、
+// 本文に「- 作業記録: …」「- 時刻: …」「- 頁の版: …」の行を持つ）。
+const BOARD_EVIDENCE_DIRECTORY = "work/evidence/board";
+const BOARD_RETURN_NAME = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z-(.+)-return(?:-\d+)?\.md$/;
+
+/**
+ * 今の版の骨子の 1 枚への、一番新しい board の差し戻し（人が board の同じ版の頁で × か ？ を付けて差し戻した時刻と、証拠のファイル）。無ければ null。
+ * 差し戻しは「人の一番新しい × の答え」として扱う（合意の受領証が無い時の差し戻しも数える）。前の版の頁への差し戻しは数えない
+ * （整理した骨子を直して版が変われば、前の版の差し戻しは効かない）。時刻は証拠の本文の行で読み、読めない時はファイルの名前の時刻で読む。
+ * @returns {Promise<null | { at: number, atText: string, evidence: string }>}
+ */
+export async function latestBriefReturn(root, session, version) {
+  let names;
+  try { names = await readdir(pathInside(root, BOARD_EVIDENCE_DIRECTORY)); } catch { return null; }
+  let latest = null;
+  for (const name of names) {
+    const named = BOARD_RETURN_NAME.exec(name);
+    if (!named || named[8] !== `${session}-${BRIEF_GATE}`) continue;
+    const evidence = `${BOARD_EVIDENCE_DIRECTORY}/${name}`;
+    let text;
+    try { text = await readFile(pathInside(root, evidence), "utf8"); } catch { continue; }
+    if (/^- 頁の版: ([a-f0-9]{64})[ \t]*$/m.exec(text)?.[1] !== version) continue;
+    const written = /^- 時刻: (\S+)[ \t]*$/m.exec(text)?.[1] ?? "";
+    const stamped = `${named[1]}-${named[2]}-${named[3]}T${named[4]}:${named[5]}:${named[6]}.${named[7]}Z`;
+    const atText = Number.isNaN(Date.parse(written)) ? stamped : written;
+    const at = Date.parse(atText);
+    if (Number.isNaN(at)) continue;
+    if (!latest || at > latest.at) latest = { at, atText, evidence };
+  }
+  return latest;
+}
+
+// 発言の時刻（ISO の文）が、決まった時刻より後か。時刻の無い・読めない発言は、後とは数えない（断る側に倒す）。
+const spokenAfter = (entryAt, at) => { const spoken = typeof entryAt === "string" ? Date.parse(entryAt) : Number.NaN; return !Number.isNaN(spoken) && spoken > at; };
+
+// board の差し戻しの後の次の手（言葉の道・貼られた答えの道が同じ文を使う）。
+const afterReturnNext = (session, returned) => `\n次の手: 差し戻しの証拠のファイル（${returned.evidence}）の、項目ごとの答えと書き添えに合わせて整理した骨子を直して、${pageCommand({ session, gate: BRIEF_GATE })} で頁を作り直し、見せ直す。全部 ○ にするなら、人に、頁で選び直して「答えをまとめる」でできた文を貼り直してもらうか、board で答え直してもらう（AI が、差し戻しより前の答えや、後の言葉を、合意として使ってはいけません）。`;
+
+// 会話の言葉の道（--quote・--check）: 人が頁の「答えをまとめる」でできた文を会話に貼っている時は、その文を道具が読む道（--from-reply）へ回す。
+// 人の一番新しい答え（会話に貼られた答えの文と、board の差し戻し）が合意でない間は、言葉の道を断る。断るのは次の時。
+// (1) 照合した発言そのものが、答えの文の貼り付けらしい時（見出しの字。行頭でなくても。見出しの欠けた貼り付けも）。
+// (2) 今の頁を作った後の人の発言のうち、一番新しい貼り付けが、今の版の答えとして読めない時（見出しの版の字が読めない・欠けている・別の版の物）。
+//     人に、今の頁でまとめた文を貼り直してもらう。今の頁を作る前に貼られた、前の版の頁への答えは、今までどおり数えない。
+// (3) 照合した発言より新しい人の発言に、今の版の答えの文がある時（一番新しい人の答えは、貼られた文）。
+// (4) 今の版の頁へ人が貼った答えの文のうち、一番新しい物が合意でない時（× か ？・○ の項目の直しの文・未回答・足した文・読めない行・合意の行なし）。
+//     照合した発言がその後ろにあっても断る（貼られた × を、後の「お願いします。」「はい、直してください。」のような言葉で合意に替えない。
+//     全部 ○ にするなら、人が頁で選び直して貼り直す）。
+// (5) 人が board の同じ版の頁で差し戻していて（returned）、その後に、合意の答え（会話に貼られた全部 ○ の答えか、board での承認のし直し）が無い時。
+//     照合した発言が差し戻しより前の時も断る（差し戻しを、その前後の言葉で合意に替えない）。
+// 貼られた答えの文が無い時（頁で選ばずに、会話の文だけで答えた人）、前の版の頁への答えしか貼られていない時、今の版へ貼られた一番新しい答えが合意で、
+// その後に人が言葉で合意を言った時は通す。照合の決まり（verifyHumanQuote）は変えない。items は今の頁の項目（貼られた答えを読むのに使う）。
+async function assertWordsNotPastedReply(root, { session, quote, version, items, spec, verified, returned, receiptRelative }) {
+  const prefix = String(version).slice(0, BRIEF_REPLY_VERSION_LENGTH);
+  let index = 0, quoteAt = -1, quoteHasReply = false, pasted = null;
+  // 会話の記録の人の発言を、古い順に 1 回読む（読み方は verifyHumanQuote・findHumanMessage と同じ。AI の文・道具の結果・差し込みの文は数えない）。
+  const scanned = await findHumanMessage(root, { env: process.env, test: (text, entry) => {
+    index += 1;
+    const looksPasted = looksLikeBriefReply(text);
+    if (ACCEPTED_QUOTE_KINDS.includes(humanQuoteKind(quote, text))) { quoteAt = index; quoteHasReply = looksPasted; }
+    if (briefReplyVersions(text).includes(prefix)) pasted = { index, text, at: entry?.at ?? null, current: true };
+    // 今の版の答えとして読めない貼り付け: 今の頁を作った後の物だけを数える（時刻の無い発言は、後の物として数える）。
+    else if (looksPasted && (typeof entry?.at !== "string" || Number.isNaN(Date.parse(entry.at)) || Date.parse(entry.at) > spec.createdAt)) pasted = { index, text, at: entry?.at ?? null, current: false };
+    return false;
+  } });
+  const command = `approval create --session ${session} --gate ${BRIEF_GATE} --via chat --from-reply`;
+  const next = `\n次の手: ${command}（--quote・--check は書かない。道具が人の発言から答えを読み、× か ？ か直しの文があれば合意にせず、直す所を出す）。AI が、貼られた答えの 1 行や、その前の言葉を、合意の言葉として引いてはいけません。`;
+  if (!scanned.ok && scanned.code !== "reply-not-found") throw new Error(`approval create --via chat --quote の前に、会話の記録の人の発言（貼られた答えの文が無いか）を確かめられません: ${scanned.reason}\n次の手: ${scanned.next}`);
+  if (quoteHasReply) throw new Error(`会話の言葉（--quote）では合意を記録しません: 照合した人の発言に、頁の「答えをまとめる」でできた文（${BRIEF_REPLY_HEAD}…）があります。貼られた答えは、道具が読みます。${next}`);
+  if (pasted && !pasted.current) {
+    throw new Error(`会話の言葉（--quote）では合意を記録しません: 今の骨子の 1 枚を作った後に人が会話に貼った一番新しい答えの文を、今の版の答えとして読めません（見出し「${BRIEF_REPLY_HEAD}題・版 ${BRIEF_REPLY_VERSION_LENGTH} 桁）」の字が欠けている・版の字が読めない・別の版の頁の答え、のどれか）。読めない貼り付けを、その後の人の言葉で合意に替えません。`
+      + `\n次の手: 人に、今の頁（${pageCommand({ session, gate: BRIEF_GATE })} の出力の tell の場所）で選び直して、「答えをまとめる」でできた文を、書き換えずにそのまま貼り直してもらう → ${command}（AI が、後の言葉を合意の言葉として引いてはいけません）。`);
+  }
+  if (pasted && pasted.index > quoteAt) throw new Error(`会話の言葉（--quote）では合意を記録しません: 照合した人の発言より後に、人が今の版の骨子の 1 枚の答え（${BRIEF_REPLY_HEAD}…）を会話に貼っています。一番新しい人の答えは、貼られた文です。${next}`);
+  if (pasted) {
+    // 今の版への一番新しい貼られた答えを読む（--from-reply と同じ読み方）。最後の見出しが別の版・読めない形の時も、合意とは数えない。
+    const reply = parseBriefReply(pasted.text, items);
+    const agreed = Boolean(reply) && reply.versionPrefix === prefix && judgeBriefReply(reply, items).agreed;
+    if (!agreed) {
+      throw new Error(`会話の言葉（--quote）では合意を記録しません: 人が今の版の骨子の 1 枚に貼った一番新しい答え（${BRIEF_REPLY_HEAD}…）が、合意ではありません（× か ？・○ の項目の直しの文・未回答・足した文・読めない行のどれかがある）。貼られた答えを、その後の人の言葉で合意に替えません。`
+        + `\n次の手: ${command} で貼られた答えを読み（まだなら）、出力の直す所に合わせて整理した骨子を直して、頁を作り直し、見せ直す。全部 ○ にするなら、人に、頁で選び直して「答えをまとめる」でできた文を貼り直してもらう（AI が、後の言葉を合意の言葉として引いてはいけません）。`);
+    }
+  }
+  if (returned) {
+    // 差し戻しより後の合意の答え: 会話に貼られた全部 ○ の答え（上で合意と確かめた物）か、board での承認のし直し（差し戻しより後にできた、今の版への有効な受領証）。
+    const receipt = await validBriefReceipt(root, receiptRelative, version);
+    const agreedAfter = (pasted !== null && spokenAfter(pasted.at, returned.at)) || (receipt !== null && spokenAfter(receipt.decidedAt, returned.at));
+    if (!agreedAfter || !spokenAfter(verified.entryAt, returned.at)) {
+      throw new Error(`会話の言葉（--quote）では合意を記録しません: 人が board の同じ版の骨子の 1 枚で、× か ？ を付けて差し戻しています（${returned.atText}）。${agreedAfter ? "照合した人の発言は、差し戻しより後の物ではありません。" : "人の一番新しい答えは差し戻しで、その後に、合意の答え（頁でまとめて貼られた全部 ○ の答えか、board での承認のし直し）がありません。"}差し戻しを、その前後の人の言葉で合意に替えません。${afterReturnNext(session, returned)}`);
+    }
+  }
+}
+
+// 今の版への有効な合意の受領証（decision が approved で、版が同じ）を読む。無ければ null。
+async function validBriefReceipt(root, receiptRelative, version) {
+  let previous;
+  try { previous = JSON.parse(await readFile(pathInside(root, receiptRelative), "utf8")); } catch { return null; }
+  if (!previous || typeof previous !== "object" || Array.isArray(previous) || previous.gate !== BRIEF_GATE || previous.decision !== "approved" || previous.briefVersion !== version) return null;
+  return previous;
+}
+
+// 合意の後に、人が同じ版の骨子の 1 枚に、合意でない答えを伝えた時（会話に貼った・board で差し戻した）: 今の版への受領証を取り消す
+// （decision を revoked にする。ほかの欄は残す）。reason は、何で取り消したかの文（会話の道は発言の ID、board の道は証拠のファイルを言う）。
+// 取り消したら true。今の版への有効な受領証が無ければ何もしない（false）。台帳の brief.confirmed（控え）も消す。依頼の記録の錠の中で呼ぶ。
+async function revokeBriefAgreement(root, { receiptRelative, intakePath, version, now, reason }) {
+  const previous = await validBriefReceipt(root, receiptRelative, version);
+  if (!previous) return false;
+  await writeJson(pathInside(root, receiptRelative), { ...previous, decision: "revoked", revokedAt: now, reason });
+  const ledger = await readJson(intakePath);
+  if (ledger.brief && typeof ledger.brief === "object" && !Array.isArray(ledger.brief) && ledger.brief.confirmed?.version === version) {
+    delete ledger.brief.confirmed;
+    await writeJson(intakePath, ledger);
+  }
+  return true;
+}
+const pastedRevokeReason = (entryId) => `骨子の合意の後に、人が同じ版の骨子の 1 枚に、合意でない答え（× か ？・○ の項目の直しの文・未回答・足した文・読めない行のどれか）を会話に貼った（発言 ${entryId}）。approval create --from-reply が取り消した。`;
+
+/**
+ * board の骨子の 1 枚の差し戻し（人が、同じ版の頁の項目に × か ？ を付けて差し戻した）で、今の版への有効な合意の受領証を取り消す。
+ * 会話に × を貼った時と同じ扱い（一番新しい人の答えが合意でない時は、同じ版の前の合意を使えなくする。board の合意でも会話の合意でも）。
+ * board のサーバーが、差し戻しの証拠のファイルを書いた後に呼ぶ（board は承認を作らない。取り消しは、止める側の動きだけ）。
+ * @param {string} root
+ * @param {{ session: string, version: string, evidencePath: string }} input  version は人が見た頁の版、evidencePath は差し戻しの証拠のファイル
+ * @returns {Promise<string|null>}  取り消した受領証のパス（根からの相対）。今の版への有効な合意が無ければ null（何も書かない）
+ */
+export async function revokeBriefAgreementByReturn(root, { session, version, evidencePath }) {
+  const manifest = await intakeForSession(root, session);
+  if (!manifest) return null;
+  const intakePath = pathInside(root, `docs/product/intake/${manifest.id}/intake.json`, "intake manifest");
+  const receiptRelative = briefReceiptPath(session);
+  let revoked = false;
+  await withFileLock(intakePath, async () => {
+    revoked = await revokeBriefAgreement(root, { receiptRelative, intakePath, version, now: timestamp(),
+      reason: `骨子の合意の後に、人が board の同じ版の骨子の 1 枚で、× か ？ の項目を付けて差し戻した（証拠 ${cleanInline(evidencePath)}）。board の差し戻しが取り消した。` });
+  });
+  return revoked ? receiptRelative : null;
+}
+
+// 頁の項目と項目ごとの答えから、合意した整理の中身（受領証と台帳に残す）を作る。仮定は「人が骨子で確かめた」、気になった点は「人が選んだ」。
+function agreedSheet(sheet, checks) {
+  const byId = new Map(checks.map((check) => [check.id, check]));
+  return {
+    headline: sheet.headline, flow: sheet.flow, ...(sheet.sketch ? { sketch: sheet.sketch } : {}), scope: sheet.scope,
+    received: sheet.received.map((entry) => ({ id: entry.id, text: entry.text })),
+    assumptions: sheet.assumptions.map((entry) => ({ id: entry.id, text: entry.text, why: entry.why, from: entry.from, confirmed: "人が骨子で確かめた" })),
+    concerns: sheet.concerns.map((entry) => {
+      const check = byId.get(entry.id);
+      const choice = entry.choices.find((item) => item.value === check?.answer);
+      return { id: entry.id, question: entry.question, answer: choice.value, label: choice.label, ask: choice.ask === true, ...(check.note ? { note: check.note } : {}), chosen: "人が選んだ" };
+    }),
+    open: sheet.open.map((entry) => ({ text: entry.text, ask: entry.ask })),
+  };
+}
+
+/**
+ * 骨子の合意を記録する（approval create --gate brief）。経路は 3 つ。
+ * - board のボタン（--via board。board が書く使い捨ての受領が要る）
+ * - 会話に貼られた答え（--via chat --from-reply）。人が骨子の 1 枚で選んで「答えをまとめる」でできた文を、道具が今の会話の記録の人の発言から自分で読む
+ *   （AI は ○× を書き写さない。AI の出力の中の同じ形の文は数えない）。版が今の版と違えば断る。頁を作る前の発言は使わない。
+ *   全部 ○・選ぶ項目が全部選ばれている・合意の行がある時だけ合意を記録する。× か ？ か未回答がある時、○ の項目に直しの文がある時、
+ *   人が答えの前後や項目の行の間に文を足した時は合意にせず、読んだ答えを台帳（brief.replies）に残して、どの項目が何で、直しの文・足された文が何かと、
+ *   次の手を出す（受領証は作らない）。気になった点の補足の文は合意を止めず、選んだ答えと一緒に記録する。
+ *   今の版への前の合意がある時（合意の後に、同じ頁へ合意でない答えが貼られた）は、その受領証を取り消す（decision: revoked。展開は断る。
+ *   board の道で合意した後に会話で貼られた時も同じ。board の同じ版の頁で差し戻した時は、revokeBriefAgreementByReturn が取り消す）。
+ *   全部 ○・合意の行つきの答えに文を足して貼り直した時も、同じく取り消す（足した文があいさつか直しかを、道具は見分けられない。足した文を出力に出し、
+ *   人に伝える事を next に出す）。
+ *   人が board の同じ版の頁で差し戻した後は、差し戻しより後に貼られた答えだけを読む（差し戻しより前に貼られた答えは断る）。
+ *   見出しの字が欠けた・版の字が読めない貼り付けが一番新しい時は、見出しを読めないとして断る（それより前の貼り付けを読まない）。
+ * - 会話の言葉（--via chat --quote … --check 項目ID=答え。今の版の頁を作った後の人の発言だけ）。項目は全部 ok（選ぶ項目は選んだ値）の時だけ合意になる。
+ *   照合した発言か、それより新しい人の発言に、貼られた答えの文がある時は断り、--from-reply へ回す（貼られた × を言葉の道で通さない）。
+ *   今の版の頁へ貼られた一番新しい答えが合意でない間も断る（後ろに人の別の発言があっても。直して見せ直すか、頁で選び直して貼り直してもらう）。
+ *   今の頁を作った後の一番新しい貼り付けが、今の版の答えとして読めない時（見出しの字が欠けている・版の字が読めない・別の版）も断る（貼り直してもらう）。
+ *   人が board の同じ版の頁で差し戻した後は、その後に合意の答え（貼られた全部 ○ か、board での承認のし直し）があるまで断る（差し戻しより前の言葉も断る）。
+ * 受領証（work/approvals/<作業記録>/brief.json）に、見せた版（台帳と整理した骨子の中身の sha256）を固定する。作業記録のファイルは書き換えない。
+ * ○ の仮定は「人が骨子で確かめた」、気になった点の答えは「人が選んだ」として、受領証と台帳（brief.confirmed）に、発言の ID と一緒に残す。
+ */
+export async function createBriefApproval(root, options) {
+  assertNoSecrets(JSON.stringify(options));
+  const input = options.from_reply !== undefined ? fromReplyInput(options) : routeInput(options);
+  const session = cleanInline(options.session);
+  if (!session) throw new Error("approval create requires --session.");
+  for (const [key, flag] of [["artifact", "--artifact"], ["ui_contract", "--ui-contract"]]) {
+    if (options[key] !== undefined) throw new Error(`骨子の合意では ${flag} を指定できません（見せる物は道具が骨子の台帳から決めます）。`);
+  }
+  const pageOptions = { session, gate: BRIEF_GATE };
+  const sessionPath = pathInside(root, `work/sessions/${session}.md`);
+  const sessionFields = parseFrontmatter(await readFile(sessionPath, "utf8"));
+  if (sessionFields.status !== "active") throw new Error("Approval requires an active session.");
+  // 頁の部品は動的に読む（decision-page.mjs が approval.mjs を読むため）。必須の項目に出どころが無い・整理した骨子が無い時は、ここで断る。
+  // 台帳の人の言葉の行の照らし直しは、錠の中で頁を作り直す時に 1 回行う（下）。ここでは版と項目だけを見る。
+  const { buildDecisionPage } = await import("./decision-page.mjs");
+  const built = await buildDecisionPage(root, pageOptions, { reverifyBrief: false });
+  const version = built.version;
+  let route, shown, checks, page = null, reply = null, judged = null;
+  if (input.via === "board") {
+    const decision = await readGateBoardDecision(root, input.receipt, { gate: BRIEF_GATE, session });
+    shown = decision.pageVersion;
+    checks = decision.checks;
+    route = { via: "board", boardReceipt: input.receipt, boardReceiptCreatedAt: decision.createdAt };
+  } else if (input.fromReply) {
+    page = await assertShownPage(root, pageOptions, version);
+    const spec = await shownSpec(root, pageOptions, page);
+    shown = version;
+    // 人が貼った答えを、今の会話の記録の人の発言から読む（答えの文の貼り付けらしい、最も新しい発言。AI の文は数えない）。
+    // 見出しの字が欠けた貼り付け（見出しの無い、項目の行だけの貼り付けも）が一番新しい時は、それより前の貼り付けを読まずに、見出しを読めないとして断る。
+    const found = await findHumanMessage(root, { test: looksLikeBriefReply, env: process.env });
+    if (!found.ok) throw new Error(`approval create --from-reply で人の答えを読めません: ${found.reason}\n次の手: ${found.next}`);
+    reply = parseBriefReply(found.text, built.items);
+    const again = `\n次の手: approval page --session ${session} --gate ${BRIEF_GATE} --write で骨子の 1 枚を作り直し、出力の tell の文を人に伝えて、頁で選び直して「答えをまとめる」でできた文を会話に貼り直してもらってください。`;
+    if (!reply?.versionPrefix) throw new Error(`貼られた答えの先頭の見出し（骨子の確認の答え（題・版））を読めません。合意を記録しません。頁の「答えをまとめる」でできた文を、そのまま貼ってもらってください。${again}`);
+    if (reply.versionPrefix !== version.slice(0, BRIEF_REPLY_VERSION_LENGTH)) {
+      throw new Error(`版が違う: 一番新しい貼られた答えは、今の骨子の 1 枚の物ではありません（答えの版 ${reply.versionPrefix}、今の版 ${version.slice(0, BRIEF_REPLY_VERSION_LENGTH)}）。前の頁への答えでは合意を記録しません。${again}`);
+    }
+    // 人の発言は、今の版の頁を作った後の物で、この関門の合意でまだ使っていない物に限る（頁を作る前の発言は使わない）。
+    assertSpokenAfterShown(pageOptions, found, spec);
+    // 人が board の同じ版の頁で差し戻した後は、差し戻しより後に貼られた答えだけを読む（差し戻しより前の全部 ○ を、合意に使わない）。
+    const returned = await latestBriefReturn(root, session, version);
+    if (returned && !spokenAfter(found.entryAt, returned.at)) {
+      throw new Error(`board の差し戻しより前に貼られた答えです: 一番新しい貼られた答え（${found.entryAt}）は、人が board の同じ版の骨子の 1 枚で × か ？ を付けて差し戻した時（${returned.atText}）より後の物ではありません。人の一番新しい答えは差し戻しなので、その前の答えは読みません。合意を記録しません。${afterReturnNext(session, returned)}`);
+    }
+    await assertEntryNotReused(root, pageOptions, found);
+    // 読めない行のある答えは、錠の中で断る（今の版への前の合意があれば、取り消してから断る。一番新しい人の答えが合意でないため）。
+    assertNoSecrets(found.text);
+    judged = judgeBriefReply(reply, built.items);
+    checks = reply.answers.filter((entry) => entry.answer !== null).map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) }));
+    route = { via: "chat", fromReply: true, quote: reply.block, entryId: found.entryId, entryAt: found.entryAt ?? null, quoteSha256: sha256(reply.block), verifiedAt: timestamp() };
+  } else {
+    page = await assertShownPage(root, pageOptions, version);
+    const spec = await shownSpec(root, pageOptions, page);
+    shown = version;
+    checks = input.checks;
+    const verified = await verifyHumanQuote(root, { quote: input.quote, env: process.env });
+    if (!verified.ok) throw new Error(`approval create --via chat の合意の言葉を照合できません: ${verified.reason}\n次の手: ${verified.next}`);
+    // 言葉の道は、一番新しく頁を作った時より後の発言に限る（同じ版の頁を作り直した時も、今までどおり、作り直した後の言葉だけ。
+    // 言葉には版の字が無いので、最初に作った時刻では足りない。貼られた答えの道は、文に版の字があるので、最初に作った時刻で見る）。
+    assertSpokenAfterShown(pageOptions, verified, { ...spec, createdAt: spec.lastShownAt, createdAtText: spec.lastShownAtText });
+    await assertEntryNotReused(root, pageOptions, verified);
+    // 人が頁の答えの文を会話に貼っている時は、言葉の道では記録せず、道具が読む道（--from-reply）へ回す。
+    // 人の一番新しい答え（貼られた答え・board の差し戻し）が合意でない間も、言葉の道では記録しない。
+    await assertWordsNotPastedReply(root, { session, quote: input.quote, version, items: built.items, spec, verified,
+      returned: await latestBriefReturn(root, session, version), receiptRelative: briefReceiptPath(session) });
+    route = { via: "chat", quote: input.quote, entryId: verified.entryId, entryAt: verified.entryAt ?? null, quoteSha256: verified.quoteSha256, verifiedAt: timestamp() };
+  }
+  const manifest = await intakeForSession(root, session);
+  const intakeRelative = `docs/product/intake/${manifest.id}/intake.json`;
+  const intakePath = pathInside(root, intakeRelative, "intake manifest");
+  const receiptRelative = briefReceiptPath(session);
+  const output = pathInside(root, receiptRelative);
+  let receipt = null, result = null;
+  // 錠は依頼の記録の錠（intake brief set と同じ錠。合意を書く間に台帳を変えさせない）。
+  await withFileLock(intakePath, async () => {
+    // 錠の中で頁を作り直し、人が見た版と比べる（見せた物 = 固定する物）。作り直す時に、台帳の「あなたの言葉」の行を、答えを記録した
+    // 会話の記録で照らし直す（会話の記録に無い引用の行があれば、合意を記録せずに断る。board の道も会話の道も同じ）。
+    const current = await buildDecisionPage(root, pageOptions);
+    if (current.version !== shown || current.version !== version) throw briefChangedAfterShown(pageOptions, input.via, shown, current.version);
+    const now = timestamp();
+    // 貼られた答えに読めない行がある時: 何も記録せずに断る。ただし、今の版への前の合意があれば取り消してから断る
+    // （今の版への一番新しい人の答えが合意でない時は、同じ版の前の合意を使えなくする）。
+    if (input.fromReply && reply.problems.length) {
+      const revoked = await revokeBriefAgreement(root, { receiptRelative, intakePath, version: current.version, now, reason: pastedRevokeReason(route.entryId) });
+      throw new Error(`貼られた答えに読めない行があります: ${reply.problems.slice(0, 10).join("。")}。合意を記録しません。${revoked ? `前の骨子の合意（同じ版。${receiptRelative}）は取り消しました。` : ""}\n次の手: 頁の「答えをまとめる」でできた文を、書き換えずにそのまま貼ってもらってください（直しは頁の「直し」の欄に書きます）。AI が答えの文を書き直してはいけません。`);
+    }
+    // 貼られた答えが合意でない時（× か ？ か未回答がある・○ の項目に直しの文がある・人が文を足した・合意の行が無い）:
+    // 合意にせず、読んだ答えを台帳に残す（受領証は作らない）。今の版への前の合意があれば取り消す（受領証の decision を revoked にする）。
+    if (input.fromReply && !judged.agreed) {
+      // 全部 ○・合意の行つきの答えに、人が文を足して貼り直した時も、同じく取り消す（道具は、足した文があいさつか直しかを見分けられない。
+      // 足した文を出力に出し、反映が要るなら直して見せ直す、要らなければ頁でまとめた文だけを貼り直してもらえば合意に戻る、と人に伝えさせる）。
+      const onlyAdded = reply.agreeLine && !judged.unanswered.length && !judged.revise.length && judged.added.length > 0;
+      const revoked = await revokeBriefAgreement(root, { receiptRelative, intakePath, version: current.version, now, reason: pastedRevokeReason(route.entryId) });
+      const ledger = await readJson(intakePath);
+      const brief = ledger.brief && typeof ledger.brief === "object" && !Array.isArray(ledger.brief) ? ledger.brief : (ledger.brief = {});
+      const added = judged.added.slice(0, BRIEF_REPLY_ADDED_LIMIT).map((line) => ([...line].length > BRIEF_REPLY_ADDED_LENGTH ? `${[...line].slice(0, BRIEF_REPLY_ADDED_LENGTH).join("")}…` : line));
+      const record = { at: now, version: current.version, agreed: false, entryId: route.entryId, entryAt: route.entryAt, quoteSha256: route.quoteSha256, agreeLine: reply.agreeLine,
+        answers: reply.answers.map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) })), ...(added.length ? { otherLines: added } : {}) };
+      // 同じ発言を読み直した時は、記録を重ねない。
+      const previous = (Array.isArray(brief.replies) ? brief.replies : []).filter((entry) => !(entry?.entryId === record.entryId && entry?.version === record.version));
+      brief.replies = [...previous, record].slice(-BRIEF_REPLY_RECORD_LIMIT);
+      await writeJson(intakePath, ledger);
+      const nameOf = (id) => current.items.find((item) => item.id === id)?.name ?? id;
+      const fix = `整理した骨子を直す（JSON のファイルを直して intake brief outline --id ${manifest.id} --file <そのパス>。人の言葉が増えた時は intake brief set で根拠も記録する）→ approval page --session ${session} --gate ${BRIEF_GATE} --write で頁を作り直す → 出力の tell の文を人に伝えて止まる → 貼られたら approval create --session ${session} --gate ${BRIEF_GATE} --via chat --from-reply`;
+      const marked = judged.revise.some((entry) => entry.answer !== "ok");
+      const fixedOk = judged.revise.some((entry) => entry.answer === "ok");
+      const next = marked && !fixedOk && !added.length ? `× か ？ の項目を、人の直しの文に合わせて直して見せ直す: ${fix}。`
+        : marked ? `× か ？ の項目と、○ の項目に書かれた直しの文・答えの前後に足された文（otherLines）を、人の文に合わせて反映して見せ直す: ${fix}。`
+          // 項目の行を読めず（未回答になり）、足した文として読まれた行がある時: 行の頭に引用の印（> など）や字が付いた貼り付け・書き換えた貼り付け。
+          : !fixedOk && added.length && judged.unanswered.length ? `未回答の項目があり、答えの前後に、項目の答えとして読めない行（otherLines）があります（項目の行の頭に引用の印「>」などの字が付いている時・行を書き換えた時も、その行は読めず、未回答になります）。人に、頁の「答えをまとめる」でできた文（1 行）を、書き換えずにそのまま貼り直してもらってください（AI が代わりに選ぶ・文を直して貼ることはしません）。otherLines が人の足した文で、骨子へ反映が要る事があれば、整理した骨子を直して見せ直す: ${fix}。`
+          : fixedOk || added.length ? `全部 ○ ですが、${[fixedOk ? "○ の項目に直しの文があり" : "", added.length ? "答えの前後に人が足した文（otherLines）があり" : ""].filter(Boolean).join("、")}、合意にしていません（○ に添えた文や足した文は、合意の後どこにも入らないため）。その文を整理した骨子に反映して見せ直す: ${fix}。直しではない文（あいさつなど）で、○ のままでよい時は、人に、頁の直しの欄を空にして「答えをまとめる」でできた文だけを貼り直してもらう（AI が文を削って合意にしてはいけません）。`
+            : judged.unanswered.length ? "未回答の項目があります。人に、同じ頁で全部の項目を選んでから「答えをまとめる」を押し直し、できた文を貼り直してもらってください（AI が代わりに選んではいけません）。"
+              : "全部 ○ ですが、合意の行（この骨子で合意します。）がありません。人に、頁の「答えをまとめる」でできた文をそのまま貼ってもらってください（AI が合意の行を足してはいけません）。";
+      result = { agreed: false, session, gate: BRIEF_GATE, version: current.version, entryId: route.entryId, recorded: `${intakeRelative}（brief.replies）`,
+        // revise は直して見せ直す項目（× か ？ の項目と、○ なのに直しの文がある項目）。notes は気になった点の補足（合意を止めない。選んだ答えと一緒に記録する物）。
+        revise: judged.revise.map((entry) => ({ id: entry.id, name: entry.name, answer: entry.mark, note: entry.note })),
+        unanswered: judged.unanswered.map((id) => ({ id, name: nameOf(id) })),
+        notes: reply.answers.filter((entry) => entry.note && !judged.revise.some((item) => item.id === entry.id)).map((entry) => ({ id: entry.id, name: nameOf(entry.id), note: entry.note })),
+        // otherLines は人が足した文（同じ発言の見出しより前の行と、項目の行の間・合意の行の後の行）。
+        ...(added.length ? { otherLines: added } : {}),
+        ...(revoked ? { revoked: receiptRelative } : {}),
+        // 全部 ○ の答えに足した文だけで取り消した時は、人に伝える事を先に言う（道具は、足した文があいさつか直しかを見分けられない）。
+        next: `${!revoked ? "" : onlyAdded
+          ? "足した文があるので、前の骨子の合意（同じ版）は取り消しました（intake expand は通りません）。人に、こう伝える:「足した文があるので、前の合意は取り消しました。足した文に反映が要るなら、直して見せ直します。要らなければ、頁でまとめた文だけを書き換えずに貼り直してもらえば、合意に戻ります」。"
+          : "前の骨子の合意（同じ版）は取り消しました（一番新しい人の答えが合意でないため。intake expand は通りません）。"}${next}` };
+      return;
+    }
+    assertBoardChecks(BRIEF_GATE, current.items, checks, input.via);
+    // ○ の項目に添えた文（board の書き添え）は、合意の後どこにも入らないので、合意にしない（気になった点の補足は、選んだ答えと一緒に記録する）。
+    const noted = (checks ?? []).filter((check) => check.note && current.items.find((item) => item.id === check.id)?.kind !== "choice").map((check) => check.id);
+    if (noted.length) {
+      throw new Error(`○ の項目に直しの文（書き添え）があります: ${noted.slice(0, 10).join("、")}。添えた文は合意の後どこにも入らないので、合意を記録しません。\n次の手: ${input.via === "board"
+        ? "board の骨子の 1 枚で、直しのある項目を × にして差し戻すか、○ のままでよければ書き添えを空にして合意のボタンを押し直してください。"
+        : `整理した骨子に反映して、${pageCommand(pageOptions)} で頁を作り直し、人に見せ直してください。`}`);
+    }
+    const sheet = agreedSheet(current.brief.sheet, checks);
+    receipt = { schemaVersion: 1, sessionId: session, gate: BRIEF_GATE, decision: "approved", actor: cleanInline(options.actor) || DEFAULT_HUMAN_LABEL, evidence: options.evidence,
+      artifactHashes: {}, decidedAt: now, provenance: "human-decision-record; actor is not authenticated by this local command",
+      intakeId: manifest.id, briefVersion: current.version,
+      // 合意した骨子の中身。brief は台帳の項目ごとの根拠の行、briefSheet は人が確かめた整理（ひとこと・使われ方・範囲・項目ごとの受け取り・
+      // ○ の仮定・気になった点の答え）。展開（intake expand）は依頼の記録の台帳を版で照らして使う。
+      brief: current.brief.ledger, briefSheet: sheet,
+      route, pageVersion: shown, checks };
+    let written = null;
+    if (receipt.evidence) receipt.artifactHashes[receipt.evidence] = await fileHash(root, receipt.evidence);
+    else {
+      const evidencePath = `${CHAT_EVIDENCE_DIRECTORY}/${session}-${BRIEF_GATE}-${compactTimestamp()}.md`;
+      const text = chatEvidenceText(pageOptions, route, shown, page, checks);
+      assertNoSecrets(text);
+      await atomicWrite(pathInside(root, evidencePath), text);
+      written = evidencePath;
+      receipt.evidence = evidencePath;
+      receipt.artifactHashes[evidencePath] = await fileHash(root, evidencePath);
+    }
+    try {
+      // board の受領は書く直前に消す（同じ受領で 2 度目は通らない）。
+      if (input.via === "board") await removeGateBoardDecision(root, input.receipt);
+    } catch (error) {
+      if (written) await unlink(pathInside(root, written)).catch(() => {});
+      throw error;
+    }
+    await writeJson(output, receipt);
+    // 台帳にも、人が確かめた仮定と選んだ答えを、発言の ID（会話の道）と一緒に残す（版には入らない。正は受領証）。
+    const ledger = await readJson(intakePath);
+    if (ledger.brief && typeof ledger.brief === "object" && !Array.isArray(ledger.brief)) {
+      ledger.brief.confirmed = { version: current.version, decidedAt: now, via: route.via, ...(route.entryId ? { entryId: route.entryId, entryAt: route.entryAt } : {}), receipt: receiptRelative,
+        assumptions: sheet.assumptions.map((entry) => ({ id: entry.id, text: entry.text, confirmed: entry.confirmed })),
+        concerns: sheet.concerns.map((entry) => ({ id: entry.id, question: entry.question, answer: entry.label, ask: entry.ask, ...(entry.note ? { note: entry.note } : {}), chosen: entry.chosen })) };
+      await writeJson(intakePath, ledger);
+    }
+    if (input.fromReply) {
+      result = { agreed: true, session, gate: BRIEF_GATE, version: current.version, entryId: route.entryId, receipt: receiptRelative,
+        confirmedAssumptions: sheet.assumptions.map((entry) => ({ id: entry.id, text: entry.text })),
+        // 気になった点の補足（note）は、選んだ答えと一緒に残す。○ の項目の直しの文・足された文のある答えは、ここへ来ない（合意にしない）。
+        chosen: sheet.concerns.map((entry) => ({ id: entry.id, question: entry.question, answer: entry.label, ...(entry.note ? { note: entry.note } : {}) })),
+        next: `intake expand --id ${manifest.id} で要件の正本の組を作る。` };
+    }
+  });
+  if (result) {
+    console.log(JSON.stringify(result, null, 2));
+    return receipt ?? result;
+  }
   console.log(output);
   return receipt;
 }

@@ -13,7 +13,7 @@ import {
   CANDIDATES_FILE, SWEEP_STATE_FILE, SWEEP_TIMEOUT_MS, activeDecisions, addDecision, decisionCommand, decisionContextLines, pendingCandidates, readLedger,
   skipDecision, sweepPreviousConversations,
 } from '../tools/lib/decision-ledger.mjs';
-import { setupHumanConversation } from './helpers/human-route-fixture.mjs';
+import { setupHumanConversation, transcriptLines, writeTranscript } from './helpers/human-route-fixture.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ENV = {}; // 駆動役・ループの環境変数が無い会話
@@ -53,8 +53,8 @@ async function writeCandidates(root, items) {
     entryAt: '2026-12-07T00:00:00.000Z', conversation: 'conv-x', transcriptPath: join(root, 'missing.jsonl'), provider: 'claude',
     createdAt: '2026-12-07T00:00:00.000Z', resolved: false, resolvedAt: null, resolvedBy: null, ...item })).join('\n') + '\n');
 }
-function hook(root, action, payload, env = {}) {
-  const result = spawnSync(process.execPath, [join(root, 'tools/agent-hook.mjs'), action, '--provider', 'claude'], {
+function hook(root, action, payload, env = {}, provider = 'claude') {
+  const result = spawnSync(process.execPath, [join(root, 'tools/agent-hook.mjs'), action, '--provider', provider], {
     cwd: root, encoding: 'utf8', timeout: 20_000, input: JSON.stringify(payload), env: { ...process.env, ...CLEAN_ENV, ...env } });
   const text = result.stdout.trim();
   return { ...result, output: text ? JSON.parse(text) : {} };
@@ -347,6 +347,45 @@ test('CLI: decision add・list・pending・skip を tools/harness.mjs から呼�
   assert.equal(wrong.status, 1);
   assert.match(wrong.stderr, /指定できるのは/);
   assert.match(cli(root, ['help']).stdout, /decision add --kind decision\|answer\|correction\|exclusion/);
+});
+
+// Copilot の hook の入力は、依頼の時（userPromptSubmitted）と道具の前（preToolUse）に会話の記録の場所を持たない（持つのは停止だけ）。
+// hook は、Copilot の置き場（COPILOT_HOME）の session-state/<会話の ID>/events.jsonl が実在すれば、その場所を残す。
+test('CLI: Copilot の hook の入力に会話の記録の場所が無くても、Copilot の置き場の events.jsonl が実在すれば場所が残り、decision add --quote が人の発言と照らせる', async (t) => {
+  const root = await project(t, { tools: true });
+  const session = '6b1f0c2a-1111-4222-8333-444455556666';
+  const home = join(root, '.harness', 'test-copilot-home');
+  const events = await writeTranscript(root, transcriptLines('copilot', [{ ai: '印刷の機能は作りますか？' }, { human: '印刷の機能は今回は作らないでください。' }]),
+    { path: join(home, 'session-state', session, 'events.jsonl') });
+  const env = { COPILOT_HOME: home };
+  const args = ['decision', 'add', '--kind', 'exclusion', '--summary', '印刷の機能は今回は作らない。', '--quote', '印刷の機能は今回は作らないでください。'];
+  // hook が場所を残す前は、今までどおり断る（照合と失敗の文は変えていない）。
+  const refused = cli(root, args, env);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /今の会話の記録の場所が見つかりません（hook が場所を残していません）/);
+  assert.equal(await ledgerText(root), '');
+  // 依頼の時の入力（実物の形: sessionId・timestamp・cwd・prompt。transcriptPath は無い）。
+  const routed = hook(root, 'route', { sessionId: session, timestamp: Date.now(), cwd: root, prompt: '印刷の機能は今回は作らないでください。' }, env, 'copilot');
+  assert.equal(routed.status, 0, routed.stderr);
+  const file = join(root, '.harness/runtime/conversation', `${createHash('sha256').update(session).digest('hex')}.json`);
+  const pointer = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual({ provider: pointer.provider, transcriptPath: pointer.transcriptPath }, { provider: 'copilot', transcriptPath: events });
+  assert.ok(!(await readFile(file, 'utf8')).includes('印刷'), '場所の記録に本文を残さない');
+  // 道具の前の入力（実物の形: toolCallId・toolName・toolArgs。transcriptPath は無い）でも、場所はそのままで時刻が新しくなる。
+  await writeFile(file, `${JSON.stringify({ ...pointer, recordedAt: '2026-12-01T00:00:00.000Z' }, null, 2)}\n`);
+  assert.equal(cli(root, args, env).status, 1, '前提: 場所の記録が古い（10 分より前）間は断る');
+  const tool = hook(root, 'policy', { sessionId: session, timestamp: Date.now(), cwd: root, toolCallId: 'call-1', toolName: 'powershell', toolArgs: { command: 'git status' } }, env, 'copilot');
+  assert.equal(tool.status, 0, tool.stderr);
+  const renewed = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(renewed.transcriptPath, events);
+  assert.ok(Date.parse(renewed.recordedAt) > Date.parse('2026-12-01T00:00:00.000Z'));
+  // 人の発言にある言葉は通り、無い言葉は今までどおり断る。
+  const wrong = cli(root, ['decision', 'add', '--kind', 'exclusion', '--summary', '印刷は作る。', '--quote', '印刷も作ってください。'], env);
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /人の発言に見つかりません/);
+  const added = cli(root, args, env);
+  assert.equal(added.status, 0, added.stderr);
+  assert.match(added.stdout, /判断を台帳に残しました: D-\d{8}-[0-9a-f]{6}［やらないこと］/);
 });
 
 test('AC-5・AC-9: 開始時の文に台帳の有効な判断（10 件、やらないこと・訂正が先、置き換え済みを除く）が入り、台帳に残す決まりの文がある', async (t) => {

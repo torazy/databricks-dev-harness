@@ -7,7 +7,7 @@
 //    作業記録が無ければ作業メモ（log）を1回求める。案件がGitのリポジトリなら、応答の最初の時点の差分を基準にして、
 //    シェルでの改名・移動・一括置換もGitの差分から数える。
 import { spawnSync } from 'node:child_process';
-import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -19,6 +19,7 @@ import { NOT_WRAPPERS, harnessCli } from './command-policy.mjs';
 import { harnessManagedPath } from './distribution.mjs';
 import { frozenVerdictArtifacts } from './verdict.mjs';
 import { FORMAT_READ_BATCH, FORMAT_READ_LIMIT, isFormat3File } from './document-format.mjs';
+import { boundConversation, conversationFromHookInput, noteCheckpointRequest, readClaims, recordResponseEnd } from './work-claims.mjs';
 
 const EDIT_TOOL = /edit|write|create|patch|replace|insert|delete|notebook/;
 // プロジェクト内で直接編集させない場所: ハーネスの安全装置、専用コマンドで管理する記録、設定、エディターの自動承認、
@@ -1142,7 +1143,123 @@ async function gitChanges(root, baseline) {
     if (prior !== undefined && sameStamp(prior, stamp)) continue;
     changes.push({ path, kind, touched: stamp ? stamp[2] : await removedStamp(root, path) });
   }
-  return { changes, overflow: status.overflow };
+  return { changes, overflow: status.overflow, head: repository.head, dirty: new Set(status.entries.map(entry => fold(entry.path))) };
+}
+
+// ---- 会話の持ち主の台帳への帰属----
+// 応答の中のコミットの一覧（古い順の [{ sha, subject, time, paths }]。台帳は sha と subject だけを残す）。範囲と「この応答のコミット」の見分け方は gitCommitted と同じ
+// （基準が今の HEAD の祖先なら from..to、そうでなければ共通の祖先..to。マージを除き、committer date が基準の時刻（秒）以降の物）。
+// work/ だけを変えたコミット（作業記録そのものの記録）は除く。数えない・読めない時は null。
+const RESPONSE_COMMITS_LIMIT = 50;
+function responseCommitList(root, from, to, since, deadline) {
+  const seconds = Math.floor(Date.parse(since) / 1000);
+  if (!COMMIT_ID.test(from) || !COMMIT_ID.test(to) || !Number.isFinite(seconds)) return null;
+  if (from === to) return [];
+  const base = runGit(root, ['merge-base', from, to], deadline);
+  const common = base.ok ? base.stdout.trim() : '';
+  if (!COMMIT_ID.test(common)) return null;
+  const result = runGit(root, ['log', '--no-merges', '--no-show-signature', `--max-count=${RESPONSE_COMMITS_LIMIT}`, '--format=%x01%H%x1f%ct%x1f%s', '--name-only', '-z', `${common === from ? from : common}..${to}`, '--'], deadline);
+  if (!result.ok) return null;
+  const commits = [];
+  let current = null;
+  for (const raw of result.stdout.split('\0')) {
+    const token = raw.replace(/^\n/, '');
+    if (token.startsWith('\x01')) {
+      const [sha, time, ...subject] = token.slice(1).split('\x1f');
+      current = { sha, time: Number(time), subject: subject.join(' '), paths: [] };
+      commits.push(current);
+    } else if (token && current) current.paths.push(token);
+  }
+  return commits.filter(commit => COMMIT_ID.test(commit.sha) && commit.time >= seconds && commit.paths.some(path => !path.startsWith('work/')))
+    .reverse().map(({ sha, subject, time, paths }) => ({ sha, subject, time, paths }));
+}
+
+// この会話の今の応答の中で、まだ台帳に帰属していないコミット（session checkpoint・close の記録の行が使う）。input は hook の入力の形
+// （{ session_id } か { sessionId }）。応答の基準が無い・git を使えない時は []。例外を投げない。
+export function pendingResponseCommits(root, input) {
+  try {
+    const file = runtimeFile(root, input);
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    const baseline = state?.baseline;
+    if (!baseline?.git || !COMMIT_ID.test(baseline.head ?? '')) return [];
+    const deadline = Date.now() + GIT_BUDGET_MS;
+    const repository = gitRepository(root, deadline);
+    if (!repository?.head) return [];
+    return responseCommitList(root, baseline.head, repository.head, baseline.at, deadline) ?? [];
+  } catch { return []; }
+}
+
+// 応答の終わりに台帳へ渡す物: その応答の中のコミットと、この会話の未コミットの一覧（前の一覧とこの応答で変えたファイルのうち、
+// work/ の外で今も git の作業ツリーで変更のある物。git を読めない時は確かめられないので前の一覧とこの応答の物をそのまま残す）。
+function responseOwnership(root, input, state, git, changes) {
+  const conversation = conversationFromHookInput(input);
+  if (!conversation) return null;
+  const baseline = state.baseline;
+  const commits = baseline?.git && baseline.head && git?.head && git.head !== baseline.head
+    ? responseCommitList(root, baseline.head, git.head, baseline.at, Date.now() + GIT_BUDGET_MS) ?? [] : [];
+  // 結び付けは同じ会話の id の別の provider の項目にもありうる（Copilot の 2 か所の hook。recordResponseEnd と同じ引き方）。
+  const entry = boundConversation(readClaims(root), conversation.provider, conversation.id);
+  const candidates = [...new Set([...(entry?.dirtyFiles ?? []), ...changes.keys()])].filter(path => !path.startsWith('work/'));
+  const verified = git && !git.overflow && git.dirty;
+  const dirtyFiles = verified ? candidates.filter(path => git.dirty.has(fold(path))) : candidates;
+  const stillDirty = verified ? path => git.dirty.has(fold(path)) : undefined;
+  return { conversation, commits, dirtyFiles, stillDirty, head: git?.head ?? null, baseHead: baseline?.head ?? null, startedAt: baseline?.at ?? null, workSession: entry?.workSession ?? null, requestedHead: entry?.checkpointRequestedHead ?? null };
+}
+
+// この応答のコミット（古い順）のうち、作業記録の最後の記録の後の物。最後の記録がこの応答の始まりより前なら全部
+// （last_checkpoint は秒までの時刻なので、応答の始まりも秒に切り下げて比べる。同じ秒の記録はこの応答の中の記録とみなす）。
+// この応答の中で記録した時は、作業記録の head（記録の時の HEAD）を境にする: 一覧にあればその後の物、応答の始まりの HEAD なら全部、
+// どちらでもなければコミットの時刻（秒）が記録の時刻（秒）より後の物（同じ秒は記録済みとみなす）。
+// inResponse は記録がこの応答の中の物か。
+function commitsAfterRecord(ownership, session) {
+  const started = Math.floor(Date.parse(ownership.startedAt ?? '') / 1000) * 1000;
+  const recorded = Date.parse(session.last_checkpoint ?? '');
+  if (!Number.isFinite(started) || !Number.isFinite(recorded) || recorded < started) return { commits: ownership.commits, inResponse: false };
+  const head = String(session.head ?? '');
+  const index = COMMIT_ID.test(head) ? ownership.commits.findIndex(commit => commit.sha === head) : -1;
+  if (index >= 0) return { commits: ownership.commits.slice(index + 1), inResponse: true };
+  if (COMMIT_ID.test(head) && head === ownership.baseHead) return { commits: ownership.commits, inResponse: true };
+  return { commits: ownership.commits.filter(commit => Number.isFinite(commit.time) && commit.time * 1000 > recorded), inResponse: true };
+}
+
+// 記録の後のコミットのうち、その記録のコミット（記録と、記録の前に変えたコードを 1 つにまとめた物）を除いた物。
+// この応答の中で記録した時だけ、作業記録のファイル（work/sessions/<ID>.md）を含む最初のコミットを候補にし、その work/ の外の
+// ファイルがどれも記録より後に触れられていなければ（最後に触れた時刻は Git の変更の確認と同じ。消えたファイルは親のフォルダーの時刻）
+// その記録のコミットとみなして数えない。記録の後に変えたコードを含む時（checkpoint の後に編集して git commit -a した時）は数える。
+// 候補の前後の、作業記録のファイルを含まないコミットは数える。記録の時刻は作業記録のファイルの更新時刻（記録の秒と同じ時だけ。
+// 違えば記録の秒の終わり）で比べる。
+async function commitsToRecord(root, ownership, session) {
+  const { commits, inResponse } = commitsAfterRecord(ownership, session);
+  if (!inResponse || !session.path || !commits.length) return commits;
+  const target = fold(repoRelative(root, session.path));
+  const own = commits.findIndex(commit => (commit.paths ?? []).some(path => fold(path) === target));
+  if (own < 0) return commits;
+  const recorded = Date.parse(session.last_checkpoint ?? '');
+  const written = (await fileStamp(root, repoRelative(root, session.path)))?.[0];
+  const recordAt = Number.isFinite(written) && Math.floor(written / 1000) * 1000 === recorded ? written : recorded + 999;
+  for (const path of commits[own].paths.filter(path => !path.startsWith('work/'))) {
+    const stamp = await fileStamp(root, path);
+    const touched = stamp ? stamp[2] : await removedStamp(root, path);
+    if (touched === null || touched === undefined || touched > recordAt) return commits;
+  }
+  return commits.filter((_, position) => position !== own);
+}
+
+// 問 3: 結び付いた作業記録があり、この応答に、その作業記録の最後の記録の後の work/ の外のコミットがあれば、checkpoint を 1 回求める。
+// 同じ HEAD では繰り返さない（台帳に求めた HEAD を残す）。stop hook の続きの終了（stop_hook_active）では求めない。
+async function commitCheckpointRequest(root, ownership, active) {
+  if (active || !ownership?.workSession || !ownership.commits.length || !ownership.head || ownership.requestedHead === ownership.head) return null;
+  const session = (await sessionRecords(root, { filterProduct: false })).find(record => record.id === ownership.workSession);
+  if (!session || session.status !== 'active') return null;
+  const commits = await commitsToRecord(root, ownership, session);
+  if (!commits.length) return null;
+  const shown = commits.slice(-5).map(commit => `${commit.sha.slice(0, 7)} ${cleanInline(commit.subject).slice(0, 80)}`.trim());
+  const more = commits.length > shown.length ? ` ほか${commits.length - shown.length}件` : '';
+  return [
+    `この応答で、作業記録 ${session.id}（${cleanInline(session.title)}）の最後の記録の後にコミットしました（${commits.length}件: ${shown.join('、')}${more}）。会話を切り替えても次の会話が続きを受け取れるよう、終了前にこの作業記録へ記録してください。`,
+    `- node tools/harness.mjs session checkpoint --id ${session.id} --summary "変えた内容と確認した結果" --next "残りの作業"`,
+    '利用者にコマンドの実行を頼まないでください。',
+  ].join('\n');
 }
 
 async function latestLogTime(root) {
@@ -1308,10 +1425,23 @@ export async function stopRecordCheck(root, input) {
     const memo = !large && weak.some(change => riskyPath(change.path));
     const pending = large ? strict : weak;
     const active = Boolean(input?.stop_hook_active || input?.stopHookActive);
+    // 会話の持ち主の台帳へ、この応答のコミットと未コミットの一覧を渡す（何度渡しても同じコミットは 1 回だけ数える）。
+    // 失敗しても今の振る舞いに戻る（台帳は補助の記録）。
+    let commitReason = null;
+    try {
+      const ownership = responseOwnership(root, input, state, git, changes);
+      if (ownership) {
+        await recordResponseEnd(root, { ...ownership.conversation, commits: ownership.commits, dirtyFiles: ownership.dirtyFiles, stillDirty: ownership.stillDirty });
+        commitReason = await commitCheckpointRequest(root, ownership, active);
+        if (commitReason) await noteCheckpointRequest(root, { ...ownership.conversation, head: ownership.head });
+      }
+    } catch { /* 台帳に書けなければ、今の終了時の確認だけを行う */ }
     if ((large || memo) && !active) {
       const count = many ? `${GIT_PATH_LIMIT}件以上` : unrecorded ? `${typeof state.incomplete.reason === 'string' ? cleanInline(state.incomplete.reason).slice(0, 200) : INCOMPLETE_REASON}。確かめた分は${changeCount(pending)}件` : `${changeCount(pending)}件`;
-      return recordRequest(pathsOf(pending), { count, large, open });
+      const request = recordRequest(pathsOf(pending), { count, large, open });
+      return commitReason ? `${commitReason}\n\n${request}` : request;
     }
+    if (commitReason) return commitReason;
     if (pending.length) await appendWorkLog(root, { summary: large || memo ? await autoSummary(input, '作業メモ未記録のため自動記録', '自動記録（作業メモ未記録）') : await autoSummary(input, '自動記録', '自動記録（変更内容の説明なし）'), files: pathsOf(pending) });
     await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
     return null;

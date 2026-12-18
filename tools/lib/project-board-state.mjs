@@ -11,6 +11,8 @@ import { FORMAT3_DIRECTORY, productDocumentFiles } from './document-shape.mjs';
 import { isFormat3Document } from './document-format.mjs';
 import { assertRelative, featureName, parseTestSpec } from './test-spec.mjs';
 import { DEPLOYMENT_RECORDS } from './platform.mjs';
+import { bindingLabel, overlapLabel, workState } from './work-state.mjs';
+import { seenLabel } from './work-claims.mjs';
 
 // 1 つのファイルとして読む大きさの上限。これを超える記録は errors に入れて読まない。
 export const BOARD_FILE_LIMIT = 2 * 1024 * 1024;
@@ -150,6 +152,36 @@ function sessionCard(root, record, tasks, checked) {
     path: relativeOf(root, record.path), current: record.current, next: record.next, blocker: record.blocker,
     tasks: taskSummary(tasks.filter(task => task.session === record.id), checked),
   };
+}
+
+// ---- 番・持ち主・現在地（進行中の作業記録） -------------------------------------
+// workState（開始時の文と同じ導き方。git は 3 回まで・合計 5 秒まで）の sessions[i] から、カードに出す欄を作る。
+const OWNER_STATE_LABELS = { responding: '応答中', idle: '応答を終えた', stale: '止まっている' };
+const shortHead = value => /^[0-9a-f]{40,64}$/.test(String(value ?? '')) ? String(value).slice(0, 7) : (value ?? null);
+function ownershipOf(session) {
+  const owner = session.owner;
+  const p = session.position;
+  return {
+    turn: session.turn ? { kind: session.turn.kind, label: session.turn.label, next: short(session.turn.next) } : null,
+    owner: owner
+      ? { provider: short(owner.provider, 40), state: owner.state, stateLabel: OWNER_STATE_LABELS[owner.state] ?? '不明', lastSeen: owner.lastSeen ?? null, lastSeenLabel: seenLabel(owner.lastSeen, '未記録') }
+      : { provider: null, state: 'none', stateLabel: '無し', lastSeen: null, lastSeenLabel: null },
+    position: p ? {
+      recordBranch: short(p.recordBranch, 120), recordHead: shortHead(p.recordHead), currentBranch: p.currentBranch === null ? null : short(p.currentBranch, 120), currentHead: shortHead(p.currentHead),
+      inBranch: p.inBranch, commits: p.thisWorkCommitCount, commitList: p.thisWorkCommits, otherCommits: p.otherCommitCount, dirty: p.thisWorkDirty, unknownDirty: p.unknownDirty, reason: p.reason,
+    } : null,
+    overlaps: (session.overlaps ?? []).map(overlapLabel),
+    lastBinding: bindingLabel(session.lastBinding) || null,
+  };
+}
+async function attachOwnership(root, sessions, errors) {
+  if (!sessions.some(session => session.status === 'active')) return;
+  let state;
+  // board はどの会話にも属さないので環境の注目を読まず、カードに使わない task の完了の検証を省く。
+  try { state = await workState(root, { all: true, ignoreEnvSession: true, skipTaskVerification: true }); }
+  catch (error) { errors.push({ path: 'work/sessions', reason: `番・持ち主・現在地を読めない: ${message(error)}` }); return; }
+  const byId = new Map(state.sessions.map(session => [session.id, session]));
+  for (const card of sessions) if (byId.has(card.id)) card.ownership = ownershipOf(byId.get(card.id));
 }
 
 // ---- 人の判断待ち --------------------------------------------------------------
@@ -351,6 +383,7 @@ export async function readProjectBoardState(root, { withholdRequirementViews = f
   const records = await guarded('work/sessions', [], () => readSessions(root, errors));
   const { tasks, checked } = await guarded('work/tasks', { tasks: [], checked: false }, () => readTasks(root, errors));
   const sessions = records.map(record => sessionCard(root, record, tasks, checked));
+  await attachOwnership(root, sessions, errors);
   const gateWaiting = sessions.filter(session => session.gate_status === 'pending').map(session => ({
     kind: 'gate', session: session.id, gate: session.gate, summary: short(`「${session.title}」の ${session.gate ?? '（不明）'} が人の判断待ちです`), path: session.path,
   }));

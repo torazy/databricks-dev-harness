@@ -317,8 +317,22 @@ async function existingWithId(root, spec, id) {
 export async function createDesignDocument(root, { id, title, session } = {}) {
   if (typeof title !== 'string' || !oneLine(title) || !idDocumentSlug(title)) throw new Error('design new には --title "<題>" を指定してください。');
   const { spec, path } = designDocumentPath(id, oneLine(title));
+  // 骨子の合意の無い依頼では作らない（設計の文書は、骨子の合意・展開・要件の承認の後）。作業記録の依頼と、製品の 1 件目を先に見る。
+  const { beforeBriefNextStep, intakeBeforeBriefForDesign } = await import('./intake-brief.mjs');
+  const refuseBeforeBrief = (entry) => {
+    if (!entry) return;
+    throw new Error([`design new を実行できません: ${id} は、骨子の合意の前の依頼（${entry.id}「${entry.title}」）の設計の文書です。設計の文書は、骨子の合意と展開（intake expand）と要件の承認の後に作ります。文書は作っていません。`,
+      `次の手: ${beforeBriefNextStep(entry)}`].join('\n'));
+  };
+  refuseBeforeBrief(await intakeBeforeBriefForDesign(root, { session }));
   const model = await readModel(root);
   const definition = model.definitions[id];
+  // ID のまとまりが全部、骨子の合意の前の依頼のまとまりの時も作らない（承認済みのほかのまとまりにも結ぶ ID は、今までどおり下の承認の確かめへ進む）。
+  if (definition) {
+    const { unitsOf } = await import('./requirements-weight.mjs');
+    const units = definition.unit ? [definition.unit] : unitsOf(model, id);
+    if (units.length) refuseBeforeBrief(await intakeBeforeBriefForDesign(root, { units }));
+  }
   const partOf = new Map(model.documents.map(document => [document.path, document.part]));
   if (!definition || partOf.get(definition.document) !== FUNCTIONS_SCREENS_PART) {
     throw new Error(`${id} が 21（part: ${FUNCTIONS_SCREENS_PART}）の表の行にありません。設計の文書は採番せず、要件の段で 21 に書いて承認を経た ID だけを受けて作ります。`);

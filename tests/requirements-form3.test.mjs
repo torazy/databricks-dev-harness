@@ -14,7 +14,7 @@ import { FORMAT3_SECTIONS, inspectProductDocuments, isCurrentDocumentFormat, pro
 import { planReformat } from '../tools/lib/document-reformat.mjs';
 import { createIntake } from '../tools/lib/intake.mjs';
 import { AUTONOMOUS_ENV_KEYS } from '../tools/lib/human-route.mjs';
-import { answerAsHuman, appendHumanTurn, approveAsHuman, fillRequirementTemplate } from './helpers/intake-human.mjs';
+import { answerAsHuman, appendHumanTurn, approveAsHuman, expandBriefIntake, fillRequirementTemplate } from './helpers/intake-human.mjs';
 import { ID_RECORD_PATH, QUESTION_ID_FLOOR, REQUIREMENTS_SET_FILES, allocateRequirementIds, createRequirementDocument } from '../tools/lib/product-documents.mjs';
 import { verifyUpdate } from '../tools/lib/update-verification.mjs';
 import { harnessManagedPath } from '../tools/lib/distribution.mjs';
@@ -462,8 +462,12 @@ test('CLI: intake create --tier の誤りは終了コード 0 でない。--tier
   const created = run(...base, '--tier', '2');
   assert.equal(created.status, 0, created.stderr);
   const output = JSON.parse(created.stdout);
-  assert.equal(output.requirementPath, 'docs/product/requirements/10-商品の管理.md');
-  const manifest = JSON.parse(await readFile(join(root, output.intake), 'utf8'));
+  // CLI の intake create（段 2・3）は骨子の段で作る。骨子を記録 → 合意 → expand まで進めてから、今までと同じ事を確かめる。
+  assert.equal(output.stage, 'brief');
+  assert.equal(JSON.parse(await readFile(join(root, output.intake), 'utf8')).tier, 2);
+  quiet(t);
+  const manifest = await expandBriefIntake(root, JSON.parse(await readFile(join(root, output.intake), 'utf8')));
+  assert.equal(manifest.artifacts.requirementPath, 'docs/product/requirements/10-商品の管理.md');
   assert.equal(manifest.tier, 2);
   // 答えと承認は人が会話で了承した形（経路 chat）で記録する。合成の会話の記録と、hook が残す場所の記録を書いてから CLI を打つ。
   for (const [index, question] of manifest.questions.entries()) {

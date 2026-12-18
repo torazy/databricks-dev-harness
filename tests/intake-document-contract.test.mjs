@@ -6,7 +6,7 @@ import { join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createIntake, intakeWork } from '../tools/lib/intake.mjs';
-import { answerAsHuman, approveAsHuman } from './helpers/intake-human.mjs';
+import { answerAsHuman, approveAsHuman, expandBriefIntake } from './helpers/intake-human.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
 import { inspectProject, documentItems, PROJECT_ROLES } from '../tools/lib/project-index.mjs';
 import { createTask } from '../tools/lib/tasks.mjs';
@@ -504,18 +504,27 @@ test('installed CLI creates readable semantic documents, not just imported helpe
 });
 
 test('CLI の --tier の既定（AC-02）: 形 2・旧形式の要件定義が無い案件は段 2（形 3）で作り、ある案件は形 2 のまま形 3 へ移す提案の 1 行を出す', async t => {
+  // CLI の intake create（段 2・3）は骨子の段で作る（要件の正本の組は骨子の合意の後の intake expand が作る）。
+  // 作った依頼を、骨子を記録 → 合意 → expand まで進めてから、まとまりの文書のパスを今までと同じに確かめる。
+  const expandedPath = async (root, result) => {
+    const made = JSON.parse(result.stdout);
+    assert.equal(made.stage, 'brief', '段 2・3 は骨子の段で作る');
+    assert.equal(made.requirementPath, undefined, '骨子の合意の前は要件の文書を作らない');
+    const manifest = JSON.parse(await readFile(join(root, made.intake), 'utf8'));
+    return (await expandBriefIntake(root, manifest)).artifacts.requirementPath;
+  };
   // 要件定義の無い新しい案件: 形 3。
   const fresh = await installedCli(t);
   const created = fresh.run('商品管理');
   assert.equal(created.status, 0, created.stderr);
   const output = JSON.parse(created.stdout);
-  assert.equal(output.requirementPath, 'docs/product/requirements/10-商品管理.md');
   assert.equal(JSON.parse(await readFile(join(fresh.root, output.intake), 'utf8')).tier, 2);
+  assert.equal(await expandedPath(fresh.root, created), 'docs/product/requirements/10-商品管理.md');
   assert.doesNotMatch(created.stderr, /形 3 へ移す/);
   // 形 3 の組が既にある案件の 2 件目も形 3（まとまりの文書は *-要件定義.md でない）。
   const again = fresh.run('在庫管理');
   assert.equal(again.status, 0, again.stderr);
-  assert.equal(JSON.parse(again.stdout).requirementPath, 'docs/product/requirements/10-在庫管理.md');
+  assert.equal(await expandedPath(fresh.root, again), 'docs/product/requirements/10-在庫管理.md');
 
   // 形 2 の要件定義がある案件と、旧形式（doc_format の無い）要件定義がある案件: 形 2 のまま、提案の 1 行。
   for (const [label, front] of [['形 2', '---\ndoc_format: 2\nstatus: draft\n---\n\n'], ['旧形式', '---\nstatus: draft\n---\n\n']]) {
@@ -533,7 +542,7 @@ test('CLI の --tier の既定（AC-02）: 形 2・旧形式の要件定義が�
     // --tier 2 を明示すれば、形 2 の要件定義がある案件でも形 3 で作る（移すかは利用者が決める）。
     const explicit = old.run('在庫管理', '--tier', '2');
     assert.equal(explicit.status, 0, explicit.stderr);
-    assert.equal(JSON.parse(explicit.stdout).requirementPath, 'docs/product/requirements/10-在庫管理.md', label);
+    assert.equal(await expandedPath(old.root, explicit), 'docs/product/requirements/10-在庫管理.md', label);
   }
 });
 

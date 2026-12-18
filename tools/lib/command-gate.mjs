@@ -48,6 +48,191 @@ const GH_MESSAGE_FLAGS = new Set(['--title', '--body']);
 export const MESSAGE_FLAGS = new Set(['-m', '--message', '--title', '--body', '--note', '--summary', '--description', '--next', '--quote', '--subject', '--comment', '--reason']);
 // 文言の旗の持ち主のインタプリタ（列挙しきり）。第 1 引数が実行するファイル（拡張子かパス）の時だけ。
 export const MESSAGE_INTERPRETERS = new Set(['node', 'python', 'python3', 'py', 'deno', 'bun']);
+// ハーネスの CLI の、要件定義の記録の下位コマンドごとの答えの旗（閉じた一覧。人の答えの文をそのまま記録する旗で、値は実行されない）。
+// 段のプログラムが node で、第 1 引数（旗でない）が tools/harness.mjs で終わるパスで、その直後の語が下の下位コマンドと一致する時だけ、
+// MESSAGE_FLAGS にその行の旗を足す（間に旗を挟む形・node の旗が前にある形・表の外の下位コマンドと旗は足さない）。
+// パスの末尾で見分けるのは緩める範囲を狭めるためで、安全の境界ではない（MESSAGE_FLAGS は node の任意のスクリプトで効く）。
+// 足す時は、関門の要件の「語を拾う範囲」と試験をそろえる。
+// 足すのは、入力の空でない文（段）が全部、下の閉じた一覧のどれかの形の時だけ（answerCalls）。一覧に無い文が 1 つでもあれば、どの呼び出しにも足さない
+// （今までの判定に戻る）。同じ入力の別の文が、node の名前の指す先・読み込むコード・環境を変えられるため（別名・関数の定義、PATH や NODE_OPTIONS への代入、
+// 配列への代入、printf -v・read、PowerShell の function:・alias:・env: の場所、cmd の path・mklink など）、だめな形を挙げて塞ぐのをやめ、
+// 通す形だけを挙げる（読むだけの databricks の証明 readStatement と同じ流儀）。
+// 1. ハーネスの CLI の呼び出し: 先頭の語が、引用もパスも拡張子も無い小文字の node（./node・node.exe・NODE・"node"・代入の前置きのある形は一覧に無い）。
+//    次の語が tools/harness.mjs で終わるパス（字のままの語か、引用 1 つの語。末尾の tools/harness.mjs は大文字と小文字を区別しない: Windows と macOS の
+//    既定のファイルシステムは区別しないので、Tools/Harness.MJS も同じファイルを指す）。残りの語は、字のままの語（ANSWER_WORD）・変数だけの語（$I・${I}）・
+//    引用 1 つの語（'…'・"…"。--旗="…" の形も）。引用の中身は見ない（データの位置の守りと規則 2 が見る）。答えの旗の無い呼び出しもこの形。
+// 2. 場所の移動: cd（PowerShell の読み方では Set-Location も。cmd の読み方では /d を置ける）と、字のままのパスか引用 1 つのパス 1 つ。
+//    パスは通す形だけを挙げる（answerPath。相対・ドライブ・区切り 1 つで始まる形で、字は 文字・数字と _ . \ / + - と半角の空白だけ。先頭が区切り 2 つの
+//    遠い場所、ドライブの形でない : のある語、- で始まる語、? ・$ ・` などの字のある語、先頭か末尾が半角の空白の語、空の語は一覧に無い）。1 のスクリプトのパスも同じ。
+// 3. 代入だけの文: bash の読み方の 名前=値（値は引用 1 つで囲んでもよい）、PowerShell の読み方の $名前 = '値'（二重引用の "値" も）。名前は閉じた一覧（answerName）、
+//    値は通す字だけ（ANSWER_VALUE）。PATH・path・NODE_…・BASH_CMDS[…]・env:・function:・alias: などは、名前の一覧に無いので通らない。
+// 4. PowerShell の読み方の、字のままの if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }（この並びだけ。前は入力の先頭・; ・改行、後ろは ; ・改行・入力の終わり）。
+// 5. パイプの直後の決まった受け手（ANSWER_RECEIVERS。引数は道具と旗の閉じた一覧 TOOLS と readReceiver が確かめる）。受け手の位置の文は、この形だけ。
+// 6. echo と、字のままの語・変数だけの語・引用 1 つの語だけの引数（PowerShell の読み方では - で始まる引数を置けない）。
+// cmd の読み方では 1・2・5 だけ。コメントの形は無い（# が引用の外にある入力は、引用の境目を信じないのでデータの位置を作らない）。
+// 文と文の区切りは ; ・&& ・|| ・改行と、受け手の前の | だけ（cmd の読み方では ; は区切りにならない）。単独の & ・|& ・( ) ・{ }（4 を除く）・置換・
+// ヒアドキュメントがあれば足さない。語と語の間に書けるのは、空白とタブ、1 と 5 の文の最初の語より後ろのリダイレクト（READ_REDIRECTS）、
+// bash の読み方の行継続（空白の後ろの \ と LF）だけ。引用の外の CR は、PowerShell・cmd の読み方の行末（CR と LF）だけ。
+// 入力全体の生の文字列に当てる検査は置かない（答えの文の中の path=・PATH・alias・export は、文の形が一覧に入っていれば通る）。
+// 見えない物: 前の呼び出しで同じ端末に残した別名・関数・環境（どのコマンドの判定にも共通）、cd の先と今の場所にあるファイルの中身。
+// 今までの 12 個の文言の旗の扱いは、この条件で変えない。
+const HARNESS_CLI_SCRIPT = /(?:^|[\\/])tools[\\/]harness\.mjs$/i;
+// 代入だけの文の名前（閉じた一覧）: 英字 1 字と、下の名前だけ。形で決めない（PATH・path・IFS・ENV・PS4 などシェルと node が読む名前を通さない）。
+// PowerShell の変数の名前は大文字小文字を区別しないので、小文字にして照らす。
+const ANSWER_NAMES = new Set(['id', 'ID', 'Id', 'intake', 'INTAKE', 'item', 'ITEM', 'key', 'KEY', 'name', 'NAME']);
+const answerName = (name, shell) => /^[A-Za-z]$/.test(name) || ANSWER_NAMES.has(shell === 'powershell' ? name.toLowerCase() : name);
+// 代入の値に通す字: 文字・数字（日本語の字を含む）と _ . , : / @ % + -（空白・引用符・$ ・` ・~ ・= ・区切り・囲み・glob の字は通さない）。
+const ANSWER_VALUE = /^[\p{L}\p{N}\p{M}_.,:/@%+-]*$/u;
+// 字のままの語に通す字: 文字・数字と _ . : / \ + - =（= は先頭に置けない: zsh は =名前 をプログラムのパスに置き換える）。\ は PowerShell・cmd のパスの区切り
+// （bash の読み方では逃がし文字なので、語が字のままでなくなる）。空白の類・全角の記号・くせ字のハイフンは文字でも数字でもないので通らない。
+const ANSWER_WORD = /^[\p{L}\p{N}\p{M}_.:/\\+-][\p{L}\p{N}\p{M}_.:/\\+=-]*$/u;
+const ANSWER_VARIABLE = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
+// 引用の前に置ける字のままの部分（--旗= ・-旗= の形だけ）。
+const ANSWER_FLAG_PREFIX = /^--?[A-Za-z][A-Za-z0-9-]*=$/;
+const ANSWER_EXIT = 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }';
+const ANSWER_SEPARATORS = new Set([null, ';', '&&', '||', '\n', '|']);
+const ANSWER_EMPTY_SEPARATORS = new Set([null, ';', '\n']);
+const ANSWER_MOVES = { bash: new Set(['cd']), powershell: new Set(['cd', 'set-location']), cmd: new Set(['cd']) };
+// 受け手（出力を表示・絞り込み・数えるだけの道具。書く道具の tee と、道具と旗の一覧 TOOLS に無い道具は入れない）。
+const ANSWER_UNIX_RECEIVERS = ['head', 'tail', 'grep', 'egrep', 'fgrep', 'jq', 'wc', 'sort', 'uniq', 'cut', 'tr', 'cat'];
+const ANSWER_RECEIVERS = {
+  bash: new Set(ANSWER_UNIX_RECEIVERS),
+  powershell: new Set([...ANSWER_UNIX_RECEIVERS, 'select-object', 'select-string', 'sort-object', 'measure-object', 'format-table', 'format-list', 'out-string', 'findstr']),
+  cmd: new Set(['findstr', 'sort']),
+};
+const ANSWER_BLANK = /^[ \t]*$/;
+const answerLiteral = word => bareWord(word) && ANSWER_WORD.test(word.raw);
+const answerVariable = word => bareWord(word) && ANSWER_VARIABLE.test(word.raw);
+// 引用 1 つの語（'…'・"…"。字句の走査が 1 つの引用として読み、閉じの引用符で語が終わる）。flag: 前に --旗= を置いた形も認めるか。
+function answerQuoted(source, word, flag = false) {
+  if (word.escaped || word.catSubstitution || word.parts.length !== 1) return false;
+  const [part] = word.parts;
+  const open = source[part.start - 1];
+  if ((open !== "'" && open !== '"') || source[part.end] !== open || part.end + 1 !== word.end) return false;
+  const prefix = source.slice(word.start, part.start - 1);
+  return prefix === '' || (flag && ANSWER_FLAG_PREFIX.test(prefix));
+}
+// パスの語（字のままの語か引用 1 つの語）。だめな形を挙げて外すのでなく、通す形だけを挙げる（語の値に当てる）:
+// - 空でない。
+// - 先頭の形が、相対（先頭の字が \ ・/ ・- でない）、ドライブ（英字 1 字・: ・区切り 1 つ。C:\…・C:/…）、区切り 1 つで始まる形のどれか
+//   （区切り 1 つ: すぐ後ろが区切りでない）。先頭が区切り 2 つの語（\\host\…・//host/…・\/host/…・/\host\…。Windows は区切りを混ぜた形も
+//   同じ遠い場所として読む）は通さない。
+// - ドライブの 2 字目の : のほかに : が無い（FileSystem::\\host\share・HKLM:\…・env:・function:・file://…・http://…・C:proj・x:tools/harness.mjs は通さない）。
+// - 字は、文字・数字・結合文字（濁点やアクセントの記号を別の字で持つ名前。異体字セレクターも）と _ . \ / + - 、半角の空白（引用 1 つの語の中だけに現れる）だけ。? ・* ・$ ・` ・~ ・= ・@ ・% ・! ・( ) ・, ・# ・タブ・CR・LF・全角の空白などの
+//   ある語は通さない（\??\UNC\host\share\… は Windows の特別な名前空間の書き方で、? で落ちる）。
+// - 半角の空白は語の中ほどだけ（先頭と末尾には置けない）。cmd の cd は、引用の中の先頭と末尾の空白を落として読むので、cd " \\host\share" は \\host\share と
+//   同じ先を指す（語の字の並びと、シェルが使うパスが食い違う）。"C:/my proj"・"営業 部/売上" は通す。
+// 見えない物: 英字 1 字のドライブ（X:\…）がネットワークの場所や PowerShell のドライブを指していても、形からは分からない。
+const ANSWER_DRIVE = /^[A-Za-z]:[\\/](?![\\/])/;
+const ANSWER_PATH = /^[\p{L}\p{N}\p{M}_.\\/+ -]+$/u;
+function answerPath(source, word) {
+  if (!answerLiteral(word) && !answerQuoted(source, word)) return false;
+  const { value } = word;
+  if (value.startsWith(' ') || value.endsWith(' ')) return false;
+  // ドライブの形は、ドライブの 2 字（英字と :）を除いた残りを見る（残りは区切りで始まる）。
+  if (ANSWER_DRIVE.test(value)) return ANSWER_PATH.test(value.slice(2));
+  return ANSWER_PATH.test(value) && !value.startsWith('-') && !/^[\\/]{2}/.test(value);
+}
+// 段の中の語でない所（段の先頭から最初の語まで・語と語の間・最後の語から段の終わりまで）に書いてよい物だけがあるか。
+// redirects: 最初の語より後ろに、書いてよいリダイレクト（前は空白、後ろは空白か段の終わり）を置けるか。
+function answerGaps(source, segment, shell, redirects) {
+  if (segment.heredocs.length) return false;
+  const { words } = segment;
+  let from = segment.start;
+  for (let index = 0; index <= words.length; index += 1) {
+    const last = index === words.length;
+    let gap = source.slice(from, last ? segment.end : words[index].start);
+    if (last && shell !== 'bash' && segment.sep === '\n') gap = gap.replace(/\r$/, '');
+    if (!last) from = words[index].end;
+    if (ANSWER_BLANK.test(gap) && (gap !== '' || index === 0 || last)) continue;
+    if (index === 0 || !/^[ \t]/.test(gap)) return false;
+    const tokens = gap.split(/[ \t]+/);
+    for (const [at, token] of tokens.entries()) {
+      if (token === '' || (shell === 'bash' && token === '\\\n')) continue;
+      if (!redirects || !READ_REDIRECTS[shell].includes(token) || (!last && at === tokens.length - 1)) return false;
+    }
+  }
+  return true;
+}
+// 1 つの文（段）が、閉じた一覧のどの形か。一覧に無ければ null。piped: パイプの直後の文（受け手の位置）。
+function answerStatement(source, segment, shell, piped) {
+  const { words } = segment;
+  const head = words[0];
+  const name = bareWord(head) ? (shell === 'bash' ? head.raw : head.raw.toLowerCase()) : '';
+  if (piped) {
+    if (!ANSWER_RECEIVERS[shell].has(name) || !readReceiver(words, shell) || !closedTool(segment) || !answerGaps(source, segment, shell, true)) return null;
+    return words.slice(1).every(word => answerLiteral(word) || answerQuoted(source, word)) ? 'tool' : null;
+  }
+  if (head.raw === 'node') {
+    const script = words[1];
+    if (!script || !HARNESS_CLI_SCRIPT.test(script.value) || !answerPath(source, script) || !answerGaps(source, segment, shell, true)) return null;
+    return words.slice(2).every(word => answerLiteral(word) || answerVariable(word) || answerQuoted(source, word, true)) ? 'call' : null;
+  }
+  if (!answerGaps(source, segment, shell, false)) return null;
+  if (ANSWER_MOVES[shell].has(name)) {
+    const at = shell === 'cmd' && words.length === 3 && bareWord(words[1]) && words[1].raw.toLowerCase() === '/d' ? 2 : 1;
+    return words.length === at + 1 && answerPath(source, words[at]) ? 'move' : null;
+  }
+  if (shell === 'cmd') return null;
+  if (head.raw === 'echo') {
+    for (const word of words.slice(1)) {
+      if (shell === 'powershell' && word.raw.startsWith('-')) return null;
+      if (!answerLiteral(word) && !answerVariable(word) && !answerQuoted(source, word)) return null;
+    }
+    return 'echo';
+  }
+  if (words.some(word => word.escaped || word.catSubstitution)) return null;
+  // 代入だけの文。生の字で照らす（通す字に、引用符・$ ・空白・区切りが無いので、字句の走査とシェルの読み方がずれない）。
+  if (shell === 'bash') {
+    const match = words.length === 1 ? /^([A-Za-z]+)=(?:([^'"]*)|(['"])([^'"]*)\3)$/su.exec(head.raw) : null;
+    return match && answerName(match[1], shell) && ANSWER_VALUE.test(match[2] ?? match[4]) ? 'assignment' : null;
+  }
+  const match = /^\$([A-Za-z]+)[ \t]*=[ \t]*(['"])([^'"]*)\2$/su.exec(source.slice(head.start, words.at(-1).end));
+  return match && answerName(match[1], shell) && ANSWER_VALUE.test(match[3]) ? 'assignment' : null;
+}
+// 入力の空でない文が全部、閉じた一覧のどれかの形の時だけ、答えの旗を足してよい段（ハーネスの CLI の呼び出し）の集合を返す。一覧に無い文があれば null。
+// all: 空の段を含む全部の段（headOf を通した後）。
+function answerCalls(source, shell, all) {
+  const calls = new Set();
+  let piped = false;
+  for (let index = 0; index < all.length; index += 1) {
+    const segment = all[index];
+    const next = all[index + 1];
+    // 区切りは、字句の走査が読んだ字のまま（|& や、本文を読み飛ばした所が無い）。
+    if (next ? source.slice(segment.end, next.start) !== segment.sep : segment.sep !== null) return null;
+    // 4. PowerShell の読み方の if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }。字句の走査は if・条件・空・本体の 4 つの段に分ける。
+    if (shell === 'powershell' && segment.sep === '(' && segment.words.length === 1 && segment.words[0].raw === 'if') {
+      const start = segment.words[0].start;
+      const block = all[index + 3], after = all[index + 4];
+      if (piped || !ANSWER_EMPTY_SEPARATORS.has(segment.previous) || !ANSWER_BLANK.test(source.slice(segment.start, start)) || !source.startsWith(ANSWER_EXIT, start)) return null;
+      if (!block || block.sep !== '}' || block.end !== start + ANSWER_EXIT.length - 1 || !after || after.words.length || !ANSWER_EMPTY_SEPARATORS.has(after.sep)) return null;
+      index += 3;
+      continue;
+    }
+    if (!ANSWER_SEPARATORS.has(segment.sep)) return null;
+    if (!segment.words.length) {
+      if (piped || !ANSWER_EMPTY_SEPARATORS.has(segment.sep) || !answerGaps(source, segment, shell, false)) return null;
+      continue;
+    }
+    const kind = answerStatement(source, segment, shell, piped);
+    if (!kind) return null;
+    if (kind === 'call') calls.add(segment);
+    piped = segment.sep === '|';
+  }
+  return piped ? null : calls;
+}
+export const HARNESS_ANSWER_FLAGS = Object.freeze([
+  Object.freeze({ subcommand: Object.freeze(['intake', 'answer']), flags: Object.freeze(['--answer']) }),
+  Object.freeze({ subcommand: Object.freeze(['intake', 'brief', 'set']), flags: Object.freeze(['--answer', '--key', '--ask']) }),
+  Object.freeze({ subcommand: Object.freeze(['intake', 'question', 'add']), flags: Object.freeze(['--question']) }),
+]);
+const HARNESS_ANSWER_SETS = HARNESS_ANSWER_FLAGS.map(({ subcommand, flags }) => ({ subcommand, flags: new Set([...MESSAGE_FLAGS, ...flags]) }));
+// args: 段の引数（args[0] がスクリプト）。当たる行があれば、その行の旗を足した集合。無ければ MESSAGE_FLAGS。
+function harnessMessageFlags(args) {
+  if (!HARNESS_CLI_SCRIPT.test(args[0].value)) return MESSAGE_FLAGS;
+  const row = HARNESS_ANSWER_SETS.find(({ subcommand }) => subcommand.every((name, index) => args[index + 1]?.value === name));
+  return row ? row.flags : MESSAGE_FLAGS;
+}
 const GIT_GLOBAL_VALUED = /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|--shallow-file)$/;
 
 // 道具と旗の閉じた一覧（表示・検索の道具とパイプの受け手で共通）。旗の種類: plain（値を取らない）、num（次の語が数）、value（次の語が値）、names（次の語が名前）。
@@ -329,6 +514,17 @@ const HEREDOC_WINDOW = /^<<-?[ \t]*(['"]?)([A-Za-z_][\w.-]*)\1/;
 const DETAILED_TRIGGER = { bash: /[`]|\$\$|<<|\$\(/, cmd: /['"]|<</, powershell: /[‘’‚‛“”„]|@['"]\r?\n|\$\(|<</ };
 // bash の波括弧の展開（.{g,x}it・{1..3}）。展開した語が見えないので、ある入力ではデータの位置を作らない。
 const BRACE_EXPANSION = /\{[^\s{}'"`;|&<>()]*(?:,|\.\.)[^\s{}'"`;|&<>()]*\}/y;
+// PowerShell の $ の読み方（bash の変数の名前は ASCII だけなので、bash の読み方では見ない）。
+// PowerShell は ASCII の外の文字・数字も変数の名前として読む（"$値段 …"・"US$建て…" は、実行の時に変数の値に置き換わる）。$ のすぐ後ろのコードポイントが
+// 文字・数字・結合文字（サロゲートペアはコードポイントで見る）か、^ ・: の時も展開と読む。結合文字と BMP の外の文字は、止める側に倒して拾う。
+const PS_NAME_START = /^[\p{L}\p{N}\p{M}^:]/u;
+const psNameAt = (s, at) => PS_NAME_START.test(s.slice(at, at + 2));
+// PowerShell の自動変数 $null・$true・$false（値が決まっているので展開に数えない）。後ろに名前の字が続く時（$nullable・$null値・$true:x）は別の変数。
+// 後ろの 1 字はコードポイントで見るので、$false の 6 字と後ろの 2 字（サロゲートペア）までを渡す。
+// 名前は ASCII の大文字と小文字だけで照らす（旗 i を付けない）。旗 i と u を一緒に付けると Unicode の畳み込みになり、ſ（U+017F）が s に当たって、
+// $falſe（PowerShell では別の名前の変数になりうる）を自動変数と読んでしまう。
+const PS_AUTOMATIC = /^\$(?:[nN][uU][lL][lL]|[tT][rR][uU][eE]|[fF][aA][lL][sS][eE])(?![\p{L}\p{N}\p{M}_:])/u;
+const psAutomaticAt = (s, at) => PS_AUTOMATIC.test(s.slice(at, at + 8));
 function lex(s, shell, { detailed = false } = {}) {
   const marks = new Set();
   const segments = [];
@@ -474,8 +670,8 @@ function lex(s, shell, { detailed = false } = {}) {
       if (shell !== 'cmd' && ch === '$') {
         const sub = shell === 'bash' && s[index + 1] === '(' ? catSubstitution(index) : null;
         if (sub) { inner += s.slice(sub.bodyStart, sub.bodyEnd); word.catSubstitution = true; index = sub.close + 1; continue; }
-        const automatic = shell === 'powershell' && /^\$(?:null|true|false)(?![\w:])/i.test(s.slice(index, index + 7));
-        if (!automatic && /[A-Za-z_{(0-9?!@#*$-]/.test(s[index + 1] ?? '')) { marks.add(MARKS.expansion); quotesClean = false; }
+        const automatic = shell === 'powershell' && psAutomaticAt(s, index);
+        if (!automatic && (/[A-Za-z_{(0-9?!@#*$-]/.test(s[index + 1] ?? '') || (shell === 'powershell' && psNameAt(s, index + 1)))) { marks.add(MARKS.expansion); quotesClean = false; }
       }
       if (shell === 'bash' && ch === '`') { marks.add(MARKS.expansion); quotesClean = false; }
       inner += ch;
@@ -511,8 +707,8 @@ function lex(s, shell, { detailed = false } = {}) {
       parens.push('$(');
       return at + 1;
     }
-    if (shell === 'powershell' && /^\$(?:null|true|false)(?![\w:])/i.test(s.slice(at, at + 7))) { startWord(at).value += '$'; return at; }
-    if (/[A-Za-z_{0-9?!@#*$-]/.test(next)) {
+    if (shell === 'powershell' && psAutomaticAt(s, at)) { startWord(at).value += '$'; return at; }
+    if (/[A-Za-z_{0-9?!@#*$-]/.test(next) || (shell === 'powershell' && psNameAt(s, at + 1))) {
       marks.add(MARKS.expansion);
       startWord(at).value += '$';
       if (next === '{') {
@@ -804,7 +1000,10 @@ function readSegment(segment, index, marks, context) {
 
 // ---- データの位置 ----
 // 文言の旗の値（下位コマンドごと）。値の語の範囲を返す。
-function messageSpans(segment) {
+// answerFlags: ハーネスの CLI の答えの旗（HARNESS_ANSWER_FLAGS）も見るか。scanCommand が、入力の全部の文が閉じた一覧の形の時の、
+// ハーネスの CLI の呼び出しの段だけ真にする（answerCalls。cmd の読み方で入力に ' ・%名前% がある時も見ない）。
+// 既定は見ない（.git を指す語の検査は、今までの 12 個の旗の値だけを除く）。
+function messageSpans(segment, answerFlags = false) {
   const { program, args } = segment;
   let flags = null, from = 0;
   if (program === 'git' || /^git-/.test(program)) {
@@ -816,7 +1015,7 @@ function messageSpans(segment) {
     }
     if (GIT_MESSAGE_SUBCOMMANDS.has(sub)) { flags = GIT_MESSAGE_FLAGS; from = at; }
   } else if (program === 'gh' && GH_MESSAGE_SUBCOMMANDS.has((args[0]?.value ?? '').toLowerCase())) { flags = GH_MESSAGE_FLAGS; from = 1; }
-  else if (MESSAGE_INTERPRETERS.has(program) && args[0] && !args[0].value.startsWith('-') && SCRIPT_FILE.test(args[0].value)) { flags = MESSAGE_FLAGS; from = 1; }
+  else if (MESSAGE_INTERPRETERS.has(program) && args[0] && !args[0].value.startsWith('-') && SCRIPT_FILE.test(args[0].value)) { flags = program === 'node' && answerFlags ? harnessMessageFlags(args) : MESSAGE_FLAGS; from = 1; }
   if (!flags) return [];
   const spans = [];
   for (let index = from; index < args.length; index += 1) {
@@ -848,9 +1047,19 @@ export function scanCommand(text, { shell = 'bash' } = {}, lexed = null) {
   let quotesClean = lexClean;
   // 文字の揺れ: PowerShell のくせ字の引用符は引用の中でも印にし、引用の境目を信じない。
   if (shell === 'powershell' && hasCurly(s)) { marks.add(MARKS.drift); quotesClean = false; }
+  // cmd の展開（%名前%・!名前!）は引用の中でも効き、展開した値の中の引用符で引用が閉じる（--summary "%X% …" の値がコマンドになりうる）。
+  // この形がある入力では、文言の旗の値をデータにしない（表示・検索の道具の引数とヒアドキュメントの本文の扱いは変えない）。
+  // 見るのは、同じ行に % が 2 つ、または ! が 2 つある形（間は 1 字以上。空白・タブがあってもよい）。cmd は % と % の間を、置き換えの式（%PATH:;= %）も
+  // 空白のある名前（%my var%）も変数の参照として読む。「5% 以上と 10% 以上」のような文も当たる（止めすぎの側）。% が 1 つだけの行は当たらない。
+  // 印「置換・展開」も同じ式で付ける。置き換えの式の中に空白を置いて旗や下位コマンドを隠した形（git push %OS:Windows_NT=--force origin% main・
+  // databricks bundle %OS:Windows_NT=deploy -t% prod）を承認に回すため（印が付くと、git の旗は展開に隠れうる形として組に数え、databricks の呼び出しは
+  // 組と印がそろう）。印は文言の旗の値の中に限らず、同じ行のどこにあっても付く。
+  // cmd の ' は引用にならず、値が語に割れる（--answer 'git push --force' は値の語が 'git だけ）。' がある入力では、ハーネスの CLI の答えの旗を足さない
+  // （今までの 12 個の文言の旗の扱いは変えない。足した旗で、今まで承認だった形を通る形にしない）。
+  let cmdExpansion = false, cmdQuote = false;
   if (shell === 'cmd') {
-    if (/%[^%\s]+%|![^!\s]+!/.test(s)) marks.add(MARKS.expansion);
-    if (s.includes("'")) marks.add(MARKS.cmd);
+    if (/%[^%\r\n]+%|![^!\r\n]+!/.test(s)) { marks.add(MARKS.expansion); cmdExpansion = true; }
+    if (s.includes("'")) { marks.add(MARKS.cmd); cmdQuote = true; }
   }
   if (/GIT_CONFIG_(?:PARAMETERS|COUNT|KEY|VALUE)|--config-env/i.test(s)) marks.add(MARKS.config);
   // 遠い場所を指すパス（\\host\…・\\?\…・\\.\…・//host/…）。URL の :// は除く。
@@ -897,9 +1106,11 @@ export function scanCommand(text, { shell = 'bash' } = {}, lexed = null) {
   // データの範囲: 引用がすべて読み切れる形で、出力が外へ流れない時だけ。
   const dataSpans = [];
   const dataAllowed = quotesClean && !flowsOut;
+  // ハーネスの CLI の答えの旗を足してよい段（入力の全部の文が閉じた一覧の形の時だけ。answerCalls の注記）。無ければ null。
+  const answerable = dataAllowed && !cmdExpansion && !cmdQuote ? answerCalls(s, shell, all) : null;
   for (const segment of segments) {
     if (dataAllowed && segment.program) {
-      dataSpans.push(...messageSpans(segment));
+      if (!cmdExpansion) dataSpans.push(...messageSpans(segment, answerable?.has(segment) ?? false));
       if (DATA_TOOLS.has(segment.program) && closedTool(segment)) for (const arg of segment.args) dataSpans.push([arg.start, arg.end]);
     }
     for (const body of segment.heredocs) {
@@ -1395,6 +1606,13 @@ function unreadablePipeWrites(source, shell) {
   return receivers;
 }
 const PIPE_REWRITE = 'パイプの入力を受ける書き込みは、対象のパスを引数に書くか、`Get-Item パス | …` の形で書き直せば自動で判定できます。';
+// ハーネスの記録のコマンド（要件定義の記録）がある入力で止めた時に、理由の文の後ろに足す書き直しの案内。
+// コマンドを変数や関数に入れて呼ぶ形・出力を捨てる書き方は閉じた一覧（answerCalls）に無く、答えに危険な語があると承認の問いになる。書き直す時に人の言葉を
+// 削って通す直し方をさせないための文で、判定（action・kind・groups・marks）は変えない。大きさの検査の理由の文には足さない。
+// 当てるのは、入力の文字列に tools/harness.mjs（区切りは / か \。持ち主の見分け HARNESS_CLI_SCRIPT と同じく、大文字と小文字を区別しない）と
+// intake の字（下位コマンド。CLI が区別するので、大文字と小文字を区別する）がある時だけ。
+const RECORD_REWRITE = 'ハーネスの記録のコマンド（node tools/harness.mjs intake …）は、変数や関数に入れず、出力を捨てる書き方を付けずに、1 件ずつそのままの形で書き直してください。人の言葉（--quote・--answer の値）は削らず、言い換えずに書きます。';
+const recordCommand = source => /tools[\\/]harness\.mjs/i.test(source) && source.includes('intake');
 
 // 大きさの上限の内側の判定（読み切れない印と危険な語の組）。
 function judged(source, { shell, product, unattended, size, lexed }) {
@@ -1451,6 +1669,6 @@ function judged(source, { shell, product, unattended, size, lexed }) {
   const certain = groups.some(group => group.certain);
   if (!groups.length || !markList.length) return { action: 'none', kind: 'none', oversize: false, limit: null, size, certain, groups, marks: markList, reason: null, shell };
   const action = unattended ? 'deny' : 'ask';
-  const reason = `危険な語の組（${groupText(groups)}）があり、読み切れない書き方（${markList.join('、')}）を含むため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。分けて単純な形で書き直せば自動で判定できます。${pipeReceivers.length ? PIPE_REWRITE : ''}`;
+  const reason = `危険な語の組（${groupText(groups)}）があり、読み切れない書き方（${markList.join('、')}）を含むため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。分けて単純な形で書き直せば自動で判定できます。${pipeReceivers.length ? PIPE_REWRITE : ''}${recordCommand(source) ? RECORD_REWRITE : ''}`;
   return { action, kind: 'gate', oversize: false, limit: null, size, certain, groups, marks: markList, reason, shell };
 }

@@ -11,7 +11,9 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { cleanInline, exists, pathInside } from './shared.mjs';
 import { FORMAT_READ_BATCH, FORMAT_READ_LIMIT, STOP_HOOK_BUDGET_MS, isFormat3File } from './document-format.mjs';
 // 次の手の文（依存の無い小さなモジュール。hook の stop の普段の時間を延ばさない）。
-import { AI_FILL_CODES, requirementsNextSteps } from './requirements-next-steps.mjs';
+import { AI_FILL_CODES, BEFORE_BRIEF_CODE, requirementsNextSteps, setWithoutIntakeLine, unownedPending } from './requirements-next-steps.mjs';
+// 骨子の合意の前に書かれた文書（依頼の記録と置き場の先頭だけを読む軽いモジュール。worker の外で読む）。
+import { writtenBeforeBrief } from './intake-brief.mjs';
 
 const REQUIREMENTS_SET = 'docs/product/requirements';
 // 点検の締め切り（worker の起動を含む）。stop の hook の timeout は Claude Code・Copilot とも 10 秒で、
@@ -94,20 +96,39 @@ export function requirementsCheckWithin(root, tier, deadline = REQUIREMENTS_STOP
 
 // 失敗の知らせ（block の理由）。件数・code の一覧・先頭の数件・確かめ方だけを短く書く。notices は出さない。
 // 失敗が表示の違い（views-differ）だけの時（intake create の直後で表示がまだ無い時など）は、表示を作る手を先に書く。
-export function requirementsStopMessage(errors, tier) {
+// 骨子の合意の前に書かれた文書（written-before-brief）がある時は、「骨子の問いを人に出して止まる」と依頼ごとの次の手を先に書く
+// （brief は骨子の合意の前の依頼。writtenBeforeBrief の intakes）。失敗がそれだけの時は、点検を 0 件にする手ではなく、
+// 書いた文書を消して問いを出して終える手を書く（雛形を埋める向きへ進ませない）。
+// 出どころの分からない文書が残る間（writtenBeforeBrief の unowned の本数が 1 本以上）は、その次の手を理由の先頭に書き、雛形を埋める手と
+// 「失敗が 0 件になったことを確かめて」の締めの文を書かない（人に聞く前に書いた文書を埋めて点検を通す向きへ進ませない）。
+// 前からある正本への編集かもしれないので、組の点検の直し方（表示の作り直し・正本の行の直し）は但し書きつきで出し、締めの文も条件つきにする。
+// 本数が 0 本の時（前からある組と分かった）は、先頭に弱い知らせを 1 行足すだけで、ほかは印の無い時と同じ。
+export function requirementsStopMessage(errors, tier, { brief = [], unowned = null } = {}) {
+  const pending = unownedPending(unowned);
   const codes = [...new Set(errors.map(entry => entry.code))];
   const viewsOnly = codes.length === 1 && codes[0] === 'views-differ';
+  const beforeBrief = codes.includes(BEFORE_BRIEF_CODE);
+  const beforeBriefOnly = beforeBrief && codes.length === 1;
   const shown = errors.slice(0, SHOWN_ERRORS).map(entry => {
-    const place = [entry.document, entry.line ? `${entry.line} 行` : null].filter(Boolean).join(' ');
+    const place = [entry.document ?? entry.path, entry.line ? `${entry.line} 行` : null].filter(Boolean).join(' ');
     return `- ${entry.code}${place ? `（${place}）` : ''}: ${cleanInline(String(entry.detail ?? '')).slice(0, 160)}`;
   });
   return [
+    ...(unowned ? [setWithoutIntakeLine(unowned)] : []),
     `要件の正本の組（${REQUIREMENTS_SET}）がこの応答で変わり、点検に失敗が ${errors.length} 件あります（${codes.join('、')}）。`,
     ...shown,
     ...(errors.length > SHOWN_ERRORS ? [`- ほか ${errors.length - SHOWN_ERRORS} 件`] : []),
+    // 骨子の合意の前に書かれた文書がある時は、requirements check の stderr と同じ次の手（骨子の問いを人に出して止まる）。
+    ...(beforeBrief ? requirementsNextSteps([BEFORE_BRIEF_CODE], tier, { brief }) : []),
     // AI が埋める物が残る時は、requirements check の stderr と同じ次の手（雛形を埋める・回答の画面はまだ渡さない）。
-    ...(codes.some(code => AI_FILL_CODES.includes(code)) ? requirementsNextSteps(codes.filter(code => AI_FILL_CODES.includes(code)), tier) : []),
-    viewsOnly
+    ...(!pending && codes.some(code => AI_FILL_CODES.includes(code)) ? requirementsNextSteps(codes.filter(code => AI_FILL_CODES.includes(code)), tier) : []),
+    // 出どころの分からない文書が残る間の、組の点検の直し方（雛形を埋める手は除く。但し書きつき）。
+    ...(pending ? requirementsNextSteps(codes.filter(code => !AI_FILL_CODES.includes(code) && code !== BEFORE_BRIEF_CODE), tier, { unowned }) : []),
+    pending
+      ? `終了する前に、先頭の次の手のとおりにしてこの応答を終えてください（人に聞く前に書いた文書なら消すか置き場の外へ移し、依頼の言い直しと最初の問いを会話に出す。前からある正本なら、そのままにして人に確かめる）。前からある正本への編集は、今までどおり点検の失敗を直してかまいません（表示だけが古い時は node tools/harness.mjs requirements views --tier ${tier} --write で作り直す。雛形の行を AI の案で埋めることは、骨子の合意の前にはしない）。この会話で人に聞く前に書いた文書には、書き足したり、雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。`
+      : beforeBriefOnly
+      ? '終了する前に、骨子の合意の前に書いた文書を消すか置き場の外へ移し、骨子の問い（依頼の言い直しと、出どころの無い項目の問い）を会話に出してこの応答を終えてください。要件の文書を書き足したり、雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。'
+      : viewsOnly
       ? `失敗は表示が無いか正本と違うことだけです。表示は正本から道具が作る物なので、終了する前に node tools/harness.mjs requirements views --tier ${tier} --write で表示を作り、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示を手で直さない）。利用者にコマンドの実行を頼まないでください。`
       : `終了する前に正本か表示を直し、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示だけが古い時は requirements views --tier ${tier} --write で作り直す）。利用者にコマンドの実行を頼まないでください。`,
   ].join('\n');
@@ -127,6 +148,9 @@ export const REQUIREMENTS_NO_TIME_NOTICE = '要件の点検の時間が残って
  * 持ち時間が 0 以下の時は何も読まず（hook の timeout の手前で読む量を増やさない）、段を書かない 1 行だけを渡す。
  * deadline は、形 3 の組があるかを読む時間（hasFormat3Set）と worker の点検の合計に効く。読むのに使った分を worker の持ち時間から引き、
  * 読み切る前に使い切った時は点検せず（止めない）、時間切れの 1 行を渡す。
+ * 骨子の合意の前の依頼がある案件では、合意の前に書かれた文書（written-before-brief。intake-brief.mjs の writtenBeforeBrief）を同じ持ち時間の内で
+ * 先に探し、見つかれば理由に入れる（形 3 の文書が無くても・worker が時間切れでも、見つけた分で止める）。製品の 1 件目（組を作ってよい依頼が
+ * まだ無い）の時は、組の点検（worker）は走らせない（合意の前の文書を埋めさせない）。骨子の合意の前の依頼が無い案件では、今までと同じ。
  * @param {string} root
  * @param {{ deadline?: number, notify?: (line: string) => void }} options deadline はミリ秒（組を読む時間と worker の起動を含む）
  */
@@ -139,15 +163,24 @@ export async function requirementsStopReason(root, { deadline = REQUIREMENTS_STO
     // 段を先に決める（時間切れの 1 行に段を書くため。依頼の記録は数件で、読むのは直下の .md より少ない）。
     const tier = await latestRequirementTier(root);
     if (!tier) return null;
+    // 骨子の合意の前に書かれた文書（骨子の合意の前の依頼が無ければ、依頼の記録を読むだけで空）。探す途中の例外では止めない。
+    let brief = { errors: [], intakes: [], first: false, timedOut: false };
+    try { brief = await writtenBeforeBrief(root, { until }); } catch { /* 骨子の段の点検の失敗では止めない */ }
+    const unowned = brief.unowned ?? null;
+    const written = brief.errors.length ? requirementsStopMessage(brief.errors, tier, { brief: brief.intakes, unowned }) : null;
+    // 時間切れの時: 合意の前の文書を見つけていればその分で止め、無ければ今までどおり止めずに 1 行を渡す。
+    const timedOut = () => { if (!written) tell(requirementsTimeoutNotice(tier)); return written; };
+    if (written && brief.first) return written;
+    if (brief.timedOut) return timedOut();
     const format3 = await hasFormat3Set(root, { until });
-    if (format3 === null) { tell(requirementsTimeoutNotice(tier)); return null; }
-    if (!format3) return null;
+    if (format3 === null) return timedOut();
+    if (!format3) return written;
     const left = until - performance.now();
-    if (!(left > 0)) { tell(requirementsTimeoutNotice(tier)); return null; }
+    if (!(left > 0)) return timedOut();
     const result = await requirementsCheckWithin(root, tier, left);
-    if (result?.timedOut) { tell(requirementsTimeoutNotice(tier)); return null; }
-    if (!Array.isArray(result?.errors) || !result.errors.length) return null;
-    return requirementsStopMessage(result.errors, tier);
+    if (result?.timedOut) return timedOut();
+    if (!Array.isArray(result?.errors) || !result.errors.length) return written;
+    return requirementsStopMessage([...brief.errors, ...result.errors], tier, { brief: brief.intakes, unowned });
   } catch { return null; }
 }
 

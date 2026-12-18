@@ -7,6 +7,117 @@ import { sha256 } from "./shared.mjs";
 import { sectionBody, replaceSection, currentCheckpoint, sessionRecords, localizeNewSession, japaneseSession, checkpointLabels } from "./session-state.mjs";
 import { taskRecords } from "./tasks.mjs";
 import { assertSessionLoopsComplete } from "./session-loop.mjs";
+import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { bindConversation, conversationFromEnv, conversationKey, conversationState, readClaims, seenLabel } from "./work-claims.mjs";
+import { pendingResponseCommits } from "./edit-records.mjs";
+
+// ---- 作業記録の現在地----
+// start・checkpoint・claim・close は、git から今の枝と HEAD を読み、作業記録の branch・head に書く。checkpoint と close は記録の塊に
+// 「現在地」の 1 行（枝・HEAD・この作業記録に帰属したコミット・work/ の外の未コミット数）を足す。git が無い・読めない・案件のフォルダーが
+// git のトップでない時は unassigned のまま書き、例外を投げない。成功の後、環境に会話の ID があれば、その会話をこの作業記録に結ぶ。
+const POSITION_GIT_MS = 5000;
+const POSITION_COMMITS_SHOWN = 5;
+const foldPath = process.platform === "win32" ? value => value.toLowerCase() : value => value;
+function realOrSame(path) { try { return realpathSync.native(path); } catch { return resolve(path); } }
+
+function positionGit(root) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?:DIR|WORK_TREE|INDEX_FILE)$/i.test(key)));
+  return args => {
+    const result = spawnSync("git", ["--no-optional-locks", "-C", root, ...args], { encoding: "utf8", env, timeout: POSITION_GIT_MS, windowsHide: true, shell: false });
+    return { ok: !result.error && result.status === 0, stdout: result.stdout ?? "" };
+  };
+}
+
+export function gitPosition(root) {
+  const none = { branch: "unassigned", head: "unassigned", dirty: null };
+  try {
+    const run = positionGit(root);
+    const top = run(["rev-parse", "--show-toplevel"]);
+    if (!top.ok || foldPath(realOrSame(top.stdout.trim())) !== foldPath(realOrSame(root))) return none;
+    const headResult = run(["rev-parse", "--verify", "-q", "HEAD"]);
+    const head = headResult.ok && /^[0-9a-f]{40,64}$/.test(headResult.stdout.trim()) ? headResult.stdout.trim() : "unassigned";
+    const symbolic = run(["symbolic-ref", "--short", "-q", "HEAD"]);
+    const branch = symbolic.ok && symbolic.stdout.trim() ? symbolic.stdout.trim() : head !== "unassigned" ? "detached" : "unassigned";
+    const status = run(["status", "--porcelain=v1", "-z", "-uall", "--no-renames"]);
+    const dirty = status.ok ? status.stdout.split("\0").filter(token => token.length >= 4 && !token.slice(3).startsWith("work/")).length : null;
+    return { branch, head, dirty };
+  } catch { return none; }
+}
+
+// 前の記録の HEAD（previousHead）から今の HEAD（currentHead）までの範囲のコミットの SHA の集合。前の記録の HEAD が無い・今の枝の
+// 祖先でない（rebase・reset など）・git を読めない時は null（呼び手は時刻で比べる今までの扱いに戻る）。範囲が空なら空の集合。
+function commitRange(root, previousHead, currentHead) {
+  const id = /^[0-9a-f]{40,64}$/;
+  if (!id.test(String(previousHead ?? "")) || !id.test(String(currentHead ?? ""))) return null;
+  if (previousHead === currentHead) return new Set();
+  try {
+    const run = positionGit(root);
+    if (!run(["merge-base", "--is-ancestor", previousHead, currentHead]).ok) return null;
+    const listed = run(["rev-list", `${previousHead}..${currentHead}`]);
+    return listed.ok ? new Set(listed.stdout.split(/\s+/).filter(sha => id.test(sha))) : null;
+  } catch { return null; }
+}
+
+// この作業記録に帰属したコミットと、この会話のまだ帰属していない応答の中のコミットのうち、前の記録の後の物（古い順）。
+// 前の記録の HEAD（previousHead。作業記録の head 欄）が今の枝にあれば、その HEAD から今の HEAD までの範囲にある物だけにする（秒で比べない。
+// 前の記録と同じ秒のコミットも落とさない。work/ だけのコミットは台帳にも応答の中のコミットにも入らない）。
+// 前の記録の HEAD が無い・今の枝に無い時だけ、台帳の物は帰属の時刻が since（前の記録の時刻）より後の物、応答の中の物はコミットの時刻（秒）が
+// 前の記録の時刻（秒）より後の物にする（同じ秒は記録済みとみなす）。
+function positionCommits(root, sessionId, since, conversation, previousHead, currentHead) {
+  const range = commitRange(root, previousHead, currentHead);
+  const after = Date.parse(since ?? "");
+  const found = [];
+  try {
+    for (const commit of readClaims(root).sessions[sessionId]?.commits ?? []) {
+      if (range ? range.has(commit.sha) : !Number.isFinite(after) || Date.parse(commit.at ?? "") > after) found.push(commit);
+    }
+  } catch { /* 台帳が読めなければ帰属したコミットは無しとする */ }
+  if (conversation) {
+    try {
+      for (const commit of pendingResponseCommits(root, { session_id: conversation.id })) {
+        if (found.some(known => known.sha === commit.sha)) continue;
+        if (range ? !range.has(commit.sha) : Number.isFinite(after) && Number.isFinite(commit.time) && commit.time * 1000 <= Math.floor(after / 1000) * 1000) continue;
+        found.push(commit);
+      }
+    } catch { /* 応答の中のコミットが読めなくても記録は続ける */ }
+  }
+  if (range) return found;
+  const boundary = /^[0-9a-f]{40,64}$/.test(String(previousHead ?? "")) ? found.findIndex(commit => commit.sha === previousHead) : -1;
+  return boundary >= 0 ? found.slice(boundary + 1) : found;
+}
+
+// 現在地の行を書くか。git を読めない（git が無い・管理外・案件のフォルダーが git のトップでない）上に、台帳で帰属したコミットも無い時は、
+// 行に示せる物が無い（枝・HEAD は unassigned、未コミットは不明）ので書かない（作業記録の branch・head は unassigned のまま書く）。
+// 記録の塊を「要約」「次」だけの今の形に保つ（tests/session-size.test.mjs の git の無い案件の試験）。
+const positionKnown = (position, commits) => !(position.branch === "unassigned" && position.head === "unassigned" && position.dirty === null && !commits.length);
+
+function positionLine(position, commits, japanese) {
+  const headShort = /^[0-9a-f]{40,64}$/.test(position.head) ? position.head.slice(0, 7) : position.head;
+  const shown = commits.slice(-POSITION_COMMITS_SHOWN).map(commit => `${commit.sha.slice(0, 7)} ${cleanInline(commit.subject).slice(0, 80)}`.trim());
+  const more = commits.length > shown.length ? (japanese ? ` ほか${commits.length - shown.length}件` : ` and ${commits.length - shown.length} more`) : "";
+  if (japanese) {
+    const commitText = commits.length ? `この作業のコミット ${commits.length} 件（${shown.join("、")}${more}）` : "この作業のコミット 0 件";
+    const dirtyText = position.dirty === null ? "未コミット 不明（git を読めません）" : `未コミット ${position.dirty} 件（work/ の外）`;
+    return `- 現在地: 枝 ${position.branch}・HEAD ${headShort}・${commitText}・${dirtyText}`;
+  }
+  const commitText = commits.length ? `commits of this work ${commits.length} (${shown.join(", ")}${more})` : "commits of this work 0";
+  const dirtyText = position.dirty === null ? "uncommitted unknown (git unavailable)" : `uncommitted ${position.dirty} (outside work/)`;
+  return `- position: branch ${position.branch}, HEAD ${headShort}, ${commitText}, ${dirtyText}`;
+}
+
+function withPosition(text, position) {
+  return replaceFrontmatterField(replaceFrontmatterField(text, "branch", position.branch), "head", position.head);
+}
+
+// 成功の後に、環境の会話をこの作業記録に結ぶ。会話の ID が無い・台帳に書けない時は何もしない（記録の成否を変えない）。
+async function bindFromEnv(root, workSession, via) {
+  const conversation = conversationFromEnv();
+  if (!conversation) return { bound: false, previousOwner: null, previousWorkSession: null };
+  try { return { bound: true, conversation, ...(await bindConversation(root, { ...conversation, workSession, via })) }; }
+  catch { return { bound: false, previousOwner: null, previousWorkSession: null }; }
+}
 
 export async function sessions(root) {
   return sessionRecords(root, { filterProduct: false });
@@ -34,11 +145,13 @@ export async function startSession(root, options) {
   // 新しい作業記録は「目的・現在・次・停止理由」と、時系列の記録（## 記録）だけを持つ。
   // checkpoint_format: 2 により、最初の記録で初期文面を無駄に退避しない。
   const blocker = requiredGate === "none" ? "none" : `${requiredGate}（作るものの決定）の承認待ち`;
-  const content = localizeNewSession(`---\nid: ${id}\ntitle: ${title}\nstatus: active\nintent: ${intent}\nprovider: ${cleanInline(options.provider, "unspecified")}\nphase: define\ngate: ${requiredGate}\ngate_status: ${requiredGate === "none" ? "not-applicable" : "pending"}\nstarted: ${now}\nupdated: ${now}\nlast_checkpoint: ${now}\nrequirement: ${cleanInline(options.requirement, "unassigned")}\narchitecture: ${cleanInline(options.architecture, "unassigned")}\nplan: ${cleanInline(options.plan, "unassigned")}\nbranch: ${cleanInline(options.branch, "unassigned")}\nworktree: ${cleanInline(options.worktree, ".")}\nresources: none\ncheckpoint_format: 2\n---\n\n# 作業セッション: ${title}\n\n## Objective\n\n${cleanInline(options.objective, title)}\n\n## Verified current state\n\n- リポジトリの現状確認は未実施。\n\n## Next actions\n\n- 関係する要件・設計を読み、修正の大きさ（小・中・大）を決めてから進める。\n\n## Blockers and human gates\n\n- ${blocker}\n`);
+  const position = gitPosition(root);
+  const content = localizeNewSession(`---\nid: ${id}\ntitle: ${title}\nstatus: active\nintent: ${intent}\nprovider: ${cleanInline(options.provider, "unspecified")}\nphase: define\ngate: ${requiredGate}\ngate_status: ${requiredGate === "none" ? "not-applicable" : "pending"}\nstarted: ${now}\nupdated: ${now}\nlast_checkpoint: ${now}\nrequirement: ${cleanInline(options.requirement, "unassigned")}\narchitecture: ${cleanInline(options.architecture, "unassigned")}\nplan: ${cleanInline(options.plan, "unassigned")}\nbranch: ${cleanInline(options.branch, position.branch)}\nhead: ${position.head}\nworktree: ${cleanInline(options.worktree, ".")}\nresources: none\ncheckpoint_format: 2\n---\n\n# 作業セッション: ${title}\n\n## Objective\n\n${cleanInline(options.objective, title)}\n\n## Verified current state\n\n- リポジトリの現状確認は未実施。\n\n## Next actions\n\n- 関係する要件・設計を読み、修正の大きさ（小・中・大）を決めてから進める。\n\n## Blockers and human gates\n\n- ${blocker}\n`);
   const path = join(root, "work/sessions", `${id}.md`);
   await atomicWrite(path, content);
   console.log(repoRelative(root, path));
-  return { id, path };
+  const claim = await bindFromEnv(root, id, "start");
+  return { id, path, branch: position.branch, head: position.head, claim };
 }
 
 // 1 回の checkpoint の欄ごとの上限。数え方は cleanInline の後の Array.from(...).length。
@@ -104,12 +217,66 @@ export async function checkpointSession(root, options) {
     text = replaceSection(text, "Next actions", `- ${cleanInline(options.next)}`);
     if (options.blocker) text = replaceSection(text, "Blockers and human gates", nextBlockerBody);
     if (options.task) text = replaceFrontmatterField(text, "focus_task", options.task === "none" ? "unassigned" : options.task);
-    const fields = ["summary", "decision", "evidence", "next", "blocker", "task"];
     const label = key => japanese ? checkpointLabels[key] : key;
-    text += `\n## ${japanese ? "記録" : "Checkpoint"} ${now}\n\n${fields.filter((key) => options[key]).map((key) => `- ${label(key)}: ${cleanInline(options[key])}`).join("\n")}\n`;
+    const position = gitPosition(root);
+    text = withPosition(text, position);
+    const commits = positionCommits(root, record.id, record.last_checkpoint, conversationFromEnv(), record.head, position.head);
+    // 現在地の行は「次」より前（要約・判断・証拠の後）に置き、記録の塊を「次」（と止まっている理由・task）で終える。
+    const line = key => options[key] ? [`- ${label(key)}: ${cleanInline(options[key])}`] : [];
+    const lines = [...["summary", "decision", "evidence"].flatMap(line), ...(positionKnown(position, commits) ? [positionLine(position, commits, japanese)] : []), ...["next", "blocker", "task"].flatMap(line)];
+    text += `\n## ${japanese ? "記録" : "Checkpoint"} ${now}\n\n${lines.join("\n")}\n`;
     if (sha256(await readFile(record.path, "utf8")) !== sha256(record.text)) throw new Error("Session revision changed during checkpoint.");
     await atomicWrite(record.path, text);
     console.log(repoRelative(root, record.path));
+    const claim = await bindFromEnv(root, record.id, "checkpoint");
+    return { id: record.id, path: record.path, branch: position.branch, head: position.head, claim };
+  });
+}
+
+// 作業記録に今の会話を結ぶ。作業記録の status・resume_epoch・last_checkpoint・updated は変えず、branch・head を今の git から書き、
+// 末尾に「引継ぎ」の塊（引き継いだ時刻と前の持ち主の 1 行と現在地の行）を足す。成功のたびに作業記録を書くので、環境に会話の ID が無い
+// provider の hook（hook-policy.mjs の confirmBindingPlan）は、他の記録の操作と同じく「予定の後に作業記録が更新された」ことで成功を確かめられる。
+// 「引継ぎ」の塊は「## 記録」ではないので、最後の記録（要約・次）の読み方は変えない。
+// 進行中（active）の作業記録だけ。閉じた・止めた作業記録を開き直すのは今のまま session resume。
+const OWNER_STATE_TEXT = { responding: ["応答中", "responding"], idle: ["応答を終えた", "idle"], stale: ["止まっている", "stale"] };
+function claimLine(at, owner, self, japanese) {
+  const index = japanese ? 0 : 1;
+  const state = owner ? (OWNER_STATE_TEXT[owner.state] ?? ["状態不明", "unknown"])[index] : "";
+  if (japanese) {
+    const former = !owner ? "前の持ち主 なし" : self && owner.key === self ? "前の持ち主 この会話（持ち主は変わらない）"
+      : `前の持ち主 ${cleanInline(owner.provider)}・${state}・最後に見えた ${seenLabel(owner.lastSeen, "未記録")}`;
+    return `- 引継ぎ: ${at} にこの作業記録を引き継いだ（${former}）`;
+  }
+  const former = !owner ? "previous owner none" : self && owner.key === self ? "previous owner this conversation (unchanged)"
+    : `previous owner ${cleanInline(owner.provider)}, ${state}, last seen ${seenLabel(owner.lastSeen, "not recorded")}`;
+  return `- claimed: ${at} took over this session (${former})`;
+}
+export async function claimSession(root, options = {}) {
+  assertNoSecrets(JSON.stringify(options));
+  const initial = await findSession(root, options.id);
+  return withFileLock(initial.path, async () => {
+    const record = await findSession(root, options.id);
+    if (record.status !== "active") throw new Error(`session claim は進行中（active）の作業記録だけに使えます（${record.id} は ${record.status}）。閉じた・止めた作業記録を開き直すのは session resume です。`);
+    const position = gitPosition(root);
+    const conversation = conversationFromEnv();
+    const now = timestamp();
+    const japanese = japaneseSession(record.text);
+    let owner = null;
+    try {
+      const ledger = readClaims(root);
+      const key = ledger.sessions[record.id]?.owner;
+      const entry = key ? ledger.conversations[key] : null;
+      if (entry) owner = { key, provider: entry.provider, state: conversationState(entry, options.now), lastSeen: entry.lastSeen };
+    } catch { /* 台帳が読めなければ前の持ち主は無しとして書く */ }
+    const self = conversation ? conversationKey(conversation.provider, conversation.id) : null;
+    const commits = positionCommits(root, record.id, record.last_checkpoint, conversation, record.head, position.head);
+    const lines = [claimLine(now, owner, self, japanese), ...(positionKnown(position, commits) ? [positionLine(position, commits, japanese)] : [])];
+    const text = `${withPosition(record.text, position)}\n## ${japanese ? "引継ぎ" : "Claimed"} ${now}\n\n${lines.join("\n")}\n`;
+    if (sha256(await readFile(record.path, "utf8")) !== sha256(record.text)) throw new Error("Session revision changed during claim.");
+    await atomicWrite(record.path, text);
+    let claim = { bound: false, previousOwner: null, previousWorkSession: null };
+    if (conversation) claim = { bound: true, conversation, ...(await bindConversation(root, { ...conversation, workSession: record.id, via: "claim", now: options.now })) };
+    return { id: record.id, path: record.path, title: record.title, branch: position.branch, head: position.head, claim };
   });
 }
 
@@ -139,11 +306,19 @@ export async function closeSession(root, options) {
     }
     let text = replaceFrontmatterField(record.text, "status", outcome);
     text = replaceFrontmatterField(text, "updated", timestamp());
-    text += japaneseSession(record.text)
-      ? `\n## 終了 ${timestamp()}\n\n- 結果: ${{ completed: "完了", blocked: "中断", superseded: "別の作業へ引継ぎ" }[outcome]}（${outcome}）\n- 要約: ${cleanInline(options.summary)}\n- 独立した確認: ${cleanInline(options.verifier_evidence, "なし（完了ではない）")}\n`
-      : `\n## Closed ${timestamp()}\n\n- Outcome: ${outcome}\n- Summary: ${cleanInline(options.summary)}\n- Independent evidence: ${cleanInline(options.verifier_evidence, "not applicable; not completed")}\n`;
+    const position = gitPosition(root);
+    text = withPosition(text, position);
+    const japanese = japaneseSession(record.text);
+    // 現在地の行は checkpoint と同じく要約の後に置く（git を読めず帰属したコミットも無い時は書かない）。
+    const commits = positionCommits(root, record.id, record.last_checkpoint, conversationFromEnv(), record.head, position.head);
+    const line = positionKnown(position, commits) ? `${positionLine(position, commits, japanese)}\n` : "";
+    text += japanese
+      ? `\n## 終了 ${timestamp()}\n\n- 結果: ${{ completed: "完了", blocked: "中断", superseded: "別の作業へ引継ぎ" }[outcome]}（${outcome}）\n- 要約: ${cleanInline(options.summary)}\n${line}- 独立した確認: ${cleanInline(options.verifier_evidence, "なし（完了ではない）")}\n`
+      : `\n## Closed ${timestamp()}\n\n- Outcome: ${outcome}\n- Summary: ${cleanInline(options.summary)}\n${line}- Independent evidence: ${cleanInline(options.verifier_evidence, "not applicable; not completed")}\n`;
     await atomicWrite(record.path, text);
     console.log(repoRelative(root, record.path));
+    const claim = await bindFromEnv(root, record.id, "close");
+    return { id: record.id, path: record.path, branch: position.branch, head: position.head, claim };
   }));
 }
 

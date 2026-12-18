@@ -239,16 +239,19 @@ test("形 3 の要件の正本の組がある案件でも、小さな修正の�
   }
 });
 
-// 新しい製品を作る依頼は、両 provider で要件定義（define-work）の入口と、問いを出して答えを待つ案内を受け取る。小さな修正の依頼は build のまま。
-test("新しい製品を作る依頼の差し込みは define-work を推定し、問いを出して答えを待つ案内を出す。小さな修正は build のまま", async t => {
+// 新しい製品を作る依頼は、両 provider で要件定義（define-work）の入口と、言い直しと問いで止まり、要件は骨子の合意の後に書く案内を受け取る。小さな修正の依頼は build のまま。
+test("新しい製品を作る依頼の差し込みは define-work を推定し、言い直しと問いで止まり要件は骨子の合意の後という案内を出す。小さな修正は build のまま", async t => {
   const root = await fixture(t);
   for (const provider of ["claude", "copilot"]) {
     for (const prompt of ["地域別の売り上げ分析アプリを作りたい", "売り上げ分析のアプリを作って"]) {
       const { message } = route(root, provider, prompt);
       assert.match(message, /作業の入口の推定: define（skill: define-work）/, `${provider}: ${prompt}`);
       assert.match(message, GATE, `${provider}: ${prompt}`);
-      assert.match(message, /define-work で問い、答えを待つ/, `${provider}: ${prompt}`);
+      assert.match(message, /define-work で言い直しと問いで止まり、要件は骨子の合意の後。/, `${provider}: ${prompt}`);
+      assert.match(message, /--via chat --quote は人の言葉か了承された案だけ、資料・推測は --via agent で承認前に示す。/, `${provider}: ${prompt}`);
+      // 前の案内（聞かずに案を作る向き・問いと答えだけで骨子の合意の無い順）が残らない。
       assert.doesNotMatch(message, /define-work の案で人の判断を待つ/, `${provider}: ${prompt}`);
+      assert.doesNotMatch(message, /define-work で問い、答えを待つ/, `${provider}: ${prompt}`);
     }
     assert.match(route(root, provider, SMALL_FIX_PROMPT).message, /作業の入口の推定: build（skill: build-work）/, provider);
   }

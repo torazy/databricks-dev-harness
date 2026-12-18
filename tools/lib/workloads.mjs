@@ -61,7 +61,7 @@ export async function resolveWorkloads(root, prompt, options = {}) {
     selectedIds, excluded, unknown: selected.length === 0,
     needsDiscussion: true, executionAuthorized: false,
     agentPreparation: {
-      instruction: '分類は調査の索引です。推奨を確定する前に、選ばれたskill本文と必要な参照資料を読取toolで確認してください。questionsはagentの調査の索引です。資料・許された調べで分かる物はagentが埋め、作る前に人が決める物は落とさず要件の問いにします（軽い物は仮の答え（おすすめ）を置き、重い順に並べ、回を分けて人の負荷を下げます）。調査だけなら作業記録や承認は不要です。',
+      instruction: '分類は調査の索引です。推奨を確定する前に、選ばれたskill本文と必要な参照資料を読取toolで確認してください。questionsはagentの調査の索引です。資料・許された調べで分かる物はagentが埋め、作る前に人が決める物は落とさず要件の問いにします（軽い物は仮の答え（おすすめ）を置き、重い順に並べ、回を分けて人の負荷を下げます）。新しい製品・新しいまとまりの依頼では、人しか知らないこと（目的・使う人・範囲）を想像で埋めず、まず言い直しと3〜5問を会話に出して止まり、答えを記録し、骨子の1枚で人が合意してから要件の文書を作ります。調査だけなら作業記録や承認は不要です。',
       skillPaths: [...new Set(selected.flatMap(item=>item.skills))].map(skill=>`vendor/databricks-skills/${skill}/SKILL.md`),
       decisionAdapter: 'docs/harness/operations/DATABRICKS_DECISION_ADAPTER.md',
     },
