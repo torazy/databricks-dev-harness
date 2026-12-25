@@ -1,4 +1,5 @@
 // hook の関門の危険な語の組と正規化（tools/lib/danger-words.mjs）。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -333,4 +334,53 @@ test('databricksMentions: 危険な語の表が databricks と読む語（パス
   assert.equal(databricksMentions('databricks jobs list "$X"; databricks.com fs cat "$Y"'), 2);
   // 別の語の一部（databricks.yml・databricks-sdk・my.databricks）は数えない（今までどおり）。
   for (const text of ['databricks bundle validate --var file=databricks.yml', 'databricks jobs list "$X" databricks-sdk', 'databricks jobs list "$X" my.databricks']) assert.equal(databricksMentions(text), 1, text);
+});
+
+test('書き込みの語: bash の >& ファイル（複製・閉じる形でない >&）と、PowerShell の名前がファイルの場所の変数への代入を数える（>&2・2>&1・>&-、読むだけの形、ファイルでない変数は数えない）', () => {
+  const product = { frozen: ['tests/sales.test.ts'] };
+  const groups = (text, shell) => ids(text, { shell, product, loose: true });
+  // bash の方言（bash と、シェルが分からない時）: >& の後ろが数字・数字と -・- だけでなければ、ファイルへの書き込み。行き先が変数の形（>&$fd・>& "$f"）も数える（> $f と同じ）。
+  for (const text of ['echo x >& tools/agent-hook.mjs', 'echo x >&tools/agent-hook.mjs', 'echo x 1>& tools/agent-hook.mjs', 'exec >& tools/agent-hook.mjs', 'ls >& .git/config', 'echo x >&AGENTS.md',
+    "echo x >&'tools/agent-hook.mjs'", 'cat <<EOF >& tools/agent-hook.mjs\nx\nEOF', 'git add AGENTS.md >&$fd', 'git add AGENTS.md >& "$f"',
+    // 数字の後ろに字が続く形は、bash がファイルに書く（>&2x は 2x、>&2"y" は 2y）。>&-x は、止める側に倒してファイルと読む。
+    'cat AGENTS.md >&2x', 'cat AGENTS.md >&2"y"', 'cat AGENTS.md >&-x']) {
+    assert.ok(groups(text, 'bash').includes('protected'), `${text} → ${groups(text, 'bash')}`);
+    assert.ok(!ids(text, { shell: 'bash', loose: true }).includes('protected'), `${text} は案件でない時は当てない`);
+  }
+  assert.ok(groups('echo x >& tools/agent-hook.mjs', undefined).includes('protected'), 'シェルが分からない時も bash の方言として読む');
+  // 複製（>&2・2>&1・>& 2・>&2-）と閉じる形（>&-）は、後ろに区切り・閉じの引用符・行の継続が続いても書き込みに数えない。/dev/null と、語の無い >& も数えない。
+  for (const text of ['git add AGENTS.md >&2', 'git add AGENTS.md 2>&1', 'git add AGENTS.md >&-', 'git add AGENTS.md >& 2', 'git add AGENTS.md >&2-', 'bash -c "ls tools >&2"', 'echo `ls tools >&2`',
+    'git add AGENTS.md >& /dev/null', 'ls tools >&2; echo done', 'ls tools >&2|cat', 'ls tools >&2\\\n', 'ls tools >&\\\n2', 'ls tools >&2 && echo ok', '(ls tools >&2)', 'ls tools >&']) {
+    assert.deepEqual(groups(text, 'bash'), [], text);
+    assert.deepEqual(groups(text, undefined), [], `${text}（シェルが分からない時）`);
+  }
+  // PowerShell・cmd の >& は、今までどおり書き込みに数えない（ファイルに書く形ではない）。
+  for (const [shell, text] of [['powershell', 'echo x >& tools/agent-hook.mjs'], ['cmd', 'echo x >& tools/agent-hook.mjs'], ['powershell', 'Write-Output AGENTS.md 2>&1'], ['cmd', 'type AGENTS.md 2>&1']]) {
+    assert.deepEqual(groups(text, shell), [], `${shell}: ${text}`);
+  }
+  // PowerShell の読み方: 名前がファイルの場所の変数（1 文字のドライブ・provider の表記）への代入は、その場所への書き込み。
+  for (const text of ["${C:\\w\\tools\\agent-hook.mjs} = 'x'", "$C:config = 'x'; Get-Content .git\\config", "${FileSystem::C:\\w\\.git\\config} += 'x'", "[string]${C:\\w\\AGENTS.md} = 'x'",
+    "$a = ${C:\\w\\tools\\agent-hook.mjs} = 'x'", '${C:\\w\\tools\\agent-hook.mjs}++', "if ($true) { ${C:\\w\\tools\\agent-hook.mjs} = 'x' }", '${C:\\w\\tools\\agent-hook.mjs} = $null']) {
+    assert.ok(groups(text, 'powershell').includes('protected'), `${text} → ${groups(text, 'powershell')}`);
+    assert.ok(!ids(text, { shell: 'powershell', loose: true }).includes('protected'), `${text} は案件でない時は当てない`);
+  }
+  // 読むだけの形・ファイルでない変数（名前の前置きが 2 文字以上）・メンバー・比べる形は、書き込みに数えない。
+  for (const text of ['$x = ${C:\\w\\tools\\agent-hook.mjs}', "$env:FOO = 'tools\\agent-hook.mjs'", "${env:FOO} = 'tools\\agent-hook.mjs'", "${global:x} = 'tools\\agent-hook.mjs'", "$x = 'tools\\agent-hook.mjs'",
+    'Get-Content tools\\agent-hook.mjs', '${C:\\w\\tools\\agent-hook.mjs}.Length', 'if (${C:\\w\\tools\\agent-hook.mjs} -eq 1) { }']) {
+    assert.deepEqual(groups(text, 'powershell'), [], text);
+  }
+  // bash・cmd の読み方では、入力に pwsh・powershell の語がある時（シェルから PowerShell を起こす形）だけ数える。bash の ${v:-x} = y の形を、PowerShell を起こさない入力で数えない。
+  for (const [shell, text] of [['bash', "pwsh -Command \"\\${C:\\\\w\\\\tools\\\\agent-hook.mjs} = 'x'\""], ['bash', "powershell -Command '${C:\\w\\tools\\agent-hook.mjs} = 1'"],
+    ['cmd', "powershell -Command \"${C:\\w\\tools\\agent-hook.mjs} = 'x'\""]]) {
+    assert.ok(groups(text, shell).includes('protected'), `${shell}: ${text} → ${groups(text, shell)}`);
+  }
+  for (const [shell, text] of [['bash', '[ ${n:-0} = 0 ] && cat tools/agent-hook.mjs'], ['bash', 'x=${C:-tools}; [ $x = 1 ]; cat AGENTS.md'], ['bash', "echo '${C:\\w\\tools\\agent-hook.mjs} = 1'"],
+    ['bash', '[ ${C:-0} = 0 ] && cat tools/agent-hook.mjs'], ['cmd', 'echo ${C:\\w\\tools\\agent-hook.mjs} = 1']]) {
+    assert.deepEqual(groups(text, shell), [], `${shell}: ${text}`);
+  }
+  // 場所の候補（cd を 5 回以上）と組む書き込みの語にも数える。複製の >&2 と、ファイルでない変数への代入は数えない。
+  for (const [shell, text, expected] of [['bash', 'cd a; cd b; cd c; cd d; cd e; ls >& out.log', ['places']], ['bash', 'cd a; cd b; cd c; cd d; cd e; ls >&2', []],
+    ['powershell', "cd a; cd b; cd c; cd d; cd e; ${C:\\w\\src\\a.txt} = 'x'", ['places']], ['powershell', 'cd a; cd b; cd c; cd d; cd e; $x = 1', []]]) {
+    assert.deepEqual(groups(text, shell), expected, `${shell}: ${text}`);
+  }
 });

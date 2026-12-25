@@ -112,10 +112,11 @@ function unattendedDenyList(root, env) {
 // 細かい判定。request: { command, shells, tool, args（sql の問合せを含むツールの引数）, cwd, input（hook の入力。productShellDenial の作業の場所）,
 // env（HARNESS_LOOP_ID・HARNESS_DRIVE_ID だけ） }。
 // 返す値: { violation（commandViolation・自律ループ・配備の照合の deny の理由）, shellDenial（productShellDenial の deny の理由。violation がある時は調べない）,
+// shellLinked（シェルの書込み先のうち、別の名前から同じ中身を指すファイル（hardlink）の最初の物。無ければ null。hook-policy.mjs が対話は ask・無人は deny にする）,
 // deployment（照合した配備。記録は書かない）, warnings（ハーネス本体で判定できなかった時の警告） }。
 // 判定できない時: 開発中プロジェクトでは止め（理由の文）、ハーネス本体では警告して続ける（今までの hook と同じ）。
 export async function detailedJudgment(root, { command = "", shells, tool = "", args = {}, cwd, input = {}, env = {} }) {
-  const result = { violation: null, shellDenial: null, deployment: [], warnings: [] };
+  const result = { violation: null, shellDenial: null, shellLinked: null, deployment: [], warnings: [] };
   // コマンドを「どのプログラムに何を渡すか」に分けてから、プログラムごとの規則で判定する（tools/lib/command-policy.mjs）。
   // 行の継続・引用符・コメント・グループ・パイプ・入れ子のシェル・環境変数の代入を扱い、検索やコミットの文言の中の文字列では止めない。
   try {
@@ -153,7 +154,10 @@ export async function detailedJudgment(root, { command = "", shells, tool = "", 
   // cd の行き先が存在するフォルダーと確かめられない時は、cd が失敗した場合（元の場所）も判定する（command-policy と同じ確かめ手）。
   try {
     const isDirectory = directoryChecker();
-    for (const shell of shells) { result.shellDenial = await productShellDenial(root, command, input, shell, { isDirectory }); if (result.shellDenial) break; }
+    // 止めない書込み先のうち hardlink の物は linked に集める（どのシェルの読み方で見つかっても確認に回す）。
+    const linked = [];
+    for (const shell of shells) { result.shellDenial = await productShellDenial(root, command, input, shell, { isDirectory, linked }); if (result.shellDenial) break; }
+    result.shellLinked = linked[0] ?? null;
   } catch (error) {
     // 開発中プロジェクトでは安全側に止める。ハーネス本体の保守中は、書きかけのコードで全ツールが止まらないよう警告して続行する。
     if (await isProduct(root).catch(() => true)) result.shellDenial = "編集対象を確認できないため止めました: " + error.message;

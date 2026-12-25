@@ -12,6 +12,7 @@ import {
   writeJson,
   redact,
 } from "./shared.mjs";
+import { inspectCmdEntryMachine } from "./cmd-entry.mjs";
 
 const MINIMUM_CLI = [1, 6, 0];
 const MAXIMUM_CLI_EXCLUSIVE = [2, 0, 0];
@@ -356,6 +357,12 @@ async function globalOfficialSkillsCheck(checks, root, dependencies) {
   }
 }
 
+// cmd.exe を通る入口の PC の知らせの文。起きる事、止まる形、実体の node の場所、Volta を使い続けてよい事。
+export const cmdEntryNotice = (execPath) => `この PC では node が cmd.exe を通る入口（Volta などの入口、.cmd・.bat）から起き、引数の行を cmd.exe が読み直します（引用の中の " & | < > ^ 改行 %名前% で、値が変わって届くか別のコマンドが動く）。`
+  + `安全確認（hook）は、node・npm・npx などの入口の名前がある入力で、値にこれらの字がある形を止め、変数の展開・コマンドの置換・$'…' がある形は承認に回します。`
+  + `実体の node の場所: ${execPath}。Volta などはそのまま使い続けて構いません。止まった時は、理由の文のとおりに実体の node で呼び直すか、字のある値をファイルで渡せば進みます。`;
+
+// dependencies.cmdEntry: 入口の PC かを調べる関数（既定は tools/lib/cmd-entry.mjs の inspectCmdEntryMachine。試験で差し替える）。
 export async function doctorDatabricks(root, options = {}, dependencies = {}) {
   const runner = dependencies.run ?? defaultRun;
   const run = (command, args, execution = {}) => runner(command, args, { ...execution, env: profileEnvironment() });
@@ -477,6 +484,13 @@ export async function doctorDatabricks(root, options = {}, dependencies = {}) {
     }
   }
 
+  // 知らせ（検査ではない。pass・warn・fail に数えず、--strict でも終了コードを変えない）。
+  // cmd.exe を通る入口の PC（Windows で、node が Volta の入口や .cmd・.bat から起きる。tools/lib/cmd-entry.mjs）の時だけ出す。
+  const notices = [];
+  let cmdEntry = null;
+  try { cmdEntry = (dependencies.cmdEntry ?? inspectCmdEntryMachine)(); } catch { cmdEntry = null; }
+  if (cmdEntry?.entry) notices.push({ id: "cmd-entry", detail: cmdEntryNotice(cmdEntry.execPath ?? process.execPath) });
+
   const failures = checks.filter((item) => item.status === "fail").length;
   const warnings = checks.filter((item) => item.status === "warn").length;
   const report = {
@@ -486,12 +500,14 @@ export async function doctorDatabricks(root, options = {}, dependencies = {}) {
     selectedProfile: profile || null,
     summary: { failures, warnings, passed: checks.length - failures - warnings },
     checks,
+    ...(notices.length ? { notices } : {}),
   };
 
   if (options.json) console.log(JSON.stringify(report, null, 2));
   else {
     console.log(`Harness ${config.harnessVersion} doctor`);
     for (const item of checks) console.log(`${item.status.toUpperCase().padEnd(5)} ${item.id}: ${item.detail}`);
+    for (const item of notices) console.log(`NOTE  ${item.id}: ${item.detail}`);
     console.log(`Summary: ${report.summary.passed} passed, ${warnings} warnings, ${failures} failed.`);
   }
   const strictFailure = failures > 0 || (options.strict && warnings > 0);

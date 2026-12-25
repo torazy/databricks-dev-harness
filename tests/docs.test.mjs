@@ -1,4 +1,6 @@
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +13,11 @@ import { isHarnessSource } from "../tools/lib/project-presence.mjs";
 import { judgeMeasurements, CHECKS } from "../harness/templates/ui-measure/measure.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// 案件の印が無い木は 2 種類ある: 開発元（docs/development/ がある）と、配る中身だけの配布用の木（docs/development/ が無い）。
+// 配布用の木の README.md と docs/product/README.md は配布用の正本と雛形から作るので、開発元だけの文は開発元の時だけ求める。
+async function isDevelopmentSource(base = root) {
+  return await isHarnessSource(base) && existsSync(join(base, "docs/development"));
+}
 // harness/skills の skill のフォルダーの名前。更新は配布から外れた skill のファイルだけを消して空のフォルダーを残すので、
 // 空のフォルダーは skill に数えない。中身があって SKILL.md が無いフォルダーは数える（照合で見つける）。
 async function skillDirectories(base = root) {
@@ -783,7 +790,9 @@ test("形 3 の設計の文書は ID ごとの 1 件 1 文書で、文書の決�
   const bootstrap = JSON.parse(await read("harness/project-bootstrap.json")).files;
   const source = await isHarnessSource(root);
   assert.match(bootstrap["docs/product/standards/QUALITY.md"], /要求ごと（`docs\/product\/tests\/REQ-NN-<題>-テスト仕様\.md`）/, "bootstrap の docs/product/standards/QUALITY.md");
-  if (source) assert.match(await read("docs/product/README.md"), /^\| `functions\/FN-NN-<題>\.md` \|/m, "docs/product/README.md");
+  // 配布用の木の README は雛形の写しから作るので、表ではなく、雛形と同じ文であることを確かめる（案件では案件が書き換えてよいので比べない）。
+  if (await isDevelopmentSource()) assert.match(await read("docs/product/README.md"), /^\| `functions\/FN-NN-<題>\.md` \|/m, "docs/product/README.md");
+  else if (source) assert.equal((await read("docs/product/README.md")).replaceAll("\r\n", "\n"), bootstrap["docs/product/README.md"], "配布用の木の docs/product/README.md は雛形の写しと同じ文");
   // 手引きの残り: 名前の決まりの改めを書く。
   for (const [path, pattern] of [
     ["docs/harness/operations/REQUIREMENTS_MIGRATION.md", /`design new --id`[^\n]*`testspec draft --id REQ-NN`/],
@@ -1426,10 +1435,12 @@ test("案内の文書（USAGE・site・README）に 1 行の依頼・言い直�
     [/資料を ?(?:<code>|`)docs\/product\/intake\/(?:<\/code>|`) ?に置くと、資料で分かることは聞かれないので、?問いが減ります/, "資料を置くと問いが減る"],
     [/骨子の 1 枚[^\n]*合意してから、要件の文書ができます/, "骨子の 1 枚で合意してから文書ができる"],
   ];
-  // README.md は案件の持ち物なので、開発元の時だけ確かめる。
+  // README.md は案件の持ち物なので、案件では確かめない。配布用の木の README.md は配布用の正本から作る別の文なので、
+  // 4 点は開発元の時だけ求め、番号を書かないことは配布用の木でも確かめる。
+  const developmentSource = await isDevelopmentSource();
   for (const path of ["docs/USAGE.md", "docs/site/index.html", ...(source ? ["README.md"] : [])]) {
     const text = await read(path);
-    for (const [pattern, label] of four) assert.match(text, pattern, `${path}: ${label}`);
+    if (path !== "README.md" || developmentSource) for (const [pattern, label] of four) assert.match(text, pattern, `${path}: ${label}`);
     assert.doesNotMatch(text, /HM-\d{4}|ADR-\d{4}/, `${path}: 配る案内に保守の項目の番号と内部の経緯を書かない`);
   }
   // 案内の例は 1 行の依頼で、「分からない」も答えになると書く。

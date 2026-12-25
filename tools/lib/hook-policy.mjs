@@ -27,15 +27,18 @@ import { isAbsolute, join, resolve } from "node:path";
 import { startJudge } from "./hook-judge-spawn.mjs";
 import { atomicWrite, parseFrontmatter } from "./shared.mjs";
 import { bindConversation, conversationFromHookInput, dirtyIndexOfOthers, lastRecordOf, markRecorded, readClaims, seenLabel, touchConversation } from "./work-claims.mjs";
-import { isProduct, productChangeNames, productEditDenial } from "./edit-records.mjs";
+import { editTargetNames, hardlinkReason, hardlinkedTarget, isProduct, productChangeNames, productEditDenial, withPlaceMemo } from "./edit-records.mjs";
 import { recordDeployments } from "./platform.mjs";
 import { gateOfShells } from "./command-gate.mjs";
+import { defaultCmdEntry } from "./cmd-entry.mjs";
 import { writesFiles } from "./danger-words.mjs";
 import { frozenVerdictArtifacts } from "./verdict.mjs";
 import { DETAILED_DEADLINE_MS, SHELL_TOOL, detailedJudgment, detailedWithin, sqlTool } from "./hook-detailed.mjs";
 
 const MALFORMED = "ツール呼出しの形式を確認できないため、安全のため止めました。";
 export const PROTECTED_LOOP_REASON = "自律ループは、自身の方針・評価・承認の仕組みを変更できません。別途レビューするハーネス保守として行ってください。";
+// 書き込み先のリンクの行き先を辿りきれず、保護対象（上の仕組み）でないことを確かめられない時。
+export const PROTECTED_LOOP_UNRESOLVED_REASON = "書き込み先のリンクの行き先を辿りきれない（リンクが輪になっている、続きすぎている、または行き先を読めない）ため、自律ループの保護対象（自身の方針・評価・承認の仕組み）でないことを確かめられず止めました。リンクを通らない実体のパスで指定してください。";
 // 入力の長さの硬い上限。見る長さは判定する文字列（コマンド: command・cmd・script を改行でつないだもの。
 // シェルのツールと SQL のツールでは query・sql・statement の SQL も足す）。Write などの本文（content）は関門も細かい判定も通らないので数えない。
 // apply_patch の本文（*** Begin Patch で始まる。JSON でない文字列の引数で渡る形も）も判定する文字列に含めない（toolCallOf の前の注記）。
@@ -175,13 +178,15 @@ export const ALL_SHELLS = ["bash", "powershell", "cmd"];
 // 関門（tools/lib/command-gate.mjs）。大きさの検査と、読み切れない書き方の承認。
 // 案件（product.config.json がある）だけ管理ファイル・凍結のパス・最上位への写しの組を当てる。凍結のパス（承認済みの審判）は、書き込みの語がある時だけ読む。
 // 読めない承認があれば、今の productShellDenial と同じく docs/product/requirements/ と docs/product/tests/ の全体を凍結とみなす。
-export async function commandGate(root, command, shells, unattended) {
-  if (!await isProduct(root)) return gateOfShells(command, { shells, unattended });
-  const first = gateOfShells(command, { shells, product: { frozen: [] }, unattended });
+// cmdEntry: cmd.exe を通る入口の見分け（tools/lib/cmd-entry.mjs）。既定は、この process の環境で実際に調べる 1 組（process の中で 1 つ。
+// 入口の PC かを調べるのは、字と入口の名前の両方に当たる入力の時だけで、hook の 1 回の起動で 1 回）。Windows でない OS では何も調べない。
+export async function commandGate(root, command, shells, unattended, cmdEntry = defaultCmdEntry()) {
+  if (!await isProduct(root)) return gateOfShells(command, { shells, unattended, cmdEntry });
+  const first = gateOfShells(command, { shells, product: { frozen: [] }, unattended, cmdEntry });
   if (first.action === "deny" || !shells.some((shell) => writesFiles(command, { shell }))) return first;
   const { paths, unreadable } = await frozenVerdictArtifacts(root).catch(() => ({ paths: [], unreadable: ["不明"] }));
   const frozen = [...paths, ...(unreadable.length ? ["docs/product/requirements/", "docs/product/tests/"] : [])];
-  return frozen.length ? gateOfShells(command, { shells, product: { frozen }, unattended }) : first;
+  return frozen.length ? gateOfShells(command, { shells, product: { frozen }, unattended, cmdEntry }) : first;
 }
 
 // ---- apply_patch の本文（コマンドとして読まない）----
@@ -301,7 +306,15 @@ export async function editApprovalCheck(root, tool, targets, input, unattended, 
 // input: hook の入力（JSON）。env: HARNESS_LOOP_ID・HARNESS_DRIVE_ID・HARNESS_SESSION_ID を読む（既定は process.env）。
 // deadline: 上限の外で細かい判定を待つ時間（ミリ秒）。null なら worker を使わず同じ process で走らせる（試験で多くの入力を比べる時だけ。判定の関数は同じ）。
 // 返す値: { action: 'deny' | 'ask' | 'none', reason, tool, targets, command, warnings, timedOut, hardLimit, deployment }。hardLimit は硬い上限で止めた時だけ true。tool が null の時は入力の形が壊れている（記録の補助も残さない）。
-export async function policyJudgment(root, input, { env = process.env, deadline = DETAILED_DEADLINE_MS } = {}) {
+// 判定の全体を、書き込み先の場所の覚え（edit-records.mjs の withPlaceMemo）の中で走らせる。同じ書き込み先の実体の場所は 1 回の判定で 1 度だけ調べる
+// （管理ファイルの判定・loop の保護・hardlink の確認・要件の承認の前の確認・重なりの確認・同じ process で走るシェルの書込みの判定が使い回す）。
+// cmdEntry: cmd.exe を通る入口の見分け（commandGate の注記。既定は実際に調べる 1 組。試験で差し替える時だけ渡す）。
+export async function policyJudgment(root, input, { env = process.env, deadline = DETAILED_DEADLINE_MS, cmdEntry = defaultCmdEntry() } = {}) {
+  return withPlaceMemo(() => judgment(root, input, { env, deadline, cmdEntry }));
+}
+// 自律ループの保護対象（書かれた文字列と、実体の場所に直した根からの相対の名前の両方に当てる）。
+const LOOP_PROTECTED = /(?:^|[\\/])(?:AGENTS\.md|harness\.config\.json|platform\.config\.json|tools[\\/](?:agent-hook\.mjs|lib[\\/])|harness[\\/](?:evals|schemas|workloads\.json|router\.json)|\.claude[\\/]settings|\.github[\\/]hooks)/i;
+async function judgment(root, input, { env, deadline, cmdEntry }) {
   const warnings = [];
   const done = (action, reason, rest = {}) => ({ action, reason: reason ?? null, tool: null, targets: [], command: "", warnings, timedOut: false, hardLimit: false, deployment: [], ...rest });
   const call = toolCallOf(input);
@@ -320,7 +333,7 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
   const unattended = Boolean(env.HARNESS_LOOP_ID || env.HARNESS_DRIVE_ID);
   let violation = null, gate = null;
   if (command) {
-    try { gate = await commandGate(root, command, shells, unattended); }
+    try { gate = await commandGate(root, command, shells, unattended, cmdEntry); }
     catch (error) {
       // 判定できない時: 開発中プロジェクトでは止め、ハーネス本体では警告して続ける（細かい判定と同じ扱い）。
       if (await isProduct(root).catch(() => true)) violation = "コマンドを判定できないため止めました: " + error.message;
@@ -330,7 +343,7 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
   const oversize = Boolean(gate?.oversize);
 
   // 2. 細かい判定。上限の内側は同じ process で、上限の外は締め切り付きの worker で、同じ関数を通す。上限の外で関門が deny なら省く。
-  let detailed = { violation: null, shellDenial: null, deployment: [], warnings: [] };
+  let detailed = { violation: null, shellDenial: null, shellLinked: null, deployment: [], warnings: [] };
   if (!violation && !(oversize && gate.action === "deny")) {
     const request = { command, shells, tool, args, cwd: typeof input.cwd === "string" ? input.cwd : root, input, env: { HARNESS_LOOP_ID: env.HARNESS_LOOP_ID ?? "", HARNESS_DRIVE_ID: env.HARNESS_DRIVE_ID ?? "" } };
     detailed = oversize && deadline ? await detailedWithin(root, request, deadline) : await detailedJudgment(root, request);
@@ -338,7 +351,7 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
     if (detailed.error) {
       if (await isProduct(root).catch(() => true)) violation = "コマンドを判定できないため止めました: " + detailed.error;
       else warnings.push("hookの判定で内部エラー（ハーネス本体のため続行）: " + detailed.error);
-      detailed = { violation: null, shellDenial: null, deployment: [], warnings: [] };
+      detailed = { violation: null, shellDenial: null, shellLinked: null, deployment: [], warnings: [] };
     }
     warnings.push(...detailed.warnings);
     violation ??= detailed.violation;
@@ -346,16 +359,31 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
   if (violation) return result("deny", violation);
 
   // 3. 管理ファイルの直接編集と、自律ループの保護対象。
-  const protectedEdit = /edit|write|create|apply_patch|replace|insert|delete/.test(tool) && targets.some((target) => /(?:^|[\\/])(?:AGENTS\.md|harness\.config\.json|platform\.config\.json|tools[\\/](?:agent-hook\.mjs|lib[\\/])|harness[\\/](?:evals|schemas|workloads\.json|router\.json)|\.claude[\\/]settings|\.github[\\/]hooks)/i.test(target));
+  // 保護対象は、書かれた文字列と、実体の場所に直した根からの相対の名前（edit-records.mjs の editTargetNames。8.3 形式の短い名前・
+  // NTFS のストリームの指定・./ を挟んだ書き方・リンクを直した後の名前）の両方に当てる。案件でない根（ハーネス本体）でも同じ。
+  // 書かれた文字列を先に見る（場所を調べずに決まる。今までと同じ理由と速さ）。場所を調べるのは自律ループで編集のツールの時だけ。
+  const protectedTool = /edit|write|create|apply_patch|replace|insert|delete/.test(tool);
+  const protectedEdit = protectedTool && targets.some((target) => LOOP_PROTECTED.test(target));
   if (protectedEdit && env.HARNESS_LOOP_ID) return result("deny", PROTECTED_LOOP_REASON);
-  // 開発中プロジェクトでは安全装置・管理記録の直接編集だけを拒否する。編集前の届け出は不要。
   let denial = null;
-  try { denial = await productEditDenial(root, tool, targets, input); }
-  catch (error) {
-    // 開発中プロジェクトでは安全側に止める。ハーネス本体の保守中は、書きかけのコードで全ツールが止まらないよう警告して続行する。
+  // 判定の部品が失敗した時: 開発中プロジェクトでは安全側に止める。ハーネス本体の保守中は、書きかけのコードで全ツールが止まらないよう警告して続行する。
+  const uncertain = async (error) => {
     const product = await isProduct(root).catch(() => true);
-    denial = product ? "編集対象を確認できないため止めました: " + error.message : null;
     if (!product) warnings.push("hookの内部エラー（ハーネス本体のため続行）: " + error.message);
+    return product ? "編集対象を確認できないため止めました: " + error.message : null;
+  };
+  if (protectedTool && env.HARNESS_LOOP_ID && targets.length) {
+    try {
+      const { names, unresolved } = editTargetNames(root, targets, input);
+      if (names.some((name) => LOOP_PROTECTED.test(name))) return result("deny", PROTECTED_LOOP_REASON);
+      // リンクの行き先を辿りきれない書き込み先は、保護対象でないことを確かめられないので止める。
+      if (unresolved) return result("deny", PROTECTED_LOOP_UNRESOLVED_REASON);
+    } catch (error) { denial = await uncertain(error); }
+  }
+  // 開発中プロジェクトでは安全装置・管理記録の直接編集だけを拒否する。編集前の届け出は不要。
+  if (!denial) {
+    try { denial = await productEditDenial(root, tool, targets, input); }
+    catch (error) { denial = await uncertain(error); }
   }
   // シェルから安全装置・管理記録へ書き込む操作（productShellDenial）。細かい判定の中で調べてある。
   if (!denial && SHELL_TOOL.test(tool)) denial = detailed.shellDenial;
@@ -371,7 +399,19 @@ export async function policyJudgment(root, input, { env = process.env, deadline 
   const overlap = await overlapCheck(root, tool, targets, input, { unattended });
   // 書き込み先を読み切れない apply_patch（toolCallOf の patchUnreadable）。読めた書き込み先の守る場所・loop の保護の deny の後で、対話は ask、無人は deny。
   const unreadablePatch = call.patchUnreadable ? patchUnreadableReason(unattended) : null;
-  if (overlap || pendingEdit || unreadablePatch) return result(unattended ? "deny" : "ask", [overlap, pendingEdit, unreadablePatch].filter(Boolean).join("\n"));
+  // 別の名前から同じ中身を指すファイル（hardlink。実在の通常のファイルで名前が 2 つ以上ある）への書き込み。実体の場所に直しても、書き換わる場所
+  // （ほかの名前）が守る場所かを判定できないので、対話は ask、無人は deny。編集のツールの書き込み先（hardlinkedTarget）と、シェルの書込み先
+  // （細かい判定の shellLinked）を見る。案件だけ（管理ファイルの判定と同じ範囲）。守る場所・凍結・案件の外・関門の deny の後で見る。
+  let linked = detailed.shellLinked ?? null;
+  if (!linked) {
+    try { linked = await hardlinkedTarget(root, tool, targets, input); }
+    catch (error) {
+      const reason = await uncertain(error);
+      if (reason) return result("deny", reason);
+    }
+  }
+  const hardlink = linked ? hardlinkReason(linked, unattended) : null;
+  if (overlap || pendingEdit || unreadablePatch || hardlink) return result(unattended ? "deny" : "ask", [overlap, pendingEdit, unreadablePatch, hardlink].filter(Boolean).join("\n"));
   if (gate?.action === "ask") return result("ask", gate.reason);
   // 配備の記録は、全部の判定（大きさ・細かい判定・関門・管理ファイル・loop の保護対象）の後で、最終が通す時だけ書く（finishDecision）。
   return result("none", null, { deployment: detailed.deployment });

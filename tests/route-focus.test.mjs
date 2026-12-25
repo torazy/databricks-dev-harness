@@ -1,4 +1,5 @@
 // 依頼ごとの経路ヒント（route）に添える作業記録の抜き書き。
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";

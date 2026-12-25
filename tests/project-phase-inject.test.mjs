@@ -1,5 +1,6 @@
 // 案件の工程（tools/lib/project-phase.mjs）を会話へ渡す: 開始時の文（SessionStart と node tools/harness.mjs context）の「案件の工程」の塊と、
 // 依頼ごとの抜き書き（UserPromptSubmit）の工程の 1 行。hook は一時の写しで、Claude Code と Copilot の両方の形で起こす。
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";

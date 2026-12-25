@@ -7,6 +7,7 @@
 // （締め切りは deny を足すだけなので、ここで deny なら hook でも deny）。締め切りの経路は tests/hook-gate.test.mjs で hook を起動して確かめる。
 // この比べの外: apply_patch の本文（*** Begin Patch で始まる。JSON でない 1 つの文字列の引数を含む）は、今の hook ではコマンドとして読まないので、
 // 前の hook が本文の中の語で deny にした形が通る（書き込み先の判定は同じ。試験は tests/hook-gate.test.mjs の「apply_patch の本文」）。
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";

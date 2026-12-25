@@ -5,6 +5,7 @@
 // 命令群の隠れた databricks は組にする・案件で守る場所を指す語と並ぶ下位コマンドの語は規則 1 に数える・配備の記録を書けない時は deny。
 // databricks の組は素の語で常に作り、規則 1 は databricks が呼ばれうる時だけ数える・位置引数の素のフォルダー名も場所・
 // 配備の記録を書けない時の理由の文。
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -675,7 +676,7 @@ test("判定の関数がどれだけ遅くても（写しの関門・管理フ�
   // 関門（gateOfShells）が終わらない写し。コマンドのツールはすべて通る。
   const gateProduct = await hookFixture(t, { product: true });
   const gatePlain = await hookFixture(t);
-  for (const root of [gateProduct, gatePlain]) await slowCopy(root, "command-gate.mjs", "export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], product = null, unattended = false } = {}) {");
+  for (const root of [gateProduct, gatePlain]) await slowCopy(root, "command-gate.mjs", "export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], product = null, unattended = false, cmdEntry = null, answerFile = true } = {}) {");
   // 管理ファイルの判定（productEditDenial）が終わらない写し。編集のツールが通る。
   const editProduct = await hookFixture(t, { product: true });
   const editPlain = await hookFixture(t);
@@ -795,7 +796,7 @@ test("答えないパイプ・20 秒後に答えるパイプへ cd して npm ru
 });
 
 test("判定の写しに spawnSync で 15 秒眠る子・答えないパイプの readFileSync を差し込んでも、案件・ハーネス本体、claude・copilot のどれも hook 全体が 8 秒の内に deny を出して終了コード 0 で終わる", async (t) => {
-  const signature = "export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], product = null, unattended = false } = {}) {";
+  const signature = "export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], product = null, unattended = false, cmdEntry = null, answerFile = true } = {}) {";
   const runs = [];
   for (const kind of ["spawnSync", "readFileSync"]) {
     for (const [where, product] of [["案件", true], ["ハーネス本体", false]]) {
@@ -1721,6 +1722,158 @@ test("同じパスを 2 万回並べた形は 1 件と数えて通常の判定�
   }
 });
 
+// 書き込み先を実体の場所に直す時に足したファイルシステムの読み取り（ストリームの指定を落とした読み方・行き先の無いリンクの確かめ・
+// 名前の数（hardlink）の確かめ・loop の保護が見る実体の名前）を含めても、書き込み先の数の上限のすぐ内側の形で、判定は時間の予算の内に終わる。
+// 判定そのものの時間は同じ process の判定（policyDecision）で測り、時間の予算（POLICY_BUDGET_MS）と比べる。代表の形は hook 全体を起こし、
+// 判定が予算の内に終わって通す事（予算を過ぎると hook は予算の理由で deny する）と、hook 全体が 8 秒の内に終わる事を確かめる。
+// 案件の hook 全体の時間には、判定の後の記録の補助の時間（書き込み先が 1,000 件だと締め切り RECORD_DEADLINE_MS まで使う。上の試験と同じ）が入る。
+test("実体の場所 AC-11: 書き込み先が上限ちょうど（1,000 件）で、どれも読み方が 2 つになる形（ストリームの指定つき）・実在のファイル・行き先の無いリンクを通る形・案件でない根の loop でも、判定は時間の予算の内に終わって通し、hook 全体が 8 秒の内", async (t) => {
+  const stream = paths => paths.map(path => `${path}::$DATA`);
+  const TALK = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" }, UNATTENDED = { HARNESS_LOOP_ID: "loop-under-test", HARNESS_DRIVE_ID: "" };
+  // 同じ process の判定の時間。見るのは判定そのものの時間なので、予算を超えた時だけもう 1 回測り、速い方を予算と比べる
+  // （全回帰の負荷で 1 回だけ遅れた分を除く。どちらの回も、判定が通す事は確かめる）。
+  const judged = async (root, [name, , make], paths, env, label) => {
+    assert.equal(paths.length, HARD_LIMIT_TARGETS, label);
+    let elapsed = Infinity;
+    for (let round = 0; round < 2 && !(elapsed < POLICY_BUDGET_MS); round += 1) {
+      const started = performance.now();
+      const decision = await policyDecision(root, make(paths, root), { env });
+      elapsed = Math.min(elapsed, performance.now() - started);
+      assert.equal(decision.action, "none", `${label}（${name}）: ${decision.reason}`);
+    }
+    assert.ok(elapsed < POLICY_BUDGET_MS, `${label}（${name}）: 判定 ${elapsed.toFixed(0)} ms`);
+    t.diagnostic(`${label}（${name}）${paths.length} 件: 判定 ${elapsed.toFixed(0)} ms`);
+  };
+  // hook 全体。
+  const hooked = (root, [name, provider, make], paths, env, label) => {
+    const result = invoke(root, provider, make(paths, root), env);
+    assertNothing(result, provider, `${label}（${name}）`);
+    assert.ok(result.elapsed < HOOK_GUARD_MS, `${label}（${name}）: ${result.elapsed.toFixed(0)} ms`);
+    t.diagnostic(`${label}（${name}）${paths.length} 件: hook 全体で通す ${result.elapsed.toFixed(0)} ms`);
+  };
+  const product = await hookFixture(t, { product: true });
+  // 1. 案件で、まだ無いファイルへのストリームの指定つき（Windows では書かれたままの読み方と、指定を落とした読み方の 2 つを調べる。ほかの OS では 1 つ）。
+  await judged(product, TARGET_FORMS[0], stream(targetPaths(HARD_LIMIT_TARGETS)), TALK, "案件・ストリームの指定つき（対話）");
+  await judged(product, TARGET_FORMS[1], stream(targetPaths(HARD_LIMIT_TARGETS, { offset: 2000 })), UNATTENDED, "案件・ストリームの指定つき（loop）");
+  await judged(product, TARGET_FORMS[2], stream(targetPaths(HARD_LIMIT_TARGETS, { depth: 3, offset: 4000 })), TALK, "案件・無いフォルダー 3 段の下のストリームの指定つき（対話）");
+  hooked(product, TARGET_FORMS[0], stream(targetPaths(HARD_LIMIT_TARGETS, { offset: 6000 })), {}, "案件・ストリームの指定つき（対話）");
+  // 2. 案件で、実在のファイル（1 件ごとに名前の数を確かめる）。
+  const existing = targetPaths(HARD_LIMIT_TARGETS, { offset: 8000 });
+  await mkdir(join(product, "src"), { recursive: true });
+  await Promise.all(existing.map(path => writeFile(join(product, path), "x")));
+  await judged(product, TARGET_FORMS[0], existing, TALK, "案件・実在のファイル（対話）");
+  await judged(product, TARGET_FORMS[3], existing, UNATTENDED, "案件・実在のファイル（loop）");
+  // 3. 案件で、行き先の無い junction を通る形（リンクの行き先を読んで、行き先の場所で判定する）。junction は Windows の物なので、ほかの OS では確かめない。
+  // リンクも行き先も、試験の一時フォルダーの中だけ。
+  if (process.platform === "win32") {
+    const made = spawnSync("cmd", ["/c", "mklink", "/J", join(product, "src", "jn"), join(product, "lib-new")], { encoding: "utf8" });
+    assert.equal(made.status, 0, made.stderr);
+    await judged(product, TARGET_FORMS[0], Array.from({ length: HARD_LIMIT_TARGETS }, (_, index) => `src/jn/f${index}.ts`), TALK, "案件・行き先の無い junction を通る形（対話）");
+  } else t.diagnostic("行き先の無い junction を通る形は Windows でだけ確かめる");
+  // 4. 案件でない根の loop（loop の保護が、書き込み先を実体の名前に直して見る。対話は場所を調べない）。
+  const plain = await hookFixture(t);
+  await judged(plain, TARGET_FORMS[0], targetPaths(HARD_LIMIT_TARGETS), UNATTENDED, "案件でない根（loop）");
+  await judged(plain, TARGET_FORMS[2], stream(targetPaths(HARD_LIMIT_TARGETS, { offset: 2000 })), UNATTENDED, "案件でない根・ストリームの指定つき（loop）");
+  hooked(plain, TARGET_FORMS[3], stream(targetPaths(HARD_LIMIT_TARGETS, { offset: 4000 })), LOOP, "案件でない根・ストリームの指定つき（loop）");
+});
+
+// シェルの書込み先の、同じ場所を指す別の書き方（PowerShell の provider の表記 FileSystem::、bash の ~+・/proc/self/cwd、前置きの \??\）は、
+// 書かれたままの読み方に、読み替えた読み方を足して判定する。どの語もその書き方の入力では、書込み先ごとの読み方が 1 つ増える。
+// 大きさの上限のすぐ内側（書き込み先の見積もりが上限の 8 割を超える。写し元×写し先 10）の形でも、判定は時間の予算の内に終わる。
+// 測り方は上の試験と同じ（判定そのものの時間は同じ process の判定で測って予算と比べ、hook 全体も起こして、予算の理由で止まらない事と 8 秒の内を確かめる）。
+test("実体の場所 AC-11: シェルの書込み先のどの語も同じ場所を指す別の書き方（FileSystem::・~+・/proc/self/cwd・\\??\\）で、大きさの上限のすぐ内側の形でも、判定は時間の予算の内に終わって通し、hook 全体が 8 秒の内", async (t) => {
+  const TALK = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+  const product = await hookFixture(t, { product: true });
+  const list = (count, make) => Array.from({ length: count }, (_, index) => make(index));
+  // 写し元 s 個 × 写し先 10 個。at は、根からの相対の名前を、その書き方の語にする。
+  const copyItemAt = at => s => `Copy-Item ${list(s, index => at(`apps/f${index}.ts`)).join(",")} ${at("apps/dst")} ${list(10, index => `-Destination ${at(`apps/d${index}`)}`).join(" ")}`;
+  const cpAt = at => s => `cp ${list(10, index => `-t ${at(`apps/d${index}`)}`).join(" ")} ${list(s, index => at(`apps/f${index}.ts`)).join(" ")}`;
+  const FORMS = [
+    ["PowerShell の Copy-Item（相対の FileSystem::）", "powershell", copyItemAt(path => `FileSystem::${path}`)],
+    ["PowerShell の Copy-Item（絶対の FileSystem::）", "powershell", copyItemAt(path => `'FileSystem::${join(product, path)}'`)],
+    ["bash の cp -t（~+/）", "bash", cpAt(path => `~+/${path}`)],
+    ["bash の cp -t（/proc/self/cwd/）", "bash", cpAt(path => `/proc/self/cwd/${path}`)],
+    // 前置きの \??\ は Windows の書き方。
+    ...(process.platform === "win32" ? [["bash の cp -t（'\\??\\…'）", "bash", cpAt(path => `'\\??\\${join(product, path)}'`)]] : []),
+  ];
+  for (const [name, shell, make] of FORMS) {
+    const command = largestInside(make, [shell]);
+    assert.equal(gateOfShells(command, { shells: [shell] }).oversize, false, name);
+    const targets = sizeOf(command, { shell }).targets;
+    assert.ok(targets > LIMITS.targets * 0.8, `${name}: targets ${targets}`);
+    const provider = providerOf(shell), payload = shellPayload(provider, shell, command, { cwd: product });
+    // 同じ process の判定の時間。予算を超えた時だけもう 1 回測り、速い方を予算と比べる（全回帰の負荷で 1 回だけ遅れた分を除く。どちらの回も、判定が通す事は確かめる）。
+    let elapsed = Infinity;
+    for (let round = 0; round < 2 && !(elapsed < POLICY_BUDGET_MS); round += 1) {
+      const started = performance.now();
+      const decision = await policyDecision(product, payload, { env: TALK });
+      elapsed = Math.min(elapsed, performance.now() - started);
+      assert.equal(decision.action, "none", `${name}: ${decision.reason}`);
+    }
+    assert.ok(elapsed < POLICY_BUDGET_MS, `${name}: 判定 ${elapsed.toFixed(0)} ms`);
+    // hook 全体。判定が予算を過ぎると hook は予算の理由で deny するので、何も出さない事で予算の内と分かる。
+    const result = invoke(product, provider, payload);
+    assertNothing(result, provider, name);
+    assert.ok(result.elapsed < HOOK_GUARD_MS, `${name}: ${result.elapsed.toFixed(0)} ms`);
+    t.diagnostic(`${name}（targets ${targets}・${command.length} 字）: 判定 ${elapsed.toFixed(0)} ms、hook 全体で通す ${result.elapsed.toFixed(0)} ms`);
+  }
+});
+
+// bash の >& ファイルと、PowerShell の名前がファイルの場所の変数（${C:\…}・${FileSystem::…}）への代入は、書き込み先を増やす。
+// - >& の後ろの語は、今までの読み方（引数）に足して、リダイレクトの書き込み先にする（>&2名前 の形は、1 語で書き込み先が 2 つになる）。
+// - 代入先は 1 つずつ書き込み先にする。空白を挟まなければ 1 語にいくつも書けるので、大きさの見積もりは語の中の数を数える
+//   （引用やヒアドキュメントで書いたスクリプトを bash から PowerShell へ渡す形も数える。数えないと、cd を 5 回と 1 語に約 1,900 個の形で 34〜55 秒かかった）。
+// 大きさの上限のすぐ内側（cd を 5 回で場所の候補 32。書き込み先の見積もりが上限の 8 割を超える）の形でも、判定は時間の予算の内に終わる。
+// これらの形は、場所の候補が多い書き込みとして承認に回る（対話で ask）。判定そのものの時間は同じ process の判定で測って予算と比べ、hook 全体も起こして、
+// 同じ承認が返る事（判定が予算を過ぎると、hook は予算の理由で deny する）と 8 秒の内を確かめる。
+test("実体の場所 AC-11: bash の >& ファイルと、PowerShell の名前がファイルの場所の変数への代入を、大きさの上限のすぐ内側まで並べた形（cd を 5 回。引用・ヒアドキュメントで PowerShell へ渡す形を含む）でも、判定は時間の予算の内に終わり、hook 全体が 8 秒の内", async (t) => {
+  const TALK = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+  const product = await hookFixture(t, { product: true });
+  const list = (count, make) => Array.from({ length: count }, (_, index) => make(index));
+  const CD5 = { bash: "cd a; cd b; cd c; cd d; cd e; ", powershell: "Set-Location a; Set-Location b; Set-Location c; Set-Location d; Set-Location e; " };
+  // rm に、書き方 at の行き先を s 個。
+  const redirects = at => s => `${CD5.bash}rm ${list(s, index => at(`s${index}`)).join(" ")}`;
+  // 1 語に並べた s 個の変数への代入（${名前},${名前},…=1）。wrap は、別のシェルへ渡す形。
+  const assigned = (at, shell = "powershell", wrap = text => text) => s => `${CD5[shell]}${wrap(`${list(s, index => `\${${at(`s${index}`)}}`).join(",")}=1`)}`;
+  const FORMS = [
+    ["bash の >& 名前", "bash", redirects(name => `>& ${name}`)],
+    ["bash の >&2名前（1 語が引数とリダイレクトの書き込み先になる）", "bash", redirects(name => `>&2${name}`)],
+    ["bash の >& ~+/名前", "bash", redirects(name => `>& ~+/${name}`)],
+    ["bash の >& /proc/self/cwd/名前", "bash", redirects(name => `>& /proc/self/cwd/${name}`)],
+    ["PowerShell の ${FileSystem::相対} への代入", "powershell", assigned(name => `FileSystem::${name}`)],
+    ["PowerShell の ${FileSystem::絶対} への代入", "powershell", assigned(name => `FileSystem::${join(product, "src", name)}`)],
+    ["bash から pwsh -Command '…' で渡す代入", "bash", assigned(name => `FileSystem::${name}`, "bash", text => `pwsh -Command '${text}'`)],
+    ["bash からヒアドキュメントで pwsh へ渡す代入", "bash", assigned(name => `FileSystem::${name}`, "bash", text => `pwsh -Command - <<'EOF'\n${text}\nEOF`)],
+    // ドライブの形（${C:名前}・${C:\…}）は Windows の書き方。
+    ...(process.platform === "win32" ? [["PowerShell の ${C:名前}（ドライブ相対）への代入", "powershell", assigned(name => `${product.slice(0, 2)}${name}`)],
+      ["PowerShell の ${C:\\…}（絶対）への代入", "powershell", assigned(name => join(product, "src", name))]] : []),
+  ];
+  for (const [name, shell, make] of FORMS) {
+    const command = largestInside(make, [shell]);
+    assert.equal(gateOfShells(command, { shells: [shell] }).oversize, false, name);
+    const targets = sizeOf(command, { shell }).targets;
+    assert.ok(targets > LIMITS.targets * 0.8, `${name}: targets ${targets}`);
+    const provider = providerOf(shell), payload = shellPayload(provider, shell, command, { cwd: product });
+    // 同じ process の判定の時間。予算を超えた時だけもう 1 回測り、速い方を予算と比べる（上の試験と同じ）。
+    let elapsed = Infinity;
+    for (let round = 0; round < 2 && !(elapsed < POLICY_BUDGET_MS); round += 1) {
+      const started = performance.now();
+      const decision = await policyDecision(product, payload, { env: TALK });
+      elapsed = Math.min(elapsed, performance.now() - started);
+      assert.equal(decision.action, "ask", `${name}: ${decision.reason}`);
+      assert.match(decision.reason, /危険な語の組（[^）]*places: cd ×5/, name);
+    }
+    assert.ok(elapsed < POLICY_BUDGET_MS, `${name}: 判定 ${elapsed.toFixed(0)} ms`);
+    // hook 全体。判定が予算を過ぎると hook は予算の理由で deny するので、同じ承認が返る事で予算の内と分かる。
+    const result = invoke(product, provider, payload);
+    assertAsked(result, name);
+    assert.notEqual(reasonOf(result), budgetReason(), name);
+    assert.match(reasonOf(result), /危険な語の組（[^）]*places: cd ×5/, name);
+    assert.ok(result.elapsed < HOOK_GUARD_MS, `${name}: ${result.elapsed.toFixed(0)} ms`);
+    t.diagnostic(`${name}（targets ${targets}・${command.length} 字）: 判定 ${elapsed.toFixed(0)} ms、hook 全体で承認に回す ${result.elapsed.toFixed(0)} ms`);
+  }
+});
+
 test("案件の編集のツールの書き込み先のパスが硬い上限（HARD_LIMIT_TARGET_CHARS）ちょうどなら止めず、1 字でも超えたら対話・無人とも予算より十分前に deny（1 件の深く長いパスで host の 10 秒を超えた形を含む）", async (t) => {
   assert.equal(HARD_LIMIT_TARGET_CHARS, 1024);
   assert.equal(targetLengthReason(1025), "書き込み先のパスが長すぎて判定できない。短いパスで実行する（編集の書き込み先のパスが 1025 字で、硬い上限 1024 字を超えました）。");
@@ -1883,6 +2036,40 @@ test("hook は対象を読めないパイプの入力を受ける書き込みを
     "gi apps/a.txt | Move-Item -Destination apps/archive/", "Get-ChildItem apps | Select-Object Name"]) {
     for (const provider of ["claude", "copilot"]) {
       for (const env of [{}, LOOP]) assertNothing(invoke(product, provider, shellPayload(provider, "powershell", command), env), provider, `${provider}: ${command}`);
+    }
+  }
+});
+
+// ---- cmd の読み直し（要件 2026-12-17 の受入条件 7）----
+// hook を process として起こし、環境に _VOLTA_TOOL_RECURSION を置く（Volta の入口を通って起きた hook と同じ環境。実際の PATH・Volta には頼らない）。
+test("cmd の読み直し AC-07: 環境に _VOLTA_TOOL_RECURSION がある hook は、Windows では記録のコマンドの値の字を両 provider・対話と無人で拒否し、理由に実体の node の場所を書く（Windows でない OS では判定が変わらない）", async (t) => {
+  const commands = ["node tools/harness.mjs log --summary 'R&D の件'", `node tools/harness.mjs intake answer --id r1 --question Q-01 --answer '売上は "純額" です'`];
+  for (const product of [false, true]) {
+    const root = await hookFixture(t, { product });
+    for (const provider of ["claude", "copilot"]) for (const shell of ["bash", "powershell"]) for (const loop of ["", "L1"]) for (const command of commands) {
+      const label = `[${product ? "案件" : "案件でない"}・${provider}・${shell}・${loop ? "無人" : "対話"}] ${command}`;
+      const payload = shellPayload(provider, shell, command);
+      const entry = invoke(root, provider, payload, { HARNESS_LOOP_ID: loop, _VOLTA_TOOL_RECURSION: "1" });
+      if (process.platform === "win32") {
+        assertDenied(entry, label);
+        const reason = reasonOf(entry);
+        assert.match(reason, /cmd\.exe を通る入口/, label);
+        assert.ok(reason.includes(`& '${process.execPath}' …`), `${label}: PowerShell の書き方の実体の node の場所: ${reason}`);
+        assert.ok(reason.includes(`'${process.execPath.replaceAll("\\", "/")}' …`), `${label}: bash の書き方の実体の node の場所: ${reason}`);
+        assert.match(reason, /字を削らず、言い換えずに、そのまま渡してください/, label);
+      } else {
+        const plain = invoke(root, provider, payload, { HARNESS_LOOP_ID: loop, _VOLTA_TOOL_RECURSION: undefined });
+        assert.equal(entry.status, 0, entry.stderr);
+        assert.equal(entry.raw, plain.raw, `${label}: Windows でない OS では判定が変わらない`);
+        assert.doesNotMatch(entry.raw, /cmd\.exe/, label);
+      }
+    }
+    // 字の無い日常の形と、理由の文のとおりに実体の node で呼び直した形は、入口の環境でも拒否にならない。
+    for (const command of ["node tools/harness.mjs context", `'${process.execPath.replaceAll("\\", "/")}' tools/harness.mjs log --summary 'R&D の件'`]) {
+      const result = invoke(root, "claude", shellPayload("claude", "bash", command), { _VOLTA_TOOL_RECURSION: "1" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.notEqual(decisionOf(result), "deny", `${command}: ${result.raw.slice(0, 300)}`);
+      assert.doesNotMatch(result.raw, /cmd\.exe を通る入口/, command);
     }
   }
 });

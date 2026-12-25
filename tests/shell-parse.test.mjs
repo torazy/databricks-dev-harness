@@ -1,10 +1,11 @@
 // シェルの語のパスの正規化（tools/lib/shell-parse.mjs の shellPath・pathShell）。
 // node の path に頼らない文字列の処理なので、どの OS でも同じ結果になる。POSIX の解決は path.posix で真似て確かめる
 // （Windows の手元でも、Linux・macOS の PowerShell の穴を検出できる）。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { posix } from 'node:path';
-import { cdArguments, cdTarget, cygdrivePath, locationValue, parseCommands, pathShell, pipeWriteUnreadable, pipelineWriteTargets, shellPath, shellPaths, stripLongPath } from '../tools/lib/shell-parse.mjs';
+import { bashPlace, cdArguments, cdTarget, cygdrivePath, descriptorAfter, fileVariableCount, locationValue, movesProcessDirectory, namesRelativeProvider, parseCommands, parseReadings, pathShell, pipeWriteUnreadable, pipelineWriteTargets, powershellFileAssigned, providerPath, respelledPaths, shellPath, shellPaths, stripLongPath } from '../tools/lib/shell-parse.mjs';
 
 test('PowerShell・cmd のパスの語は \\ を / にし、先頭の \\\\?\\ を外す', () => {
   for (const shell of ['powershell', 'cmd']) {
@@ -904,4 +905,503 @@ test('スプラット（@args）・引用の中の @( … )・値だけの配列
   assert.deepEqual(commands('rm @(x|y)', 'bash'), [{ program: 'rm', args: ['@(x|y)'] }]);
   assert.deepEqual(commands('echo @(git push --force)', 'bash'), [{ program: 'echo', args: ['@(git', 'push', '--force'] }]);
   assert.deepEqual(commands('echo @(git push --force)', 'cmd'), [{ program: 'echo', args: ['@(git', 'push', '--force'] }]);
+});
+
+// ---- シェルごとの、同じ場所を指す別の書き方（providerPath・bashPlace・respelledPaths） ----
+// 書かれたままの読み方（shellPath・shellPaths）は変えず、読み替えた読み方を別に返す。使う側（edit-records.mjs）が、書かれたままの読み方の判定に足す。
+
+test('PowerShell の provider の表記（FileSystem::）は、表記を外した後のパスと、外した後が相対か（コマンドを始めた場所からも読むか）を返す', () => {
+  // 絶対: ドライブからのパス・UNC・長いパスの前置き。provider の名前の大文字小文字は区別せず、Microsoft.PowerShell.Core\ を付けた形も同じ。
+  for (const [value, path] of [
+    ['FileSystem::C:\\work\\tools\\agent-hook.mjs', 'C:\\work\\tools\\agent-hook.mjs'],
+    ['filesystem::c:/work/tools/agent-hook.mjs', 'c:/work/tools/agent-hook.mjs'],
+    ['FILESYSTEM::\\\\server\\share\\x', '\\\\server\\share\\x'],
+    ['FileSystem:://server/share/x', '//server/share/x'],
+    ['FileSystem::\\\\?\\C:\\work\\x', '\\\\?\\C:\\work\\x'],
+    ['Microsoft.PowerShell.Core\\FileSystem::C:\\work\\x', 'C:\\work\\x'],
+    ['microsoft.powershell.core\\filesystem::C:\\work\\x', 'C:\\work\\x'],
+  ]) for (const platform of ['win32', 'linux']) assert.deepEqual(providerPath(value, platform), { path, relative: false }, `${platform}: ${value}`);
+  // 相対: 外した後が相対のパス・ドライブだけのパス（C:x）・空。表記は 1 つだけ外す（2 つ重ねた形の 2 つ目はパスの一部）。
+  for (const [value, path] of [
+    ['FileSystem::tools\\agent-hook.mjs', 'tools\\agent-hook.mjs'],
+    ['FileSystem::.\\tools\\agent-hook.mjs', '.\\tools\\agent-hook.mjs'],
+    ['FileSystem::..\\x', '..\\x'],
+    ['FileSystem::.', '.'],
+    ['FileSystem::', ''],
+    ['FileSystem::C:tools\\x', 'C:tools\\x'],
+    ['Microsoft.PowerShell.Core\\FileSystem::tools/x', 'tools/x'],
+    ['FileSystem::FileSystem::tools\\x', 'FileSystem::tools\\x'],
+  ]) for (const platform of ['win32', 'linux']) assert.deepEqual(providerPath(value, platform), { path, relative: true }, `${platform}: ${value}`);
+  // 区切り 1 つで始まるパスは、win32 では始めた場所のドライブの根（相対に数える）、ほかの OS では絶対。
+  for (const [value, path] of [['FileSystem::\\tools\\x', '\\tools\\x'], ['FileSystem::/home/a/x', '/home/a/x']]) {
+    assert.deepEqual(providerPath(value, 'win32'), { path, relative: true }, value);
+    assert.deepEqual(providerPath(value, 'linux'), { path, relative: false }, value);
+  }
+  // 引用符が残っていても内側の先頭を見て、引用符は残す（stripLongPath と同じ）。
+  assert.deepEqual(providerPath("'FileSystem::tools\\x'", 'win32'), { path: "'tools\\x'", relative: true });
+  assert.deepEqual(providerPath('"FileSystem::C:\\x"', 'win32'), { path: '"C:\\x"', relative: false });
+  // この表記で始まらない語（ほかの provider・途中にある形・旗に付けた形・: が 1 つ）は null。旗に付けた値（-Path:FileSystem::x）は使う側が分けて渡す。
+  for (const value of ['tools\\x', 'C:\\x', 'Variable::x', 'Env::PATH', 'Registry::HKLM\\x', 'Core\\FileSystem::x', 'xFileSystem::x', 'a\\FileSystem::x', '-Path:FileSystem::x',
+    'FileSystem:x', 'FileSystem', '', undefined, null]) {
+    for (const platform of ['win32', 'linux']) assert.equal(providerPath(value, platform), null, `${platform}: ${value}`);
+  }
+});
+
+test('bash の ~+・/proc/self/cwd は今の場所、/proc/self/root・/proc/cygdrive（win32）は根として、字の上で直してから読み替える', () => {
+  const read = (value, platform) => bashPlace(value, platform);
+  for (const platform of ['win32', 'linux']) {
+    // 今の場所（./ で始まる。今の場所そのものは .）。末尾の / は残す。
+    for (const [value, path] of [['~+', '.'], ['~+/', '.'], ['~+/tools/agent-hook.mjs', './tools/agent-hook.mjs'], ['~+/tools/', './tools/'], ['~+/../x', './../x'], ['~+/./a//b', './a/b'],
+      ['/proc/self/cwd', '.'], ['/proc/self/cwd/', '.'], ['/proc/self/cwd/tools/agent-hook.mjs', './tools/agent-hook.mjs'], ['/proc/self/cwd/tools/', './tools/'],
+      ['/proc/self/cwd/../x', './../x'], ['/proc/self/cwd/tools/../src/a.txt', './src/a.txt'],
+      // 区切りの重なり・.・.. を片付けてから /proc を読む。リンクの後ろの .. は、行き先（今の場所）の親。
+      ['/proc//self/./cwd/x', './x'], ['///proc/self/cwd/x', './x'], ['/usr/../proc/self/cwd/x', './x'], ['/proc/self/../self/cwd/x', './x'], ['/../proc/self/cwd/x', './x'],
+      ['/proc/self/root/proc/self/cwd/x', './x'], ['/proc/self/root/../proc/self/cwd/x', './x'],
+      // 相対のパスは、.. が 1 つでもあれば根に届いたものとして読む（段の数は数えない）。
+      ['../proc/self/cwd/x', './x'], ['../../../proc/self/cwd/tools/x', './tools/x'], ['a/../../proc/self/cwd/x', './x'], ['~+/../proc/self/cwd/x', './x']]) {
+      assert.deepEqual(read(value, platform), { path, unplaced: false }, `${platform}: ${value}`);
+    }
+    // 根（/ で始まる）。根より上は根のまま。
+    for (const [value, path] of [['/proc/self/root', '/'], ['/proc/self/root/', '/'], ['/proc/self/root/c/work/x', '/c/work/x'], ['/proc/self/root/etc/', '/etc/'],
+      ['/proc/self/root/..', '/'], ['/proc/self/root/../c/x', '/c/x'], ['/proc/self/root/proc/self/root/c/x', '/c/x'], ['../proc/self/root/c/x', '/c/x']]) {
+      assert.deepEqual(read(value, platform), { path, unplaced: false }, `${platform}: ${value}`);
+    }
+    // 読み替える所が無い語（今までの読み方だけ）: 自分のホームの ~、~ の後ろが名前でも数字でもない形、語の途中の ~+、.. の無い相対の proc、
+    // 先頭がちょうど 2 つの /（UNC）、大文字の /PROC、隣の proc という名前のフォルダー、proc の字を含むだけの名前。
+    for (const value of ['~', '~/x', '~$USER/x', '~+foo/x', '~-foo/x', 'a~+/x', 'x/~+/y', 'src/a.txt', '/dev/null', '/tmp/process.log', 'proc/self/cwd/x', './proc/self/cwd/x',
+      'src/proc/self/cwd/x', '//proc/self/cwd/x', '/PROC/self/cwd/x', '../proc/data.txt', '../process/x', '\\proc\\self\\cwd\\x', '', undefined, null]) {
+      assert.deepEqual(read(value, platform), { path: null, unplaced: false }, `${platform}: ${value}`);
+    }
+    // 場所が決まらない書き方: 1 つ前の場所・場所のスタック・ほかの利用者のホーム、/proc/ の下で今の場所・根に読み替えられない場所
+    // （名前の大文字小文字は区別する。相対のパスは .. の後ろが proc/数字・proc/self・proc/thread-self・proc/cygdrive の時だけ）。
+    for (const value of ['~-', '~-/tools/agent-hook.mjs', '~-1', '~+1', '~+0/x', '~2', '~0', '~root', '~root/.bashrc', '~some.user/x', '~_x',
+      '/proc', '/proc/', '/proc/1/cwd/x', '/proc/self', '/proc/self/fd/3', '/proc/self/environ', '/proc/sys/vm/drop_caches', '/proc/thread-self/cwd/x', '/proc/self/cwdx/y',
+      '/proc/SELF/cwd/x', '/proc/self/CWD/x', '/c/../proc/1/cwd/x', '/proc/self/root/proc/1/cwd/x', '/proc/self/cwd/../../proc/1/cwd/x',
+      '../proc/1/cwd/x', '../../proc/self/fd/1', '../proc/self', '../proc/thread-self/x']) {
+      assert.deepEqual(read(value, platform), { path: null, unplaced: true }, `${platform}: ${value}`);
+    }
+  }
+  // /proc/cygdrive は win32（Git Bash・Cygwin）だけ根として読む。ほかの OS では /proc/ の下の決まらない場所。
+  for (const [value, path] of [['/proc/cygdrive', '/'], ['/proc/cygdrive/c/work/x', '/c/work/x'], ['/proc/cygdrive/cygdrive/c/x', '/cygdrive/c/x'], ['../proc/cygdrive/c/x', '/c/x'],
+    ['/proc/self/root/proc/cygdrive/c/x', '/c/x']]) {
+    assert.deepEqual(read(value, 'win32'), { path, unplaced: false }, value);
+    assert.deepEqual(read(value, 'linux'), { path: null, unplaced: true }, value);
+  }
+  // win32 の bash は、/ で始まるパスの中の \ も区切りとして読む。ほかの OS では \ は名前の字（/proc/self の下の決まらない場所）。
+  for (const [value, path] of [['/proc/self/cwd\\tools\\x', './tools/x'], ['/proc/self/root\\c\\x', '/c/x']]) {
+    assert.deepEqual(read(value, 'win32'), { path, unplaced: false }, value);
+    assert.deepEqual(read(value, 'linux'), { path: null, unplaced: true }, value);
+  }
+  // 最初の区切りの後ろがすぐ \ の形は、ほかの OS では根の下の proc\self\cwd\x という名前（/proc の下ではない）。
+  assert.deepEqual(read('/proc\\self\\cwd\\x', 'win32'), { path: './x', unplaced: false });
+  assert.deepEqual(read('/proc\\self\\cwd\\x', 'linux'), { path: null, unplaced: false });
+});
+
+test('読み替えた読み方（respelledPaths）は、引数を読むシェルごとに、書かれたままの読み方を含めずに返す（読み替える所が無ければ空）', () => {
+  // PowerShell: provider の表記だけ。外した後が相対なら start（コマンドを始めた場所からも読む）。bash の書き方は読み替えない。
+  assert.deepEqual(respelledPaths('FileSystem::tools\\agent-hook.mjs', 'powershell', 'win32'), [{ path: 'tools\\agent-hook.mjs', start: true }]);
+  assert.deepEqual(respelledPaths('FileSystem::C:\\work\\x', 'powershell', 'win32'), [{ path: 'C:\\work\\x', start: false }]);
+  assert.deepEqual(respelledPaths("'FileSystem::tools\\x'", 'powershell', 'win32'), [{ path: "'tools\\x'", start: true }]);
+  assert.deepEqual(respelledPaths('FileSystem::/home/a/x', 'powershell', 'linux'), [{ path: '/home/a/x', start: false }]);
+  for (const value of ['~+/tools/x', '/proc/self/cwd/tools/x', '/proc/1/cwd/x', '~-/x', 'tools\\x', 'Variable::x', '']) assert.deepEqual(respelledPaths(value, 'powershell', 'win32'), [], value);
+  // bash（と未知のシェル）: ~+・/proc の形だけ。start は付かない。場所が決まらない書き方は読み替えない（関門が印にする）。provider の表記は読まない。
+  for (const shell of ['bash', undefined, 'zsh']) {
+    assert.deepEqual(respelledPaths('~+/tools/x', shell, 'win32'), [{ path: './tools/x', start: false }], String(shell));
+    assert.deepEqual(respelledPaths('/proc/self/cwd', shell, 'linux'), [{ path: '.', start: false }], String(shell));
+    assert.deepEqual(respelledPaths('/proc/self/root/c/work/x', shell, 'win32'), [{ path: '/c/work/x', start: false }], String(shell));
+    assert.deepEqual(respelledPaths('/proc/cygdrive/c/work/x', shell, 'win32'), [{ path: '/c/work/x', start: false }], String(shell));
+    for (const value of ['/proc/cygdrive/c/work/x', '~-/x', '~root/x', '/proc/1/cwd/x', 'FileSystem::tools/x', 'src/a.txt', '~/x', '']) assert.deepEqual(respelledPaths(value, shell, 'linux'), [], `${shell}: ${value}`);
+  }
+  // cmd には、この類の書き方が無い。
+  for (const value of ['FileSystem::tools\\x', '~+\\x', '/proc/self/cwd/x']) assert.deepEqual(respelledPaths(value, 'cmd', 'win32'), [], value);
+});
+
+// ---- bash の >& 語と、PowerShell の変数の書き方の代入 ----
+// 区切りが 1 つの入力の、プログラムのある要素（代入先だけの要素を除く）。
+const plainEntries = (text, shell) => parseCommands(text, { shell }).filter(command => !command.assigned);
+const redirectsOf = (text, shell) => plainEntries(text, shell).flatMap(command => command.redirects);
+// PowerShell の、名前がファイルの場所の変数への代入の代入先（代入先だけの要素の redirects）。options は parseCommands に渡す（既定は PowerShell の読み方）。
+const assignedOf = (text, options = { shell: 'powershell' }) => parseCommands(text, options).filter(command => command.assigned).flatMap(command => command.redirects);
+
+test('bash の >& の後ろの語は、複製・閉じる形（数字・数字と -・- だけ）でなければリダイレクトの書込み先に数える（今までの語の並びは変えない）', () => {
+  // [入力, 書込み先, 引数（今までの読み方のまま）]。
+  for (const [text, redirects, args] of [
+    ['echo x >& tools/agent-hook.mjs', ['tools/agent-hook.mjs'], ['x', '&', 'tools/agent-hook.mjs']],
+    ['echo x >&AGENTS.md', ['AGENTS.md'], ['x', '&AGENTS.md']],
+    ['echo x 1>& out.txt', ['out.txt'], ['x', '&', 'out.txt']],
+    ['echo x >& out.txt 2>&1', ['out.txt'], ['x', '&', 'out.txt']],
+    ['cat <<EOF >& out.txt\nbody\nEOF', ['out.txt'], ['&', 'out.txt']],
+    ['echo a>&b', ['b'], ['a', '&b']],
+    // 引用符と逃がしは外した値。行き先が変数の時は、普通のリダイレクトの行き先が変数の時と同じく、書かれたままの語。
+    ["echo x >&'a b.txt'", ['a b.txt'], ['x', '&a b.txt']], ['echo x >& "out.txt"', ['out.txt'], ['x', '&', 'out.txt']],
+    ['echo x >& $f', ['$f'], ['x', '&', '$f']], ['echo x >&$fd', ['$fd'], ['x', '&$fd']], ['echo x >& "$f"', ['$f'], ['x', '&', '$f']],
+    // 数字で始まっても、数字だけでない語はファイル（bash 5.2 は 2x・2y・2z というファイルに書く）。
+    ['echo x >&2x', ['2x'], ['x', 'x']], ['echo x >&2"y"', ['2y'], ['x', 'y']], ['echo x >&2/../tools/agent-hook.mjs', ['2/../tools/agent-hook.mjs'], ['x', '/../tools/agent-hook.mjs']],
+    // bash では失敗する形・閉じると読む形も、止める側に倒してファイルと読む。
+    ['echo x 2>& out.txt', ['out.txt'], ['x', '&', 'out.txt']], ['echo x >>& out.txt', ['out.txt'], ['x', '&', 'out.txt']], ['echo x >&-x', ['-x'], ['x', 'x']], ['echo 2>&1x', ['1x'], ['x']],
+    // 2 つ以上と、普通のリダイレクトとの並び（書かれた順）。
+    ['echo x >& a >& b', ['a', 'b'], ['x', '&', 'a', '&', 'b']], ['echo x > a >& b 2> c', ['a', 'b', 'c'], ['x', '&', 'b']], ['echo x >&a.txt>&2', ['a.txt'], ['x', '&a.txt']],
+  ]) {
+    for (const shell of ['bash', undefined, 'zsh']) {
+      const [command] = plainEntries(text, shell);
+      assert.deepEqual(command.redirects, redirects, `${shell}: ${text}`);
+      assert.deepEqual(command.args, args, `${shell}: ${text}（引数は今までどおり）`);
+      assert.equal(command.program, text.startsWith('cat') ? 'cat' : 'echo', `${shell}: ${text}`);
+    }
+  }
+  // exec >& ファイル、先頭の >& ファイル、代入の後ろの >& ファイル。
+  for (const text of ['exec >& out.txt', '>& out.txt echo x', 'A=1 >& out.txt', '{ echo x; } >& out.txt', '( echo x ) >& out.txt']) assert.ok(redirectsOf(text, 'bash').includes('out.txt'), text);
+  // 複製・閉じる形は書込み先ではない（今までどおり）。
+  for (const text of ['echo x >&2', 'echo x >& 2', 'echo x 2>&1', 'echo x 1>&2', 'echo x >&-', 'echo x 2>&-', 'echo x >&2-', 'echo x >&"2"', "echo x >&'2'", 'echo x >&2 y', 'ls >&2; echo ok', 'echo x >&2\\\n&& echo ok']) {
+    assert.deepEqual(redirectsOf(text, 'bash'), [], text);
+  }
+  assert.deepEqual(redirectsOf('cmd > out.txt 2>&1', 'bash'), ['out.txt']);
+  assert.deepEqual(redirectsOf('echo x >&2>out.txt', 'bash'), ['out.txt']);
+  // 書いたままの値（\ を残す）も同じ切れ目で持つ。\ の無い区切りでは同じ配列のまま。
+  const [escaped] = plainEntries('echo x >&\\2z', 'bash');
+  assert.deepEqual(escaped.redirects, ['2z']);
+  assert.deepEqual(escaped.written.redirects, ['\\2z']);
+  const [plain] = plainEntries('echo x >& out.txt', 'bash');
+  assert.equal(plain.written.redirects, plain.redirects);
+  // PowerShell・cmd の >& は今までどおり（書込み先に数えない）。
+  for (const shell of ['powershell', 'cmd']) {
+    for (const text of ['echo x >& out.txt', 'echo x >&out.txt', 'echo x 2>&1', 'echo x >&2x']) assert.deepEqual(redirectsOf(text, shell), [], `${shell}: ${text}`);
+  }
+});
+
+test('PowerShell の、名前がファイルの場所の変数への代入は、代入先の名前を書込み先に持つ要素として返す（語の読み方は変えない）', () => {
+  const file = 'C:\\w\\tools\\agent-hook.mjs';
+  // 代入の演算子・前後の ++ と --・[型] の前置き・連ね・ブロックとかっこと $( ) の中。
+  for (const text of [`\${${file}} = 'x'`, `\${${file}}='x'`, `\${${file}} += 'x'`, `\${${file}} -= 1`, `\${${file}} *= 2`, `\${${file}} /= 2`, `\${${file}} %= 2`, `\${${file}} ??= 'x'`,
+    `\${${file}}++`, `\${${file}}--`, `\${${file}} ++`, `++\${${file}}`, `--\${${file}}`, `-- \${${file}}`, `\${${file}} = $null`,
+    `[string]\${${file}} = 'x'`, `[int[]] \${${file}} = 1, 2`, `$a = \${${file}} = 'x'`, `$env:FOO = \${${file}} = 'x'`, `\${${file}} = git status`, `\${${file}} = 'x' > $null`,
+    `if ($true) { \${${file}} = 'x' }`, `& { param($p) \${${file}} = $p } 'x'`, `1 | ForEach-Object { \${${file}} = $_ }`, `if (\${${file}} = 'x') { }`, `&{\${${file}}='x'}`,
+    `$x = $(\${${file}} = 'x')`, `$x = "$(\${${file}} = 'x')"`, `$x = @(\${${file}} = 'x')`, `Write-Output (\${${file}} = 'x')`,
+    // 行の継続・ブロックのコメント・改行でない空白（NBSP・U+0085）を挟んだ形。
+    `\${${file}} \`\n = 'x'`, `\${${file}} <# c #> = 'x'`, `\${${file}}\u00a0= 'x'`, `\${${file}}\u0085= 'x'`,
+    // 並べた代入・かっこで囲んだ左辺・foreach。
+    `$null, \${${file}} = 1, 'x'`, `\${${file}}, $b = 'x', 2`, `$a,\${${file}},$b = 1, 2, 3`, `$a, [string]\${${file}} = 1, 'x'`, `(\${${file}}) = 'x'`, `((\${${file}})) = 'x'`, `($a, \${${file}}) = 1, 'x'`,
+    `foreach (\${${file}} in 1..2) { }`, `foreach(\${${file}} in 1..2){}`,
+    // かっこで囲んだ変数の後ろと前の ++・--（Windows PowerShell 5.1 で、ファイルが無い時に 1・-1 を書く事を確かめた）。
+    `(\${${file}})++`, `(\${${file}}) ++`, `(\${${file}})--`, `((\${${file}}))++`, `( \${${file}} )++`, `[int](\${${file}})++`, `++(\${${file}})`, `++ (\${${file}})`, `--(\${${file}})`, `-- ( \${${file}} )`, `++((\${${file}}))`,
+    `$x = 1 + (\${${file}})++`, `$x = (\${${file}}++)`, `$x = (++\${${file}})`, `(\${${file}}) += 'x'`]) {
+    assert.deepEqual(assignedOf(text), [file], text);
+  }
+  // 名前: ドライブ相対（今の場所から読む）、波かっこの無い形、provider の表記、長いパスの前置き、空白を含む名前、` の逃がし（次の 1 文字。`n・`t は制御文字）。
+  for (const [text, names] of [
+    ["${C:tools\\agent-hook.mjs} = 'x'", ['C:tools\\agent-hook.mjs']], ["$C:config = 'x'", ['C:config']], ["$c:config += 'x'", ['c:config']], ['$C:config++', ['C:config']],
+    ["$C:config:s = 'x'", ['C:config:s']], ["${C:\\w\\a.txt:s} = 'x'", ['C:\\w\\a.txt:s']],
+    ["${FileSystem::C:\\w\\a.txt} = 'x'", ['FileSystem::C:\\w\\a.txt']], ["${filesystem::tools\\a.txt} = 'x'", ['filesystem::tools\\a.txt']],
+    ["${Microsoft.PowerShell.Core\\FileSystem::C:\\w\\.git\\config} = 'x'", ['Microsoft.PowerShell.Core\\FileSystem::C:\\w\\.git\\config']],
+    ["${\\\\?\\C:\\w\\a.txt} = 'x'", ['\\\\?\\C:\\w\\a.txt']], ["${\\\\.\\C:\\w\\a.txt} = 'x'", ['\\\\.\\C:\\w\\a.txt']], ["${FileSystem::\\\\?\\C:\\w\\a.txt} = 'x'", ['FileSystem::\\\\?\\C:\\w\\a.txt']],
+    ["${C:\\w\\my file.txt} = 'x'", ['C:\\w\\my file.txt']], ["${C:\\w\\to`ols\\a.txt} = 'x'", ['C:\\w\\tools\\a.txt']], ["${C:\\w\\a`}b.txt} = 'x'", ['C:\\w\\a}b.txt']], ["${C:\\w\\a`tb} = 'x'", ['C:\\w\\a\tb']],
+    // 1 つの区切りに 2 つ以上（連ね・並び）。同じ名前は 1 回。
+    ['$C:a = $C:b = 1', ['C:a', 'C:b']], ['${C:a},${C:b},${C:c} = 1,2,3', ['C:a', 'C:b', 'C:c']], ['$C:a = 1; $C:b++; $C:a = 2', ['C:a', 'C:b', 'C:a']], ['$C:a, $C:a = 1, 2', ['C:a']],
+    // 並びの中の、メンバー・添字の付いた変数とファイルでない変数は代入先に数えない。
+    ['$x, ${C:\\w\\a.txt}.Length, ${C:\\w\\b.txt} = 1, 2, 3', ['C:\\w\\b.txt']], ['$env:A, $C:b = 1, 2', ['C:b']],
+  ]) {
+    assert.deepEqual(assignedOf(text).sort(), [...names].sort(), text);
+  }
+  // 代入先に数えない: 読むだけの形、メンバー・添字への代入、ファイルでない物（名前の前置きが 2 文字以上・前置きなし・先頭が空白）、引用の中、比べる・計算する形。
+  for (const text of [`$x = \${${file}}`, `if (\${${file}} -eq 1) { }`, `\${${file}}.Length = 5`, `(\${${file}}).Length = 5`, `\${${file}}[0] = 1`, `\${${file}}::x = 1`, `Get-Content \${${file}}`, `\${${file}} | Out-Null`, `\${${file}}`,
+    `$x = \${${file}} -replace 'x', 'y'`, `$x = \${${file}} - 1`, `$x = \${${file}} -1`, `$x = \${${file}} + 1`, `$x = \${${file}} * 2`, `$x = \${${file}} / 2`, `$x = \${${file}} % 2`, `$x = \${${file}} ?? 2`, `$x = \${${file}} -ne 1`,
+    "$env:FOO = 'x'", "${env:FOO} = 'x'", "${global:x} = 'tools\\agent-hook.mjs'", "${function:f} = { 1 }", '$script:C:x = 1', `\${global:${file}} = 1`, `\${ ${file}} = 1`, '$x = 1', '$total += 1', '$i++', '$a, $b = 1, 2',
+    '$C:a.txt = 1', '$C:a::b = 1', '$C: = 1', '$CC:a = 1', `Write-Output "\${${file}} = 5"`, `Write-Output '\${${file}} = 5'`, `\`\${${file}} = 5`, `\${${file}`,
+    // かっこで囲んだ変数を読むだけの形（メンバーの ++、比べる・計算する形、引数、前の文の ++）。
+    `(\${${file}}).Length++`, `(\${${file}})[0]++`, `Write-Output (\${${file}})`, `$n = (\${${file}}).Length`, `if ((\${${file}}) -eq 1) { }`, `$x = (\${${file}}) -replace 'a', 'b'`, `$x = (\${${file}}) - 1`,
+    `$x = 1 + (\${${file}})`, `$x = - (\${${file}})`, `$i++; (\${${file}})`, `$x = @(\${${file}})`, `$x = $(\${${file}})`]) {
+    assert.deepEqual(assignedOf(text), [], text);
+  }
+  // PowerShell の読み方の時だけ（bash・cmd の ${…} = は今までどおり）。bash から起こした PowerShell の文字列の中は、PowerShell の読み方で読む。
+  for (const options of [{ shell: 'bash' }, { shell: 'cmd' }, {}]) assert.deepEqual(assignedOf(`\${${file}} = 1`, options), [], JSON.stringify(options));
+  assert.deepEqual(assignedOf(`pwsh -Command '\${${file}} = 1'`, { shell: 'bash' }), [file]);
+  assert.deepEqual(assignedOf(`powershell -Command "\\\${C:/w/tools/agent-hook.mjs} = 1"`, { shell: 'bash' }), ['C:/w/tools/agent-hook.mjs']);
+  // 代入先だけの要素の形: プログラム・引数・元の文字列は無く、書込み先（redirects）だけを持つ。書いたままの値も同じ配列。場所の範囲はその区切りと同じ。
+  const commands = parseCommands(`\${${file}} = 'x'`, { shell: 'powershell' });
+  assert.equal(commands.length, 2);
+  const [first, target] = commands;
+  assert.deepEqual([first.program, first.args, first.redirects, first.assigned], ['agent-hook.mjs}', ['=', 'x'], [], undefined], '語の読み方は今までどおり');
+  assert.deepEqual([target.program, target.raw, target.args, target.text, target.heredoc, target.pipedFrom, target.shell, target.place, target.scope, target.nested, target.outOfShell], ['', '', [], '', '', null, 'powershell', first.place, first.scope, false, false]);
+  assert.equal(target.written.redirects, target.redirects);
+  assert.equal(target.written.args, target.args);
+  // 代入先だけの要素は、その区切りのコマンドの後ろに置く（右側が先に実行されるので、右側の Set-Location の後の場所で読む）。
+  assert.deepEqual(parseCommands('$C:config = Set-Location .git -PassThru', { shell: 'powershell' }).map(command => [command.program, command.redirects]), [['set-location', []], ['', ['C:config']]]);
+  assert.deepEqual(parseCommands("Set-Location .git; $C:config = 'x'", { shell: 'powershell' }).map(command => [command.program, command.redirects]), [['set-location', []], ['x', []], ['', ['C:config']]]);
+  // 以降に効く代入として落とす区切り（$env:X = …）でも、代入先は残す。
+  assert.deepEqual(parseCommands(`$env:FOO = \${${file}} = 'x'`, { shell: 'powershell' }).map(command => [command.program, command.redirects]), [['', [file]]]);
+  // ブロックの中の代入先は、ブロックの場所の範囲で読む。
+  const inBlock = parseCommands(`if ($true) { Set-Location tools; \${C:a.txt} = 'x' }`, { shell: 'powershell' });
+  const moved = inBlock.find(command => command.program === 'set-location'), written = inBlock.find(command => command.assigned);
+  assert.equal(written.place, moved.place);
+  assert.equal(written.nested, true);
+});
+
+test('読み分けをしない走査（powershellFileAssigned・fileVariableCount・descriptorAfter）は、関門と見積もりが使う形で読む', () => {
+  // 名前がファイルの場所の変数への代入の形があるか（引用符の中も読む）。
+  for (const text of ["${C:\\w\\tools\\a.txt} = 'x'", '$C:a += 1', '$C:a++', '++$C:a', '$x, $C:a = 1, 2', '($C:a) = 1', 'foreach ($C:a in 1..2) { }', "${FileSystem::tools\\a.txt} = 'x'", "${\\\\?\\C:\\w\\a.txt} = 'x'",
+    'write-output "${C:\\w\\a.txt} = 5"', "pwsh -command '${c:\\w\\a.txt} = 1'", '$x = 1; ${c:a}=2',
+    // かっこで囲んだ変数の後ろと前の ++・--。
+    '($C:a)++', '(${C:\\w\\a.txt}) --', '(($C:a))++', '[int]($C:a)++', '++($C:a)', '-- (${C:\\w\\a.txt})', '++(($C:a))']) {
+    assert.equal(powershellFileAssigned(text), true, text);
+  }
+  for (const text of ['$x = ${C:\\w\\a.txt}', '$env:FOO = 1', '${env:FOO} = 1', '${global:x} = 1', '$x = 1', '$i++', '$C:a.txt = 1', '${C:\\w\\a.txt}.Length = 5', '${C:\\w\\a.txt}[0] = 1', 'if (${C:\\w\\a.txt} -eq 1) { }',
+    'echo "$HOME" = x', '[ ${count} = 0 ]', 'echo ${PATH:-x} = 1', 'echo $1 = $2', 'echo x > out.txt', '${C:\\w\\a.txt = 1', '${\\\\server\\share\\a.txt} = 1', '', null, undefined,
+    '($C:a).Length++', '(${C:\\w\\a.txt}) -replace 1, 2', 'write-output ($C:a)', '$x = 1 + ($C:a)', '$i++; ($C:a)', '($env:FOO)++', '++($x)']) {
+    assert.equal(powershellFileAssigned(text), false, String(text));
+  }
+  // 引用符の中か、ほかの語の名前の中かは読み分けない: 引用の中の ${ から始まる語の中にある代入も、` で逃がした $ も、当てる側に倒す
+  // （細かい判定が引用符の境目を読み違える書き方で、関門の語が抜けないようにする）。
+  for (const text of ["'${'; ${C:\\w\\tools\\a.txt} = 'x'; '}'", "${C:\\it's}; $y = '${'; ${C:\\w\\tools\\a.txt} = 'v'; '}'", "${x${C:\\w\\tools\\a.txt} = 'x'", "`${C:\\w\\a.txt} = 1", "${x`${C:\\w\\a.txt} = 1"]) {
+    assert.equal(powershellFileAssigned(text), true, text);
+  }
+  // 名前がファイルの場所の変数の語の数（代入かどうかは見ない。1 語にいくつ書かれていても、ほかの語の名前の中にあっても数える）。
+  for (const [text, count] of [['${C:a},${C:b},${C:c}=1,2,3', 3], ['$C:a,$C:b=1,2', 2], ['$C:a=$C:b=$C:c=1', 3], ["${C:\\w\\a.txt}", 1], ['"${C:a} ${C:b}"', 2], ['${FileSystem::a}${\\\\?\\C:\\b}', 2],
+    ['${C:a${C:b${C:c}', 3], ['${x$C:a${C:b}', 2], ['${`C`:a}', 1], ['${\\\\server\\share\\a}', 0], ['${\\\\server\\share\\a:s}', 1],
+    ['$x,$env:A,${global:b},$i', 0], ['$C:', 0], ['${C:a', 0], ['${C:a},${C:b', 1], ['${C:a`}', 0], ['plain', 0], ['', 0], [undefined, 0]]) {
+    assert.equal(fileVariableCount(text), count, String(text));
+  }
+  // >& の後ろ（& の次の位置から）が、複製・閉じる形か。
+  const after = text => descriptorAfter(text, text.indexOf('>&') + 2);
+  for (const text of ['>&2', '>& 2', '>&10', '>&-', '>&2-', '>&2 x', '>&2;x', '>&2|x', '>&2)', '>&2>x', '>&2<x', '>&2&', 'bash -c "ls >&2"', "bash -c 'ls >&2'", 'echo `ls >&2`', '>&2\\\n && x', '>&1\\\r\n0 x', '>& \t2']) assert.equal(after(text), true, JSON.stringify(text));
+  for (const text of ['>&x', '>& out.txt', '>&$fd', '>& "$f"', '>&2x', '>&2"y"', '>&-x', '>&"2"', '>&2/../x', '>&', '>& ', '>&;']) assert.equal(after(text), false, JSON.stringify(text));
+});
+
+test('PowerShell の変数の書き方の代入の読み取りは、変数の語・かっこ・並び・閉じない波かっこを繰り返した長い入力でも線形の時間（2 乗にならない）', () => {
+  const fill = (unit, length) => unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+  // 同期の処理なので、このプロセスの CPU 時間（user＋system）で測る（他のプロセスの負荷では膨らまない）。上限を超えた時だけ 3 回まで測り直し、速い回で比べる。
+  const LIMIT_MS = 400;
+  const cpuOf = run => {
+    let best = Infinity;
+    for (let round = 0; round < 3 && !(best < LIMIT_MS); round += 1) {
+      const started = process.cpuUsage();
+      run();
+      const used = process.cpuUsage(started);
+      best = Math.min(best, (used.user + used.system) / 1000);
+    }
+    return best;
+  };
+  // 位置ごとに後ろを読み直す読み方では 2 乗になる形: 代入に届かない長い並び・閉じない波かっこ・かっこと添字と [型] の並び・前後の ++・空白の並び。
+  const CLOSED = ['$C:a,', '$C:a, ', '${C:a},', '(${C:a}),', '($C:a) ', '$C:a[0],', '$C:a ,[int]', '++$C:a ', '$C:a ++ ', '${C:a}.b,', '$C:a,[x]', '(($C:a,', '$C:a = ', '$C:a\u0085', '$C:a,((((', '$C:a,[a][b]',
+    '${C:a}[$C:b],', '$C:a,[$C:b,]', '$C:a ) ', '$C:a\t\t', '$x,', '-- $x ', '($C:a)++ ', '++($C:a) ', '(($C:a))', '( ( $C:a ) ) ', '$C:a)))) ', '(((($C:a '];
+  const OPEN = ['${C:a', '${C:`}', '${x', '$C:a,${C:b'];
+  // 関門と見積もりが使う走査（1 回の走査。線形なら 20 万字で数ミリ秒〜十数ミリ秒、2 乗なら数秒〜数十秒）。
+  for (const unit of [...CLOSED, ...OPEN]) {
+    const text = fill(unit, 200000);
+    const best = cpuOf(() => { powershellFileAssigned(text); fileVariableCount(text); });
+    assert.ok(best < LIMIT_MS, `走査 ${JSON.stringify(unit)}: CPU 時間 ${best.toFixed(0)} ms`);
+  }
+  // 繰り返しでない形: 同じ } で閉じる語が 3 万個と後ろの長い空白、かっこの並びと最後の } で閉じる語、代入に届かない長い並びの先の閉じない ${、` の長い並び。
+  const SPECIAL = [
+    [`\${${'${C:a'.repeat(30000)}}${' '.repeat(20000)}x`, 30000], [`${'(${C:a) x; '.repeat(15000)}}`, 15000], [`${'$C:a,'.repeat(30000)}\${C:b`, 30000],
+    [`${'`'.repeat(100001)}\${C:a}${'`'.repeat(100000)}x`, 1], [`\${C:a${'`}'.repeat(60000)}`, 0], [`${'$C:a ,[int]'.repeat(15000)} x`, 15000],
+    // 長い開きかっこの並びの後ろの語と、語の後ろの長い閉じかっこ・空白の並び（++・-- に届かない）。
+    [`x${'('.repeat(100000)}$C:a${')'.repeat(100000)}x`, 1], [`${'( '.repeat(50000)}\${C:a}${') '.repeat(50000)}-x`, 1], [`${'$C:a)'.repeat(20000)}${' )'.repeat(50000)}+x`, 20000],
+  ];
+  for (const [text, count] of SPECIAL) {
+    let counted = -1, assigned = null;
+    const best = cpuOf(() => { assigned = powershellFileAssigned(text); counted = fileVariableCount(text); });
+    assert.ok(best < LIMIT_MS, `走査 ${JSON.stringify(text.slice(0, 24))}…（${text.length} 字）: CPU 時間 ${best.toFixed(0)} ms`);
+    assert.equal(counted, count, `${JSON.stringify(text.slice(0, 24))}…: 語の数`);
+    assert.equal(assigned, false, `${JSON.stringify(text.slice(0, 24))}…: 代入の形は無い`);
+  }
+  // 細かい判定の分解（parseCommands）。関門の字数の上限（2 万字）の入力で比べる。閉じない波かっこの形は、今までの読み方（閉じの位置を探す所）の時間が
+  // 大半を占めるので、ここでは比べない（上の走査で比べる）。
+  for (const unit of CLOSED) {
+    const text = fill(unit, 20000);
+    const best = cpuOf(() => parseCommands(text, { shell: 'powershell' }));
+    assert.ok(best < LIMIT_MS, `分解 ${JSON.stringify(unit)}: CPU 時間 ${best.toFixed(0)} ms`);
+  }
+});
+
+// ---- 独立レビュー 1 回目の指摘で足した読み方（どれも、今までの読み方を残して足す） ----
+// このプロセスの CPU 時間（user＋system。ミリ秒）。上限を超えた時だけ 3 回まで測り直し、速い回を返す。
+const cpuMs = (run, limit) => {
+  let best = Infinity;
+  for (let round = 0; round < 3 && !(best < limit); round += 1) {
+    const started = process.cpuUsage();
+    run();
+    const used = process.cpuUsage(started);
+    best = Math.min(best, (used.user + used.system) / 1000);
+  }
+  return best;
+};
+
+test('provider の表記を重ねた形（FileSystem::FileSystem::…）の読み替えた読み方は、表記を 1 つ外した読み方（今までの読み方）と、全部外した読み方の 2 つ。重ねていない形は 1 つのまま', () => {
+  // [語, 表記を 1 つ外した読み方, 全部外した読み方]。全部外した後が相対なら start（コマンドを始めた場所からも読む）。
+  for (const [value, first, every] of [
+    ['FileSystem::FileSystem::C:\\work\\tools\\agent-hook.mjs', { path: 'FileSystem::C:\\work\\tools\\agent-hook.mjs', start: true }, { path: 'C:\\work\\tools\\agent-hook.mjs', start: false }],
+    ['FileSystem::FileSystem::FileSystem::C:\\work\\x', { path: 'FileSystem::FileSystem::C:\\work\\x', start: true }, { path: 'C:\\work\\x', start: false }],
+    ['Microsoft.PowerShell.Core\\FileSystem::FileSystem::C:\\work\\x', { path: 'FileSystem::C:\\work\\x', start: true }, { path: 'C:\\work\\x', start: false }],
+    ['FileSystem::Microsoft.PowerShell.Core\\FileSystem::C:\\work\\x', { path: 'Microsoft.PowerShell.Core\\FileSystem::C:\\work\\x', start: true }, { path: 'C:\\work\\x', start: false }],
+    ['microsoft.powershell.core/filesystem::FILESYSTEM::c:/work/x', { path: 'FILESYSTEM::c:/work/x', start: true }, { path: 'c:/work/x', start: false }],
+    ['FileSystem::FileSystem::\\\\server\\share\\x', { path: 'FileSystem::\\\\server\\share\\x', start: true }, { path: '\\\\server\\share\\x', start: false }],
+    ['FileSystem::FileSystem::\\\\?\\C:\\work\\x', { path: 'FileSystem::\\\\?\\C:\\work\\x', start: true }, { path: '\\\\?\\C:\\work\\x', start: false }],
+    // 全部外した後が相対（ドライブだけの C:x・点で始まる C:.\x・空も）。
+    ['FileSystem::FileSystem::tools\\agent-hook.mjs', { path: 'FileSystem::tools\\agent-hook.mjs', start: true }, { path: 'tools\\agent-hook.mjs', start: true }],
+    ['filesystem::FILESYSTEM::..\\x', { path: 'FILESYSTEM::..\\x', start: true }, { path: '..\\x', start: true }],
+    ['FileSystem::FileSystem::C:tools\\x', { path: 'FileSystem::C:tools\\x', start: true }, { path: 'C:tools\\x', start: true }],
+    ['FileSystem::FileSystem::C:.\\tools\\x', { path: 'FileSystem::C:.\\tools\\x', start: true }, { path: 'C:.\\tools\\x', start: true }],
+    ['FileSystem::FileSystem::', { path: 'FileSystem::', start: true }, { path: '', start: true }],
+    // 引用符が残っていても内側の先頭を見て、引用符は残す。
+    ["'FileSystem::FileSystem::tools\\x'", { path: "'FileSystem::tools\\x'", start: true }, { path: "'tools\\x'", start: true }],
+    ['"FileSystem::FileSystem::C:\\x"', { path: '"FileSystem::C:\\x"', start: true }, { path: '"C:\\x"', start: false }],
+  ]) {
+    assert.deepEqual(respelledPaths(value, 'powershell', 'win32'), [first, every], value);
+    // 1 つ目は、今までの読み方（providerPath）と同じ。
+    assert.deepEqual(first, { path: providerPath(value, 'win32').path, start: providerPath(value, 'win32').relative }, `${value}: 1 つ目は今までの読み方`);
+  }
+  // 区切り 1 つで始まるパスは、win32 では相対、ほかの OS では絶対。
+  assert.deepEqual(respelledPaths('FileSystem::FileSystem::/home/a/x', 'powershell', 'linux'), [{ path: 'FileSystem::/home/a/x', start: true }, { path: '/home/a/x', start: false }]);
+  assert.deepEqual(respelledPaths('FileSystem::FileSystem::/home/a/x', 'powershell', 'win32'), [{ path: 'FileSystem::/home/a/x', start: true }, { path: '/home/a/x', start: true }]);
+  // 重ねていない形（表記が 1 つ・後ろの表記が語の途中にある）は、今までどおり 1 つだけ。
+  for (const [value, path, start] of [['FileSystem::tools\\x', 'tools\\x', true], ['FileSystem::C:\\work\\x', 'C:\\work\\x', false], ['Microsoft.PowerShell.Core\\FileSystem::C:\\work\\x', 'C:\\work\\x', false],
+    ['FileSystem::a\\FileSystem::x', 'a\\FileSystem::x', true], ['FileSystem::xFileSystem::y', 'xFileSystem::y', true], ['FileSystem::Core\\FileSystem::x', 'Core\\FileSystem::x', true],
+    ['FileSystem::Variable::x', 'Variable::x', true], ['FileSystem:: FileSystem::x', ' FileSystem::x', true]]) {
+    assert.deepEqual(respelledPaths(value, 'powershell', 'win32'), [{ path, start }], value);
+  }
+  // PowerShell の読み方の時だけ（bash・cmd は provider の表記を読まない）。
+  for (const shell of ['bash', 'cmd', undefined]) assert.deepEqual(respelledPaths('FileSystem::FileSystem::tools\\x', shell, 'win32'), [], String(shell));
+  // 重ねた数に関係なく、長さに比例する時間で終わる（20 万字に 1.6 万回重ねた形）。
+  const stacked = `${'FileSystem::'.repeat(16000)}C:\\work\\x`, mixed = `${'Microsoft.PowerShell.Core\\FileSystem::'.repeat(5000)}tools\\x`;
+  for (const [text, path, start] of [[stacked, 'C:\\work\\x', false], [mixed, 'tools\\x', true]]) {
+    let found = null;
+    const best = cpuMs(() => { found = respelledPaths(text, 'powershell', 'win32'); }, 400);
+    assert.ok(best < 400, `${text.slice(0, 40)}…（${text.length} 字）: CPU 時間 ${best.toFixed(0)} ms`);
+    assert.equal(found.length, 2);
+    assert.deepEqual(found[1], { path, start });
+  }
+});
+
+test('bash の >& の後ろの語（リダイレクトの残りの語）がある入力は、残りの語を引数に残す読み方（今までの読み方）と、残さない読み方（bash の本当の読み方）の 2 つを返す。無い入力は今までの読み方の 1 つだけ', () => {
+  const shape = commands => commands.filter(command => !command.assigned).map(command => ({ run: [command.program, ...command.args], redirects: command.redirects }));
+  // [入力, 残りの語を残さない読み方の（プログラムと引数・書込み先）]。
+  for (const [text, expected] of [
+    ['cp src/a.txt tools/agent-hook.mjs >& /dev/null', [{ run: ['cp', 'src/a.txt', 'tools/agent-hook.mjs'], redirects: ['/dev/null'] }]],
+    ['cp src/a.txt AGENTS.md >&/dev/null', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['/dev/null'] }]],
+    ['cp src/a.txt AGENTS.md 1>& out.log', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['out.log'] }]],
+    ["cp src/a.txt AGENTS.md >& 'my log.txt'", [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['my log.txt'] }]],
+    ['cp src/a.txt AGENTS.md >& $LOG', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['$LOG'] }]],
+    // 複製・閉じる形の後ろに語が残る形（>& 2 の & と 2、2>&1- の -）と、数字・- で始まるファイルの名前（>&2x・>&-x の x）。
+    ['cp src/a.txt AGENTS.md >& 2', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: [] }]],
+    ['cp src/a.txt AGENTS.md 2>&1-', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: [] }]],
+    ['cp src/a.txt AGENTS.md >&2x', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['2x'] }]],
+    ['cp src/a.txt AGENTS.md >&-x', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['-x'] }]],
+    // ほかのリダイレクトとの並び、2 つ以上、bash では失敗する形（>>&）。
+    ['cp src/a.txt AGENTS.md 2>&1 >& /dev/null', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['/dev/null'] }]],
+    ['cp src/a.txt AGENTS.md >& /dev/null 2>&1', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['/dev/null'] }]],
+    ['cp src/a.txt AGENTS.md >& a >& b', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['a', 'b'] }]],
+    ['cp src/a.txt AGENTS.md >>& out.log', [{ run: ['cp', 'src/a.txt', 'AGENTS.md'], redirects: ['out.log'] }]],
+    ['cat <<EOF >& out.txt\nbody\nEOF', [{ run: ['cat'], redirects: ['out.txt'] }]],
+    // コマンドの前に書いた形: 今までの読み方はプログラムを取り違える（out.txt・null）。残さない読み方は cd・cp と読む。
+    ['>& out.txt cd tools && rm agent-hook.mjs', [{ run: ['cd', 'tools'], redirects: ['out.txt'] }, { run: ['rm', 'agent-hook.mjs'], redirects: [] }]],
+    ['>& /dev/null cp src/a.txt tools/x.mjs', [{ run: ['cp', 'src/a.txt', 'tools/x.mjs'], redirects: ['/dev/null'] }]],
+    // 入れ子（別のシェルへ渡す文字列・( )・{ }）の中にも同じ読み方を渡す。
+    ["bash -c 'cp src/a.txt tools/x.mjs >& /dev/null'", [{ run: ['bash', '-c', 'cp src/a.txt tools/x.mjs >& /dev/null'], redirects: [] }, { run: ['cp', 'src/a.txt', 'tools/x.mjs'], redirects: ['/dev/null'] }]],
+    ['( cp src/a.txt tools/x.mjs >& /dev/null )', [{ run: ['cp', 'src/a.txt', 'tools/x.mjs'], redirects: ['/dev/null'] }]],
+    ['{ cp src/a.txt tools/x.mjs >& /dev/null; }', [{ run: ['cp', 'src/a.txt', 'tools/x.mjs'], redirects: ['/dev/null'] }]],
+    ['cp src/a.txt tools/x.mjs >& /dev/null | cat', [{ run: ['cp', 'src/a.txt', 'tools/x.mjs'], redirects: ['/dev/null'] }, { run: ['cat'], redirects: [] }]],
+  ]) {
+    for (const shell of ['bash', undefined, 'zsh']) {
+      const readings = parseReadings(text, { shell });
+      assert.equal(readings.length, 2, `${shell}: ${text}`);
+      // 1 つ目は、今までの読み方（parseCommands の結果）と同じ。
+      assert.deepEqual(readings[0], parseCommands(text, { shell }), `${shell}: ${text}（1 つ目は今までの読み方）`);
+      assert.deepEqual(shape(readings[1]), expected, `${shell}: ${text}（残りの語を残さない読み方）`);
+      // 場所の範囲（scope・place）は、2 つの読み方で同じ（残りの語を外しても、区切りと入れ子の形は変わらない）。
+      assert.deepEqual(readings[1].map(command => [command.scope, command.place]), readings[0].map(command => [command.scope, command.place]), `${shell}: ${text}（場所の範囲）`);
+    }
+  }
+  // 残りの語が無い入力（>& が無い・複製と閉じる形だけ）は、今までの読み方の 1 つだけ（2 回分解しない）。
+  for (const text of ['npm test', 'echo x > out.txt', 'echo x >&2', 'echo x 2>&1', 'echo x 1>&2', 'echo x >&-', 'echo x >&2 y', 'cmd > out.txt 2>&1', 'ls >&2; echo ok', 'echo x >&2>out.txt', 'cp src/a.txt tools/x.mjs 2>&1',
+    "bash -c 'echo x >&2'", 'npm test 2>&1 | tee test.log', '']) {
+    const readings = parseReadings(text, { shell: 'bash' });
+    assert.equal(readings.length, 1, text);
+    assert.deepEqual(readings[0], parseCommands(text, { shell: 'bash' }), text);
+  }
+  // PowerShell・cmd の >& はファイルへ書く形ではないので、今までの読み方の 1 つだけ。
+  for (const shell of ['powershell', 'cmd']) {
+    for (const text of ['cp src/a.txt tools/x.mjs >& /dev/null', 'echo x >& out.txt', 'echo x >&2x']) assert.equal(parseReadings(text, { shell }).length, 1, `${shell}: ${text}`);
+  }
+  // 既定のシェルは bash。
+  assert.equal(parseReadings('cp a b >& /dev/null').length, 2);
+  // 長い入力でも、2 つの読み方を合わせて長さに比例する時間で終わる（関門の字数の上限 2 万字）。
+  for (const unit of ['cp a b >& /dev/null; ', 'x >&2y ', '>& a ', 'echo x >& "$f" | ']) {
+    const text = unit.repeat(Math.ceil(20000 / unit.length)).slice(0, 20000);
+    const best = cpuMs(() => parseReadings(text, { shell: 'bash' }), 400);
+    assert.ok(best < 400, `${JSON.stringify(unit)}: CPU 時間 ${best.toFixed(0)} ms`);
+  }
+});
+
+test('PowerShell の代入の演算子と ++・-- は、en ダッシュ・em ダッシュ・横線（U+2013〜U+2015）を - と同じに読む（–=・——・-– など）。計算・比べる形の – は代入先に数えない', () => {
+  const file = 'C:\\w\\tools\\agent-hook.mjs';
+  const EN = '\u2013', EM = '\u2014', BAR = '\u2015';
+  // Windows PowerShell 5.1 で、一時フォルダーの守らない名前で確かめた形（どれも -1 を書いた）と、同じ読み方になる形。
+  for (const text of [`\${${file}} ${EN}= 1`, `\${${file}}${EN}=1`, `\${${file}} ${EM}= 1`, `\${${file}} ${BAR}= 1`, `\${${file}}${EN}${EN}`, `\${${file}}${EM}${EM}`, `\${${file}}${BAR}${BAR}`, `\${${file}} ${EN}${EN}`,
+    `\${${file}}-${EN}`, `\${${file}}${EN}-`, `\${${file}}${EN}${EM}`, `${EN}${EN}\${${file}}`, `${EM}${EM} \${${file}}`, `-${EN}\${${file}}`, `${BAR}-\${${file}}`,
+    `(\${${file}})${EN}${EN}`, `(\${${file}}) ${EM}${EM}`, `${EN}${EN}(\${${file}})`, `${EN}${EN} ((\${${file}}))`, `(\${${file}}) ${EN}= 1`, `$a, \${${file}} ${EN}= 1, 2`, `if ($true) { \${${file}} ${EN}= 1 }`,
+    `[int]\${${file}} ${EM}= 1`, `$x = (\${${file}}${EN}${EN})`]) {
+    assert.deepEqual(assignedOf(text), [file], JSON.stringify(text));
+    assert.equal(powershellFileAssigned(text), true, JSON.stringify(text));
+  }
+  assert.deepEqual(assignedOf(`$C:config ${EN}= 1`), ['C:config']);
+  assert.deepEqual(assignedOf(`$C:config${EM}${EM}`), ['C:config']);
+  assert.deepEqual(assignedOf(`\${FileSystem::tools\\a.txt} ${BAR}= 1`), ['FileSystem::tools\\a.txt']);
+  // 代入先に数えない: 引き算・符号・比べる演算子（–eq）・1 つだけのダッシュ・間に空白のある 2 つのダッシュ。
+  for (const text of [`$x = \${${file}} ${EN} 1`, `$x = \${${file}} ${EN}1`, `$x = \${${file}} ${EM} 1`, `$x = \${${file}} ${BAR} 1`, `if (\${${file}} ${EN}eq 1) { }`, `$x = \${${file}} ${EN}replace 'a', 'b'`,
+    `$x = \${${file}} ${EN} ${EN}1`, `$x = ${EN} \${${file}}`, `$x = 1 ${EN} (\${${file}})`, `$x = \${${file}} ${EN}ne 1`]) {
+    assert.deepEqual(assignedOf(text), [], JSON.stringify(text));
+    assert.equal(powershellFileAssigned(text), false, JSON.stringify(text));
+  }
+  // ファイルでない変数は、ダッシュの字に関係なく代入先に数えない。
+  for (const text of [`$i${EN}${EN}`, `$total ${EN}= 1`, `$env:FOO ${EM}= 1`, `${EN}${EN}$x`]) assert.deepEqual(assignedOf(text), [], JSON.stringify(text));
+  // PowerShell の読み方の時だけ。
+  for (const options of [{ shell: 'bash' }, { shell: 'cmd' }]) assert.deepEqual(assignedOf(`\${${file}} ${EN}= 1`, options), [], JSON.stringify(options));
+  // 長い入力でも線形の時間（ダッシュの字を並べた形）。
+  for (const unit of [`$C:a ${EN}`, `$C:a${EN} ${EN}`, `${EN}${EM}$x `, `(\${C:a}) ${BAR} `]) {
+    const text = unit.repeat(Math.ceil(200000 / unit.length)).slice(0, 200000);
+    const best = cpuMs(() => { powershellFileAssigned(text); fileVariableCount(text); }, 400);
+    assert.ok(best < 400, `走査 ${JSON.stringify(unit)}: CPU 時間 ${best.toFixed(0)} ms`);
+  }
+});
+
+test('プロセスの作業フォルダーを変える語（CurrentDirectory への代入・SetCurrentDirectory・名前で指す反射など、値を読むだけと分かる形でない CurrentDirectory）と、相対の provider の表記（FileSystem::名前）は、入力の文字列から読む', () => {
+  // プロセスの作業フォルダーを変える語。
+  for (const text of ["[Environment]::CurrentDirectory = 'C:\\w\\tools'", "[System.Environment]::CurrentDirectory='C:\\w\\tools'", '[environment]::currentdirectory = $d', "[Environment]::CurrentDirectory += '\\tools'",
+    "[Environment]::CurrentDirectory \u2013= 'x'", "[Environment]::CurrentDirectory ??= 'x'", "[Environment]::'CurrentDirectory' = 'x'", '[Environment]::"CurrentDirectory" = "x"', "[Environment]::CurrentDirectory\n  = 'x'",
+    "[Environment]::CurrentDirectory `\n = 'x'", "([Environment]::CurrentDirectory) = 'x'", "[IO.Directory]::SetCurrentDirectory('C:\\w\\tools')", '[System.IO.Directory]::SetCurrentDirectory($PWD)',
+    "$null = [IO.Directory]::SetCurrentDirectory('x')", "[void][Kernel32]::SetCurrentDirectory('x')", "pwsh -Command \"[Environment]::CurrentDirectory = 'tools'\"",
+    "[Environment]::CurrentDirectory = 'a'; Set-Content -Path 'FileSystem::x' -Value x",
+    // 名前で指す反射・設定のメソッドを直接呼ぶ形・COM の同じ名前のプロパティ（値を読むだけと分かる形でない CurrentDirectory）。
+    "[Environment].GetProperty('CurrentDirectory').SetValue($null, 'C:\\w\\tools')", "$p = [Environment].GetProperty(\"CurrentDirectory\"); $p.SetValue($null, 'x')", "[Environment].GetMethod('set_CurrentDirectory').Invoke($null, @('x'))",
+    "[Environment].InvokeMember('CurrentDirectory', 'SetProperty', $null, $null, @('x'))", "[Environment]::set_CurrentDirectory('x')", "(New-Object -ComObject WScript.Shell).CurrentDirectory = 'x'", "[Environment]:: CurrentDirectory = 'x'",
+    // 止める側に倒して「ある」と読む形: 同じ名前の変数への代入、文字列の中のこの語、:: の後ろに引用符・空白を挟んで読む形。
+    "$CurrentDirectory = 'x'", "Write-Output 'CurrentDirectory'", "[Environment]::'CurrentDirectory'", '[Environment]:: CurrentDirectory']) {
+    assert.equal(movesProcessDirectory(text), true, JSON.stringify(text));
+  }
+  // 当たらない形: 値を読むだけ（::CurrentDirectory の後ろが代入でない形と、GetCurrentDirectory・get_CurrentDirectory）・比べるだけ・この語が無い。
+  for (const text of ['[Environment]::CurrentDirectory', '$d = [Environment]::CurrentDirectory', '$d = [Environment]::CurrentDirectory; $x = 1', "if ([Environment]::CurrentDirectory -eq 'C:\\w') { }",
+    "[Environment]::CurrentDirectory == 'x'", 'Write-Output ([Environment]::CurrentDirectory)', "[Environment]::CurrentDirectory -replace 'a', 'b'", '[IO.Directory]::GetCurrentDirectory()',
+    '[Environment]::CurrentDirectory.Length', "$a = [Environment]::CurrentDirectory + '\\x'", '$e = [Environment]; $e::CurrentDirectory', '[System.IO.Directory]::GetCurrentDirectory().Length', '[Environment]::get_CurrentDirectory()',
+    '[environment]::currentdirectory | Write-Output', '[io.directory]::getcurrentdirectory()',
+    "Set-Location tools; Set-Content a.txt x", "$CurrentDir = 'x'", 'npm test', '', undefined, null]) {
+    assert.equal(movesProcessDirectory(text), false, JSON.stringify(text));
+  }
+  // 相対の provider の表記（表記を重ねた形は、最後の表記の後ろで見る。ドライブだけの C:名前・点で始まる C:.\名前・区切り 1 つで始まる \名前 も相対）。
+  for (const text of ["Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x", 'FileSystem::tools\\x', 'filesystem::..\\x', 'Microsoft.PowerShell.Core\\FileSystem::x', "'x' > FileSystem::out.txt", '${FileSystem::a.txt} = 1',
+    'FileSystem::FileSystem::x', 'FileSystem::Microsoft.PowerShell.Core\\FileSystem::x', 'FileSystem::C:x', 'FileSystem::C:.\\x', 'FileSystem::\\x', 'FileSystem::/x', 'FileSystem::.', "'FileSystem::'",
+    "Set-Content 'FileSystem::C:\\w\\a.txt' x; Set-Content 'FileSystem::b.txt' x"]) {
+    assert.equal(namesRelativeProvider(text), true, JSON.stringify(text));
+  }
+  // 絶対（ドライブからのパス・区切り 2 つで始まるパス。引用符を挟んだ形も）と、この表記が無い形。
+  for (const text of ["Set-Content -Path 'FileSystem::C:\\w\\tools\\x' -Value x", 'FileSystem::c:/w/x', 'FileSystem::\\\\server\\share\\x', 'FileSystem:://server/share/x', 'FileSystem::\\\\?\\C:\\w\\x',
+    'FileSystem::FileSystem::C:\\w\\x', 'Microsoft.PowerShell.Core\\FileSystem::FileSystem::C:\\w\\x', 'FileSystem::"C:\\w\\x"', "Set-Content -Path tools\\x -Value x", 'FileSystem:x', 'Variable::x', '', undefined, null]) {
+    assert.equal(namesRelativeProvider(text), false, JSON.stringify(text));
+  }
+  // 長い入力でも、長さに比例する時間で終わる（20 万字）。
+  for (const unit of ['CurrentDirectory ', 'CurrentDirectory"\'`) ', 'SetCurrentDirector', 'FileSystem::', 'FileSystem::"\'`', 'Microsoft.PowerShell.Core\\FileSystem::', 'CurrentDirectory - ',
+    '::CurrentDirectory ', '::CurrentDirectory"\'`) ', '::CurrentDirectory - ', 'GetCurrentDirectory() ', 'Get_CurrentDirectory"\'`)\t', '::CurrentDirector', '::CurrentDirectory==']) {
+    const text = unit.repeat(Math.ceil(200000 / unit.length)).slice(0, 200000);
+    const best = cpuMs(() => { movesProcessDirectory(text); namesRelativeProvider(text); }, 400);
+    assert.ok(best < 400, `${JSON.stringify(unit)}: CPU 時間 ${best.toFixed(0)} ms`);
+  }
 });

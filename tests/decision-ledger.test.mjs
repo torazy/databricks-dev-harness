@@ -1,5 +1,6 @@
 // 判断の台帳（会話で決まったことの記録）の試験。台帳・CLI・人の言葉の照合の失敗・置き換え・候補の片付け・開始時の文の中身と上限・compact の印。
 // すべて一時フォルダーに作った案件の形の中で動かし、会話の記録は合成した fixture だけを使う（本物の会話の記録は読まない）。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';

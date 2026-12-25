@@ -180,3 +180,42 @@ test("doctor AC-2: 新しい検査は CLI を呼ばず、外部コマンドは�
   const databricksCalls = fake.calls.filter((call) => call.command === "databricks").map((call) => call.args.slice(0, 2).join(" "));
   assert.deepEqual(databricksCalls, ["-v", "auth profiles"]);
 });
+
+// cmd.exe を通る入口の PC の知らせ（要件 2026-12-17 の受入条件 9）。入口の PC かは、調べる関数を差し替えて渡す（実際の PATH・Volta に頼らない）。
+test("doctor: cmd.exe を通る入口の PC の時だけ知らせを出し、検査の数も終了コードも変えない", async (t) => {
+  const { root, home } = await fixture(t);
+  const lines = [];
+  console.log.mock.mockImplementation((line) => { lines.push(String(line)); });
+  const run = async (cmdEntry, options = {}) => {
+    const previous = process.exitCode;
+    process.exitCode = undefined;
+    lines.length = 0;
+    try {
+      const report = await doctorDatabricks(root, options, { ...runner(), home, env: {}, cmdEntry });
+      return { report, exitCode: process.exitCode, text: lines.join("\n") };
+    } finally { process.exitCode = previous; }
+  };
+  const execPath = "C:\\Program Files\\nodejs\\node.exe";
+  const real = await run(() => ({ entry: false, reason: "same-file", found: execPath, execPath }));
+  const entry = await run(() => ({ entry: true, reason: "volta-variable", found: null, execPath }));
+  assert.equal(real.report.notices, undefined, "実体の PC では知らせが無い");
+  assert.doesNotMatch(real.text, /cmd-entry/);
+  assert.deepEqual(entry.report.notices.map((item) => item.id), ["cmd-entry"]);
+  const detail = entry.report.notices[0].detail;
+  assert.match(detail, /cmd\.exe を通る入口/);
+  assert.match(detail, /止め/);
+  assert.ok(detail.includes(execPath), "実体の node の場所");
+  assert.match(detail, /Volta などはそのまま使い続けて構いません/);
+  assert.match(entry.text, /^NOTE  cmd-entry: /m);
+  // 検査の一覧・数・終了コードは同じ（知らせは pass・warn・fail に数えない）。
+  assert.deepEqual(entry.report.checks, real.report.checks);
+  assert.deepEqual(entry.report.summary, real.report.summary);
+  assert.equal(entry.exitCode, real.exitCode);
+  // --strict でも、知らせだけでは終了コードが変わらない。調べる関数が例外を出しても doctor は落ちない。
+  const strictReal = await run(() => ({ entry: false, execPath }), { strict: true });
+  const strictEntry = await run(() => ({ entry: true, execPath }), { strict: true });
+  assert.equal(strictEntry.exitCode, strictReal.exitCode);
+  const broken = await run(() => { throw new Error("x"); });
+  assert.equal(broken.report.notices, undefined);
+  assert.deepEqual(broken.report.checks, real.report.checks);
+});

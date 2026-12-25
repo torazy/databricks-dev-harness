@@ -6,15 +6,16 @@
 //    3件を超える変更は、開いている作業記録があればその作業記録への checkpoint を（log では済まない）、
 //    作業記録が無ければ作業メモ（log）を1回求める。案件がGitのリポジトリなら、応答の最初の時点の差分を基準にして、
 //    シェルでの改名・移動・一括置換もGitの差分から数える。
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { assertNoSecrets, atomicWrite, cleanInline, exists, pathInside, repoRelative, sha256, withWaitingLock, writeJson } from './shared.mjs';
 import { sessionRecords } from './session-state.mjs';
 import { languageProfile, lastAssistantText } from './language-guard.mjs';
-import { cdArguments, cdTarget, cygdrivePath, detachedOuterPlaces, parentScope, parseCommands, pathShell, pipelineWriteTargets, shellPath, shellPaths, stripLongPath } from './shell-parse.mjs';
+import { cdArguments, cdTarget, cygdrivePath, detachedOuterPlaces, movesProcessDirectory, parentScope, parseReadings, pathShell, pipelineWriteTargets, respelledPaths, shellPath, shellPaths, stripLongPath } from './shell-parse.mjs';
 import { NOT_WRAPPERS, harnessCli } from './command-policy.mjs';
 import { harnessManagedPath } from './distribution.mjs';
 import { frozenVerdictArtifacts } from './verdict.mjs';
@@ -156,34 +157,186 @@ const fold = process.platform === 'win32' ? text => text.toLowerCase() : text =>
 const within = (path, base) => fold(path).startsWith(fold(base.endsWith(sep) ? base : base + sep));
 const slash = path => path.replaceAll('\\', '/');
 // ~・$HOME・$env:USERPROFILE・%USERPROFILE%・$PWD などを展開し、引用符と長いパスの接頭辞（\\?\・\\.\・//?/・//./。shell-parse の stripLongPath）を外す。
-// Windows は名前の末尾の空白と点を無視する（harness /router.json・harness./router.json は harness/router.json）ので、どの OS でも外して同じ場所とみなす（. と .. は変えない）。
-function expandPath(value) {
+function expandHead(value) {
   const home = homedir();
   return stripLongPath(String(value).trim().replace(/^["']+|["']+$/g, ''))
     .replace(/^(?:~|\$HOME|\$\{HOME\}|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%)(?=$|[\\/])/i, home)
-    .replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|%CD%)(?=$|[\\/])/i, '.')
-    .replace(/(?<=[^\\/.])[ .]+(?=[\\/]|$)/g, '');
+    .replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|%CD%)(?=$|[\\/])/i, '.');
 }
-// 実体のpath（8.3形式の短い名前・ジャンクション・シンボリックリンクを解決）。まだ無い部分はそのまま付け足す。
-function realPath(absolute) {
+// Windows は名前の末尾の空白と点を無視する（harness /router.json・harness./router.json は harness/router.json）ので、どの OS でも外して同じ場所とみなす（. と .. は変えない）。
+const trimNames = path => path.replace(/(?<=[^\\/.])[ .]+(?=[\\/]|$)/g, '');
+// Windows（NTFS）は、名前の最初の : より後ろをストリームの指定として読む（CLAUDE.local.md::$DATA は CLAUDE.local.md の本体、
+// .harness::$INDEX_ALLOCATION・.harness:$I30:$INDEX_ALLOCATION は .harness のフォルダー、AGENTS.md:foo は AGENTS.md の名前付きのストリーム）。
+// まだ無い名前は実体の path に直せない（realpath が失敗する）ので、先頭のドライブ（X:。ドライブ相対の C:AGENTS.md を含む）を除くパスの各部分について、
+// 最初の : より後ろを落とす。: で始まる部分は、その場所のフォルダー自身（.）と読む。win32 以外では変えない（POSIX の a:b は普通の名前）。
+const STREAM_NAMES = process.platform === 'win32';
+function dropStreams(path) {
+  if (!STREAM_NAMES) return path;
+  const drive = /^[A-Za-z]:/.test(path) ? 2 : 0;
+  if (path.indexOf(':', drive) < 0) return path;
+  return path.slice(0, drive) + path.slice(drive).replace(/[^\\/]+/g, (part) => {
+    const at = part.indexOf(':');
+    return at < 0 ? part : at === 0 ? '.' : part.slice(0, at);
+  });
+}
+// パスの文字列の読み方。
+// - expandWritten: 書かれたままの読み方（ストリームの指定を落とさない。今までの読み方）。
+// - pathReadings: 判定に使う読み方の全部。書かれたままの読み方が先頭で、ストリームの指定を落とした読み方（実体の名前）が違う時だけ後ろに足す。
+//   書込み先・cd の行き先・git -C の場所は、どの読み方でも判定し、どれかが止めるなら止める（今 deny の入力が緩くならないことを作りで保つ）。
+//   同じ場所を指す別の書き方を足す時（シェルごとの表記など）は、ここに読み方を足す。
+// - 前置きの \??\（NT の名前の書き方。bash のリダイレクト・cp・cmd・.NET はこの形でも同じファイルを開く）は \\?\ と同じ場所を指すので、
+//   \\?\ に置き換えた読み方（後ろが X: ならドライブからのパス、UNC\ なら UNC、それ以外は \\?\ の時と同じ扱い。ストリームの指定を落とした読み方を含む）を
+//   後ろに足す。書かれたままの読み方は先頭に残す（編集の道具の \??\… は、書かれたままの読み方が案件の外なので deny のまま）。
+//   PowerShell・cmd の語は先に \ を / にそろえてから来るので、区切りは \ と / のどちらでも読む（長いパスの前置きの //?/ と同じ）。
+// - 先頭のドライブ（X:）の直後が点（と空白）だけの部分（C:.\tools・C:..\x）は、そのドライブの今の場所からの相対パス（ドライブ相対）。
+//   trimNames は : の直後の点も「名前の末尾の点」として落とし、ドライブの根からのパス（C:\tools）と読む。この読み方は残し、
+//   点を落とさない読み方（ドライブの 2 字の後ろだけに trimNames をかける。ストリームの指定を落とした読み方も）を、違う時だけ後ろに足す。
+//   実体の読み方（最後の読み方。locate が使う）は、ドライブ相対の読み方になる。
+const expandWritten = value => trimNames(expandHead(value));
+const NT_PREFIX = /^[\\/]\?\?[\\/]/;
+const DRIVE_DOTS = /^[A-Za-z]:[ .]/;
+const trimAfterDrive = path => path.slice(0, 2) + trimNames(path.slice(2));
+function pathReadings(value) {
+  const head = expandHead(value), written = trimNames(head), dropped = trimNames(dropStreams(head));
+  const readings = dropped === written ? [written] : [written, dropped];
+  if (DRIVE_DOTS.test(head)) for (const each of [trimAfterDrive(head), trimAfterDrive(dropStreams(head))]) if (!readings.includes(each)) readings.push(each);
+  if (NT_PREFIX.test(head)) for (const each of pathReadings('\\\\?\\' + head.slice(4))) if (!readings.includes(each)) readings.push(each);
+  return readings;
+}
+// 読み方のどれかが相対パスか（ドライブ相対の C:.\x は、書かれたままの読み方ではドライブの根からの絶対パスで、点を落とさない読み方では相対パス）。
+const relativeReading = path => pathReadings(path).some(text => !isAbsolute(text));
+
+// ---- 実体の場所 ----
+// 実在する最も深い祖先の実体のpath（real。8.3形式の短い名前・ジャンクション・シンボリックリンクを解決）と、その先のまだ無い名前の並び（rest）。
+// どの祖先も解けなければ null。
+function walkUp(absolute) {
   const rest = [];
   for (let current = absolute; ;) {
-    try { return join(realpathSync.native(current), ...rest.reverse()); }
+    try { return { real: realpathSync.native(current), rest: rest.reverse() }; }
     catch {
       const parent = dirname(current);
-      if (parent === current) return absolute;
+      if (parent === current) return null;
       rest.push(basename(current));
       current = parent;
     }
   }
 }
-// 書込み先の場所。absolute は実体のpath、name はリポジトリ内なら相対path（外ならnull）。
-function locate(root, base, value) {
-  const absolute = realPath(resolve(base ?? root, expandPath(value)));
-  const realRoot = realPath(resolve(root));
-  const name = within(absolute, realRoot) ? slash(absolute.slice(realRoot.length).replace(/^[\\/]+/, '')) : null;
-  return { absolute, name };
+// walkUp と同じ結果。parents（親のフォルダー → その walkUp の結果）があれば、同じフォルダーの下の書込み先で親を辿り直さない
+// （realpath は 1 回が重く、書込み先の数に比例する時間のほとんどを占める）。
+function resolveExisting(absolute, parents) {
+  if (!parents) return walkUp(absolute);
+  try { return { real: realpathSync.native(absolute), rest: [] }; } catch { /* 無い・辿れない。親から辿る */ }
+  const parent = dirname(absolute);
+  if (parent === absolute) return null;
+  if (!parents.has(parent)) parents.set(parent, walkUp(parent));
+  const above = parents.get(parent);
+  return above && { real: above.real, rest: [...above.rest, basename(absolute)] };
 }
+// 実体のpath。まだ無い部分はそのまま付け足す（どの祖先も解けなければ元のまま）。行き先の無いリンクは辿らない（今までの読み方）。
+function realPath(absolute) {
+  const found = walkUp(absolute);
+  return found ? join(found.real, ...found.rest) : absolute;
+}
+// リンク（symlink・junction。lstat がリンクと答える物）の行き先。リンクでない・無い時は null、行き先を読めない時は UNREADABLE_LINK。
+const UNREADABLE_LINK = Symbol('unreadable-link');
+function linkTarget(path, links) {
+  if (links?.has(path)) return links.get(path);
+  let target = null;
+  try {
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      try { target = readlinkSync(path); } catch { target = UNREADABLE_LINK; }
+    }
+  } catch { target = null; }
+  links?.set(path, target);
+  return target;
+}
+// 行き先の無いリンクを辿る回数の上限。超えたら場所を判定できないものとして止める（リンクの輪を含む）。
+const LINK_HOPS = 16;
+// 実体の場所。realpath は行き先の無いリンク（まだ無い .vscode へ向けた junction、まだ無い AGENTS.local.md へ向けた symlink）で失敗し、
+// リンクの名前のままになる。解けなかった最初の名前がリンクなら行き先を読み、その場所から解き直す（行き先がさらにリンクなら LINK_HOPS 回まで）。
+// - plain: 今までの読み方（行き先の無いリンクを辿らない。realPath と同じ）。
+// - absolute: 行き先の無いリンクを辿った先（辿る物が無ければ plain と同じ）。exists はそこに物が実在するか。
+// - unresolved: 辿りきれなかった（上限を超えた・輪になっている・行き先を読めない）。absolute は辿るのをやめた場所。
+// 同じ場所に戻った時（リンクの輪）は、上限まで回さずに辿りきれないものとする（同じ場所からは同じ辿り方になるので、上限まで回しても結果は同じ。
+// 輪になった junction は realpath の失敗が 1 回数十ミリ秒かかり、上限まで回すと 1 件で 1 秒を超える）。
+function realPlace(absolute, memo) {
+  let current = absolute, plain = null, visited = null;
+  for (let hop = 0; ; hop += 1) {
+    const found = resolveExisting(current, memo?.parents);
+    const here = found ? join(found.real, ...found.rest) : current;
+    plain ??= here;
+    if (!found?.rest.length) return { absolute: here, plain, unresolved: false, exists: Boolean(found) };
+    const target = linkTarget(join(found.real, found.rest[0]), memo?.links);
+    if (target === null) return { absolute: here, plain, unresolved: false, exists: false };
+    if (target === UNREADABLE_LINK || hop >= LINK_HOPS || visited?.has(fold(here))) return { absolute: here, plain, unresolved: true, exists: false };
+    (visited ??= new Set()).add(fold(here));
+    // 相対の行き先は、リンクのあるフォルダー（実体）から読む。
+    current = resolve(found.real, target, ...found.rest.slice(1));
+  }
+}
+// 1 回の判定の中で調べた場所の覚え（書込み先の場所・親のフォルダーの実体・リンクの行き先・根の実体）。
+// hook の判定（hook-policy.mjs の policyJudgment）は全体をこの中で走らせ、管理ファイルの判定・要件の承認の前の確認・重なりの確認・
+// loop の保護・hardlink の確認が、同じ書込み先を 1 度だけ調べる。外から直接呼ばれた関数は、その呼び出しの中だけで覚える。
+// 覚えは判定をまたいで残さない（判定の間にファイルの置き方が変わっても、古い場所で判定しない）。
+const placeMemo = new AsyncLocalStorage();
+export function withPlaceMemo(action) {
+  return placeMemo.getStore() ? action() : placeMemo.run({ places: new Map(), parents: new Map(), links: new Map(), roots: new Map() }, action);
+}
+function realRootOf(root, memo) {
+  if (memo?.roots.has(root)) return memo.roots.get(root);
+  const real = realPath(resolve(root));
+  memo?.roots.set(root, real);
+  return real;
+}
+// 書込み先の場所の読み方。1 つの読み方は { absolute: 実体のpath, name: リポジトリ内なら相対path（外なら null）, unresolved, exists }。
+// - all: 判定に使う読み方の全部。今までの読み方（書かれたまま・行き先の無いリンクを辿らない）が先頭で、ストリームの指定を落とした読み方と、
+//   行き先の無いリンクを辿った読み方が違う時だけ後ろに足す。どれかが止めるなら止める（今 deny の入力が緩くならないことを作りで保つ）。
+// - primary: 実体の読み方（ストリームの指定を落とし、行き先の無いリンクを辿った先）。製品の変更の名前（productChangeNames）の先頭に使う
+//   （変更の数え方は、同じ場所だけを調べる下の locate を使う）。
+const nameIn = (absolute, realRoot) => within(absolute, realRoot) ? slash(absolute.slice(realRoot.length).replace(/^[\\/]+/, '')) : null;
+function placesOf(root, base, value) {
+  const memo = placeMemo.getStore(), from = base ?? root, key = `${root}\u0000${from}\u0000${value}`;
+  const known = memo?.places.get(key);
+  if (known) return known;
+  const realRoot = realRootOf(root, memo), all = [], seen = new Map();
+  let primary = null;
+  for (const text of pathReadings(value)) {
+    const found = realPlace(resolve(from, text), memo);
+    for (const [absolute, followed] of [[found.plain, false], [found.absolute, true]]) {
+      let place = seen.get(fold(absolute));
+      if (!place) {
+        place = { absolute, name: nameIn(absolute, realRoot), unresolved: false, exists: false };
+        seen.set(fold(absolute), place);
+        all.push(place);
+      }
+      if (followed) { place.unresolved ||= found.unresolved; place.exists ||= found.exists; }
+      primary = place;
+    }
+  }
+  const places = { primary, all };
+  memo?.places.set(key, places);
+  return places;
+}
+// 書込み先の実体の場所（placesOf の primary と同じ場所。absolute と name だけ）。変更の数え方・一覧の下の決まった場所など、止める判定でない所で使う
+// （実体の読み方だけを調べる。書込み先の数に比例する記録の補助で、読み方の数だけ場所を調べない）。
+function locate(root, base, value) {
+  const memo = placeMemo.getStore();
+  const { absolute } = realPlace(resolve(base ?? root, pathReadings(value).at(-1)), memo);
+  return { absolute, name: nameIn(absolute, realRootOf(root, memo)) };
+}
+// 実在の通常のファイルで、名前が 2 つ以上ある（hardlink）か。別の名前から同じ中身を指すので、書き換わる場所（ほかの名前）を判定できない。
+// hardlink は realpath で直らない。場所ごとに 1 度だけ調べる。
+function hardlinked(place) {
+  if (place.linked === undefined) {
+    place.linked = false;
+    if (place.exists) {
+      try { const info = statSync(place.absolute); place.linked = info.isFile() && info.nlink > 1; } catch { /* 調べる間に消えた物は数えない */ }
+    }
+  }
+  return place.linked;
+}
+// リンクの行き先を辿りきれない書込み先を止める理由。
+const unresolvedLinkReason = target => `書込み先（${target}）のリンクの行き先を辿りきれない（リンクが輪になっている、${LINK_HOPS} 回を超えて続く、または行き先を読めない）ため、書き込まれる場所を判定できず止めました。リンクを通らない実体のパスで指定してください。`;
 // プロジェクトの外でも編集してよい場所: 一時フォルダーと、エージェントの記憶・計画の保存先（設定・hook・指示のファイルは含まない）。
 // 実体のpathを求めた置き場所は、ホームと一時フォルダーが同じ間は覚えておく（一覧の中のファイルを 1 つずつ確かめる時に何度も解決しない）。
 let homePlaces = null;
@@ -243,39 +396,109 @@ function frozenChecker(root) {
 }
 
 // 製品の編集として拒否すべきならその理由（日本語）を返す。拒否しないならnull。
+// 書き込み先は読み方の全部（placesOf の all）で判定し、どれかが止めるなら止める。
+// 場所の覚え（withPlaceMemo）は hook の判定の全体が持つ（ここでは包まない。直接呼ばれた時は書き込み先ごとに調べる）。
 export async function productEditDenial(root, tool, targets, input = {}) {
   const frozen = frozenChecker(root); // 読むのは最初に必要になった時だけ
   if (!EDIT_TOOL.test(tool) || !await isProduct(root)) return null;
   for (const target of targets) {
-    const { absolute, name } = locate(root, cwdOf(root, input), target);
-    if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return SETTINGS_REASON;
-    if (name === null) {
-      if (allowedOutside(absolute)) continue;
-      return `プロジェクトの外のファイル（${target}）は、このプロジェクトの作業では編集しません。一時ファイルはOSの一時フォルダーを使い、ほかの場所の変更が必要なら利用者に確認してください。`;
+    for (const { absolute, name, unresolved } of placesOf(root, cwdOf(root, input), target).all) {
+      if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return SETTINGS_REASON;
+      // リンクの行き先を辿りきれない書き込み先は、プロジェクトの外と同じく止める（一時フォルダーの中でも、行き先が分からないので通さない）。
+      if (unresolved) return unresolvedLinkReason(target);
+      if (name === null) {
+        if (allowedOutside(absolute)) continue;
+        return `プロジェクトの外のファイル（${target}）は、このプロジェクトの作業では編集しません。一時ファイルはOSの一時フォルダーを使い、ほかの場所の変更が必要なら利用者に確認してください。`;
+      }
+      if (protectedPath(name)) return protectedReason(name);
+      const reason = await frozen.path(name);
+      if (reason) return reason;
     }
-    if (protectedPath(name)) return protectedReason(name);
-    const reason = await frozen.path(name);
-    if (reason) return reason;
   }
   return null;
 }
 
 // 編集ツールの書き込み先のうち、製品の変更に当たるもの（案件の中で docs/・work/ の外。trackEdits の数え方と同じ）の相対path。
 // 案件の外（一時フォルダーなど）は含めない。編集ツールでない・案件でない時は空（判定は productEditDenial と trackEdits のまま）。
-// 要件の承認の前の製品の編集の確認（hook-policy.mjs）が、工程を読む前に書き込み先を分けるために使う。
+// 要件の承認の前の製品の編集の確認と、別の会話の編集との重なりの確認（hook-policy.mjs）が、工程・台帳を読む前に書き込み先を分けるために使う。
+// 書き込み先ごとに、実体の名前（ストリームの指定を落とし、行き先の無いリンクを辿った先。src/app.ts::$DATA は src/app.ts）を先頭に、
+// ほかの読み方の名前（今までの読み方）も返す。どの読み方かで製品の変更なら確認の対象にする（今 ask の入力が緩くならない）。
 export async function productChangeNames(root, tool, targets, input = {}) {
   if (!EDIT_TOOL.test(tool) || !targets.length || !await isProduct(root)) return [];
-  const names = [];
-  for (const target of targets) {
-    const { name } = locate(root, cwdOf(root, input), target);
-    if (name && !RECORD_AREA.test(name)) names.push(name);
-  }
-  return names;
+  return withPlaceMemo(() => {
+    const names = [];
+    for (const target of targets) {
+      const { primary, all } = placesOf(root, cwdOf(root, input), target), own = new Set();
+      for (const { name } of [primary, ...all]) {
+        if (!name || RECORD_AREA.test(name) || own.has(name)) continue;
+        own.add(name);
+        names.push(name);
+      }
+    }
+    return names;
+  });
+}
+
+// 編集ツールの書き込み先のうち、実在の通常のファイルで名前が 2 つ以上ある（hardlink）最初の物（書かれた文字列）。無ければ null。
+// 別の名前から同じ中身を指すので、書き換わる場所（ほかの名前）が守る場所かを判定できない。hook-policy.mjs が対話では ask、無人では deny にする。
+// 案件だけで見る（管理ファイルの判定と同じ範囲）。場所は問わない（一時フォルダーに作った hardlink 越しでも、案件の中の同じ中身が書き換わる）。
+export async function hardlinkedTarget(root, tool, targets, input = {}) {
+  if (!EDIT_TOOL.test(tool) || !targets.length || !await isProduct(root)) return null;
+  return withPlaceMemo(() => targets.find(target => placesOf(root, cwdOf(root, input), target).all.some(hardlinked)) ?? null);
+}
+export const hardlinkReason = (target, unattended) => `「${target}」は別の名前から同じ中身を指すファイルなので、書き換わる場所を判定できない（hardlink。同じ中身に名前が 2 つ以上ある）ため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。ほかの名前が守る場所（安全装置・エージェントへの指示・設定・承認済みの審判）でないことを確かめてから通すか、写しを作り直して（リンクを切って）から書いてください。`;
+
+// 編集ツールの書き込み先の、根からの相対の名前（実体の場所に直した後。読み方の全部）。根の外の読み方は数えない。
+// 自律ループの保護（hook-policy.mjs）が、書かれた文字列に加えてこの名前でも保護対象を見る（短い名前・ストリームの指定・./ などの別の書き方）。
+// 案件でない根（ハーネス本体など）でも使う。unresolved: リンクの行き先を辿りきれない書き込み先がある（場所を判定できない）。
+export function editTargetNames(root, targets, input = {}) {
+  return withPlaceMemo(() => {
+    const names = new Set();
+    let unresolved = false;
+    for (const target of targets) {
+      for (const place of placesOf(root, cwdOf(root, input), target).all) {
+        if (place.unresolved) unresolved = true;
+        if (place.name !== null) names.add(place.name);
+      }
+    }
+    return { names: [...names], unresolved };
+  });
 }
 
 // ---- シェルの書込み先の推定 ----
 const verbOf = token => token.replace(/^[&.]$/, '').replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
-const WRITE_VERB = /^(?:cp|copy|copy-item|cpi|tee|tee-object|out-file|set-content|sc|add-content|ac|new-item|ni|clear-content|clc|mv|move|move-item|mi|rm|del|erase|rd|rmdir|remove-item|ri|unlink|rename|ren|rename-item|rni|truncate|touch|ln|install|rsync|xcopy|robocopy|mklink|tar|unzip|expand-archive|compress-archive|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|dd|sed|perl|git)$/;
+const WRITE_VERB = /^(?:cp|copy|copy-item|cpi|tee|tee-object|out-file|set-content|sc|add-content|ac|new-item|ni|clear-content|clc|mv|move|move-item|mi|rm|del|erase|rd|rmdir|remove-item|ri|unlink|rename|ren|rename-item|rni|truncate|touch|ln|link|install|rsync|xcopy|robocopy|mklink|fsutil|tar|unzip|expand-archive|compress-archive|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|dd|sed|perl|git)$/;
+// 前置き・ランナーの引数の中から取り出さない書込みのコマンドの名前（readingTargets の wrapped）。パッケージの導入・結び付けの下位コマンド
+// （npm install harness・pip install tools、npm link・yarn link・pnpm link・bun link・brew link・ip link）は、ファイルを写す install・hardlink を作る link として読まない。
+const NOT_WRAPPED_VERBS = new Set(['install', 'link']);
+// hardlink（同じ中身を指す別の名前）を作る形。作った後は、別の名前への書き込みで元の中身が書き換わるので、元（写す元）も確かめる（守る場所なら止める）。
+// - ln は、-s・--symbolic が無い時（-sf のように束ねた形と、--sy からの略した形を含む）。
+// - cp は、-l・--link がある時（-al のように束ねた形と、略した形を含む）。PowerShell の cp・copy は Copy-Item の別名
+//   （-l は -LiteralPath の略で、ただの写し）なので数えない。
+// - fsutil hardlink create <新しい名前> <元>（下の targetsOf）。
+// - link <元> <新しい名前>（coreutils。下の targetsOf）。
+// - New-Item -ItemType HardLink … -Value <元>（下の newItemLinkSources）。
+// 束ねた短い旗は、値を取る旗（-S 接尾辞・-t フォルダー）より前の文字だけを旗として読む（-Ssuffix・-tsrc の s・l は値の一部で、旗ではない）。
+// どれも Git Bash の bash 5.2 と Windows PowerShell 5.1 で、一時フォルダーの守らない名前どうしで確かめた（2026-12-18。cp -lp・-li・-lP・--li、ln -Li、link、
+// New-Item の -ItemType・-Type・-it と -Value・-Target・-va、-名前:値 の形は、どれも名前を 1 つ増やした）。
+const LN_SYMBOLIC = /^(?:-[A-RT-Za-su-z]*s|--sy(?:m(?:b(?:o(?:l(?:i(?:c)?)?)?)?)?)?$)/;
+const CP_LINK = /^(?:-[A-RT-Za-su-z]*l|--l(?:i(?:n(?:k)?)?)?$)/;
+// New-Item（別名 ni）が hardlink を作る形の元。-ItemType（別名 -Type）の値が HardLink の時の、-Value（別名 -Target）の値。
+// 名前は、ほかと区別できる 2 文字からの略（-it・-ty・-va・-ta）と、-名前:値 の形も読む。hardlink を作る形でなければ空。
+const NEW_ITEM_KIND = ['itemtype', 'type'], NEW_ITEM_SOURCE = ['value', 'target'];
+function newItemLinkSources(args) {
+  const sources = [];
+  let hard = false;
+  for (let cursor = 0; cursor < args.length; cursor += 1) {
+    const match = /^-([A-Za-z]{2,})(?::(.*))?$/s.exec(args[cursor]);
+    if (!match) continue;
+    const name = match[1].toLowerCase(), value = match[2] !== undefined ? match[2] : args[cursor + 1];
+    if (value === undefined || value === '') continue;
+    if (NEW_ITEM_KIND.some(full => full.startsWith(name))) { if (/^["']*hardlink["']*$/i.test(value)) hard = true; }
+    else if (NEW_ITEM_SOURCE.some(full => full.startsWith(name))) sources.push(value.replace(/^["']+|["']+$/g, ''));
+  }
+  return hard ? sources : [];
+}
 // 値を取るPowerShellの引数（名前と、省略できる最短の長さ）。
 const PS_VALUED = [['destination', 3], ['destinationpath', 3], ['path', 3], ['literalpath', 2], ['lp', 2], ['pspath', 3], ['filepath', 3], ['target', 3], ['outfile', 3], ['name', 2], ['value', 3], ['itemtype', 3], ['encoding', 3], ['erroraction', 3], ['include', 3], ['exclude', 3], ['filter', 3]];
 // パスを取るPowerShellの引数（-名前:値 の名前の前方一致を、この順で正式な名前にそろえる）。
@@ -306,7 +529,8 @@ function splitList(value) {
   return parts.filter(Boolean);
 }
 // 写し先が既にフォルダーとしてある時は、名前に点があってもフォルダーとして扱う（apps/web.v2、案件のフォルダーが sales.app など）。
-const existingDirectory = (base, destination) => { try { return base !== null && statSync(resolve(base, expandPath(destination))).isDirectory(); } catch { return false; } };
+const isFolder = path => { try { return statSync(path).isDirectory(); } catch { return false; } };
+const existingDirectory = (base, destination) => base !== null && pathReadings(destination).some(text => isFolder(resolve(base, text)));
 function placed(destinations, sources, slashMeansContents = false, base = null) {
   const found = [...destinations], list = sources.flatMap(splitList);
   for (const directory of destinations) {
@@ -327,9 +551,76 @@ function placed(destinations, sources, slashMeansContents = false, base = null) 
 // platform: OS の種類（win32 の bash の /c/… を C:/… と読む）。/cygdrive/x/… を含む時は、読み替えた読み方と書いたままの読み方
 // （読み替える前と同じ読み方。読み替える前の判定を弱めないために残す。Git Bash の実際の / は Git の導入先で、その読み替えは別に行う）の書込み先の和を返す
 // （shell-parse の shellPaths。後の shellTargets が重複を除く）。
-function commandTargets(program, rawArgs, base, shell = 'bash', platform = process.platform) {
+// 引数に、同じ場所を指す別の書き方（PowerShell の provider の表記、bash の ~+・/proc/self/cwd・/proc/self/root・/proc/cygdrive。shell-parse の
+// respelledPaths）がある時は、読み替えた引数での書込み先も足す（書かれたままの読み方の書込み先は残す。後の shellTargets が重複を除く）。
+// everyPlace が偽の時（場所の候補の 2 つ目から）は、読み替えた読み方のうち、場所によらない書込み先（fixedPath）を足さない（1 つ目の候補で足してある）。
+// 読み替えた読み方が 2 つある引数（provider の表記を重ねた形。表記を 1 つ外した読み方と、全部外した読み方）がある時は、どちらの引数でも求める（respelledReadings）。
+function commandTargets(program, rawArgs, base, shell = 'bash', platform = process.platform, everyPlace = true) {
   const found = commandTargetsAs(program, rawArgs, base, shell, platform);
-  return rawArgs.some(value => cygdrivePath(value, pathShell(program, shell), platform)) ? [...found, ...commandTargetsAs(program, rawArgs, base, shell, null)] : found;
+  if (rawArgs.some(value => cygdrivePath(value, pathShell(program, shell), platform))) found.push(...commandTargetsAs(program, rawArgs, base, shell, null));
+  if (!WRITE_VERB.test(program)) return found;
+  for (const respelled of respelledReadings(rawArgs, pathShell(program, shell), platform)) {
+    for (const target of commandTargetsAs(program, respelled.args, base, shell, platform)) if (everyPlace || !fixedPath(target.path)) found.push(target);
+  }
+  return found;
+}
+// どの場所から読んでも同じ場所を指すパスか（ドライブからの絶対パスと、サーバーと共有の名前まである UNC。win32 以外は / で始まるパス）。
+// 読み方の全部（pathReadings）が同じ頭を持ち、node の resolve が読む場所（base）に関係なく同じ場所にする形だけを数える。
+// win32 の区切り 1 つで始まるパス（\x）と共有の名前の無い \\x（どちらも今のドライブで決まる）、ドライブだけのパス（C:x）、\??\ と \\?\・\\.\ の残りは数えない
+// （数えない形は、今までどおり場所の候補ごとに調べる）。
+const fixedPath = path => {
+  const head = expandHead(path);
+  return process.platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/?.][^\\/]*[\\/]+[^\\/])/.test(head) : head.startsWith('/');
+};
+// 相対の provider の表記（FileSystem::tools\x）は、PowerShell の今の場所ではなく、コマンドを始めた場所から読まれる。今の場所から読む書込み先
+// （上の commandTargets）に加えて、始めた場所（starts）ごとに、その場所からの絶対パスにした引数での書込み先を返す。
+// 絶対パスにした書込み先は場所の候補によらないので、コマンドごとに 1 回だけ求める（base は、ほかの相対の引数を読む場所。その書込み先は commandTargets と重なる）。
+// 始めた場所が分からない時（null）は、場所の分からない書込みとして読む。
+function startTargets(program, rawArgs, base, shell, platform, starts) {
+  if (!starts.length || !WRITE_VERB.test(program)) return [];
+  const argumentShell = pathShell(program, shell);
+  return respelledReadings(rawArgs, argumentShell, platform).flatMap(respelled => !respelled.relative ? [] : starts.flatMap(start => start === null
+    ? commandTargetsAs(program, respelled.args, null, shell, platform)
+    : commandTargetsAs(program, rawArgs.map(token => respellToken(token, argumentShell, platform, start, respelled.level).text), base, shell, platform)));
+}
+// 引数の語の中のパスを読み替える。見るのは、語そのもの、-名前:値・--名前=値・名前=値（dd の of= など）の値、PowerShell の「,」で並べた要素。
+// start: 相対の provider の表記を、この場所からの絶対パスにする（undefined なら相対のまま。今の場所から読む）。
+// level: 読み替えた読み方が 2 つある語（provider の表記を重ねた形）で使う読み方。0 は 1 つ目（表記を 1 つ外した読み方。今までの読み方）、
+// 1 は最後（表記を全部外した読み方）。読み方が 1 つの語は、どちらでも同じ。
+// 返す値: { text: 読み替えた語, changed: 読み替えたか, relative: 相対の provider の表記があったか, deeper: 読み方が 2 つある所があったか }。
+const INLINE_VALUE = /^(--?[\w-]+[=:]|[A-Za-z_]\w*=)(.+)$/s;
+const fromStart = (start, path) => resolve(start, path.replace(/^["']+|["']+$/g, '').replaceAll('\\', '/'));
+function respellToken(token, shell, platform, start, level = 0) {
+  let changed = false, relative = false, deeper = false;
+  const one = value => {
+    const readings = respelledPaths(value, shell, platform);
+    if (!readings.length) return value;
+    if (readings.length > 1) deeper = true;
+    const found = level ? readings.at(-1) : readings[0];
+    changed = true;
+    // bash の読み替えた後の /c/…（/proc/cygdrive/c/…・/proc/self/root/c/…）は、ここでドライブのパスにする（名前=値 の値は、後の shellPath が語の先頭しか見ないため）。
+    if (!found.start) return shell === 'powershell' ? found.path : shellPath(found.path, shell, platform);
+    relative = true;
+    return start === undefined ? found.path : fromStart(start, found.path);
+  };
+  const read = value => shell === 'powershell' && value.includes(',') ? value.split(',').map(one).join(',') : one(value);
+  const inline = INLINE_VALUE.exec(token);
+  const text = inline ? inline[1] + read(inline[2]) : read(token);
+  return { text, changed, relative, deeper };
+}
+// 読み替えた引数の並び（{ args, relative: 相対の provider の表記があるか, deeper, level }）。読み替える所が無ければ null。
+function respelledArguments(rawArgs, shell, platform, level = 0) {
+  // 速い出口: 読み替える書き方の字（provider の ::、bash の ~・proc）が無い。cmd には読み替える書き方が無い。
+  if (shell === 'cmd' || !rawArgs.some(token => shell === 'powershell' ? token.includes('::') : token.includes('~') || token.includes('proc'))) return null;
+  const read = rawArgs.map(token => respellToken(token, shell, platform, undefined, level));
+  return read.some(each => each.changed) ? { args: read.map(each => each.text), relative: read.some(each => each.relative), deeper: read.some(each => each.deeper), level } : null;
+}
+// 読み替えた引数の並びの全部。1 つ目は今までの読み方（respelledArguments の level 0）。読み方が 2 つある語がある時だけ、最後の読み方（level 1）の並びを足す。
+// 読み替える所が無ければ空。
+function respelledReadings(rawArgs, shell, platform) {
+  const first = respelledArguments(rawArgs, shell, platform);
+  if (!first) return [];
+  return first.deeper ? [first, respelledArguments(rawArgs, shell, platform, 1)] : [first];
 }
 // xcopy・robocopy・mklink の切り替え（/y・/e・/d など）。読み替える前の語で判定する（win32 の bash の /y を Y:/ と読まない）。
 const COPY_SWITCH = /^\/[a-z0-9:+-]{1,12}$/i;
@@ -349,12 +640,17 @@ function commandTargetsAs(program, rawArgs, base, shell, platform) {
     tar: ['-C', '--directory', '-f', '--file'], unzip: ['-d'], curl: ['-o', '--output'], wget: ['-O', '--output-document'],
   }[verb] ?? [];
   const named = [], positional = [];
-  let at = base;
+  const at = base;
   if (verb === 'git') {
     // git [-C dir] checkout/restore/rm/mv/clean <path>: 別の版へ戻す・消す。ブランチの切替や apply の中身は判定しない。
-    let cursor = 0;
+    // -C の場所は読み方の全部（pathReadings）を候補にする（普通の書き方は 1 つ）。
+    let cursor = 0, places = [at];
     while (cursor < args.length && args[cursor].startsWith('-')) {
-      if (args[cursor] === '-C' && args[cursor + 1] !== undefined) { at = at === null ? null : resolve(at, expandPath(args[cursor + 1])); cursor += 2; }
+      if (args[cursor] === '-C' && args[cursor + 1] !== undefined) {
+        const texts = pathReadings(args[cursor + 1]);
+        places = [...new Set(places.flatMap(place => place === null ? [null] : texts.map(text => resolve(place, text))))];
+        cursor += 2;
+      }
       else cursor += /^-c$/.test(args[cursor]) ? 2 : 1;
     }
     if (!/^(?:checkout|restore|rm|mv|clean)$/i.test(args[cursor] ?? '')) return [];
@@ -362,9 +658,12 @@ function commandTargetsAs(program, rawArgs, base, shell, platform) {
     // 索引だけを変える操作（restore --staged、rm --cached）は作業中のファイルを書き換えない。
     if (subcommand === 'restore' && rest.includes('--staged') && !rest.some(token => token === '--worktree' || token === '-W')) return [];
     if (subcommand === 'rm' && rest.includes('--cached')) return [];
-    return rest.filter(token => token !== '--' && !token.startsWith('-')).map(path => ({ path, base: at }));
+    return rest.filter(token => token !== '--' && !token.startsWith('-')).flatMap(path => places.map(place => ({ path, base: place })));
   }
   if ((verb === 'sed' || verb === 'perl') && !args.some(token => /^(?:-i|--in-place|-[a-z]*i)/.test(token))) return [];
+  // fsutil は hardlink create だけを読む（ほかの操作は今までどおり書込み先として数えない）。
+  if (verb === 'fsutil' && !(/^hardlink$/i.test(args[0] ?? '') && /^create$/i.test(args[1] ?? ''))) return [];
+  const hardlink = (verb === 'ln' && !args.some(token => LN_SYMBOLIC.test(token))) || (verb === 'cp' && argumentShell !== 'powershell' && args.some(token => CP_LINK.test(token)));
   // PowerShell のコマンド（cmdlet と、PowerShell として読む時の別名）か。-名前:値 の名前を推し量るのはこの時だけ（curl -o:x などの読み方は変えない）。
   const powershellCommand = argumentShell === 'powershell' && (verb.includes('-') || PS_WRITE_ALIASES.has(verb));
   for (let cursor = 0; cursor < args.length; cursor += 1) {
@@ -403,15 +702,33 @@ function commandTargetsAs(program, rawArgs, base, shell, platform) {
   // readings の各要素は「読まない」推し量りの名前。書込み先は重複を除いて返す（読み方の数だけ同じ書込み先を後の検査に渡さない）。
   const found = new Map();
   for (const skipped of readings) {
-    for (const item of targetsOf(verb, named.filter(entry => !skipped.has(entry[2])), positional, at)) {
-      const key = typeof item === 'string' ? 'p' + item : 'c' + item.contents;
+    for (const item of targetsOf(verb, named.filter(entry => !skipped.has(entry[2])), positional, at, hardlink)) {
+      const key = typeof item === 'string' ? 'p' + item : item.link !== undefined ? 'l' + item.link : 'c' + item.contents;
       if (!found.has(key)) found.set(key, item);
     }
   }
-  return [...found.values()].flatMap(item => typeof item === 'string' ? splitList(item).map(path => ({ path, base: at })) : [{ path: item.contents, base: at, contents: true }]);
+  // hardlink を作る形の ln・cp の元は、- で始まる語が値を取らない読み方でも求める（値を取るのは、そのコマンドの -t・--target-directory だけ）。
+  // 上の読み方は、束ねた短い旗・略した長い旗（cp -lp・-li・-lP・--li、ln -Li）を PowerShell の値を取る引数の略（-LP・-LiteralPath）と読み、
+  // 次の語（元）を旗の値として取り込む。足すのは元だけ（書込み先の読み方は変えない）。
+  if (hardlink) {
+    const plainNamed = [], plainPositional = [];
+    for (let cursor = 0; cursor < args.length; cursor += 1) {
+      const token = args[cursor], inline = token.match(/^(--[\w-]+)=(.+)$/);
+      if (inline) plainNamed.push([inline[1].toLowerCase(), inline[2]]);
+      else if (token.startsWith('-') && token.length > 1) { if (valued.includes(token) && args[cursor + 1] !== undefined) plainNamed.push([token, args[++cursor]]); }
+      else plainPositional.push(token);
+    }
+    // 文字列（書込み先）は足さない（文字列にも link という名前の関数があるので、種類を先に見る）。
+    for (const item of targetsOf(verb, plainNamed, plainPositional, at, true)) if (typeof item !== 'string' && item.link !== undefined && !found.has('l' + item.link)) found.set('l' + item.link, item);
+  }
+  // New-Item -ItemType HardLink の -Value（別名 -Target）は hardlink の元（上の読み方は、-Value を書き込む中身として読み飛ばす）。
+  if (verb === 'new-item' || verb === 'ni') for (const link of newItemLinkSources(args)) if (!found.has('l' + link)) found.set('l' + link, { link });
+  return [...found.values()].flatMap(item => typeof item === 'string' ? splitList(item).map(path => ({ path, base: at }))
+    : item.link !== undefined ? [{ path: item.link, base: at, linkSource: true }] : [{ path: item.contents, base: at, contents: true }]);
 }
 // 名前付きの引数（named）と位置引数から、コマンドの書込み先（パスの文字列か { contents }）を求める。
-function targetsOf(verb, named, positional, at) {
+// hardlink: hardlink を作る形の ln・cp（commandTargetsAs が旗から決める）。この時は元も { link } として返す（書込み先ではなく、守る場所なら止める元）。
+function targetsOf(verb, named, positional, at, hardlink = false) {
   const value = test => named.filter(([key]) => test(key)).map(([, path]) => path);
   const destination = value(key => parameter(key, 'destination', 3) || parameter(key, 'destinationpath', 3));
   const paths = value(key => parameter(key, 'path', 3) || parameter(key, 'literalpath', 2) || parameter(key, 'pspath', 3) || parameter(key, 'filepath', 3) || parameter(key, 'lp', 2) || parameter(key, 'target', 3) || parameter(key, 'outfile', 3));
@@ -430,10 +747,17 @@ function targetsOf(verb, named, positional, at) {
       const sources = directories.length ? [...paths, ...positional] : positional.slice(0, -1);
       found = placed(directories.length ? directories : positional.slice(-1), sources, verb === 'rsync', at);
       if (verb === 'mv' || verb === 'move') found = found.concat(sources);
+      // hardlink を作る形は、元も確かめる。ln に名前が 1 つだけの形（今の場所に同じ名前のリンクを作る）は、その名前が元。
+      if (hardlink) found = found.concat((sources.length || verb !== 'ln' ? sources : positional.slice(0, 1)).flatMap(splitList).map(link => ({ link })));
       break;
     }
     case 'robocopy': found = placed(positional.slice(1, 2), positional.length > 2 ? positional.slice(2) : ['*'], false, at); break;
     case 'mklink': found = positional.slice(0, 1); break;
+    // fsutil hardlink create <新しい名前> <元>（commandTargetsAs がこの形だけを通す）: 新しい名前は書込み先、元は hardlink の元。
+    case 'fsutil': found = [...positional.slice(2, 3), ...positional.slice(3, 4).map(link => ({ link }))]; break;
+    // coreutils の link <元> <新しい名前>: 新しい名前は書込み先、元は hardlink の元。位置引数がちょうど 2 つの形だけを読む
+    // （MSVC のリンカー link.exe の /OUT:a.exe a.obj b.obj … のような、語の数が違う形は書込み先として数えない）。
+    case 'link': found = positional.length === 2 ? [positional[1], { link: positional[0] }] : []; break;
     case 'tar': found = value(key => ['-C', '--directory'].includes(key)); break;
     case 'unzip': found = value(key => key === '-d'); break;
     case 'expand-archive': case 'compress-archive': found = destination; break;
@@ -468,20 +792,26 @@ function inlineCode(command) {
 }
 // 書込み先は、シェルが渡す値（bash の \h は h）と書いたままの値（\h。Windows の node は \ を区切りとして読む）の両方の読み方で集め、和を取る。
 // cd の場所も読み方ごとに追う。どの区切りにも書いたままの値との違いが無ければ、1 つの読み方だけを見る（今までと同じ処理量）。
+// bash の >& の後ろの語（リダイレクトの残りの語）がある入力は、その語を引数に残す読み方（今までの読み方）に加えて、残さない読み方
+// （bash の本当の読み方。shell-parse の parseReadings）でも集める: cp a tools/x >& /dev/null の行き先は tools/x、>& out.txt cd tools の後ろは tools の中。
+// 入力にプロセスの作業フォルダーを変える語（PowerShell の [Environment]::CurrentDirectory への代入・SetCurrentDirectory・名前で指す反射など。shell-parse の movesProcessDirectory）が
+// ある時は、相対の provider の表記の書込み先に、場所を確かめられない印（PROCESS_MOVED）を付けた物を足す（readingTargets の moved）。
 function shellTargets(root, command, cwd, shell, platform = process.platform, isDirectory = directoryChecker()) {
-  const parsedCommands = parseCommands(String(command), { shell });
   // 書込み先と場所の組は重複を除いて集める（読み方・場所の候補ごとに同じ組を後の検査へ何度も渡さない。大量の展開でスタックを溢れさせないよう 1 件ずつ足す）。
   const targets = [], scripts = [], seenTargets = new Set();
-  const differs = parsedCommands.some(parsed => parsed.written && (parsed.written.args !== parsed.args || parsed.written.redirects !== parsed.redirects));
-  for (const reading of differs ? ['value', 'written'] : ['value']) {
-    const found = readingTargets(parsedCommands.map(parsed => reading === 'written' && parsed.written ? { ...parsed, args: parsed.written.args, redirects: parsed.written.redirects } : parsed), cwd, shell, platform, isDirectory);
-    for (const target of found.targets) {
-      const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : 0}\u0000${target.listing ? JSON.stringify(target.listing) : ''}`;
-      if (seenTargets.has(key)) continue;
-      seenTargets.add(key);
-      targets.push(target);
+  const moved = movesProcessDirectory(command);
+  for (const parsedCommands of parseReadings(String(command), { shell })) {
+    const differs = parsedCommands.some(parsed => parsed.written && (parsed.written.args !== parsed.args || parsed.written.redirects !== parsed.redirects));
+    for (const reading of differs ? ['value', 'written'] : ['value']) {
+      const found = readingTargets(parsedCommands.map(parsed => reading === 'written' && parsed.written ? { ...parsed, args: parsed.written.args, redirects: parsed.written.redirects } : parsed), cwd, shell, platform, isDirectory, moved);
+      for (const target of found.targets) {
+        const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base === PROCESS_MOVED ? '\u0002' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : target.linkSource ? 2 : 0}\u0000${target.listing ? JSON.stringify(target.listing) : ''}`;
+        if (seenTargets.has(key)) continue;
+        seenTargets.add(key);
+        targets.push(target);
+      }
+      for (const script of found.scripts) if (!scripts.some(each => each.code === script.code && each.base === script.base)) scripts.push(script);
     }
-    for (const script of found.scripts) if (!scripts.some(each => each.code === script.code && each.base === script.base)) scripts.push(script);
   }
   return { targets, scripts };
 }
@@ -489,6 +819,16 @@ function shellTargets(root, command, cwd, shell, platform = process.platform, is
 // 段の cd が続くと候補が倍に増える。超えたら候補を「多すぎる」の印にし、その後の書込みは編集対象を確かめられないものとして止める（強めに倒す）。
 const MAX_PLACES = 32;
 const TOO_MANY_PLACES = Symbol('too-many-places');
+// 場所を確かめられない書込み先の印: プロセスの作業フォルダーを変える語がある入力の、相対の provider の表記（FileSystem::名前）の書込み先。
+// 相対の provider の表記はプロセスの作業フォルダーから読まれるので、その語がある入力では、読まれる場所はコマンドを始めた場所とは限らない。
+const PROCESS_MOVED = Symbol('process-directory-moved');
+// 引数に相対の provider の表記がある書込みのコマンドの書込み先に、場所を確かめられない印を付けた物（プロセスの作業フォルダーを変える語がある入力でだけ使う）。
+// どの引数が相対の provider の表記かは見分けず、そのコマンドの書込み先の全部に印を付ける（止める側。相対パスの書込み先だけを shellDenial が止める）。
+function movedTargets(program, rawArgs, shell, platform) {
+  if (!WRITE_VERB.test(program)) return [];
+  return respelledReadings(rawArgs, pathShell(program, shell), platform).flatMap(respelled => !respelled.relative ? []
+    : commandTargetsAs(program, respelled.args, null, shell, platform).map(target => ({ ...target, base: PROCESS_MOVED })));
+}
 // cd の行き先が存在するフォルダーかの既定の確かめ手（hook の directoryChecker と同じ）。確かめられない（無い・ファイル・読めない）なら false。
 function directoryChecker() {
   const cache = new Map();
@@ -518,12 +858,28 @@ const uniquePlaces = places => {
 // 存在するフォルダーへの cd が権限などで失敗する場合と、`cd x || rm …` の || の右側だけを元の場所で読む扱いは、ここでは扱わない。
 // PowerShell のパイプの入力で移る Set-Location（`'apps/x' | Set-Location`・`Get-Item apps/x | Set-Location`）は、cdArguments が前の段から読んだ行き先と stay を返す。
 // 前の段から読めない時（Get-ChildItem・変数など）は `$input` を返し、ここでは場所の分からないもの（null）になる。
-function readingTargets(parsedCommands, cwd, shell, platform = process.platform, isDirectory = directoryChecker()) {
-  const bases = new Map([['0', [cwd]]]);
+// 同じ場所を指す別の書き方（shell-parse の respelledPaths）の cd の行き先・リダイレクト先・パイプの対象・引数は、書かれたままの読み方に加えて、
+// 読み替えた読み方でも追う・集める。相対の provider の表記（FileSystem::tools）は、今の場所からに加えて、コマンドを始めた場所からも読む。
+// 始めた場所は範囲ごとに覚える（starts）: 最上位は hook の cwd。入れ子の範囲（( )・{ }・別のシェル・パイプの段）は、作られた時の親の場所の候補
+// （別のプロセスなら、そこが新しいプロセスの作業フォルダー）と、親の始めた場所（同じプロセスの { } なら、作業フォルダーは親と同じ）の和。
+// 場所の候補が多すぎる時と、和が MAX_PLACES を超える時は、分からない場所（null）にまとめる。
+// moved: 入力にプロセスの作業フォルダーを変える語がある（shellTargets が渡す）。この時は、相対の provider の表記の書込み先（リダイレクト先・パイプの対象・
+// 引数）に、場所を確かめられない印（PROCESS_MOVED）を付けた物を足し、相対の provider の表記へ移る cd の行き先に、分からない場所（null）を足す。
+function readingTargets(parsedCommands, cwd, shell, platform = process.platform, isDirectory = directoryChecker(), moved = false) {
+  const bases = new Map([['0', [cwd]]]), starts = new Map([['0', [cwd]]]);
   const baseOf = scope => {
-    if (!bases.has(scope)) bases.set(scope, parentScope(scope) === null ? [cwd] : baseOf(parentScope(scope)));
+    if (!bases.has(scope)) {
+      const parent = parentScope(scope);
+      if (parent === null) { bases.set(scope, [cwd]); starts.set(scope, [cwd]); }
+      else {
+        const from = baseOf(parent), known = [...new Set([...startsOf(parent), ...from.map(place => place === TOO_MANY_PLACES ? null : place)])];
+        bases.set(scope, from);
+        starts.set(scope, known.length > MAX_PLACES ? [null] : known);
+      }
+    }
     return bases.get(scope);
   };
+  const startsOf = scope => { baseOf(scope); return starts.get(scope) ?? [cwd]; };
   // 段の外へは、どのシェルの段でも、行き先を存在に関係なく「それまでの候補と行き先の和」として伝える。
   // 和は段の cd をそのまま後ろへ効かせる読み方（next の判定）を必ず含むので、next より弱くならない。PowerShell のパイプの段
   // （`Set-Location C:\Windows | Out-Null` の後は C:\Windows）や、その中の { } ブロック、zsh・ksh・lastpipe の最後の段のように
@@ -531,6 +887,8 @@ function readingTargets(parsedCommands, cwd, shell, platform = process.platform,
   // 増える分は重複を除き、MAX_PLACES を超えたら多すぎる印にまとめる（その後の相対パスの書込みは止める）。
   const update = (scope, places) => {
     const next = uniquePlaces(places);
+    // 範囲の始めた場所を、場所を書き換える前に決めておく（popd だけで始まる範囲でも、親の場所から決まる）。
+    baseOf(scope);
     bases.set(scope, next);
     for (const outer of detachedOuterPlaces(scope)) bases.set(outer, uniquePlaces([...baseOf(outer), ...next]));
   };
@@ -543,15 +901,28 @@ function readingTargets(parsedCommands, cwd, shell, platform = process.platform,
     if (cd) {
       // -Path:x・-LiteralP:x・-PSPath:x・-LP:x のような -名前:値 も行き先として読む（shell-parse の cdTarget）。
       const readShell = pathShell(program, commandShell), target = cdTarget(cd.args, readShell, cd.verb);
+      // 同じ場所を指す別の書き方の行き先（PowerShell の provider の表記、bash の ~+・/proc/self/cwd・/proc/self/root・/proc/cygdrive）は、読み替えた行き先も候補にする。
+      // 相対の provider の表記へ移る形（Set-Location 'FileSystem::tools'）は、移らなかった場合（Windows PowerShell 5.1 は失敗して留まる）と、
+      // 今の場所・始めた場所のそれぞれから移った場合のどれも候補にする。
+      const respelled = target.targets.flatMap(each => each === null ? [] : respelledPaths(each, readShell, platform));
+      // プロセスの作業フォルダーを変える語がある入力では、相対の provider の表記の行き先は、分からない場所（null）も候補にする。
+      const fromStarts = !respelled.some(each => each.start) ? [] : moved ? [...new Set([...startsOf(scope), null])] : startsOf(scope);
       // win32 の bash の /cygdrive/x/… は、読み替えた場所・書いたままの場所・元の場所（Git Bash の既定では cd が失敗する）を候補にする（shell-parse の shellPaths）。
-      const stay = target.stay || cd.stay || target.targets.some(each => each !== null && cygdrivePath(each, readShell, platform));
+      const stay = target.stay || cd.stay || fromStarts.length > 0 || target.targets.some(each => each !== null && cygdrivePath(each, readShell, platform));
       // 引数の無い cd はホーム。行き先の無い cd・戻る先の分からない移動（PowerShell の -・+）は場所の分からないもの（null）。
       const destinations = target.targets.length ? target.targets.flatMap(each => each === null ? [null] : shellPaths(each, readShell, platform)) : [target.bare ? homedir() : null];
       // 行き先が変数などで分からない時は、置き場所が分からないものとして扱う。
       // 候補が多すぎる印はそのまま残す（移動しても場所は確かめられない）。
+      // 行き先は読み方の全部（pathReadings。ストリームの指定を落とした読み方を含む）を候補にする（普通の書き方は 1 つ）。
+      const placesFrom = (from, destination) => destination === null || from === null ? [null] : pathReadings(destination).map(text => /[$%`(]/.test(text) ? null : resolve(from, text));
       update(scope, baseOf(scope).flatMap(base => {
         if (base === TOO_MANY_PLACES) return [base];
-        const places = destinations.map(destination => destination === null || base === null || /[$%`(]/.test(expandPath(destination)) ? null : resolve(base, expandPath(destination)));
+        const places = destinations.flatMap(destination => placesFrom(base, destination));
+        for (const each of respelled) {
+          for (const destination of shellPaths(each.path, readShell, platform)) {
+            for (const from of each.start ? [base, ...fromStarts] : [base]) places.push(...placesFrom(from, destination));
+          }
+        }
         // 存在するフォルダーと確かめられない行き先があれば、cd が失敗した場合（元の場所）も候補にする。
         const fails = places.some(place => place !== null && !isDirectory(place));
         return [...places, ...(stay || fails ? [base] : [])];
@@ -559,30 +930,64 @@ function readingTargets(parsedCommands, cwd, shell, platform = process.platform,
       continue;
     }
     if (/^(?:popd|pop-location|popl)$/.test(program)) { update(scope, [null]); continue; }
-    for (const base of baseOf(scope)) {
+    // リダイレクト先とパイプの対象の、同じ場所を指す別の書き方を読み替えた読み方（書かれたままの読み方は下で今までどおり集める）。
+    // リダイレクトはシェル自身が開くので、シェルの決まりで読む。パイプの対象は PowerShell の決まりで読む。
+    const piped = pipelineWriteTargets(parsed);
+    const respelled = [];
+    for (const path of redirects) {
+      for (const each of respelledPaths(path, commandShell, platform)) for (const read of shellPaths(each.path, commandShell, platform)) respelled.push({ path: read, start: each.start });
+    }
+    if (piped?.readable) {
+      for (const item of piped.items) {
+        for (const each of respelledPaths(item.listing ? item.listing.folder : item.path, 'powershell', platform)) {
+          respelled.push({ path: shellPath(each.path, 'powershell', platform), start: each.start, ...(item.listing ? { listing: item.listing } : {}) });
+        }
+      }
+    }
+    // 前置き・ランナー（npx dotenv --、pnpm exec、flock など）の引数の中の書込みのコマンドも取り出す。
+    // 文字列を扱うだけのプログラム、ハーネス自身の記録のコマンド、遠隔・コンテナの中で実行するものは除く。
+    // パッケージの導入（npm install harness、pip install tools）の install は、ファイルを写す install コマンドとして読まない。
+    // パッケージの結び付けなどの link（npm link・yarn link・brew link・ip link）も、hardlink を作る link コマンドとして読まない（NOT_WRAPPED_VERBS）。
+    // プログラムが link の時は、link の書込み先（位置引数が 2 つの形）に加えて、今までどおり引数の中の書込みのコマンドも取り出す（今までの読み方を残す）。
+    let wrapped = -1;
+    if ((!WRITE_VERB.test(program) || program === 'link') && !NOT_WRAPPERS.has(program) && !harnessCli(parsed) && !/^(?:ssh|docker|podman|nerdctl|docker-compose|kubectl|oc)$/.test(program)) {
+      wrapped = args.findIndex(token => !token.startsWith('-') && !/\s/.test(token) && !NOT_WRAPPED_VERBS.has(verbOf(token)) && WRITE_VERB.test(verbOf(token)));
+    }
+    // 読み替えた読み方のリダイレクト先・パイプの対象は、書かれたままの読み方の書込み先の後ろに足す（later）。
+    // 読み替えた読み方のうち、場所によらない書込み先（fixedPath。絶対パス）は、場所の候補の 1 つ目でだけ足す（候補の数だけ同じ場所を調べない）。
+    const places = baseOf(scope), later = [];
+    for (const [order, base] of places.entries()) {
       // 候補が多すぎる時は、書込み先を場所の分からないものとして拾い、場所の印だけを付け替える（productShellDenial が止める）。
       const at = base === TOO_MANY_PLACES ? null : base;
       const add = found => { for (const target of found) targets.push(base === TOO_MANY_PLACES ? { ...target, base } : target); };
-      // リダイレクトはシェル自身が開くので、シェルの決まりで読む。
       for (const path of redirects) for (const each of shellPaths(path, commandShell, platform)) targets.push({ path: each, base });
-      add(commandTargets(program, args, at, commandShell, platform));
+      for (const { path, listing } of respelled) if (order === 0 || listing || !fixedPath(path)) later.push(listing ? { path, base, listing } : { path, base });
+      add(commandTargets(program, args, at, commandShell, platform, order === 0));
       // PowerShell のパイプの入力を対象にして書き込む・消す受け手（引数に対象の無い Remove-Item など）は、前の段から読めた対象も
       // 引数で書いた時と同じ書込み先にする（shell-parse の pipelineWriteTargets）。Get-ChildItem の段はフォルダーの一覧（listing）として渡し、
       // productShellDenial がフォルダー自身とその下の保護したパスを確かめる。読めない前の段は関門（command-gate）が承認に回す。
-      const piped = pipelineWriteTargets(parsed);
       if (piped?.readable) add(piped.items.map(item => item.listing
         ? { path: shellPath(item.listing.folder, 'powershell', platform), base: at, listing: item.listing }
         : { path: shellPath(item.path, 'powershell', platform), base: at }));
-      // 前置き・ランナー（npx dotenv --、pnpm exec、flock など）の引数の中の書込みのコマンドも取り出す。
-      // 文字列を扱うだけのプログラム、ハーネス自身の記録のコマンド、遠隔・コンテナの中で実行するものは除く。
-      // パッケージの導入（npm install harness、pip install tools）の install は、ファイルを写す install コマンドとして読まない。
-      if (!WRITE_VERB.test(program) && !NOT_WRAPPERS.has(program) && !harnessCli(parsed) && !/^(?:ssh|docker|podman|nerdctl|docker-compose|kubectl|oc)$/.test(program)) {
-        const index = args.findIndex(token => !token.startsWith('-') && !/\s/.test(token) && verbOf(token) !== 'install' && WRITE_VERB.test(verbOf(token)));
-        if (index >= 0) add(commandTargets(verbOf(args[index]), args.slice(index + 1), at, commandShell, platform));
-      }
+      if (wrapped >= 0) add(commandTargets(verbOf(args[wrapped]), args.slice(wrapped + 1), at, commandShell, platform, order === 0));
       const code = inlineCode(parsed);
       if (code) scripts.push({ code, base });
     }
+    for (const target of later) targets.push(target);
+    // プロセスの作業フォルダーを変える語がある入力では、相対の provider の表記の書込み先（リダイレクト先・パイプの対象・引数）に、
+    // 場所を確かめられない印を付けた物を足す（今の場所・始めた場所からの読み方は、下と上で今までどおり集める）。
+    if (moved) {
+      for (const { path, start: relative, listing } of respelled) if (relative) targets.push(listing ? { path, base: PROCESS_MOVED, listing } : { path, base: PROCESS_MOVED });
+      for (const target of movedTargets(program, args, commandShell, platform)) targets.push(target);
+      if (wrapped >= 0) for (const target of movedTargets(verbOf(args[wrapped]), args.slice(wrapped + 1), commandShell, platform)) targets.push(target);
+    }
+    // 相対の provider の表記は、コマンドを始めた場所からも読む（場所の候補に無い、始めた場所ごとに 1 回。始めた場所が分からなければ、場所の分からない書込み）。
+    const fromStarts = startsOf(scope).filter(start => !places.includes(start));
+    if (!fromStarts.length) continue;
+    for (const start of fromStarts) for (const { path, start: relative, listing } of respelled) if (relative) targets.push(listing ? { path, base: start, listing } : { path, base: start });
+    const first = places[0] === TOO_MANY_PLACES || places[0] === undefined ? null : places[0];
+    for (const target of startTargets(program, args, first, commandShell, platform, fromStarts)) targets.push(target);
+    if (wrapped >= 0) for (const target of startTargets(verbOf(args[wrapped]), args.slice(wrapped + 1), first, commandShell, platform, fromStarts)) targets.push(target);
   }
   return { targets, scripts };
 }
@@ -768,11 +1173,18 @@ async function listedFiles(realRoot, absolute, listing, frozen, walk) {
   return null;
 }
 const newWalk = (read = path => readdirSync(path, { withFileTypes: true })) => ({ seen: 0, done: new Set(), entries: new Map(), read });
+// 一覧のフォルダーは読み方の全部（placesOf の all）で確かめ、どれかが止めるなら止める（普通の書き方は 1 つ）。
 async function listingDenial(root, base, folder, listing, frozen, walk = newWalk()) {
-  const { absolute, name } = locate(root, base ?? root, folder);
+  for (const place of placesOf(root, base ?? root, folder).all) {
+    const reason = place.unresolved ? unresolvedLinkReason(folder) : await listingPlaceDenial(root, place, folder, listing, frozen, walk);
+    if (reason) return reason;
+  }
+  return null;
+}
+async function listingPlaceDenial(root, { absolute, name }, folder, listing, frozen, walk) {
   const own = await placeReason(absolute, name, frozen);
   if (own) return own;
-  const realRoot = realPath(resolve(root));
+  const realRoot = realRootOf(root, placeMemo.getStore());
   const trimmed = path => fold(path).replace(/[\\/]+$/, '');
   const place = trimmed(absolute) === trimmed(realRoot) ? '' : name;
   const filtered = listing.filter !== null || listing.include.length > 0;
@@ -803,12 +1215,26 @@ async function listingDenial(root, base, folder, listing, frozen, walk = newWalk
 }
 
 const TOO_MANY_PLACES_REASON = '場所の候補（パイプ・バックグラウンドの段の cd や、行き先の分からない cd で移りうる場所）が多すぎるため、編集対象を確認できず止めました。cd を減らすか、書き込む先を絶対パスで指定してください。';
+const PROCESS_MOVED_REASON = 'プロセスの作業フォルダーを変える書き方（[Environment]::CurrentDirectory への代入・SetCurrentDirectory など）と、相対の provider の表記（FileSystem::名前）の書き込み先が同じコマンドにあるため、編集対象の場所を確認できず止めました。書き込む先は、provider の表記を付けずに書くか、絶対パスで指定してください。';
 // 開発中プロジェクトで、シェルから安全装置・管理記録・設定へ書き込む操作を拒否する理由（日本語）。該当しなければnull。
 // hostPlatform: OS の種類（既定は process.platform）。win32 の bash の /c/… を C:/… と読む（試験で差し替える）。
 // isDirectory(path) → boolean: cd の行き先が存在するフォルダーかの確かめ手（既定はキャッシュ付きの statSync。hook は command-policy と同じものを渡す）。
 // readDirectory(path) → Dirent[]: パイプで渡す一覧の下のフォルダーを読む手（既定は readdirSync。試験で読む回数を数える）。
-export async function productShellDenial(root, command, input = {}, shell = 'bash', { hostPlatform = process.platform, isDirectory = directoryChecker(), readDirectory } = {}) {
+// 書込み先は読み方の全部（placesOf の all。ストリームの指定を落とした読み方・行き先の無いリンクを辿った読み方を含む）で判定し、どれかが止めるなら止める。
+// hardlink を作る形（ln・cp -l・fsutil hardlink create）の元（target.linkSource）は、書込み先と同じ場所の判定で、守る場所なら止める。
+// linked: 配列を渡すと、止めない時に、実在の通常のファイルで名前が 2 つ以上ある（hardlink）書込み先（書かれた文字列）を足す
+// （hook-policy.mjs が対話では ask、無人では deny にする。返す値は今までどおり止める理由か null）。
+export async function productShellDenial(root, command, input = {}, shell = 'bash', { hostPlatform = process.platform, isDirectory = directoryChecker(), readDirectory, linked = null } = {}) {
   if (!await isProduct(root)) return null;
+  return withPlaceMemo(() => shellDenial(root, command, input, shell, { hostPlatform, isDirectory, readDirectory, linked }));
+}
+const SHELL_SETTINGS_REASON = 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためシェルからも変更できません。';
+// hardlink の元にできない理由。what は元の種類と名前。
+const linkSourceReason = what => `${what}を元にした hardlink（同じ中身を指す別の名前）は作れません。別の名前への書き込みで、元の中身が書き換わるためです。写しが必要なら、リンクでなく写し（cp・Copy-Item）を作ってください。`;
+const LINK_SETTINGS = 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定';
+const linkProtected = name => `「${name}」（ハーネスの安全装置、エージェントへの指示、または専用コマンドで管理する記録）`;
+const linkFrozen = name => `承認済みの審判に属するファイル（${name}）`;
+async function shellDenial(root, command, input, shell, { hostPlatform, isDirectory, readDirectory, linked }) {
   const { targets, scripts } = shellTargets(root, String(command), cwdOf(root, input), shell, hostPlatform, isDirectory);
   const frozen = frozenChecker(root);
   // パイプで渡す一覧の実際のファイルを歩く件数・確かめ終えた一覧・読んだフォルダーの中身（1 回の判定の中で共有する）。
@@ -817,17 +1243,25 @@ export async function productShellDenial(root, command, input = {}, shell = 'bas
     // 場所の候補が多すぎる時は、保護対象のフォルダーの中かを確かめられないので、書込みのスクリプトを止める。
     if (base === TOO_MANY_PLACES && SCRIPT_WRITE.test(code)) return TOO_MANY_PLACES_REASON;
     // 保護対象の名前が書かれているか、保護対象のフォルダーに移ってから書き込むスクリプトは止める。
-    // 印の場所は確かめない（書込みのスクリプトは上で止めた。書込みの無いスクリプトで印を locate へ渡すと例外になる）。
-    const inside = base !== null && base !== TOO_MANY_PLACES && protectedPath(locate(root, base, '.').name ?? '');
+    // 印の場所は確かめない（書込みのスクリプトは上で止めた。書込みの無いスクリプトで印を placesOf へ渡すと例外になる）。
+    const inside = base !== null && base !== TOO_MANY_PLACES && placesOf(root, base, '.').all.some(place => protectedPath(place.name ?? ''));
     if (SCRIPT_WRITE.test(code) && (PROTECTED_MENTION.test(code) || inside)) return 'スクリプトからハーネスの安全装置・エージェントへの指示・管理記録を書き換える操作は止めています。必要な変更は、その理由を利用者に説明してください。';
     // 承認済みの審判に属するファイルの名前が書かれた書込みのスクリプトも止める。
     const reason = SCRIPT_WRITE.test(code) ? await frozen.script(code) : null;
     if (reason) return reason;
   }
-  for (const { path, base: placeBase, contents, listing } of targets) {
+  const realRoot = realRootOf(root, placeMemo.getStore());
+  const top = absolute => fold(absolute).replace(/[\\/]+$/, '') === fold(realRoot).replace(/[\\/]+$/, '');
+  // 止めない書込み先のうち、hardlink の物を覚える（最初の 1 件。止める理由がある時は使わない）。
+  const noteLinked = (path, places) => { if (linked && !linked.length && places.some(hardlinked)) linked.push(path); };
+  for (const { path, base: placeBase, contents, listing, linkSource } of targets) {
     if (!path) continue;
+    // プロセスの作業フォルダーを変える語がある入力の、相対の provider の表記の書込み先（shellTargets の PROCESS_MOVED）は、読まれる場所を確かめられないので止める。
+    // 絶対パスの書込み先は場所に関係なく決まるので、ここでは見ない（今の場所からの読み方で、今までどおり確かめる）。
+    if (placeBase === PROCESS_MOVED) { if (relativeReading(path)) return PROCESS_MOVED_REASON; continue; }
     // 場所の候補が多すぎる時は、絶対パスの書込み先だけを確かめ（場所に関係なく決まる）、それ以外は編集対象を確かめられないので止める。
-    if (placeBase === TOO_MANY_PLACES && !isAbsolute(expandPath(path))) return TOO_MANY_PLACES_REASON;
+    // 読み方のどれかが相対パスの書込み先（ドライブ相対の C:.\x）も、場所で決まるので止める。
+    if (placeBase === TOO_MANY_PLACES && relativeReading(path)) return TOO_MANY_PLACES_REASON;
     const base = placeBase === TOO_MANY_PLACES ? root : placeBase;
     // パイプの入力で渡す Get-ChildItem の一覧。置き場所が分からない時は最上位から読む。
     if (listing) {
@@ -836,23 +1270,32 @@ export async function productShellDenial(root, command, input = {}, shell = 'bas
       continue;
     }
     // 中身をまとめて最上位へ写す・移す操作は、指示ファイルや安全装置を上書きしうるため止める。
-    const top = absolute => fold(absolute).replace(/[\\/]+$/, '') === fold(realPath(resolve(root))).replace(/[\\/]+$/, '');
-    if (contents && (base !== null || isAbsolute(expandPath(path))) && top(locate(root, base ?? root, path).absolute)) return 'プロジェクトの最上位へ、中身をまとめて写す・移す操作は、エージェントへの指示や安全装置を上書きするおそれがあるため止めています。写すファイルを名前で指定してください。ハーネス自体の変更は更新手順で行います。';
-    if (base === null && !isAbsolute(expandPath(path))) {
+    if (contents && (base !== null || isAbsolute(expandWritten(path))) && placesOf(root, base ?? root, path).all.some(place => top(place.absolute))) return 'プロジェクトの最上位へ、中身をまとめて写す・移す操作は、エージェントへの指示や安全装置を上書きするおそれがあるため止めています。写すファイルを名前で指定してください。ハーネス自体の変更は更新手順で行います。';
+    if (base === null && relativeReading(path)) {
       // 置き場所が分からない書込みは、ハーネス固有の制御ファイルの名前か、最上位からの場所が保護対象なら止める。
-      if (CONTROL_NAME.test(basename(expandPath(path)))) return protectedReason(basename(expandPath(path)), 'シェルからも');
-      const fromRoot = locate(root, root, path);
-      if (fromRoot.name && protectedPath(fromRoot.name)) return protectedReason(fromRoot.name, 'シェルからも');
-      if (SENSITIVE_ANYWHERE.test(slash(fromRoot.absolute))) return 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためシェルからも変更できません。';
-      const frozenFromRoot = await frozen.path(fromRoot.name);
-      if (frozenFromRoot) return frozenFromRoot;
-      continue;
+      const control = pathReadings(path).map(text => basename(text)).find(name => CONTROL_NAME.test(name));
+      if (control) return linkSource ? linkSourceReason(linkProtected(control)) : protectedReason(control, 'シェルからも');
+      const fromRoot = placesOf(root, root, path).all;
+      for (const place of fromRoot) {
+        if (place.unresolved) return unresolvedLinkReason(path);
+        if (place.name && protectedPath(place.name)) return linkSource ? linkSourceReason(linkProtected(place.name)) : protectedReason(place.name, 'シェルからも');
+        if (SENSITIVE_ANYWHERE.test(slash(place.absolute))) return linkSource ? linkSourceReason(LINK_SETTINGS) : SHELL_SETTINGS_REASON;
+        const frozenFromRoot = await frozen.path(place.name);
+        if (frozenFromRoot) return linkSource ? linkSourceReason(linkFrozen(place.name)) : frozenFromRoot;
+      }
+      if (!linkSource) noteLinked(path, fromRoot);
+      // 書かれたままの読み方が絶対パスの書込み先（ドライブ相対の C:.\x。今までは下の判定だけを受けていた）は、下の判定も今までどおり受ける。
+      if (!isAbsolute(expandWritten(path))) continue;
     }
-    const { absolute, name } = locate(root, base, path);
-    if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return 'hook・エージェント・Databricksの資格情報・エディターの自動承認の設定は、安全装置のためシェルからも変更できません。';
-    if (name && protectedPath(name)) return protectedReason(name, 'シェルからも');
-    const reason = await frozen.path(name);
-    if (reason) return reason;
+    const places = placesOf(root, base, path).all;
+    for (const { absolute, name, unresolved } of places) {
+      if (unresolved) return unresolvedLinkReason(path);
+      if (SENSITIVE_ANYWHERE.test(slash(absolute)) || agentHome(absolute)) return linkSource ? linkSourceReason(LINK_SETTINGS) : SHELL_SETTINGS_REASON;
+      if (name && protectedPath(name)) return linkSource ? linkSourceReason(linkProtected(name)) : protectedReason(name, 'シェルからも');
+      const reason = await frozen.path(name);
+      if (reason) return linkSource ? linkSourceReason(linkFrozen(name)) : reason;
+    }
+    if (!linkSource) noteLinked(path, places);
   }
   return null;
 }
@@ -870,20 +1313,24 @@ async function updateState(root, input, change, deadline = Infinity) {
 // 編集対象を覚える（同じファイルの再編集は最新の時刻）。作業記録・作業ログの直接編集は記録として覚える。失敗しても編集は止めない。
 // deadline を過ぎていれば始めない。書き込み先ごとのループの途中で deadline に近づいたら打ち切り、記録しきれなかった印（incomplete）を残す
 // （終了時の確認は、変更の数を確かめられないので 3 件を超える変更と同じく作業メモを求める）。
+// 数える名前は実体の名前（ストリームの指定を落とし、行き先の無いリンクを辿った先。src/app.ts::$DATA と src/app.ts:note は src/app.ts の 1 件）。
 export async function trackEdits(root, input, tool, targets, { deadline = Infinity } = {}) {
   if (pastDeadline(deadline) || !EDIT_TOOL.test(tool) || !await isProduct(root)) return;
   // 書き終えるための時間しか残っていなければ、対象を覚えずに印だけ残す。
   if (pastDeadline(deadline - RECORD_WRITE_MS)) { if (targets.length) await markIncomplete(root, input, EDITS_LATE_REASON, deadline); return; }
   const product = [], records = [], requirements = [];
   let incomplete = false;
-  for (const target of targets) {
-    if (pastDeadline(deadline - RECORD_WRITE_MS)) { incomplete = true; break; }
-    const { name } = locate(root, cwdOf(root, input), target);
-    if (!name) continue;
-    if (REQUIREMENTS_PATH.test(name)) requirements.push(name);
-    if (RECORD_FILE.test(name)) records.push(name);
-    else if (!RECORD_AREA.test(name)) product.push(name);
-  }
+  // 場所の覚えは、書き込み先を調べるこのループの中だけで使う（親のフォルダーと根の実体を辿り直さない）。
+  withPlaceMemo(() => {
+    for (const target of targets) {
+      if (pastDeadline(deadline - RECORD_WRITE_MS)) { incomplete = true; break; }
+      const { name } = locate(root, cwdOf(root, input), target);
+      if (!name) continue;
+      if (REQUIREMENTS_PATH.test(name)) requirements.push(name);
+      if (RECORD_FILE.test(name)) records.push(name);
+      else if (!RECORD_AREA.test(name)) product.push(name);
+    }
+  });
   if (!product.length && !records.length && !requirements.length && !incomplete) return;
   if (pastDeadline(deadline)) return;
   await updateState(root, input, async state => {

@@ -1,5 +1,6 @@
 // 会話で決まったことの書き漏れの検出の試験。Stop で印のある人の発言を候補にし（止めない）、候補が 3 件以上か区切りの時だけ 1 回止める。
 // Claude Code（jsonl）と Copilot（events.jsonl）の会話の記録は合成した fixture だけを使い、一時フォルダーの案件の形の中で動かす。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';

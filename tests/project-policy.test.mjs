@@ -1,3 +1,4 @@
+import './helpers/real-node-env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, realpath, rm, mkdir, writeFile, symlink } from 'node:fs/promises';

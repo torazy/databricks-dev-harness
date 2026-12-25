@@ -4,7 +4,7 @@
 // - 語は、引用符と逃がし文字を消した形・区切り記号で割った形・printf などが解く \n・\t・\r を区切りにした形の和。パスの前と拡張子を外した形も足す。
 // - どれも入れ子の繰り返しの無い正規表現と 1 回の分割でつくる（0.8.3 の予備の規則が長い入力で 3 乗の時間になった教訓）。
 // hook にはまだ組み込まない。純粋な関数だけを置く。
-import { programName } from './shell-parse.mjs';
+import { descriptorAfter, powershellFileAssigned, programName } from './shell-parse.mjs';
 
 // ---- 正規化 ----
 const INVISIBLE = /[\u00AD\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\uFEFF]/g;
@@ -677,27 +677,40 @@ function protectedTarget(ctx) {
   }
   return null;
 }
-// リダイレクトでファイルへ書く形（/dev/null・$null・nul・&N 以外）。1 回の走査。
-function redirectWrite(text) {
+// リダイレクトでファイルへ書く形（/dev/null・$null・nul・&N 以外）。1 回の走査。当たった演算子（> か >&）を返す。無ければ null。
+// bash の方言（PowerShell・cmd 以外）の >& は、後ろが複製・閉じる形（>&2・2>&1・>&-。shell-parse.mjs の descriptorAfter）でなければ、
+// ファイルへの書き込み（>& file・>&file・>& $f・>&$fd）。PowerShell・cmd の >& は今までどおり数えない。
+function redirectWrite(text, shell) {
+  const words = shell !== 'powershell' && shell !== 'cmd';
   for (let index = text.indexOf('>'); index >= 0; index = text.indexOf('>', index + 1)) {
-    let at = index + 1;
+    let at = index + 1, operator = '>';
     if (text[at] === '>') at += 1;
-    if (text[at] === '&' || text[at] === '(') continue;
-    if (text[at] === '|') at += 1;
+    if (text[at] === '(') continue;
+    if (text[at] === '&') {
+      if (!words || descriptorAfter(text, at + 1)) continue;
+      at += 1; operator = '>&';
+    } else if (text[at] === '|') at += 1;
     while (text[at] === ' ' || text[at] === '\t') at += 1;
     const rest = text.slice(at, at + 12);
     if (!rest || /^(?:\/dev\/null|\$null|nul)(?:$|[\s;&|)])/.test(rest)) continue;
     if (/^[\s;&|]/.test(rest)) continue;
-    return true;
+    return operator;
   }
-  return false;
+  return null;
 }
+// PowerShell の、名前がファイルの場所の変数への代入（${C:\x\a.txt} = 値・$C:a += 値・${FileSystem::…}++。shell-parse.mjs の powershellFileAssigned）は、
+// その場所のファイルへの書き込み。PowerShell の読み方の時と、ほかの読み方で入力に pwsh・powershell の語がある時（bash -c から起こす形）に数える
+// （bash の ${v:-x} = y のような形を、PowerShell を起こさない入力で数えない）。
+const POWERSHELL_ASSIGNED = '${…} =';
+const fileAssigned = ctx => ctx.scope.includes('$') && (ctx.shell === 'powershell' || ctx.words.has('pwsh') || ctx.words.has('powershell')) && powershellFileAssigned(ctx.scope);
 // 書き込みの語（管理ファイル・凍結のパス・最上位への写しで共通）。
 function writeWords(ctx) {
   const out = found(ctx, WRITE_PROGRAMS);
   if ((ctx.words.has('sed') || ctx.words.has('perl')) && matching(ctx, word => /^-[a-z]*i/.test(word) || /^--in-place/.test(word), 1).length) out.push(ctx.words.has('sed') ? 'sed -i' : 'perl -i');
   if ((ctx.words.has('git') || ctx.gitWords.size) && ['checkout', 'restore', 'rm', 'mv', 'clean'].some(word => ctx.words.has(word) || ctx.gitWords.has(word))) out.push('git');
-  if (redirectWrite(ctx.scope)) out.push('>');
+  const redirect = redirectWrite(ctx.scope, ctx.shell);
+  if (redirect) out.push(redirect);
+  if (fileAssigned(ctx)) out.push(POWERSHELL_ASSIGNED);
   const script = SCRIPT_WRITE.exec(ctx.scope);
   if (script) out.push(script[0].slice(0, 40));
   return out;

@@ -1,3 +1,4 @@
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,realpath,writeFile,rm} from 'node:fs/promises';
 import {existsSync} from 'node:fs';

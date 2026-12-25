@@ -1,5 +1,6 @@
 // Regression cases for loop and session completion gates.
 // Only fresh temp fixtures and local Node children; no real providers or DB.
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,realpath,writeFile,rm} from 'node:fs/promises';
 import {existsSync} from 'node:fs';

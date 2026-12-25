@@ -6,6 +6,7 @@
 // - drive の子（HARNESS_DRIVE_ID と HARNESS_SESSION_ID）は判定しない（drive の前提の検査が受領証を確かめ済み）。作業記録の ID の無い無人・loop は今のまま deny。
 // - docs/・work/・一時フォルダーへの書き込み、承認待ちの無い案件、設計・人の承認待ち（画面の試作）だけの案件、依頼の記録の無い案件、ハーネス本体では止めない。
 // - intake.json の status の書き換えでは確認は外れない。作業記録が閉じたまとまりは対象にしない。保護パスの deny が先に効く。
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { join } from "node:path";

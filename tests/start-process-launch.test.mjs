@@ -1,5 +1,6 @@
 // PowerShell の Start-Process の起動を組み立てて、会話でも配備・git の規則に通す。
 // 実物の databricks・git は起こさない（コマンドは判定する文字列だけ）。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';

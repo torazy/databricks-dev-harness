@@ -1,5 +1,6 @@
 // 答えをファイルで渡す形（intake brief set --file・intake answer --file）が、hook の道具の前の判定（policyDecision）に止められない事を固定する。
 // hook の判定のコードは変えない。文字列を判定の関数に渡すだけで、コマンドは実行しない。比べる相手（旗の形を変数に入れた実機の形）は今と同じ ask・deny。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';

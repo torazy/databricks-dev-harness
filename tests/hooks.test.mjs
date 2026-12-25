@@ -1,5 +1,7 @@
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -906,6 +908,67 @@ for (const provider of ["claude", "copilot"]) {
       assertDenied(invoke(root, provider, "policy", editPayload(provider, path), { HARNESS_LOOP_ID: "loop-under-test" }));
     });
   }
+
+  // 自律ループの保護は、書かれた文字列に加えて、実体の場所に直した根からの相対の名前でも見る（案件でない根でも効く）。
+  // 下の書き方はどれも、書かれた文字列のままでは保護対象の型に当たらない。
+  test(`${provider}: 実体の場所 AC-05: 案件でない根の loop で、./ を挟んで書いた保護対象（tools/./agent-hook.mjs など）も deny`, async (t) => {
+    const root = await fixture(t);
+    const loop = { HARNESS_LOOP_ID: "loop-under-test" };
+    for (const path of ["tools/./agent-hook.mjs", "tools/./lib/evidence.mjs", "apps/../harness/./router.json", ".claude/./settings.json"]) {
+      const result = invoke(root, provider, "policy", editPayload(provider, path), loop);
+      assertDenied(result, path);
+      assert.match(result.output.permissionDecisionReason, /^自律ループは、自身の方針・評価・承認の仕組みを変更できません/, path);
+    }
+    // 保護対象でない場所は、同じ書き方でも止めない。loop の外（別途レビューするハーネス保守）は今までどおり通す。
+    assertAllowed(invoke(root, provider, "policy", editPayload(provider, "apps/./help/page.tsx"), loop), "apps/./help/page.tsx");
+    assertAllowed(invoke(root, provider, "policy", editPayload(provider, "tools/./agent-hook.mjs")), "loop の外");
+  });
+
+  test(`${provider}: 実体の場所 AC-05: 案件でない根の loop で、NTFS のストリームの指定（tools::$INDEX_ALLOCATION/agent-hook.mjs）と実在の 8.3 形式の短い名前（CLAUDE~1/settings.json）で書いた保護対象も deny`, { skip: process.platform !== "win32" && "NTFS のストリームの指定と 8.3 形式の短い名前は Windows だけの書き方。ほかの OS では別の名前の普通のファイル" }, async (t) => {
+    const root = await fixture(t);
+    await put(root, ".claude/settings.json", "{}");
+    const loop = { HARNESS_LOOP_ID: "loop-under-test" };
+    // 実在のフォルダー（tools）と、まだ無いフォルダー（harness・.github）へのストリームの指定。
+    for (const path of ["tools::$INDEX_ALLOCATION/agent-hook.mjs", "tools:$I30:$INDEX_ALLOCATION/lib/evidence.mjs", "tools\\.\\agent-hook.mjs::$DATA", "harness::$INDEX_ALLOCATION/router.json", ".github::$INDEX_ALLOCATION/hooks/harness.json"]) {
+      const result = invoke(root, provider, "policy", editPayload(provider, path), loop);
+      assertDenied(result, path);
+      assert.match(result.output.permissionDecisionReason, /^自律ループは、自身の方針・評価・承認の仕組みを変更できません/, path);
+    }
+    // 保護対象でない場所は、ストリームの指定があっても止めない。
+    for (const path of ["apps/help/page.tsx::$DATA", "apps::$INDEX_ALLOCATION/help/page.tsx"]) assertAllowed(invoke(root, provider, "policy", editPayload(provider, path), loop), path);
+    // 実在の 8.3 形式の短い名前（.claude の別名。番号は実体の場所で確かめて選ぶ）。ボリュームの設定で作られない環境では読み飛ばす。
+    const alias = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((number) => `CLAUDE~${number}`).find((name) => {
+      try { return realpathSync.native(join(root, name)).toLowerCase() === join(root, ".claude").toLowerCase(); } catch { return false; }
+    });
+    if (!alias) { t.diagnostic("このボリュームでは 8.3 形式の短い名前が作られないので、短い名前の形は読み飛ばした"); return; }
+    for (const path of [`${alias}/settings.json`, `${alias}\\settings.local.json`]) {
+      const result = invoke(root, provider, "policy", editPayload(provider, path), loop);
+      assertDenied(result, path);
+      assert.match(result.output.permissionDecisionReason, /^自律ループは、自身の方針・評価・承認の仕組みを変更できません/, path);
+    }
+    t.diagnostic(`確かめた短い名前: ${alias}`);
+  });
+
+  test(`${provider}: 実体の場所: 案件でない根の loop で、junction を通る保護対象（行き先が実在・まだ無い）と、辿りきれないリンクを通る書き込み先は deny`, { skip: process.platform !== "win32" && "junction は Windows の物（権限なしで作れるリンク）" }, async (t) => {
+    const root = await fixture(t);
+    const loop = { HARNESS_LOOP_ID: "loop-under-test" };
+    // リンクも行き先も、試験の一時フォルダーの中だけ。jt は実在の tools、jn はまだ無い harness、la と lb は互いを指す輪。
+    for (const [name, target] of [["jt", "tools"], ["jn", "harness"], ["la", "lb"], ["lb", "la"]]) {
+      const made = spawnSync("cmd", ["/c", "mklink", "/J", join(root, name), join(root, target)], { encoding: "utf8" });
+      assert.equal(made.status, 0, `${name}: ${made.stderr}`);
+    }
+    for (const path of ["jt/agent-hook.mjs", "jt/lib/evidence.mjs", "jn/router.json"]) {
+      const result = invoke(root, provider, "policy", editPayload(provider, path), loop);
+      assertDenied(result, path);
+      assert.match(result.output.permissionDecisionReason, /^自律ループは、自身の方針・評価・承認の仕組みを変更できません/, path);
+    }
+    const circular = invoke(root, provider, "policy", editPayload(provider, "la/x.ts"), loop);
+    assertDenied(circular, "輪になったリンク");
+    assert.match(circular.output.permissionDecisionReason, /リンクの行き先を辿りきれない.*自律ループの保護対象/, "輪になったリンク");
+    // 保護対象でない行き先は止めない。loop の外（別途レビューするハーネス保守）は今までどおり通す。
+    assertAllowed(invoke(root, provider, "policy", editPayload(provider, "jn/notes.md"), loop), "jn/notes.md");
+    assertAllowed(invoke(root, provider, "policy", editPayload(provider, "jt/agent-hook.mjs")), "loop の外");
+  });
 
   test(`${provider} allows separate harness maintenance outside an autonomous loop`, async (t) => {
     const root = await fixture(t);

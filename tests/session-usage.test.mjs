@@ -1,5 +1,6 @@
 // 会話の長さと推定の費用の計測（statusLine）と、区切りで新しい会話を勧める案内（Stop）の試験。
 // どの試験も一時フォルダーに作った案件の形の中で動かし、本物の ~/.claude や利用者の設定を読まない・書かない。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { appendFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';

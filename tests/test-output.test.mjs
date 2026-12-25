@@ -2,6 +2,7 @@
 // 案件で 13 本の e2e が work/evidence/<固定の日付フォルダー>/ に直接書き出し、実行のたびに追跡済みの証拠 90 件が書き換わった。
 // 既定は test-results/<名前>/ に出し、work/evidence/ へは HARNESS_EVIDENCE_DIR で新しいフォルダーを指定した時だけ書く。
 // 一時フォルダーで実際の git を使い、利用者の git 設定・hook・GIT_ 変数・HARNESS_EVIDENCE_DIR を持ち込まない。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';

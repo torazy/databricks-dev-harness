@@ -33,7 +33,7 @@ export const OWNED_FILES = new Set([
   "tests/session-size.test.mjs", "tests/project-phase.test.mjs", "tests/project-phase-inject.test.mjs", "tests/project-phase-gate.test.mjs",
   "tests/platform-nested-bundle.test.mjs",
   "tests/start-process-launch.test.mjs",
-  "tests/danger-words.test.mjs", "tests/command-gate.test.mjs", "tests/hook-gate.test.mjs", "tests/helpers/hook.mjs",
+  "tests/danger-words.test.mjs", "tests/command-gate.test.mjs", "tests/hook-gate.test.mjs", "tests/helpers/hook.mjs", "tests/cmd-entry.test.mjs", "tests/helpers/real-node-env.mjs",
   "tests/human-route.test.mjs", "tests/helpers/human-route-fixture.mjs", "tests/intake-human-route.test.mjs", "tests/helpers/intake-human.mjs",
   "tests/decision-ledger.test.mjs", "tests/decision-stop.test.mjs", "tests/session-usage.test.mjs",
   "tests/work-claims.test.mjs", "tests/work-ownership.test.mjs", "tests/work-ownership-hook.test.mjs", "tests/work-ownership-view.test.mjs",

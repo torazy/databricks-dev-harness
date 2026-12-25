@@ -1,6 +1,7 @@
 // 開始時の文（workState・renderWorkState）・context --json・依頼ごとの抜き書き（routeFocus）・
 // 区切りの案内（stopGuidance）に、会話が持つ作業記録の番・持ち主・現在地を出す。一時フォルダーに git の案件を作り、
 // 作業記録 2 件と会話の持ち主の台帳（work-claims.mjs の関数で書く）を用意して確かめる。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';

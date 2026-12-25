@@ -1,6 +1,7 @@
 // 依頼の確認事項の答えと承認を、人が答えた経路（--via chat・board・agent）で記録する（tools/lib/intake.mjs と CLI）。
 // os.tmpdir に試験用の案件を作り、ハーネスの tools/ を写して CLI を本物で動かす。会話の記録は合成（本文は架空）。
 // Databricks にも npm にも接続しない。
+import "./helpers/real-node-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { appendFile, cp, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";

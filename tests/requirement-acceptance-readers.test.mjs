@@ -1,6 +1,7 @@
 // 受入条件の読み手（受領証の検査・テスト仕様の照合・範囲の承認・品質契約・配備の模擬）が、形 3 のまとまりの文書に結ぶ
 // 要求の文書（docs/product/requirements/要求/REQ-NN-<題>.md）の受入条件を読み、その文書の bytes も固定することの試験。
 // まとまりの文書には受入条件の節が無く、受入条件は要求の文書だけにある組（新しく作る形 3 の組）を一時フォルダーに置く。
+import './helpers/real-node-env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';

@@ -1,4 +1,5 @@
 // 回答言語の確認。英語中心の最終回答を終了時に1回だけ検出する。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';

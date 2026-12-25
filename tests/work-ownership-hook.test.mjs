@@ -1,6 +1,7 @@
 // hook の各事件での会話の持ち主の台帳の更新と、別の会話の未コミットの編集との重なりの確認。
 // 一時フォルダーに git と product.config.json のある案件を作り、tools/agent-hook.mjs を Claude Code の形（session_id）と
 // Copilot の形（sessionId）の入力で起動して確かめる。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';

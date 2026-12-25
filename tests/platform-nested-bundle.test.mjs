@@ -1,5 +1,6 @@
 // 入れ子のアプリ専用 Bundle の配備を、その Bundle の確認と指紋で照合する。
 // 実物の databricks は起こさず、偽の run を差し込む。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';

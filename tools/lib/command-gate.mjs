@@ -10,7 +10,8 @@
 // hook（hook-policy.mjs）は、この関門と今の細かい判定の両方をかけて厳しい方を採る。上限の外でも、関門が deny でなければ細かい判定を締め切り付きで走らせる
 // （ここで「細かい判定をしない」のは、この関門の判定の中の話）。
 import { BUN_BUILTIN, DATABRICKS_COMMANDS, NPM_SCRIPT_SUBCOMMANDS, PNPM_BUILTIN, RUNNER_EXEC_SUBCOMMANDS, SCRIPT_FILE, WRITE_PROGRAMS, YARN_BUILTIN, dangerOf, databricksInvoked, databricksMentions, gitConfigWrite, isAnchor, namesGuardedPlace, nodeRunAt } from './danger-words.mjs';
-import { parseCommands, pipeWriteUnreadable, pipelineWriteTargets, programName } from './shell-parse.mjs';
+import { CMD_ENTRY_CANDIDATE, cmdBlankRealNode, cmdEntryName, cmdRealNode, cmdRereadCharacters } from './cmd-entry.mjs';
+import { bashPlace, fileVariableCount, movesProcessDirectory, namesRelativeProvider, parseCommands, pipeWriteUnreadable, pipelineWriteTargets, programName } from './shell-parse.mjs';
 
 // ---- 大きさの上限 ----
 // 値の根拠（試験 tests/command-gate.test.mjs に数値で書く）:
@@ -33,7 +34,10 @@ export const MARKS = Object.freeze({
   heredoc: 'ヒアドキュメント', config: '実行を設定する書き方', runner: 'ランナーの実行', place: '場所の変化が確定しない', assignment: '一覧に無い代入の前置き',
   background: '単独の &', escape: '逃がし文字', cmd: 'cmd の特別な書き方', drift: '文字の揺れ', quote: "閉じていない引用・$'…'", remote: '遠い場所を指すパス',
   comment: 'コメント', verbatim: 'PowerShell の --%（行末まで生の文字列）', pipe: 'パイプの入力を受ける書き込み（対象を読み切れない）',
+  unplaced: '場所が決まらないパス（~-・~名前・/proc/… など）への書き込み',
   rule1: '危険な語が段の先頭のプログラムの外にある（規則 1）', rule2: 'データでない引用の中に危険な語がある（規則 2）',
+  // cmd.exe を通る入口の PC（Windows）だけで付く印。この印は、危険な語の組が無くても判定を決める（judged の cmdReread の枝）。
+  reread: 'cmd の読み直し',
 });
 
 // 代入の前置きの閉じた一覧。
@@ -453,7 +457,17 @@ const placesOf = cds => Math.min(32, 2 ** Math.min(cds, 5));
 // 写す・移す道具（edit-records.mjs の targetsOf で placed() を呼ぶもの）。カンマの並びと写し先の旗は、これが同じ段にある時だけ数える
 // （git commit -m "$(cat <<'EOF' … EOF)" の文言のカンマ・databricks -t dev の -t は数えない）。前置き（sudo cp）の後ろも段の中の語で見る。
 const COPY_VERBS = new Set(['copy-item', 'cpi', 'move-item', 'mi', 'cp', 'copy', 'mv', 'move', 'install', 'ln', 'rsync', 'xcopy', 'robocopy']);
-function countLexed({ all }, shell) {
+// PowerShell の、名前がファイルの場所の変数の語（${C:\x\a.txt}・$C:a・${FileSystem::…}）は、代入の左辺なら細かい判定が 1 つずつ書き込み先にする
+// （shell-parse.mjs の psAssignments）。空白を挟まなければ 1 語にいくつも書ける（${C:a},${C:b},${C:c}=1,2,3）ので、語の中の数も語に数える
+// （数えないと、cd を 5 回と 1 語に 1,900 個の形が、見積もりの上では書き込み先 352 件で、細かい判定に 35〜55 秒かかった）。
+// 引用符の中と、ヒアドキュメントの本文の中も数える（数える側に倒す。ほかの語は、引用の中とヒアドキュメントの本文では数えない）。
+// 数えるのは、PowerShell の読み方の時と、ほかの読み方で入力に pwsh・powershell の字がある時（引用やヒアドキュメントで書いたスクリプトを
+// PowerShell へ渡す形。細かい判定は、その中の代入も書き込み先にする。数えないと、cd を 5 回と pwsh -Command '…1 語に 1,880 個…' の形で 34 秒かかった）。
+// bash の ${v:-x} を、PowerShell を起こさない入力で数えない。
+const POWERSHELL_MENTIONED = /pwsh|powershell/i;
+const fileVariables = raw => (raw.includes('$') ? fileVariableCount(raw) : 0);
+// filed: 名前がファイルの場所の変数の語を数える時は、入力の文字列（ヒアドキュメントの本文を取り出す）。数えない時は null（上の注記）。
+function countLexed({ all }, shell, filed = null) {
   let segments = 1, words = 0, wordsPerSegment = 0, cds = 0, openers = 0, total = 0, destinations = 0, commas = 0, copying = false, weighted = 0;
   const close = () => {
     const count = words + (copying ? commas : 0);
@@ -464,7 +478,12 @@ function countLexed({ all }, shell) {
   };
   for (const segment of all) {
     words += segment.words.length + segment.redirects.length;
+    if (filed !== null) {
+      for (const target of segment.redirects) words += fileVariables(target.raw);
+      for (const body of segment.heredocs) words += fileVariables(filed.slice(body.start, body.end));
+    }
     for (const word of segment.words) {
+      if (filed !== null) words += fileVariables(word.raw);
       if (word.value.includes(',')) commas += commaElements(word);
       if (destinationFlag(word.value)) destinations += 1;
       if (!copying && COPY_VERBS.has(programName(word.value))) copying = true;
@@ -481,9 +500,10 @@ function measure(text, shell) {
   const s = String(text ?? '');
   if (s.length > LIMITS.chars) return { size: { chars: s.length, segments: 0, wordsPerSegment: 0, cds: 0, openers: 0, words: 0, targets: 0 }, lexed: null };
   const lexed = lex(s, shell);
-  const size = { chars: s.length, ...countLexed(lexed, shell) };
+  const filed = shell === 'powershell' || POWERSHELL_MENTIONED.test(s) ? s : null;
+  const size = { chars: s.length, ...countLexed(lexed, shell, filed) };
   if (lexed.sawDetailed) {
-    const skipped = countLexed(lex(s, shell, { detailed: true }), shell);
+    const skipped = countLexed(lex(s, shell, { detailed: true }), shell, filed);
     for (const key of Object.keys(skipped)) if (skipped[key] > size[key]) size[key] = skipped[key];
   }
   return { size, lexed };
@@ -992,7 +1012,8 @@ function readSegment(segment, index, marks, context) {
     context.cds += 1;
     const targets = args.filter(arg => !/^(?:\/d|-path|-literalpath|-lp)$/i.test(arg.value));
     const target = targets[0]?.value ?? '';
-    const mount = context.shell === 'bash' && /^\//.test(target) && !/^\/(?:[a-z]\/|cygdrive\/)/i.test(target);
+    // /x/…・/cygdrive/… の形や相対の形でも、字の上で直すと /proc/ の下の場所が決まらない所に届く行き先（/c/../proc/1/cwd・../../proc/1/cwd）は確定しない。
+    const mount = context.shell === 'bash' && ((/^\//.test(target) && !/^\/(?:[a-z]\/|cygdrive\/)/i.test(target)) || (target.includes('proc') && bashPlace(target).unplaced));
     if (attached || POP_VERBS.has(program) || (context.shell === 'bash' && PS_ONLY_CD.has(program)) || index !== 0 || context.cds > 1
       || targets.length !== 1 || /^[-~+]/.test(target) || mount || segment.sep === '||' || (segment.sep === '&' && context.shell !== 'cmd')) marks.add(MARKS.place);
   }
@@ -1038,6 +1059,31 @@ function heredocReceiver(segment) {
   return commit && segment.args.some((arg, index) => ((arg.value === '-F' || arg.value === '--file') && segment.args[index + 1]?.value === '-') || arg.value === '--file=-');
 }
 const within = (spans, start, end) => spans.some(([from, to]) => from <= start && end <= to);
+// bash の段に、場所が決まらない書き方で始まる書き込み先があるか。見るのは、リダイレクト先（読む < を除く）と、書き込みの語
+// （danger-words.mjs の WRITE_PROGRAMS と、細かい判定が書込み先を読む sed・perl・git・fsutil）の段の引数（名前=値 の値も。dd の of=、--output= など）。
+// 読むだけの道具の引数（cat /proc/cpuinfo・ls ~名前）、その場で書き換える旗（-i・--in-place）の無い sed・perl の引数、ファイルを書き換える操作
+// （checkout・restore・rm・mv・clean）の無い git の引数は見ない（書き込みの語の決まりは danger-words.mjs、読み方は edit-records.mjs の commandTargetsAs と同じ）。
+// 写す・移す道具は、写し元の引数にも印が付く（元と先を見分けない。止める側）。
+// ~ で始まる書き方は、bash が広げる形の時だけ見る: 引用していない語の先頭（引用した '~$x.docx' は字のままの名前）と、引用していない 名前=~…
+// （名前は変数の名前の形。dd の of=~-/x）。名前が変数の名前の形でない --output=~名前 と、引用した語の中の ~（"https://…?user=~bob"）は、
+// bash が広げない字のままの名前なので見ない（Git Bash の bash 5.2 で確かめた）。/proc/ の形は、引用や名前の形に関係なく見る。
+const PLACE_WRITERS = new Set(['sed', 'perl', 'git', 'fsutil']);
+const IN_PLACE_FLAG = /^(?:-i|--in-place|-[a-z]*i)/;
+const GIT_FILE_WRITE = /^(?:checkout|restore|rm|mv|clean)$/i;
+function unplacedWrite(segment) {
+  const unplaced = (value, raw) => (value[0] !== '~' || raw[0] === '~') && bashPlace(value).unplaced;
+  if (segment.redirects.some(target => target.op !== '<' && unplaced(target.value, target.raw))) return true;
+  if (!WRITE_PROGRAMS.has(segment.program) && !PLACE_WRITERS.has(segment.program)) return false;
+  if ((segment.program === 'sed' || segment.program === 'perl') && !segment.args.some(arg => IN_PLACE_FLAG.test(arg.value))) return false;
+  if (segment.program === 'git' && !segment.args.some(arg => GIT_FILE_WRITE.test(arg.value))) return false;
+  return segment.args.some(arg => {
+    if (unplaced(arg.value, arg.raw)) return true;
+    const at = arg.value.indexOf('='), written = arg.raw.indexOf('=');
+    if (at <= 0 || written <= 0) return false;
+    const value = arg.value.slice(at + 1);
+    return value[0] === '~' ? /^[A-Za-z_]\w*$/.test(arg.raw.slice(0, written)) && unplaced(value, arg.raw.slice(written + 1)) : unplaced(value, '');
+  });
+}
 
 // 文字列を走査して、段・印・出力の流れ・データの範囲を返す（危険な語の組は見ない）。
 // lexed: 大きさの検査で走査した結果（gateOf が渡す。同じ文字列を 2 回走査しない）。
@@ -1064,12 +1110,24 @@ export function scanCommand(text, { shell = 'bash' } = {}, lexed = null) {
   if (/GIT_CONFIG_(?:PARAMETERS|COUNT|KEY|VALUE)|--config-env/i.test(s)) marks.add(MARKS.config);
   // 遠い場所を指すパス（\\host\…・\\?\…・\\.\…・//host/…）。URL の :// は除く。
   if (/(?:^|[\s"'=(,:])\\\\[^\s\\]/.test(s) || /(?:^|[\s"'=(,])\/\/[^\s/]/.test(s)) marks.add(MARKS.remote);
+  // 前置きの \??\（NT の名前の書き方）は \\?\ と同じ場所を指す。後ろがドライブ（\??\C:\…）なら細かい判定が場所を確かめるので印にしない。
+  // それ以外（\??\UNC\host\…・\??\Volume{…}\… など）は、\\?\ の時と同じく遠い場所を指すパスの印にする。
+  if (/(?:^|[\s"'=(,:])\\\?\?[\\/](?![A-Za-z]:)/.test(s)) marks.add(MARKS.remote);
   const context = { shell, cds: 0 };
   for (const [index, segment] of segments.entries()) {
     headOf(segment, marks);
     readSegment(segment, index, marks, context);
   }
+  // bash の、場所が決まらない書き方（~-・~名前・~数字、/proc/ の下で今の場所・根に読み替えられない場所。shell-parse.mjs の bashPlace）で始まる書き込み先。
+  // シェルと OS が実行の時に決める場所なので、細かい判定は書き込み先を確かめられない。cd の行き先は「場所の変化が確定しない」の印（readSegment）。
+  if (shell === 'bash' && (s.includes('~') || s.includes('proc')) && segments.some(unplacedWrite)) marks.add(MARKS.unplaced);
   if (context.cds && segments.some(segment => segment.sep === '||')) marks.add(MARKS.place);
+  // PowerShell の相対の provider の表記（FileSystem::名前）は、PowerShell の今の場所ではなく、プロセスの作業フォルダーから読まれる。同じ入力に
+  // プロセスの作業フォルダーを変える語（[Environment]::CurrentDirectory への代入、SetCurrentDirectory の呼び出し、名前で指す反射など）があると、書き込み先の場所を
+  // 確かめられないので、場所の変化が確定しない印にする（細かい判定は、読めた書込み先を止める。edit-records.mjs の PROCESS_MOVED）。
+  // 見るのは入力の文字列（どのシェルの読み方でも。引用・入れ子の中でも。shell-parse.mjs の movesProcessDirectory・namesRelativeProvider）。
+  // 値を読むだけの形（$d = [Environment]::CurrentDirectory）と、相対の provider の表記が無い形には付けない。
+  if (movesProcessDirectory(s) && namesRelativeProvider(s)) marks.add(MARKS.place);
   // cmd のコメント（rem と ::）。bash・PowerShell の # と同じく印にし、引用の境目を信じない。
   if (shell === 'cmd' && segments.some(segment => segment.program === 'rem' || segment.words[segment.head]?.value.startsWith('::'))) { marks.add(MARKS.comment); quotesClean = false; }
   // 同じ入力で package.json（または pnpm-workspace.yaml）を書き換えた後にランナーが走る形は、スクリプトの中身が確定しないのでランナーの実行の印。
@@ -1557,20 +1615,31 @@ function databricksReadOnly(source, shell, lexed) {
 const groupText =groups => groups.map(group => `${group.id}: ${group.words.join(' ')}`).join('、');
 // shell: 'bash' | 'powershell' | 'cmd'。product: null（案件でない）| { frozen: [承認済みの審判の凍結のパス] }。unattended: 無人（HARNESS_LOOP_ID・HARNESS_DRIVE_ID）。
 // 大きさの上限を超えた時: 細かい判定をせず、1 回の走査で危険な語の組だけを見る。value は超えた大きさ（3 つの読み方の合計の時は note に書く）。
-function oversized(source, { shell, product, unattended, limit, size, value = size[limit], note = '' }) {
+function oversized(source, { shell, product, unattended, limit, size, value = size[limit], note = '', lexed = null, entry = null, answerFile = true }) {
   const { groups } = dangerOf(source, { shell, loose: true, product });
   const certain = groups.some(group => group.certain);
   const action = certain || unattended ? 'deny' : 'ask';
   const reason = `長すぎて判定できない。分けて実行する（${limit} が ${note}${value} で、上限 ${LIMITS[limit]} を超えました）。`
     + (certain ? `確実な危険な語の組（${groupText(groups.filter(group => group.certain))}）があるため止めます。` : groups.length ? `危険な語の組: ${groupText(groups)}。` : '');
+  // cmd の読み直し。上限の外でも、見える字がある時は対話でも止める。字数の上限の外（走査していない）は値を読めないので、入力の文字列の字で見る（止める側）。
+  const reread = entry ? (lexed ? cmdReread(source, lexed.segments, lexed.marks, entry, shell) : cmdRereadUnread(source, entry)) : null;
+  if (reread?.characters.length) {
+    return { action: 'deny', kind: 'oversize', oversize: true, limit, size, certain, groups, marks: [MARKS.reread], shell, cmdReread: reread,
+      reason: reason + cmdRereadReason(source, reread, { unattended, execPath: entry.execPath, answerFile }) };
+  }
   return { action, kind: 'oversize', oversize: true, limit, size, certain, groups, marks: [], reason, shell };
 }
-export function gateOf(text, { shell = 'bash', product = null, unattended = false } = {}) {
+// cmdEntry: cmd.exe を通る入口の見分け。{ platform, entryMachine: () => 真偽, execPath, shimmed: 名前 => 真偽 } の形
+// （tools/lib/cmd-entry.mjs の createCmdEntry の返す値がこの形）。既定は null で、何も調べず今までと同じ判定。hook（hook-policy.mjs）は実際に調べる 1 組を渡す。
+// platform が win32 でない時は、entryMachine も shimmed も呼ばず、今までと同じ判定。
+// answerFile: 人の答えをファイルで渡す入口（intake brief set --file・intake answer --file）が tools/harness.mjs にあるか（理由の文だけに効く）。
+export function gateOf(text, { shell = 'bash', product = null, unattended = false, cmdEntry = null, answerFile = true } = {}) {
   const source = String(text ?? '');
+  const entry = cmdEntryContext(cmdEntry);
   const { size, lexed } = measure(source, shell);
   const limit = limitOf(size);
-  if (limit) return oversized(source, { shell, product, unattended, limit, size });
-  return judged(source, { shell, product, unattended, size, lexed });
+  if (limit) return oversized(source, { shell, product, unattended, limit, size, lexed, entry, answerFile });
+  return judged(source, { shell, product, unattended, size, lexed, entry, answerFile });
 }
 
 // シェルの分からないツール（VS Code の run_in_terminal など）の判定。hook は bash・PowerShell・cmd のすべての読み方で細かい判定を回すので:
@@ -1578,15 +1647,142 @@ export function gateOf(text, { shell = 'bash', product = null, unattended = fals
 // - 関門は deny > ask > none の強い方。同じ強さなら shells の順で先のもの。
 const RANK = { none: 0, ask: 1, deny: 2 };
 const strongest = results => results.reduce((best, result) => (RANK[result.action] > RANK[best.action] ? result : best));
-export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], product = null, unattended = false } = {}) {
+export function gateOfShells(text, { shells = ['bash', 'powershell', 'cmd'], product = null, unattended = false, cmdEntry = null, answerFile = true } = {}) {
   const source = String(text ?? '');
-  if (shells.length === 1) return gateOf(source, { shell: shells[0], product, unattended });
+  // 入口の見分けは、読み方の数だけ回る判定で 1 つを使い回す（入口の PC かを調べるのは 1 回まで）。
+  const entry = cmdEntryContext(cmdEntry);
+  if (shells.length === 1) return gateOf(source, { shell: shells[0], product, unattended, cmdEntry: entry, answerFile });
   const measured = shells.map(shell => ({ shell, ...measure(source, shell) }));
   const over = measured.find(item => limitOf(item.size));
   const targets = measured.reduce((sum, item) => sum + item.size.targets, 0);
-  if (over) return strongest(measured.map(item => oversized(source, { shell: item.shell, product, unattended, limit: limitOf(over.size), size: item.size, value: over.size[limitOf(over.size)] })));
-  if (targets > LIMITS.targets) return strongest(measured.map(item => oversized(source, { shell: item.shell, product, unattended, limit: 'targets', size: item.size, value: targets, note: `${shells.length} つの読み方の合計で ` })));
-  return strongest(measured.map(item => judged(source, { shell: item.shell, product, unattended, size: item.size, lexed: item.lexed })));
+  if (over) return strongest(measured.map(item => oversized(source, { shell: item.shell, product, unattended, limit: limitOf(over.size), size: item.size, value: over.size[limitOf(over.size)], lexed: item.lexed, entry, answerFile })));
+  if (targets > LIMITS.targets) return strongest(measured.map(item => oversized(source, { shell: item.shell, product, unattended, limit: 'targets', size: item.size, value: targets, note: `${shells.length} つの読み方の合計で `, lexed: item.lexed, entry, answerFile })));
+  return strongest(measured.map(item => judged(source, { shell: item.shell, product, unattended, size: item.size, lexed: item.lexed, entry, answerFile })));
+}
+
+// ---- cmd の読み直し（要件 2026-12-17「cmd.exe を通る入口で起こすコマンドの引数に、cmd が読み直す字がある時は、安全確認で止める」）----
+// Windows では、プログラムを起こす入口（Volta の入口、.cmd・.bat）が引数の行を cmd.exe に読み直させる。その PC では、引用の中（データ）と読んだ値の中の
+// " & | < > ^ 改行 %名前% が cmd に読まれ、別のコマンドが動くか値が変わって届く。危険な語の組の有無と関係なく、次の順で見る（軽い順）:
+// 1. 字。値（語の、引用と逃がしの字を読んだ後の形。全部の段）に見える字があるか、値の見えない書き方（印「置換・展開」「閉じていない引用・$'…'」、
+//    入口の名前の語のある段の PowerShell の ( … ) の引数と xargs。cmdHiddenArguments）があるか。
+// 2. 入口の名前。1 に当たる時だけ、入力のどこかに入口の名前の語があるか（段の先頭に限らない。引用の中も）。
+// 3. 入口の PC か。2 で名前（node・npm など。.cmd・.bat と実体の node の場所は PC を調べずに決まる）に当たった時だけ調べる（cmdEntry.entryMachine。1 回まで）。
+// 見える字がある時は対話でも無人でも deny、値が見えないだけの時は対話は ask・無人は deny。
+// 入口の見分けの 1 組（関門の中で使う形）。platform が win32 でなければ null（何も調べない）。entryMachine の結果は覚える。調べる途中の例外は入口（止める側）。
+function cmdEntryContext(cmdEntry) {
+  if (!cmdEntry || cmdEntry.platform !== 'win32') return null;
+  if (cmdEntry.gateContext) return cmdEntry;
+  const execPath = cmdEntry.execPath ?? process.execPath;
+  let machine = null;
+  const entryMachine = () => {
+    if (machine === null) { try { machine = Boolean(cmdEntry.entryMachine()); } catch { machine = true; } }
+    return machine;
+  };
+  const shimmed = name => { try { return Boolean(cmdEntry.shimmed?.(name)); } catch { return true; } };
+  const entryName = word => {
+    if (cmdEntryName(word, { platform: 'win32', entryMachine: false, execPath })) return true;
+    if (!cmdEntryName(word, { platform: 'win32', entryMachine: true, execPath, shimmed: () => true })) return false;
+    return cmdEntryName(word, { platform: 'win32', entryMachine: entryMachine(), execPath, shimmed });
+  };
+  return { gateContext: true, platform: 'win32', execPath, entryName };
+}
+// 入口の名前を拾う時に、入力の文字列を割る字（空白・引用符・シェルの区切り・= ,）。シェルの読み方に頼らない。
+const CMD_ENTRY_TOKEN = /[^\s"'`;|&()<>{}=,]+/g;
+// 入力の中の入口の名前の語（重複を除く）。語の候補は、シェルが読んだ語の値（空白のあるパスを 1 語として見る）と、入力の文字列を割った語の両方。
+// 実体の node の場所（語の値の全体が同じ場所の語と、文字列の中の同じ場所の書き方）は、割る前に除く。
+function cmdEntryNames(source, segments, entry) {
+  let text = cmdBlankRealNode(source, entry.execPath);
+  const seen = new Set(), names = [];
+  const consider = token => {
+    if (!CMD_ENTRY_CANDIDATE.test(token)) return;
+    const key = token.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (entry.entryName(token)) names.push(token);
+  };
+  for (const segment of segments) for (const word of segment.words) {
+    if (cmdRealNode(word.value, entry.execPath)) text = text.slice(0, word.start) + ' '.repeat(word.end - word.start) + text.slice(word.end);
+    else consider(word.value);
+  }
+  for (const match of text.matchAll(CMD_ENTRY_TOKEN)) consider(match[0]);
+  return names;
+}
+// 語の値の全体が入口の名前か（段の中の語として書かれた入口の名前。引用の中の文の一部は数えない）。
+const cmdEntryWord = (word, entry) => CMD_ENTRY_CANDIDATE.test(word.value) && entry.entryName(word.value);
+// 印の付かない、値の見えない渡し方。同じ段に入口の名前の語がある時だけ数える:
+// - PowerShell の読み方で、段の語の後ろに ( … ) が続く形（node x.mjs ('a'+[char]38+'b')・node x.mjs (Get-Content f -Raw)。式の結果が引数になる）。
+// - xargs の段（cat a.txt | xargs node x.mjs。標準入力の中身が引数になる）。
+const XARGS_WORD = /^(?:.*[\\/])?xargs(?:\.exe)?$/i;
+// xargs の段は、波括弧・括弧で切れた続き（xargs -I{} node x.mjs {} は { } で段が切れる）も同じ文として見る。
+const BRACKET_SEPARATORS = new Set(['{', '}', '(', ')']);
+function cmdHiddenArguments(segments, shell, entry) {
+  let xargs = false;
+  for (const segment of segments) {
+    if (segment.words.some(word => XARGS_WORD.test(word.value))) xargs = true;
+    const candidate = xargs || (shell === 'powershell' && segment.sep === '(');
+    if (candidate && segment.words.some(word => cmdEntryWord(word, entry))) return true;
+    if (!BRACKET_SEPARATORS.has(segment.sep)) xargs = false;
+  }
+  return false;
+}
+// 入口の名前と見える字の位置の関係（理由の文の案内を選ぶためだけに使う。判定には使わない）:
+// 'same'（入口の名前の語のある段に字がある）・'split'（入口の名前の語のある段には字が無く、別の段にある）・'text'（入口の名前が、語の一部や引用の中の文にしか無い）。
+function cmdRereadPlace(segments, entry) {
+  let named = false;
+  for (const segment of segments) {
+    if (!segment.words.some(word => cmdEntryWord(word, entry))) continue;
+    named = true;
+    if (cmdRereadCharacters(segment.words.map(word => word.value)).length) return 'same';
+  }
+  return named ? 'split' : 'text';
+}
+// 返す値: null（当たらない）か { characters: [見える字], hidden: 値の見えない書き方があるか, names: [入口の名前の語], place }。
+function cmdReread(source, segments, marks, entry, shell) {
+  if (!entry) return null;
+  const values = [];
+  for (const segment of segments) for (const word of segment.words) values.push(word.value);
+  const characters = cmdRereadCharacters(values);
+  const hidden = marks.has(MARKS.expansion) || marks.has(MARKS.quote) || cmdHiddenArguments(segments, shell, entry);
+  if (!characters.length && !hidden) return null;
+  const names = cmdEntryNames(source, segments, entry);
+  return names.length ? { characters, hidden, names, place: characters.length ? cmdRereadPlace(segments, entry) : null } : null;
+}
+// 字数の上限の外（走査していない入力）。値を読めないので、入力の文字列のどこかに字があれば見える字とみなす（改行は文の区切りでもあるので数えない）。
+function cmdRereadUnread(source, entry) {
+  const characters = cmdRereadCharacters([source]).filter(character => character !== '\n' && character !== '\r');
+  if (!characters.length) return null;
+  const names = cmdEntryNames(source, [], entry);
+  return names.length ? { characters, hidden: true, names, place: 'unknown' } : null;
+}
+const CMD_CHARACTER_LABELS = { '\n': '改行（LF）', '\r': '改行（CR）', '%': '%（2 つ以上）' };
+// 人の答えをファイルで渡す入口が使える記録のコマンド（intake brief set・intake answer）。
+const ANSWER_FILE_COMMAND = /\bintake\s+(?:brief\s+set|answer)\b/;
+const HARNESS_CLI = /tools[\\/]harness\.mjs/i;
+// 理由の文（要件の決めること 5）。入口で起きる事、当たった字（か値が見えない事）、直し方。
+function cmdRereadReason(source, reread, { unattended, execPath, answerFile }) {
+  const names = [...new Set(reread.names.map(name => name.replace(/^.*[\\/]/, '').toLowerCase()))];
+  const isNode = name => name === 'node' || name === 'node.exe';
+  const others = names.filter(name => !isNode(name));
+  const visible = reread.characters.length > 0;
+  const characters = reread.characters.map(character => CMD_CHARACTER_LABELS[character] ?? character).join(' ');
+  const parts = [`この PC では、${names.join('・')} が cmd.exe を通る入口（Volta などの入口、.cmd・.bat）で起き、引数の行を cmd.exe が読み直します（読み切れない書き方: ${MARKS.reread}）。`];
+  parts.push(visible
+    ? `入力の値に cmd が読み直す字（${characters}）があり、値が変わって届くか、別のコマンドが動くため止めます（承認して実行しても同じ事が起きるので、承認は求めません）。`
+    : `入力に値の見えない書き方（変数の展開・コマンドの置換・$'…'・PowerShell の ( ) の式・xargs で渡す引数）があり、cmd が読み直す字が入らない事を確かめられないため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。`);
+  // 入口の名前と字の位置で選ぶ案内（拒否は変えない）。位置を読めない時（字数の上限の外）は両方を短く書く。
+  const split = '入口の名前のコマンドと、cmd が読み直す字のあるコマンドが別の時は、コマンドを分けて 1 つずつ実行すれば通ります。';
+  const text = '入口の名前（node など）が引用の中の文言にあるだけの時は、文言をコマンドの行に書かずにファイルで渡してください（git commit -F ファイル、gh pr create --body-file ファイル など）。';
+  if (visible && reread.place === 'split') parts.push(split);
+  if (visible && reread.place === 'text') parts.push(text);
+  if (visible && reread.place === 'unknown') parts.push(split, text);
+  const real = `実体の node の場所で呼び直せば、値はそのまま届きます（後ろの引数は同じ）。bash: '${String(execPath).replaceAll('\\', '/')}' …、PowerShell: & '${execPath}' …。`;
+  if (HARNESS_CLI.test(source)) {
+    parts.push('人の言葉は、字を削らず、言い換えずに、そのまま渡してください。');
+    if (answerFile && ANSWER_FILE_COMMAND.test(source)) parts.push('人の答えは、コマンドの行に書かずにファイルで渡せます: 編集の道具で docs/product/intake/<依頼>/answers.json に書き、node tools/harness.mjs intake brief set --id <依頼> --file docs/product/intake/<依頼>/answers.json（問いの答えは intake answer --id <依頼> --file …）で記録します。');
+  }
+  if (others.length) parts.push(`${others.join('・')} のような入口では、字のある引数をコマンドの行に書かず、設定のファイルに書くか、ファイルで渡してください。`);
+  if (names.some(isNode)) parts.push(real);
+  return parts.join('');
 }
 
 // PowerShell のパイプの入力を対象にして書き込む・消す受け手（Remove-Item・Move-Item・Rename-Item・Clear-Content・Set-Content・Add-Content と別名）のうち、
@@ -1615,7 +1811,7 @@ const RECORD_REWRITE = 'ハーネスの記録のコマンド（node tools/harnes
 const recordCommand = source => /tools[\\/]harness\.mjs/i.test(source) && source.includes('intake');
 
 // 大きさの上限の内側の判定（読み切れない印と危険な語の組）。
-function judged(source, { shell, product, unattended, size, lexed }) {
+function judged(source, { shell, product, unattended, size, lexed, entry = null, answerFile = true }) {
   const scan = scanCommand(source, { shell }, lexed);
   const { segments, marks, dataSpans } = scan;
   // パイプの入力を受ける書き込みで、対象を読み切れない形。受け手の名前そのものを危険な語の組（pipe-write）にも数える。
@@ -1665,6 +1861,15 @@ function judged(source, { shell, product, unattended, size, lexed }) {
   const found = dangerOf(source, { shell, exclude: dataSpans, loose, hiddenFlags: marks.has(MARKS.expansion), product }).groups;
   const kept = found.some(group => group.id === 'databricks') && proven() ? found.filter(group => group.id !== 'databricks') : found;
   const groups = pipeReceivers.length ? [...kept, { id: 'pipe-write', certain: false, words: pipeReceivers }] : kept;
+  // cmd の読み直し。組と印の両方の規則とは別の枝で、危険な語の組が無くても決める（見える字は対話でも deny、値が見えないだけなら対話は ask・無人は deny）。
+  // 印は、上の組の数え方（databricks の読むだけの証明）を変えないよう、組が決まった後に足す。
+  const reread = cmdReread(source, segments, marks, entry, shell);
+  if (reread) {
+    marks.add(MARKS.reread);
+    const action = reread.characters.length || unattended ? 'deny' : 'ask';
+    const reason = cmdRereadReason(source, reread, { unattended, execPath: entry.execPath, answerFile }) + (groups.length ? `危険な語の組（${groupText(groups)}）もあります。` : '');
+    return { action, kind: 'cmd-reread', oversize: false, limit: null, size, certain: groups.some(group => group.certain), groups, marks: [...marks], reason, shell, cmdReread: reread };
+  }
   const markList = [...marks];
   const certain = groups.some(group => group.certain);
   if (!groups.length || !markList.length) return { action: 'none', kind: 'none', oversize: false, limit: null, size, certain, groups, marks: markList, reason: null, shell };

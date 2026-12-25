@@ -1,5 +1,6 @@
 // 形 3 の要件の、まとまりごとの承認の止め（approvalBlockers）、取り出しの固定（requirementScopes）、承認の後の要確認、
 // 審判の承認の後に共有の正本を凍結しないことの試験。合成の正本と一時の案件だけを使い、Databricks にも npm にも接続しない。
+import './helpers/real-node-env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

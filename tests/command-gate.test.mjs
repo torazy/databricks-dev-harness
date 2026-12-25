@@ -1,6 +1,7 @@
 // hook の関門のモジュール（tools/lib/command-gate.mjs と tools/lib/danger-words.mjs）。
 // 確かめること: 関門で塞がる項目の題の形と見つかった反例が承認になる、日常の形は何もしない、
 // 今の deny の試験の入力で語が見つからないのは無人の drive だけで止める語だけ、大きさの検査、規則と閉じた一覧の細部。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { existsSync, readFileSync } from 'node:fs';
@@ -2196,4 +2197,418 @@ test('パイプの入力を受ける書き込みを 300 段並べた入力の関
       assert.notEqual(result.action, 'none', show(result));
     }
   }
+});
+
+// ---- 場所が決まらない書き込み先と、前置きの \??\（書き込み先を実体の場所に直す判定の、関門の側） ----
+// 細かい判定（edit-records.mjs）は、bash の ~+・/proc/self/cwd・/proc/self/root・/proc/cygdrive を今の場所・根に読み替えて書き込み先を確かめる。
+// 読み替えられない書き方（~-・~名前・~数字、/proc/ の下のほかの場所）は、シェルと OS が実行の時に決める場所なので、関門が印にする。
+test('印: bash の場所が決まらない書き方（~-・~名前・~数字・/proc/ の下のほかの場所）で始まる書き込み先に印を付け、読むだけ・読み替えられる形・引用した ~ には付けない', () => {
+  const marks = (text, shell = 'bash') => scanCommand(text, { shell }).marks;
+  // リダイレクト先（読む < を除く。>& の先も見る）。
+  for (const text of ['echo x > ~-/tools/agent-hook.mjs', 'echo x >> ~-/notes.txt', 'echo x 2> ~root/err.log', 'echo x &> ~2/out.txt', 'echo x >| ~+1/out.txt', 'echo x >& ~-/out.txt', 'cat <> ~-/x',
+    'echo x > /proc/1/cwd/tools/agent-hook.mjs', 'echo x > /proc/self/fd/1', 'echo x > /proc/thread-self/cwd/x', 'echo x > /proc/SELF/cwd/x',
+    // 字の上で直すと /proc/ の下に届く形。相対は .. の後ろが proc/数字・proc/self などの時。
+    'echo x > /c/../proc/1/cwd/x', 'echo x > ../../proc/1/cwd/x', 'echo x > /proc/self/root/proc/1/cwd/x']) {
+    assert.ok(marks(text).has(MARKS.unplaced), text);
+  }
+  // 書き込みの語の段の引数（名前=値 の値も）と、細かい判定が書込み先を読む sed・perl（その場で書き換える旗がある時）・git（ファイルを書き換える操作の時）の段の引数。
+  // /proc/ の形は、引用した語の中でも、名前が変数の名前の形でない --output= の値でも見る（字のままで、その場所を指す）。
+  for (const text of ['cp src/a.txt ~-/tools/', 'rm ~-/x', 'mv a.txt ~someone/x', 'tee ~-/x', 'touch ~9', 'ln -s a /proc/1/root/x', 'dd if=a of=~-/x', 'dd if=a of=/proc/1/cwd/x',
+    'curl --output=/proc/1/cwd/x https://example.com/x', 'curl "--output=/proc/1/cwd/x" https://example.com/x', "dd if=a 'of=/proc/1/cwd/x'",
+    'sed -i s/a/b/ ~-/x', 'sed --in-place=.bak s/a/b/ ~-/x', 'perl -pi -e s/a/b/ ~-/x',
+    'git -C ~- checkout -- a.txt', 'git -C ~-/repo rm a.txt', 'git -C ~- clean -fdx', 'git restore ~-/a.txt', 'git mv a.txt ~someone/b.txt', 'rm ../proc/self/x']) {
+    assert.ok(marks(text).has(MARKS.unplaced), text);
+  }
+  // 付けない形: 読むだけの道具の引数と読むリダイレクト、その場で書き換える旗の無い sed・perl、ファイルを書き換える操作の無い git、
+  // 今の場所・根に読み替えられる書き方、自分のホーム、引用した ~（字のままの名前）、/dev/null、隣の proc という名前のフォルダー、proc の字を含むだけの名前、fd の複製。
+  for (const text of ['cat ~-/x', 'cat /proc/cpuinfo', 'ls ~root', 'cat < ~-/x', 'grep x /proc/1/status', 'head -1 /proc/self/environ', 'sed -n 1p ~-/x', 'perl -ne print ~-/x',
+    'git -C ~-/repo status', 'git -C ~- log --oneline', 'git -C ~-/repo push origin main', 'git diff ~-/a.txt',
+    'echo x > ~+/tools/x', 'echo x > /proc/self/cwd/tools/x', 'cp a /proc/self/root/c/x', 'rm ~+/x', 'echo x > ~/notes.txt', 'rm ~/x',
+    "rm '~$report.docx'", 'rm "~-/x"', "echo x > '~-/notes.txt'", "rm '~root'", 'echo x > /dev/null', 'npm test 2> /dev/null',
+    'cp a ../proc/data.txt', 'rm src/proc/1/x', 'echo x > /tmp/process.log', 'echo x >&2', 'npm test > test.log 2>&1',
+    // 名前=値 の値の ~ は、bash が広げる形（引用していない、変数の名前の形の 名前=~…）の時だけ見る。広げない形は字のままの名前。
+    'curl --output=~-/x https://example.com/x', 'tar -xf a.tar --exclude=~backup -C src', "dd if=a 'of=~-/x'", 'dd if=a "of=~-/x"', 'dd if=a of="~-/x"',
+    'curl -s -o src/a.json "https://example.com/api?user=~bob"', "curl -s -o src/a.json 'https://example.com/api?user=~bob&x=1'"]) {
+    assert.ok(!marks(text).has(MARKS.unplaced), text);
+  }
+  // bash の読み方だけの印（PowerShell・cmd の ~- は別の意味）。
+  assert.ok(!marks('Set-Content -Path ~-/x -Value x', 'powershell').has(MARKS.unplaced));
+  assert.ok(!marks('echo x > ~-\\x', 'cmd').has(MARKS.unplaced));
+  // 印は、危険な語の組と一緒の時だけ承認になる（守る場所の語・消す語・git・databricks など、組の種類は選ばない）。
+  assertGated('bash', 'echo x > ~-/tools/agent-hook.mjs', { product: PRODUCT });
+  assertGated('bash', 'cp src/a.txt /proc/1/cwd/tools/agent-hook.mjs', { product: PRODUCT });
+  assertGated('bash', 'dd if=src/a.txt of=~-/tools/agent-hook.mjs', { product: PRODUCT });
+  assertGated('bash', 'rm ~-/x');
+  assertGated('bash', 'git push origin main 2> ~-/err.log');
+  for (const text of ['echo x > ~-/notes.txt', 'cp src/a.txt /proc/1/cwd/out.txt', 'cat /proc/cpuinfo', 'echo x > ~+/notes.txt', 'echo x > /proc/self/cwd/notes.txt',
+    // 読むだけの sed・git と、bash が広げない位置の ~ は、ほかの段に消す語や守る場所の語があっても印にしない（直す前と同じ none）。
+    'sed -n 1p ~-/tools/agent-hook.mjs; rm src/a.txt', 'git -C ~-/repo status; rm src/a.txt', 'curl -s -o src/a.json "https://example.com/api?user=~bob"; rm src/b.txt']) assertNone('bash', text, { product: PRODUCT });
+});
+
+test('印: cd の行き先が、字の上で直すと /proc/ の下の場所が決まらない所に届く形（/c/../proc/1/cwd・../../proc/1/cwd）は「場所の変化が確定しない」', () => {
+  const marks = (text, shell = 'bash') => scanCommand(text, { shell }).marks;
+  for (const text of ['cd /c/../proc/1/cwd/tools && npm test', 'cd /cygdrive/c/../../proc/1/cwd && npm test', 'cd ../../proc/1/cwd && npm test', 'cd ../proc/self/fd && npm test',
+    // 今までも印の形（/x/ でない / 始まり、~ 始まり）。
+    'cd /proc/1/cwd && npm test', 'cd /proc/self/cwd/tools && npm test', 'cd ~-/tools && npm test', 'cd ~+/tools && npm test']) {
+    assert.ok(marks(text).has(MARKS.place), text);
+  }
+  // 付けない形: ドライブの下の proc という名前、隣の proc・process、相対の proc。
+  for (const text of ['cd /c/projects/x && npm test', 'cd /c/proc/1 && npm test', 'cd ../proc && npm test', 'cd ../process/x && npm test', 'cd src/proc/1 && npm test', 'cd ../proc/data && npm test']) {
+    assert.deepEqual([...marks(text)], [], text);
+  }
+});
+
+// PowerShell の相対の provider の表記（FileSystem::名前）は、PowerShell の今の場所ではなく、プロセスの作業フォルダーから読まれる。同じ入力に
+// プロセスの作業フォルダーを変える語があると、書き込み先の場所を確かめられないので、関門は「場所の変化が確定しない」の印にする
+// （細かい判定は、読めた書込み先を、守る場所かどうかに関係なく止める。tests/edit-records.test.mjs の「プロセスの作業フォルダーを変える書き方」）。
+test('印: プロセスの作業フォルダーを変える語（[Environment]::CurrentDirectory への代入・SetCurrentDirectory・名前で指す反射）と、相対の provider の表記（FileSystem::名前）が同じ入力にある形は「場所の変化が確定しない」。値を読むだけ・この語だけ・相対の provider の表記が無い形には付けない', () => {
+  const marks = (text, shell = 'powershell') => scanCommand(text, { shell }).marks;
+  const tools = "'C:\\w\\tools'";
+  for (const text of [
+    `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[System.Environment]::CurrentDirectory = ${tools}; Set-Content -LiteralPath 'FileSystem::agent-hook.mjs' -Value x`,
+    `[IO.Directory]::SetCurrentDirectory(${tools}); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[System.IO.Directory]::SetCurrentDirectory("C:\\w\\tools"); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    "[Environment]::CurrentDirectory = 'C:\\w\\src'; Set-Content -Path 'FileSystem::..\\tools\\agent-hook.mjs' -Value x", "[Environment]::CurrentDirectory = 'C:\\w\\.git'; Set-Content -Path 'FileSystem::config' -Value x",
+    // 書き方の違い: 空白なし・改行・大文字小文字・変数の値・+=・名前の引用。
+    `[Environment]::CurrentDirectory=${tools};Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[environment]::currentdirectory = ${tools}\nSet-Content -Path "FileSystem::agent-hook.mjs" -Value x`,
+    "[Environment]::CurrentDirectory = $d; Set-Content -Path 'FileSystem::config' -Value x", "[Environment]::CurrentDirectory += '\\tools'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x",
+    `[Environment]::'CurrentDirectory' = ${tools}; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    // 名前で指す反射・設定のメソッドを直接呼ぶ形・COM の同じ名前のプロパティ（値を読むだけと分かる形でない CurrentDirectory）。
+    `[Environment].GetProperty('CurrentDirectory').SetValue($null, ${tools}); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[Environment].GetMethod('set_CurrentDirectory').Invoke($null, @(${tools})); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    `[Environment].InvokeMember('CurrentDirectory', 'SetProperty', $null, $null, @(${tools})); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[Environment]::set_CurrentDirectory(${tools}); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    `(New-Object -ComObject WScript.Shell).CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    // provider の表記の違い（Microsoft.PowerShell.Core\ を付けた形・重ねた形・ドライブだけの名前・点で始まるドライブ相対）と、変数への代入・リダイレクト。
+    `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'Microsoft.PowerShell.Core\\FileSystem::agent-hook.mjs' -Value x`, `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::FileSystem::agent-hook.mjs' -Value x`,
+    `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::C:agent-hook.mjs' -Value x`, `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::C:.\\agent-hook.mjs' -Value x`,
+    `[Environment]::CurrentDirectory = ${tools}; \${FileSystem::agent-hook.mjs} = 'x'`, `[Environment]::CurrentDirectory = ${tools}; 'x' > 'FileSystem::agent-hook.mjs'`,
+  ]) assert.ok(marks(text).has(MARKS.place), text);
+  // 別のシェルの読み方でも、入力の文字列で見る（bash・cmd から起こした PowerShell に渡す文字列の中）。
+  assert.ok(marks(`pwsh -Command "[Environment]::CurrentDirectory = 'tools'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x"`, 'bash').has(MARKS.place));
+  assert.ok(marks(`powershell -Command "[Environment]::CurrentDirectory = 'tools'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x"`, 'cmd').has(MARKS.place));
+  // 付けない形: 値を読むだけ・比べるだけ、この語だけ、相対の provider の表記が無い（表記なし・絶対の表記）、この語が無い。
+  for (const text of ['[Environment]::CurrentDirectory', '$d = [Environment]::CurrentDirectory; Write-Output $d', "$d = [Environment]::CurrentDirectory; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x",
+    `if ([Environment]::CurrentDirectory -eq ${tools}) { Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x }`, `[Environment]::CurrentDirectory = ${tools}`, `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path agent-hook.mjs -Value x`,
+    `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::C:\\w\\src\\m.txt' -Value x`, `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::\\\\server\\share\\m.txt' -Value x`,
+    `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::FileSystem::C:\\w\\src\\m.txt' -Value x`, "Set-Content -Path 'FileSystem::tools\\agent-hook.mjs' -Value x", "Set-Location src; Set-Content -Path 'FileSystem::notes.txt' -Value x",
+    '[Environment]::CurrentDirectory = (Get-Location).Path; dotnet build', '[System.IO.Directory]::SetCurrentDirectory($PWD); dotnet test',
+    // 値を読むだけと分かる形（GetCurrentDirectory・get_CurrentDirectory・後ろが代入でない ::CurrentDirectory）と、相対の provider の表記。
+    "$d = [IO.Directory]::GetCurrentDirectory(); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x", "$d = [Environment]::get_CurrentDirectory(); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x",
+    "[Environment]::CurrentDirectory | Set-Content -Path 'FileSystem::agent-hook.mjs'", `[Environment].GetProperty('CurrentDirectory').SetValue($null, ${tools}); Set-Content -Path agent-hook.mjs -Value x`]) {
+    assert.ok(!marks(text).has(MARKS.place), text);
+  }
+  assert.ok(!marks('grep -n "CurrentDirectory =" tools/lib/command-gate.mjs', 'bash').has(MARKS.place));
+  // 印は、危険な語の組（守る場所の語と書き込みの語など）と一緒の時だけ承認になる。
+  assertGated('powershell', `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, { product: PRODUCT });
+  assertGated('powershell', `[System.Environment]::CurrentDirectory = ${tools}; Set-Content -LiteralPath 'FileSystem::agent-hook.mjs' -Value x`, { product: PRODUCT });
+  assertGated('powershell', `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path 'FileSystem::FileSystem::agent-hook.mjs' -Value x`, { product: PRODUCT });
+  assertGated('powershell', `[IO.Directory]::SetCurrentDirectory(${tools}); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, { product: PRODUCT });
+  // 組が無い形（名前の側に守る場所の語が無い）は、関門では none のまま（細かい判定が止める）。印の無い形も none のまま。
+  for (const text of ["[Environment]::CurrentDirectory = 'C:\\w\\src'; Set-Content -Path 'FileSystem::m.txt' -Value x", `[Environment]::CurrentDirectory = ${tools}; Set-Content -Path agent-hook.mjs -Value x`,
+    '$d = [Environment]::CurrentDirectory; Write-Output $d', '[Environment]::CurrentDirectory = (Get-Location).Path; dotnet build', `[Environment]::CurrentDirectory = ${tools}`]) {
+    assertNone('powershell', text, { product: PRODUCT });
+  }
+  for (const text of ['echo "CurrentDirectory = FileSystem::x" > src/note.txt', 'grep -n "CurrentDirectory =" tools/lib/command-gate.mjs']) assertNone('bash', text, { product: PRODUCT });
+});
+
+test('印: 前置きの \\??\\ の後ろがドライブでない形（\\??\\UNC\\…・\\??\\Volume{…}\\… など）は「遠い場所を指すパス」で、後ろがドライブの形と / 始まりの /??/ は印にしない', () => {
+  const marks = (text, shell = 'bash') => scanCommand(text, { shell }).marks;
+  for (const [shell, text] of [['bash', "echo x > '\\??\\UNC\\host\\share\\x'"], ['bash', "cat '\\??\\Volume{00000000-0000-0000-0000-000000000000}\\x'"], ['bash', "rm '\\??\\pipe\\x'"],
+    ['bash', 'echo x > "\\??\\GLOBALROOT\\Device\\x"'], ['bash', "curl --output='\\??\\UNC\\host\\share\\x' https://example.com/x"], ['bash', "cp a '\\??/UNC/host/share/x'"],
+    ['powershell', "Set-Content -Path '\\??\\UNC\\host\\share\\x' -Value x"], ['powershell', 'Set-Content -Path:\\??\\UNC\\host\\share\\x -Value x'], ['powershell', "Remove-Item a,'\\??\\UNC\\host\\share\\x'"],
+    ['cmd', 'type \\??\\UNC\\host\\share\\x'], ['cmd', 'echo x> "\\??\\Volume{0}\\x"']]) {
+    assert.ok(marks(text, shell).has(MARKS.remote), `[${shell}] ${text}`);
+  }
+  // 後ろがドライブの形は、細かい判定が \\?\ と同じ場所として書き込み先を確かめる（印にしない）。
+  for (const [shell, text] of [['bash', "echo x > '\\??\\C:\\work\\x'"], ['bash', "rm '\\??\\c:/work/x'"], ['powershell', "Set-Content -Path '\\??\\C:\\work\\x' -Value x"], ['cmd', 'type \\??\\C:\\work\\x'],
+    // / で始まる /??/（bash の glob の形）と、語の途中の \??\ は見ない。
+    ['bash', 'rm /??/x'], ['bash', 'ls a\\??\\b'], ['bash', 'echo a??b']]) {
+    assert.ok(!marks(text, shell).has(MARKS.remote), `[${shell}] ${text}`);
+  }
+  // \\?\ の時と同じく、危険な語の組と一緒の時だけ承認になる。
+  for (const prefix of ['\\??\\', '\\\\?\\']) {
+    assertGated('bash', `rm '${prefix}UNC\\host\\share\\x'`);
+    assertGated('powershell', `Remove-Item '${prefix}UNC\\host\\share\\x'`);
+    assertGated('bash', `echo x > '${prefix}Volume{00000000-0000-0000-0000-000000000000}\\tools\\agent-hook.mjs'`, { product: PRODUCT });
+    assertNone('bash', `cat '${prefix}UNC\\host\\share\\x'`);
+  }
+  assertNone('bash', "rm '\\??\\C:\\Windows\\Temp\\x'");
+});
+
+// PowerShell の、名前がファイルの場所の変数への代入は、細かい判定が代入先を 1 つずつ書き込み先にする。空白を挟まなければ 1 語にいくつも書けるので、
+// 語の中の数も大きさの見積もりに入れる（入れないと、1 語に約 1,900 個の形が見積もりの上では 1 語で、cd を 5 回付けると細かい判定に 35〜55 秒かかった）。
+// bash・cmd の読み方でも、引用やヒアドキュメントで書いたスクリプトを PowerShell へ渡す形（入力に pwsh・powershell の字がある）では数える（同じ形で 34 秒かかった）。
+test('大きさの見積もり: 名前がファイルの場所の PowerShell の変数の語（${C:a}・$C:a・${FileSystem::…}）を、1 語の中の数だけ語に数える（PowerShell の読み方と、入力に pwsh・powershell のある bash・cmd の読み方。ファイルでない変数は数えない）', () => {
+  const words = (text, shell) => sizeOf(text, { shell }).words;
+  // 1 語の中の変数の語の数だけ増える（語の位置でも、リダイレクトの行き先でも、引用符の中でも）。
+  for (const [filed, plain, added] of [['${C:a},${C:b},${C:c}=1,2,3', '${x},${y},${z}=1,2,3', 3], ['$C:a,$C:b=1,2', '$x,$y=1,2', 2], ['echo x > ${C:a}${C:b}', 'echo x > ${x}${y}', 2],
+    ['"${C:a} ${C:b}"', '"${x} ${y}"', 2], ["${FileSystem::C:\\w\\a.txt} = 'x'", "${global:x} = 'x'", 1]]) {
+    assert.equal(words(filed, 'powershell'), words(plain, 'powershell') + added, `${filed} と ${plain}`);
+  }
+  // bash・cmd の読み方では、PowerShell を起こさない入力では数えない（bash の ${v:-x} を語に足さない）。
+  assert.equal(words('${C:a},${C:b},${C:c}=1,2,3', 'bash'), words('${x},${y},${z}=1,2,3', 'bash'));
+  assert.equal(words('echo ${C:-a} ${D:-b}', 'bash'), 3);
+  assert.equal(words('echo ${C:a} ${C:b}', 'cmd'), words('echo ${x} ${y}', 'cmd'));
+  // 入力に pwsh・powershell の字がある時は、引用したスクリプトの中と、ヒアドキュメントの本文の中の数を数える。
+  for (const [shell, filed, plain, added] of [['bash', "pwsh -Command '${C:a},${C:b},${C:c}=1,2,3'", "pwsh -Command '${x},${y},${z}=1,2,3'", 3], ['bash', 'powershell.exe -c "\\${C:a} = 1"', 'powershell.exe -c "\\${x} = 1"', 1],
+    ['bash', "PWSH -c '$C:a,$C:b=1,2'", "PWSH -c '$x,$y=1,2'", 2], ['bash', "pwsh -Command - <<'EOF'\n${C:a},${C:b}=1,2\nEOF", "pwsh -Command - <<'EOF'\n${x},${y}=1,2\nEOF", 2],
+    ['cmd', 'powershell -Command "${C:a},${C:b}=1,2"', 'powershell -Command "${x},${y}=1,2"', 2], ['bash', "bash -c 'pwsh -c \"\\${C:a} = 1\"'", "bash -c 'pwsh -c \"\\${x} = 1\"'", 1]]) {
+    assert.equal(words(filed, shell), words(plain, shell) + added, `[${shell}] ${filed} と ${plain}`);
+  }
+  assert.equal(words("bash -c 'echo ${C:-a} ${D:-b}'", 'bash'), 3, 'PowerShell を起こさない入れ子は数えない');
+  // 日常の形（普通の変数・$env:・scope つき・読むだけ）の語の数は、今までどおり。
+  for (const [text, count] of [['$x = 1', 3], ["$env:FOO = 'x'", 3], ["${env:FOO} = 'x'", 3], ['$global:x = 1', 3], ['Get-Content $path | Select-Object -First 5', 5], ['"$($x.Name): $y"', 3],
+    ['Set-Content -Path $out -Value $text', 5]]) {
+    assert.equal(words(text, 'powershell'), count, text);
+  }
+  // 1 語に並べた数が、1 段の語の上限（150）ちょうどまでは打ち切らず、超えると「長すぎて判定できない」（対話では ask・無人では deny）。
+  const many = count => `${'${C:a},'.repeat(count - 1)}\${C:a}=1`;
+  const inside = sizeOf(many(149), { shell: 'powershell' });
+  assert.equal(inside.wordsPerSegment, LIMITS.wordsPerSegment, JSON.stringify(inside));
+  assert.equal(limitOf(inside), null);
+  assert.equal(gateOf(many(149), { shell: 'powershell' }).oversize, false);
+  const over = gateOf(many(150), { shell: 'powershell' });
+  assert.equal(over.oversize, true, show(over));
+  assert.equal(over.limit, 'wordsPerSegment');
+  assert.equal(over.action, 'ask');
+  assert.equal(gateOf(many(150), { shell: 'powershell', unattended: true }).action, 'deny');
+  assert.equal(gateOf(many(150), { shell: 'bash' }).oversize, false, 'bash の読み方では 1 語のまま');
+});
+
+// ---- cmd の読み直し（要件 2026-12-17「cmd.exe を通る入口で起こすコマンドの引数に、cmd が読み直す字がある時は、安全確認で止める」）----
+// OS と入口の PC かを引数で渡す（実際の PATH・Volta に頼らない。Linux・macOS の CI でも同じ結果）。
+const REAL_NODE = 'C:\\Program Files\\nodejs\\node.exe';
+// calls: 入口の PC かを調べる関数（と python などの名前を調べる関数）が呼ばれた回数。
+function entryOf(platform, machine, { shimmed = () => false } = {}) {
+  const entry = { platform, execPath: REAL_NODE, calls: 0, entryMachine: () => { entry.calls += 1; return machine; }, shimmed: name => { entry.calls += 1; return shimmed(name); } };
+  return entry;
+}
+const REREAD_SHELLS = ['bash', 'powershell'];
+const REREAD_CASES = [[null, false], [null, true], [{ frozen: [] }, false], [{ frozen: [] }, true]];
+// bash と PowerShell の読み方、案件ありと無し、対話と無人の全部で同じ判定か。expected: 'deny' か、{ talk, alone }。
+function assertReread(text, expected, { shells = REREAD_SHELLS, machine = true } = {}) {
+  for (const shell of shells) for (const [product, unattended] of REREAD_CASES) {
+    const result = gateOf(text, { shell, product, unattended, cmdEntry: entryOf('win32', machine) });
+    const want = typeof expected === 'string' ? expected : unattended ? expected.alone : expected.talk;
+    assert.equal(result.action, want, `[${shell}・${product ? '案件' : '案件でない'}・${unattended ? '無人' : '対話'}] ${text} → ${show(result)}`);
+    assert.equal(result.kind, 'cmd-reread', `${text}: 判定の種類`);
+    assert.ok(result.marks.includes(MARKS.reread), `${text}: 印「cmd の読み直し」が付く`);
+  }
+}
+const QUOTE_BREAK = 'a" & git push --force origin main & rem "b';
+const REREAD_VISIBLE = [
+  `node tools/harness.mjs log --summary '${QUOTE_BREAK}'`,
+  `node tools/harness.mjs intake brief set --id r1 --item purpose --quote '${QUOTE_BREAK}'`,
+  `node tools/harness.mjs intake answer --id r1 --question Q-01 --answer '${QUOTE_BREAK}'`,
+  "node tools/harness.mjs log --summary 'see %OS% and %CD%'", "node tools/harness.mjs log --summary 'a>made-by-cmd.txt'", "node tools/harness.mjs log --summary 'R&D'",
+  "node tools/harness.mjs log --summary 'a|b'", "node tools/harness.mjs log --summary 'a^b'", `node tools/harness.mjs log --summary 'say "x"'`,
+  "node tools/harness.mjs log --summary '1 行目\n2 行目'", `node x.mjs 'a"' 'b & echo x'`, 'node -e "a && b"',
+];
+const REREAD_ELSEWHERE = [
+  "env node x.mjs 'a&b'", "timeout 60 node x.mjs 'a&b'", "nohup node x.mjs 'a&b'", "winpty node x.mjs 'a&b'", "npx node x.mjs 'a&b'", "cmd /c node x.mjs 'a&b'", "volta run node x.mjs 'a&b'",
+  "echo x | xargs node x.mjs 'a&b'", "if true; then node x.mjs 'a&b'; fi", "for i in 1; do node x.mjs 'a&b'; done", `bash -c 'node x.mjs "a&b"'`, "node.exe x.mjs 'a&b'", "./node x.mjs 'a&b'",
+  `"C:\\Program Files\\Volta\\node.exe" x.mjs 'a&b'`, "'/c/Program Files/Volta/node' x.mjs 'a&b'", "& node x.mjs 'a&b'", "Start-Process node -ArgumentList 'a&b'", "npm --version 'a&b'", "npx x 'a>b'",
+  "git commit -m 'R&D' && node --test",
+];
+const REREAD_HIDDEN = [`X='abc'; node x.mjs "$X"`, 'node x.mjs "$(cat a.txt)"', "$x = 'abc'; node x.mjs $x"];
+const before = (text, options) => gateOf(text, options);
+
+test('cmd の読み直し AC-01: 入口の PC（win32）では、入口の名前のある入力の値に cmd が読み直す字があれば、危険な語が無くても、対話でも無人でも拒否', () => {
+  for (const text of REREAD_VISIBLE) assertReread(text, 'deny');
+});
+
+test('cmd の読み直し AC-02: 入口の名前が段の先頭に無い形（前置きの語の後ろ・制御の構文の中・引用の中・パス付き・別の段）も、同じ条件で拒否', () => {
+  for (const text of REREAD_ELSEWHERE) assertReread(text, 'deny');
+});
+
+test('cmd の読み直し AC-03: 値の見えない形（変数の展開・コマンドの置換・$\'…\'）は、対話は承認の問い・無人は拒否', () => {
+  for (const text of REREAD_HIDDEN) assertReread(text, { talk: 'ask', alone: 'deny' });
+  assertReread("node x.mjs $'a\\x26b'", { talk: 'ask', alone: 'deny' }, { shells: ['bash'] });
+  // 代入の値に見える字がある時は、見える字として拒否（止める側。値は語として読める）。
+  assertReread(`X='a&b'; node x.mjs "$X"`, 'deny');
+  assertReread("$x = 'a&b'; node x.mjs $x", 'deny', { shells: ['powershell'] });
+  // 印の付かない、値の見えない渡し方: PowerShell の読み方で入口の名前のコマンドの引数の位置にある ( … ) と、xargs で入口の名前のコマンドへ渡す引数。
+  const parens = ["node x.mjs ('a'+[char]38+'b')", 'node x.mjs (Get-Content f -Raw)', 'npm run build -- (Get-Content args.txt)', "& node x.mjs ('a'+[char]38+'b')"];
+  for (const text of parens) assertReread(text, { talk: 'ask', alone: 'deny' }, { shells: ['powershell'] });
+  const piped = ['cat a.txt | xargs node x.mjs', 'cat a.txt | xargs -I{} node x.mjs {}', 'git ls-files | xargs npx prettier --check', 'cat a.txt | /usr/bin/xargs node x.mjs'];
+  for (const text of piped) assertReread(text, { talk: 'ask', alone: 'deny' });
+  for (const text of [...parens, ...piped]) {
+    assert.equal(gateOfShells(text, { cmdEntry: entryOf('win32', true) }).action, 'ask', `[3 つの強い方・対話] ${text}`);
+    assert.equal(gateOfShells(text, { unattended: true, cmdEntry: entryOf('win32', true) }).action, 'deny', `[3 つの強い方・無人] ${text}`);
+    // 既定（入口を渡さない）・win32 でない OS・実体の PC では、今までと同じ判定。
+    for (const shell of ['bash', 'powershell', 'cmd']) for (const [product, unattended] of REREAD_CASES) {
+      const plain = before(text, { shell, product, unattended });
+      for (const cmdEntry of [entryOf('linux', true), entryOf('darwin', true), entryOf('win32', false)]) assert.deepEqual(gateOf(text, { shell, product, unattended, cmdEntry }), plain, `[${cmdEntry.platform}・${shell}] ${text}`);
+    }
+  }
+  // 入口の名前の語が同じ段に無い ( … ) と xargs、実体の node の絶対パスで呼ぶ形、日常の形は、入口の PC でも今までどおり。
+  const same = ['if (Test-Path x) { node tools/harness.mjs check }', 'Write-Output (Get-Date); node tools/harness.mjs check', 'git ls-files | xargs wc -l', 'git ls-files | xargs grep -l harness',
+    `& '${REAL_NODE}' x.mjs (Get-Content f -Raw)`, `cat a.txt | xargs '${REAL_NODE}' x.mjs`, 'node tools/harness.mjs check', 'npm run harness:check', 'node --test tests/x.test.mjs 2>&1 | tail -20', "git commit -m 'R&D notes'"];
+  for (const text of same) for (const shell of ['bash', 'powershell', 'cmd']) for (const [product, unattended] of REREAD_CASES) {
+    assert.deepEqual(gateOf(text, { shell, product, unattended, cmdEntry: entryOf('win32', true) }), before(text, { shell, product, unattended }), `[${shell}] ${text}`);
+  }
+  for (const text of ['node tools/harness.mjs check', 'npm run harness:check', 'node --test tests/x.test.mjs 2>&1 | tail -20', "git commit -m 'R&D notes'"]) {
+    assert.equal(gateOfShells(text, { cmdEntry: entryOf('win32', true) }).action, 'none', text);
+  }
+});
+
+test('cmd の読み直し AC-04: 字の無い値・% が 1 つだけの値・シェルが読む字・入口の名前の無い入力は今までどおりで、実体の node の絶対パスで呼ぶ形は none', () => {
+  const same = ["node tools/harness.mjs log --summary '売上の集計を直した'", "node tools/harness.mjs log --summary 'a (b) c! d;e=f'", `node tools/harness.mjs log --summary "it's ok"`,
+    "node tools/harness.mjs log --summary '売上 50% 増'", 'node --test tests/x.test.mjs 2>&1 | tail -20', 'npm run harness:check && node tools/harness.mjs context', 'node scripts/x.mjs > out.txt',
+    "git commit -m 'R&D'", "echo 'a&b'", 'npm run harness:check', "git push --force origin main; echo 'a&b'"];
+  for (const text of same) for (const shell of REREAD_SHELLS) for (const [product, unattended] of REREAD_CASES) {
+    const entry = entryOf('win32', true);
+    assert.deepEqual(gateOf(text, { shell, product, unattended, cmdEntry: entry }), before(text, { shell, product, unattended }), `[${shell}] ${text}`);
+  }
+  // 実体の node の絶対パス（\ と /、Git Bash の /c/…、.exe の有無、PowerShell の & '場所'）。空白のあるパスでも入口の名前にしない。
+  const real = [[`'${REAL_NODE}' tools/harness.mjs log --summary 'R&D'`, REREAD_SHELLS], [`'C:/Program Files/nodejs/node.exe' tools/harness.mjs log --summary 'R&D'`, REREAD_SHELLS],
+    [`'/c/Program Files/nodejs/node' tools/harness.mjs log --summary 'R&D'`, ['bash']], [`"C:/program files/NODEJS/node.exe" tools/harness.mjs log --summary 'R&D'`, REREAD_SHELLS],
+    [`& '${REAL_NODE}' tools/harness.mjs log --summary 'R&D'`, ['powershell']]];
+  for (const [text, shells] of real) for (const shell of shells) for (const [product, unattended] of REREAD_CASES) {
+    assert.equal(gateOf(text, { shell, product, unattended, cmdEntry: entryOf('win32', true) }).action, 'none', `[${shell}] ${text}`);
+  }
+  assert.equal(gateOfShells(`'C:/Program Files/nodejs/node.exe' tools/harness.mjs log --summary 'R&D'`, { cmdEntry: entryOf('win32', true) }).action, 'none', '3 つの読み方の強い方でも none');
+  // 実体の場所に似た別の場所（後ろに続きがある・別のフォルダー）は入口の名前のまま。
+  assertReread(`'C:/Program Files/nodejs/node.exe.cmd' x.mjs 'a&b'`, 'deny');
+  assertReread(`'C:/Program Files/Volta/node.exe' x.mjs 'a&b'`, 'deny');
+});
+
+test('cmd の読み直し AC-05: win32 でない OS では判定が直す前と同じで、調べる関数を 1 回も呼ばない。win32 で実体の PC では .cmd・.bat で終わる語のある形だけが拒否', () => {
+  const all = [...REREAD_VISIBLE, ...REREAD_ELSEWHERE, ...REREAD_HIDDEN, "node x.mjs $'a\\x26b'"];
+  for (const platform of ['linux', 'darwin']) for (const text of all) for (const shell of ['bash', 'powershell', 'cmd']) for (const [product, unattended] of REREAD_CASES) {
+    const entry = entryOf(platform, true);
+    assert.deepEqual(gateOf(text, { shell, product, unattended, cmdEntry: entry }), before(text, { shell, product, unattended }), `[${platform}・${shell}] ${text}`);
+    assert.deepEqual(gateOfShells(text, { product, unattended, cmdEntry: entry }), gateOfShells(text, { product, unattended }), `[${platform}・3 つの強い方] ${text}`);
+    assert.equal(entry.calls, 0, `[${platform}] ${text}: 調べる関数を呼ばない`);
+  }
+  // 実体の PC: bash・PowerShell・cmd の読み方と 3 つの強い方のどれでも、直す前と同じ（npm・npx の形も）。
+  for (const text of all) for (const [product, unattended] of REREAD_CASES) {
+    for (const shell of ['bash', 'powershell', 'cmd']) assert.deepEqual(gateOf(text, { shell, product, unattended, cmdEntry: entryOf('win32', false) }), before(text, { shell, product, unattended }), `[実体・${shell}] ${text}`);
+    assert.deepEqual(gateOfShells(text, { product, unattended, cmdEntry: entryOf('win32', false) }), gateOfShells(text, { product, unattended }), `[実体・3 つの強い方] ${text}`);
+  }
+  // .cmd・.bat で終わる語は、入口の PC かを調べずに拒否。
+  for (const text of ["foo.cmd 'a&b'", "C:/x/run.BAT 'a>b'"]) {
+    assertReread(text, 'deny', { machine: false });
+    const entry = entryOf('win32', false);
+    assert.equal(gateOfShells(text, { cmdEntry: entry }).action, 'deny', text);
+    assert.equal(entry.calls, 0, `${text}: 入口の PC かを調べない`);
+  }
+  // cmd の読み方だけの道具でも、二重引用の値の字で拒否。
+  assert.equal(gateOf('node x.mjs "a&b"', { shell: 'cmd', cmdEntry: entryOf('win32', true) }).action, 'deny');
+});
+
+test('cmd の読み直し: 調べる順は字 → 入口の名前 → 入口の PC。字の無い入力と名前の無い入力では入口の PC かを調べず、3 つの読み方でも調べるのは 1 回まで（AC-11）', () => {
+  for (const text of ['node --test tests/x.test.mjs 2>&1 | tail -20', "git commit -m 'R&D'", "echo 'a&b' | cat", 'npm run harness:check']) {
+    const entry = entryOf('win32', true);
+    gateOfShells(text, { cmdEntry: entry });
+    assert.equal(entry.calls, 0, text);
+  }
+  const entry = entryOf('win32', true);
+  assert.equal(gateOfShells("node x.mjs 'a&b' && npm run build && npx x", { cmdEntry: entry }).action, 'deny');
+  assert.equal(entry.calls, 1, '3 つの読み方で 1 回だけ');
+  // python などの名前は、入口の PC で、調べる関数が入口と答えた時だけ入口の名前。
+  assert.equal(gateOf("python x.py 'a&b'", { cmdEntry: entryOf('win32', true) }).action, 'none');
+  assert.equal(gateOf("python x.py 'a&b'", { cmdEntry: entryOf('win32', true, { shimmed: name => name === 'python' }) }).action, 'deny');
+  // 調べる関数が例外を出した時は入口（止める側）。
+  assert.equal(gateOf("node x.mjs 'a&b'", { cmdEntry: { platform: 'win32', execPath: REAL_NODE, entryMachine: () => { throw new Error('x'); } } }).action, 'deny');
+});
+
+test('cmd の読み直し: 大きさの上限の外でも、入口の PC で見える字があれば対話でも拒否（字数の上限の外は入力の文字列の字で見る）', () => {
+  const segments = `node x.mjs 'a&b'${'; true'.repeat(250)}`;
+  assert.equal(gateOf(segments).action, 'ask');
+  const over = gateOf(segments, { cmdEntry: entryOf('win32', true) });
+  assert.equal(over.action, 'deny', show(over));
+  assert.equal(over.oversize, true);
+  assert.match(over.reason, /長すぎて判定できない/);
+  assert.match(over.reason, /cmd\.exe/);
+  const long = `node x.mjs 'a&b' ${'a '.repeat(LIMITS.chars / 2)}`;
+  assert.equal(gateOf(long).action, 'ask');
+  assert.equal(gateOf(long, { cmdEntry: entryOf('win32', true) }).action, 'deny');
+  assert.deepEqual(gateOf(long, { cmdEntry: entryOf('win32', false) }), gateOf(long));
+  assert.deepEqual(gateOf(`echo ${'a '.repeat(LIMITS.chars / 2)}`, { cmdEntry: entryOf('win32', true) }), gateOf(`echo ${'a '.repeat(LIMITS.chars / 2)}`));
+});
+
+test('cmd の読み直し: とても長い入力でも短い時間で終わる（入口の PC。語が全部ちがう入口の名前の候補の形）', () => {
+  // 字数の上限の内側（語の数の上限の外）。語を 1 つずつ入口の名前かを確かめる形。
+  const names = Array.from({ length: 1700 }, (_, index) => `d${index}/node`).join(' ');
+  const text = `echo 'a&b' ${names}`;
+  assert.ok(text.length <= LIMITS.chars, String(text.length));
+  const started = performance.now();
+  const result = gateOfShells(text, { cmdEntry: entryOf('win32', true) });
+  const elapsed = performance.now() - started;
+  assert.equal(result.action, 'deny', show(result));
+  assert.ok(elapsed < 2000, `${Math.round(elapsed)} ms`);
+});
+
+test('cmd の読み直し AC-08: 理由の文に、入口で起きる事・当たった字・直し方が入る（node だけの時は実体の node で呼び直す形、npm・.cmd の時は行に書かない形、記録のコマンドは文を変えずに渡す事）', () => {
+  const reasonOf = (text, options = {}) => gateOf(text, { cmdEntry: entryOf('win32', true), ...options }).reason;
+  const node = reasonOf("node scripts/x.mjs --json '{\"a\":1}' 'R&D'");
+  assert.match(node, /cmd\.exe を通る入口/);
+  assert.ok(node.includes('" &'), node);
+  assert.ok(node.includes("bash: 'C:/Program Files/nodejs/node.exe' …"), node);
+  assert.ok(node.includes(`PowerShell: & '${REAL_NODE}' …`), node);
+  assert.doesNotMatch(node, /人の言葉/);
+  assert.doesNotMatch(node, /コマンドの行に書かず/);
+  for (const text of ["npm run test -- --grep 'a|b'", "npx eslint --rule '{\"semi\": 1}' src", "foo.cmd 'a&b'"]) {
+    const reason = reasonOf(text);
+    assert.match(reason, /字のある引数をコマンドの行に書かず、設定のファイルに書くか、ファイルで渡してください/, text);
+    assert.doesNotMatch(reason, /実体の node の場所で呼び直せば/, text);
+  }
+  assert.match(reasonOf("node x.mjs 'a%b%c'"), /%（2 つ以上）/);
+  assert.match(reasonOf("node x.mjs 'a\nb'"), /改行（LF）/);
+  // 値の見えない形: 当たった字の代わりに、値が見えない事を書く。
+  const hidden = reasonOf('node x.mjs "$X"');
+  assert.match(hidden, /値の見えない書き方/);
+  assert.match(hidden, /承認を求めます/);
+  assert.match(reasonOf('node x.mjs "$X"', { unattended: true }), /無人の実行では止めます/);
+  // 記録のコマンド: 文を変えずに渡す事。答えをファイルで渡す入口がある時は、その入口を、実体の node で呼び直す形より先に示す。
+  const answer = "node tools/harness.mjs intake answer --id r1 --question Q-01 --answer '売上は \"純額\" です'";
+  const withFile = reasonOf(answer);
+  assert.match(withFile, /字を削らず、言い換えずに、そのまま渡してください/);
+  assert.match(withFile, /intake answer --id <依頼> --file/);
+  assert.match(withFile, /intake brief set --id <依頼> --file docs\/product\/intake\/<依頼>\/answers\.json/);
+  assert.ok(withFile.indexOf('--file') < withFile.indexOf('実体の node の場所で呼び直せば'), withFile);
+  // 入口が無い時は、実体の node で呼び直す形だけ。
+  const withoutFile = reasonOf(answer, { answerFile: false });
+  assert.match(withoutFile, /字を削らず、言い換えずに、そのまま渡してください/);
+  assert.doesNotMatch(withoutFile, /--file/);
+  assert.match(withoutFile, /実体の node の場所で呼び直せば/);
+  // ファイルで渡す入口の無い記録のコマンド（log --summary）は、文を変えずに渡す事と実体の node で呼び直す形。
+  const log = reasonOf("node tools/harness.mjs log --summary 'R&D'");
+  assert.match(log, /字を削らず、言い換えずに、そのまま渡してください/);
+  assert.doesNotMatch(log, /--file/);
+  assert.match(log, /実体の node の場所で呼び直せば/);
+  // 理由の文の直し方（実体の node で呼び直した形）は、入口の PC でも止まらない。
+  assert.equal(gateOf("'C:/Program Files/nodejs/node.exe' tools/harness.mjs log --summary 'R&D'", { cmdEntry: entryOf('win32', true) }).action, 'none');
+  assert.equal(gateOf("node tools/harness.mjs intake answer --id r1 --file docs/product/intake/r1/answers.json", { cmdEntry: entryOf('win32', true) }).action, 'none');
+  // 入口の名前と字の位置で選ぶ案内（拒否は変わらない）。
+  const SPLIT = /コマンドを分けて 1 つずつ実行すれば通ります/;
+  const TEXT = /文言をコマンドの行に書かずにファイルで渡してください（git commit -F ファイル/;
+  // 入口の名前が文言の中にあるだけの形: 文言をファイルで渡す案内。
+  for (const text of ["git commit -m 'node の R&D'", `git commit -m "$(cat <<'EOF'\nnode と npm の R&D を直した\nEOF\n)"`]) {
+    for (const shell of text.includes('EOF') ? ['bash'] : REREAD_SHELLS) {
+      const result = gateOf(text, { shell, cmdEntry: entryOf('win32', true) });
+      assert.equal(result.action, 'deny', `[${shell}] ${text}: ${show(result)}`);
+      assert.match(result.reason, TEXT, `[${shell}] ${text}`);
+      assert.doesNotMatch(result.reason, SPLIT, `[${shell}] ${text}`);
+    }
+  }
+  // 入口の名前のコマンドと、字のあるコマンドが別の段にある形: 分けて実行する案内。
+  for (const text of ['date +%Y%m%d && node x', "git commit -m 'R&D' && node --test"]) {
+    for (const shell of REREAD_SHELLS) {
+      const result = gateOf(text, { shell, cmdEntry: entryOf('win32', true) });
+      assert.equal(result.action, 'deny', `[${shell}] ${text}: ${show(result)}`);
+      assert.match(result.reason, SPLIT, `[${shell}] ${text}`);
+      assert.doesNotMatch(result.reason, TEXT, `[${shell}] ${text}`);
+    }
+  }
+  // 入口の名前のコマンドの引数に字がある形には、どちらの案内も足さない。値の見えない形にも足さない。
+  for (const text of ["node x.mjs 'a&b'", 'node x.mjs "$X"']) {
+    assert.doesNotMatch(reasonOf(text), SPLIT, text);
+    assert.doesNotMatch(reasonOf(text), TEXT, text);
+  }
+  // 字数の上限の外（位置を読めない）は、両方を短く書く。
+  const long = reasonOf(`node x.mjs 'a&b' ${'a '.repeat(LIMITS.chars / 2)}`);
+  assert.match(long, SPLIT);
+  assert.match(long, TEXT);
+  // 値の見えない渡し方の理由の文に、PowerShell の ( ) と xargs がある。
+  assert.match(reasonOf('cat a.txt | xargs node x.mjs'), /PowerShell の \( \) の式・xargs で渡す引数/);
 });

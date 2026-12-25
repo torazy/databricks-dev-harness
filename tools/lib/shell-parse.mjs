@@ -202,6 +202,136 @@ export const shellPaths = (value, shell, platform = process.platform) => cygdriv
 export function stripLongPath(value) {
   return String(value ?? '').replace(/^(["']*)(?:[\\/]{2}[?.][\\/](?:(UNC[\\/])|(?=[A-Za-z]:|[\\/]))|[\\/][?.][\\/](?=[A-Za-z]:))/i, (_, quote, unc) => quote + (unc ? '//' : ''));
 }
+
+// ---- シェルごとの、同じ場所を指す別の書き方 ----
+// 書かれたままの読み方（shellPath・shellPaths）は変えず、読み替えた読み方を別に返す。使う側（edit-records の readingTargets・commandTargets）は
+// 書かれたままの読み方の判定を残し、読み替えた読み方の判定を足す（どちらかが止めるなら止める）。
+//
+// PowerShell の provider の表記: 先頭の FileSystem::（Microsoft.PowerShell.Core\FileSystem:: を含む。大文字小文字は区別しない）は、後ろを
+// ファイルシステムのパスとしてそのまま読む印で、外した後のパスと同じ場所を指す。外した後は、ほかの書き方（長いパスの前置き・ストリームの指定）と同じ順で直す。
+// 外した後が相対のパスは、PowerShell の今の場所（Set-Location を追った場所）ではなく、プロセスの作業フォルダー（コマンドを始めた場所）から読まれる
+// （Windows PowerShell 5.1 で確かめた）。版による違いを取りこぼさないよう、使う側は両方の場所から判定する。
+// 返す値: { path: 表記を外した後のパス, relative: 外した後が相対か }。この表記で始まらなければ null。先頭の引用符は残し、その内側を見る（stripLongPath と同じ）。
+// 相対でないのは、ドライブからのパス（X:\…）と、区切り 2 つで始まるパス（UNC・長いパスの前置き）。win32 以外では区切り 1 つで始まるパスも絶対。
+// win32 の区切り 1 つで始まるパス（\x）とドライブだけのパス（C:x）は、始めた場所のドライブ・フォルダーで決まるので相対に数える。
+const PROVIDER_HEAD = /^(["']*)(?:Microsoft\.PowerShell\.Core[\\/])?FileSystem::/i;
+export function providerPath(value, platform = process.platform) {
+  const text = String(value ?? ''), match = PROVIDER_HEAD.exec(text);
+  if (!match) return null;
+  const rest = text.slice(match[0].length);
+  const absolute = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(rest) || (platform !== 'win32' && /^[\\/]/.test(rest));
+  return { path: match[1] + rest, relative: !absolute };
+}
+// bash の、今の場所や根を指す別の書き方（Git Bash・Cygwin・Linux の bash）:
+// - ~+ と ~+/…: 今の場所（$PWD）。
+// - /proc/self/cwd とその下: 今の場所（プロセスの作業フォルダーへのリンク）。
+// - /proc/self/root とその下: 根（/）。
+// - /proc/cygdrive とその下（win32 だけ）: ドライブの並ぶ場所。Git Bash では / と同じ場所で、/proc/cygdrive/c/x は /c/x。
+// シェルと OS は、パスを字の上で直してから（区切りの重なり・.・.. を片付けてから）/proc を読むので、/proc//self/./cwd・/x/../proc/self/cwd・
+// 今の場所から .. で根まで上がった ../../proc/self/cwd も同じ場所を指す（Git Bash で確かめた）。リンクの後ろの .. は、行き先（今の場所・根）の親。
+// 相対のパスは、先頭の .. が何段で根に届くかを数えず、.. が 1 つでもあれば根に届いたものとして /proc の形を見る（読み方を足す側に倒す）。
+// win32 の bash（Git Bash）は、/ で始まるパスの中の \ も区切りとして読む（/proc/self\cwd\x）。名前の大文字小文字は区別する（/PROC・/proc/SELF は別の名前）。
+// 先頭がちょうど 2 つの / は UNC（別の場所）、win32 の先頭の \ は今のドライブの根なので、どちらも読み替えない。
+// 場所が決まらない書き方（実行の時にシェルと OS が決める場所で、ここでは確かめられない）:
+// - ~- と ~-/…（1 つ前の場所）、~数字・~+数字・~-数字（場所のスタック）、~名前（ほかの利用者のホーム）。~ と ~/…（自分のホーム）は今までどおり読む。
+// - /proc/ の下で、上の 3 つに読み替えられない場所（/proc/1/cwd・/proc/self/fd/3・/proc/sys/… など）。
+//   相対のパスは、.. の後ろが proc/数字・proc/self・proc/thread-self・proc/cygdrive の時だけ（../proc/data.txt のような、隣の proc という名前のフォルダーは数えない）。
+// 返す値: { path, unplaced }。path は読み替えた後のパス（根からは / で、今の場所からは ./ で始まる。今の場所そのものは .。読み替える所が無い時と、
+// 場所が決まらない時は null）。unplaced は場所が決まらない書き方で始まるか。引用した ~（字のままの名前）かどうかは、語の値からは分からないので使う側が見る。
+const NO_BASH_PLACE = Object.freeze({ path: null, unplaced: false }), UNPLACED = Object.freeze({ path: null, unplaced: true });
+const TILDE_UNPLACED = /^(?:[+-]\d*|\d+|[A-Za-z_][\w.-]*)$/;
+const PROC_LINKS = /^(?:\d+|self|thread-self|cygdrive)$/;
+export function bashPlace(value, platform = process.platform) {
+  const text = String(value ?? '');
+  if (text[0] !== '~' && !text.includes('proc')) return NO_BASH_PLACE;
+  const win = platform === 'win32';
+  let rest = text, absolute = false, changed = false;
+  if (text[0] === '~') {
+    // チルダの頭は最初の / まで（bash の決まり）。~+ だけを今の場所として読む。
+    const slash = text.indexOf('/'), head = text.slice(1, slash < 0 ? text.length : slash);
+    if (head !== '+') return TILDE_UNPLACED.test(head) ? UNPLACED : NO_BASH_PLACE;
+    rest = text.slice(2);
+    changed = true;
+  } else {
+    const lead = /^\/*/.exec(text)[0].length;
+    if (lead === 2 || (lead === 0 && win && text[0] === '\\')) return NO_BASH_PLACE;
+    absolute = lead > 0;
+  }
+  const parts = [];
+  let ups = 0;
+  for (const name of rest.split(win ? /[\\/]+/ : /\/+/)) {
+    if (name === '' || name === '.') continue;
+    if (name === '..') {
+      // 根より上は根のまま。今の場所より上は .. を積む。
+      if (parts.length) parts.pop(); else if (!absolute) ups += 1;
+      continue;
+    }
+    parts.push(name);
+    if (!absolute && ups === 0) continue;
+    const here = parts.length === 3 && parts[0] === 'proc' && parts[1] === 'self' && parts[2] === 'cwd';
+    const top = (parts.length === 3 && parts[0] === 'proc' && parts[1] === 'self' && parts[2] === 'root') || (win && parts.length === 2 && parts[0] === 'proc' && parts[1] === 'cygdrive');
+    if (here || top) { absolute = top; ups = 0; parts.length = 0; changed = true; }
+  }
+  if (absolute ? parts[0] === 'proc' : ups > 0 && parts[0] === 'proc' && PROC_LINKS.test(parts[1] ?? '')) return UNPLACED;
+  if (!changed) return NO_BASH_PLACE;
+  const body = [...Array(ups).fill('..'), ...parts].join('/'), tail = body && (win ? /[\\/]$/ : /\/$/).test(rest) ? '/' : '';
+  return { path: absolute ? `/${body}${tail}` : body ? `./${body}${tail}` : '.', unplaced: false };
+}
+// シェルの語のパスを読み替えた読み方（書かれたままの読み方は含めない。読み替える所が無ければ空）。shell は引数を読むシェル（pathShell の結果）。
+// 各要素: { path: 読み替えた後のパス（shellPath・shellPaths へ渡す前の形）, start: コマンドを始めた場所からも読むか（PowerShell の相対の provider の表記） }。
+// cmd には、この類の書き方が無い。
+// PowerShell の provider の表記を重ねた形（FileSystem::FileSystem::C:\x・Microsoft.PowerShell.Core\FileSystem::FileSystem::C:\x・3 つ重ねた形）は、
+// 表記を全部外した後のパスと同じ場所を指す。Windows PowerShell 5.1 で、一時フォルダーの守らない名前で確かめた（2026-12-18）: Set-Content・Add-Content の
+// -Path・-LiteralPath は、絶対でも相対（プロセスの作業フォルダーから読む）でも、外した後の場所に書く。変数への代入（${FileSystem::FileSystem::…} = 値）・
+// リダイレクト・Set-Location は 5.1 では失敗するが、止める側に倒して同じに読む。
+// 表記を 1 つだけ外した読み方（今までの読み方。2 つ目から後ろはパスの一部）を先頭に残し、表記が無くなるまで外した読み方を 2 つ目に足す。
+// 重ねていない形は、今までどおり 1 つだけ。重ねた数に関係なく、前から 1 回の走査で読む（長い入力でも、重ねた数だけ文字列を写さない）。
+const PROVIDER_NEXT = /(?:Microsoft\.PowerShell\.Core[\\/])?FileSystem::/iy;
+function providerStripped(value, platform) {
+  const text = String(value ?? ''), quotes = /^["']*/.exec(text)[0].length;
+  let at = quotes, count = 0;
+  for (;;) {
+    PROVIDER_NEXT.lastIndex = at;
+    const match = PROVIDER_NEXT.exec(text);
+    if (!match) break;
+    at += match[0].length;
+    count += 1;
+  }
+  // 最後の表記だけを残した形を、1 つの表記の時と同じ読み方（providerPath）で読む。
+  return count > 1 ? providerPath(text.slice(0, quotes) + 'FileSystem::' + text.slice(at), platform) : null;
+}
+export function respelledPaths(value, shell, platform = process.platform) {
+  if (shell === 'cmd') return [];
+  if (shell === 'powershell') {
+    const found = providerPath(value, platform);
+    if (!found) return [];
+    const every = providerStripped(value, platform);
+    return every ? [{ path: found.path, start: found.relative }, { path: every.path, start: every.relative }] : [{ path: found.path, start: found.relative }];
+  }
+  const { path } = bashPlace(value, platform);
+  return path === null ? [] : [{ path, start: false }];
+}
+// PowerShell の相対の provider の表記（FileSystem::名前）は、プロセスの作業フォルダーから読まれる。同じ入力にプロセスの作業フォルダーを変える語があると、
+// 読まれる場所は「コマンドを始めた場所」とは限らず、書き込み先の場所を確かめられない（Windows PowerShell 5.1 で、一時フォルダーの守らない名前で確かめた。2026-12-18:
+// [Environment]::CurrentDirectory = '…\src'; Set-Content -Path 'FileSystem::m.txt' は src の下に書き、[IO.Directory]::SetCurrentDirectory('…\src') の後も同じ。
+// provider の表記の無い Set-Content -Path m.txt は、今までどおり PowerShell の今の場所に書いた）。
+// 入力の文字列に、プロセスの作業フォルダーを変える語があるか（どのシェルの読み方でも、引用・入れ子の中でも同じに見る。止める側）:
+// - CurrentDirectory への代入（=・+= など。PowerShell は –・—・― を - と同じに読む）。名前の後ろの引用符・逃がし文字・閉じ括弧・空白は読み飛ばす
+//   （[Environment]::'CurrentDirectory' = …）。比べる ==・-eq と、値を読むだけの形（後ろに = が無い）は当たらない。
+// - SetCurrentDirectory の呼び出し（.NET の [IO.Directory]::SetCurrentDirectory・Win32 の SetCurrentDirectory）。
+// - そのほか、CurrentDirectory という語が、値を読むだけと分かる形以外で出てくる時: 名前で指す反射と設定のメソッド
+//   （[Environment].GetProperty('CurrentDirectory').SetValue(…)・GetMethod('set_CurrentDirectory')・InvokeMember('CurrentDirectory', …)・
+//   [Environment]::set_CurrentDirectory(…)）。どれも Windows PowerShell 5.1 で、作業フォルダーが変わる事を確かめた（2026-12-18）。
+//   値を読むだけと分かる形は 2 つ: ::CurrentDirectory の後ろが代入でない形（[Environment]::CurrentDirectory・比べる -eq）と、
+//   GetCurrentDirectory・get_CurrentDirectory（[IO.Directory]::GetCurrentDirectory()）。
+//   文字列の中のこの語や、:: の後ろに空白・引用符を挟んで読むだけの形も「ある」に数える（止める側。相対の provider の表記の書き込み先が同じ入力にある時だけ効く）。
+// 名前を組み立てる形（'Current' + 'Directory'・変数に入れた名前）は読めない（関門の、置換・展開の印と危険な語の組に任せる）。
+const PROCESS_DIRECTORY = /(?<!::|Get_?)CurrentDirectory|CurrentDirectory["'`)\s\u0085]{0,64}(?:[-+*\/%\u2013-\u2015]|\?\?)?=(?!=)/i;
+export const movesProcessDirectory = text => PROCESS_DIRECTORY.test(String(text ?? ''));
+// 入力の文字列に、相対の provider の表記があるか: FileSystem:: の後ろが、重ねた表記でも、ドライブからのパス（C:\・C:/）でも、区切り 2 つで始まるパスでもない
+// （重ねた表記は、最後の表記の後ろで見る。FileSystem::FileSystem::名前 は相対。ドライブだけの C:名前・C:.\名前 と、区切り 1 つで始まる \名前 も相対に数える）。
+const RELATIVE_PROVIDER = /FileSystem::(?!(?:Microsoft\.PowerShell\.Core[\\/])?FileSystem::|["'`]{0,8}(?:[A-Za-z]:[\\/]|[\\/]{2}))/i;
+export const namesRelativeProvider = text => RELATIVE_PROVIDER.test(String(text ?? ''));
 // Set-Location・Push-Location の場所の引数（-Path・-LiteralPath と別名 -PSPath・-LP。略した形を含む）を -名前:値 で書いた時の値。無ければ undefined。
 // -P・-Pa は -PassThru などと区別できないので PowerShell が受け付けない。-L は -LiteralPath だけに当たる。
 const LOCATION_PARAMETERS = [['path', 3], ['literalpath', 1], ['pspath', 2], ['lp', 2]];
@@ -791,16 +921,250 @@ function splitSegments(text, shell) {
   return segments;
 }
 
+// ---- PowerShell の、変数の書き方でファイルに書く形 ----
+// 名前がファイルの場所の変数（${C:\x\a.txt}・${C:a.txt}・$C:a・${FileSystem::C:\x\a.txt}）への代入は、その場所のファイルへの書き込みになる。
+// Windows PowerShell 5.1 で、一時フォルダーの守らない名前で確かめた（2026-12-17）:
+// - 書く: = += -= *= /= %=、後ろと前の ++・--、[型] の前置き、$a = ${…} = 値 の連ね、並べた代入（$null, ${…} = 1, 2・${…}, $b = 1, 2）、
+//   かっこで囲んだ左辺（(${…}) = 値・($a, ${…}) = 1, 2・(${…})++・++(${…})・[int](${…})++）、foreach (${…} in …)、ブロック・かっこ・$( ) の中。
+//   ++・-- は、ファイルが無い時（1・-1 を書く）と中身が数の時に書く（中身が文章のファイルでは失敗して書かない）。2026-12-18 に確かめた。
+// - 書かない: 読むだけの形（$x = ${…}・if (${…} -eq 1)）、メンバー・添字への代入（${…}.Length = 5・${…}[0] = 1・${…}::x = 1）、引数の束縛（param(${…})）。
+// - 名前がファイルの場所なのは、1 文字のドライブで始まる時（C:\…・今の場所から読む C:名前）、provider の表記で始まる時（FileSystem::…）、
+//   区切り 2 つで始まり : を含む時（\\?\C:\…・\\.\C:\…。実在のファイルには書けた）。$env:X・${function:f}・${global:x}・$script:C:x のように
+//   名前の前置きが 2 文字以上の物と、先頭に空白のある名前（${ C:\…}）は、ファイルの場所ではない。
+// - 波かっこの中の ` は次の 1 文字を逃がす（`n・`t などは制御文字、ほかはその字。${C:\to`ols\a} は C:\tools\a に書く）。引用符は名前の字。
+// - 波かっこの無い名前は、文字・数字・_・?・: まで（. と \ は入らない。$C:a.txt は $C:a のメンバー。:: の手前で終わる）。
+// PowerShell 7 の ??= は 5.1 に無いので実機では確かめていないが、同じ代入として読む。
+const PS_PLAIN = /\$((?:[\p{L}\p{Nd}_?]|:(?!:))+)/yu;
+const PS_BACKTICK = { 0: '\0', a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+const psUnescaped = name => (name.includes('`') ? name.replace(/`([\s\S])/g, (_, next) => PS_BACKTICK[next] ?? next) : name);
+// 変数の名前がファイルの場所かは、名前の頭で決まる（区切り 2 つで始まる名前は、: を含む時だけ）。
+// PS_NAME_HEAD: 名前の頭として読む字数（provider の表記の前置きが、どの字も ` で逃がして書かれていても収まる長さ）。
+const PS_DRIVE_NAME = /^[A-Za-z]:./s;
+const PS_PROVIDER_NAME = /^(?:Microsoft\.PowerShell\.Core[\\/])?FileSystem::/i;
+const PS_NAME_HEAD = 96;
+// 変数の語の後ろの形。空白は PowerShell が空白と読む字（\s に入らない U+0085 を足す）。
+// - PS_ASSIGN: 代入の演算子（手前の空白と、かっこで囲んだ左辺の閉じかっこを含む）。PS_STEP: 後ろの ++・--（手前の空白と閉じかっこを含む。
+//   (${…})++・(${…}) --）。PS_EACH: foreach の in。
+// - PS_NEXT: 並べた左辺の次の変数まで（カンマと、その後ろの空白・開きかっこ・[型]）。PS_MEMBER: メンバー・添字（.名前・::名前・[添字]）。
+// どれも、位置ごとに選び方が 1 つに決まる形と、長さを区切った [ ] だけで書く（後戻りで時間が延びない）。
+// PowerShell は、en ダッシュ（U+2013）・em ダッシュ（U+2014）・横線（U+2015）を - と同じ字として読む（–=・—=・―= は -=、––・——・―― と、
+// - と混ぜた -– は --）。Windows PowerShell 5.1 で、一時フォルダーの守らない名前で確かめた（2026-12-18。どれも -1 を書いた）。
+const PS_DASH = '\\-\u2013\u2014\u2015';
+const PS_ASSIGN = new RegExp(`[\\s\\u0085)]*(?:[${PS_DASH}+*\\/%]?=|\\?\\?=)`, 'y');
+const PS_STEP = new RegExp(`[\\s\\u0085)]*(?:\\+\\+|[${PS_DASH}]{2})`, 'y');
+const psDash = character => character === '-' || character === '\u2013' || character === '\u2014' || character === '\u2015';
+const PS_EACH = /[\s\u0085]+in[\s\u0085]/yi;
+const PS_NEXT = /[\s\u0085)]*,(?:[\s\u0085(]|\[[^\[\]\r\n]{0,200}\])*/y;
+const PS_MEMBER = /(?:\.[\p{L}\p{Nd}_]+|::[\p{L}\p{Nd}_]+|\[[^\[\]\r\n]{0,200}\])+/yu;
+const psMatch = (pattern, text, at) => { pattern.lastIndex = at; const match = pattern.exec(text); return match ? match[0].length : 0; };
+// 前の ++・--（++${…}・-- $C:a。かっこで囲んだ ++(${…})・++ ((${…})) も）。演算子の頭の位置を返す。無ければ -1。
+function psSteppedBefore(text, index) {
+  let at = index - 1;
+  while (at >= 0 && /[\s\u0085(]/.test(text[at])) at -= 1;
+  return at >= 1 && ((text[at] === '+' && text[at - 1] === '+') || (psDash(text[at]) && psDash(text[at - 1]))) ? at - 1 : -1;
+}
+// 1 つの文字列の中の PowerShell の変数の語を読む道具。どの $ の位置も、変数の語の始まりの候補として読める（引用符の中か、外の ${…} の名前の中かは
+// 呼び出し側が決める）。同じ所を読み直さないよう、波かっこの閉じの位置と、語の後ろの形の結果を覚える（入力の長さに比例する時間で終わる）。
+function psReader(text) {
+  // 波かっこの語（${…}）の始まり（$ の位置）→ { end（閉じの } の次の位置）, colon（名前に : があるか） }。閉じの } が無い ${ は入れない。
+  // 前から 1 回で読む。波かっこの中の ${ は、外の ${ と同じ } で閉じる（` の逃がしの組は、${ の 2 字の後ろで外の読み方と必ず揃う）。
+  let braces = null;
+  const bracesOf = () => {
+    if (braces) return braces;
+    braces = new Map();
+    let pending = null, colon = -1;
+    for (let at = text.indexOf('${'); at >= 0 && at < text.length; at += 1) {
+      if (pending === null) {
+        at = text.indexOf('${', at);
+        if (at < 0) break;
+        pending = [at]; colon = -1; at += 1;
+        continue;
+      }
+      let character = text[at];
+      // ` は次の 1 文字を逃がす（} を逃がせば閉じない）。逃がした字も名前の字なので、: と ${ の始まりは数える。
+      const escaped = character === '`';
+      if (escaped) { at += 1; character = text[at]; }
+      if (character === '}' && !escaped) { for (const start of pending) braces.set(start, { end: at + 1, colon: colon >= start + 2 }); pending = null; }
+      else if (character === ':') colon = at;
+      else if (character === '$' && text[at + 1] === '{') pending.push(at);
+    }
+    return braces;
+  };
+  // $ の位置の変数の語: { end（語の次の位置）, braced, colon }。変数の語でなければ（閉じない ${ も）null。
+  const variableAt = at => {
+    if (text[at + 1] === '{') {
+      const found = bracesOf().get(at);
+      return found ? { end: found.end, braced: true, colon: found.colon } : null;
+    }
+    PS_PLAIN.lastIndex = at;
+    const match = PS_PLAIN.exec(text);
+    return match ? { end: at + match[0].length, braced: false, colon: true } : null;
+  };
+  // 名前がファイルの場所か。名前の頭だけを読む（長い名前の中の候補ごとに、名前の全体を写さない）。
+  const fileVariable = (at, variable) => {
+    if (!variable.braced) return PS_DRIVE_NAME.test(text.slice(at + 1, Math.min(variable.end, at + 4)));
+    const head = psUnescaped(text.slice(at + 2, Math.min(variable.end - 1, at + 2 + PS_NAME_HEAD)));
+    return PS_DRIVE_NAME.test(head) || PS_PROVIDER_NAME.test(head) || (variable.colon && /^[\\/]{2}/.test(head));
+  };
+  // 語の後ろの形は、位置ごとに 1 回だけ読む。
+  const members = new Map(), chains = new Map(), tails = new Map();
+  const memberLength = end => {
+    let length = members.get(end);
+    if (length === undefined) { length = psMatch(PS_MEMBER, text, end); members.set(end, length); }
+    return length;
+  };
+  // from（変数の語の後ろ）から、並べた左辺（, 変数 …）を読み進めて届いた、代入の演算子の次の位置。届かなければ -1。
+  // 結果は始めた位置だけで決まるので、通った位置（並びの語の後ろ）にも同じ結果を覚える。
+  const chainFrom = from => {
+    const visited = [];
+    let at = from, stop = -1;
+    for (;;) {
+      const known = chains.get(at);
+      if (known !== undefined) { stop = known; break; }
+      visited.push(at);
+      const operator = psMatch(PS_ASSIGN, text, at);
+      if (operator) { stop = at + operator; break; }
+      const next = psMatch(PS_NEXT, text, at), start = at + next;
+      const variable = next && text[start] === '$' ? variableAt(start) : null;
+      if (!variable) break;
+      at = variable.end + memberLength(variable.end);
+    }
+    for (const position of visited) chains.set(position, stop);
+    return stop;
+  };
+  // 語の後ろの ++・--（演算子の次の位置）と、foreach の in（語の次の位置）。どちらでもなければ -1。
+  const tailAt = end => {
+    let tail = tails.get(end);
+    if (tail === undefined) {
+      const step = psMatch(PS_STEP, text, end);
+      tail = step ? end + step : psMatch(PS_EACH, text, end) ? end : -1;
+      tails.set(end, tail);
+    }
+    return tail;
+  };
+  return {
+    variableAt,
+    fileAt(at) { const variable = variableAt(at); return variable !== null && fileVariable(at, variable); },
+    // ` を解いた名前（at は変数の語の始まり）。
+    nameAt(at) { const variable = variableAt(at); return variable.braced ? psUnescaped(text.slice(at + 2, variable.end - 1)) : text.slice(at + 1, variable.end); },
+    // $ の位置の語が、名前がファイルの場所の変数への代入の左辺か（メンバー・添字の付いた語は左辺に数えない）。
+    // 返す値: 代入の演算子・後ろの ++・-- の次の位置（foreach の in と、前の ++・-- の形は、語の次の位置）。左辺でなければ -1。
+    assignedAt(at) {
+      const variable = variableAt(at);
+      if (!variable || !fileVariable(at, variable) || memberLength(variable.end)) return -1;
+      const stop = chainFrom(variable.end);
+      if (stop >= 0) return stop;
+      const tail = tailAt(variable.end);
+      if (tail >= 0) return tail;
+      return psSteppedBefore(text, at) >= 0 ? variable.end : -1;
+    },
+    // $ の位置の語（名前がファイルの場所の変数で、メンバー・添字が付かない）の前の ++・-- の位置。無ければ -1。
+    steppedAt(at) {
+      const variable = variableAt(at);
+      return variable && fileVariable(at, variable) && !memberLength(variable.end) ? psSteppedBefore(text, at) : -1;
+    },
+  };
+}
+// 1 つの区切りの中の、名前がファイルの場所の変数への代入の代入先を集める（names。` を解いた名前で、重複は除く）。wordsOf が使う。
+// - variable(index): 引用符の外の $ の位置ごとに、前から順に呼ぶ。読んだ語の中の $ は名前の字なので読まない。
+// - group(open, close): 語の頭の ( … ) ごとに呼ぶ（open は ( の位置、close は対応する ) の次の位置）。かっこで囲んだ左辺（(${…}) = 値・($a, ${…}) = 1, 2・
+//   (${…})++・++ (${…})）: 中の変数の語のうち、代入の演算子・++・-- がかっこの外にある物を数える（かっこの中にある物は、中を分解する時に数える）。
+//   かっこの中の $ は、引用符の中か、ほかの語の名前の中かを読み分けずに、どれも変数の語の候補として読む（数える側に倒す）。
+function psAssignments(text) {
+  const reader = psReader(text), names = [], seen = new Set();
+  let inside = 0;
+  const note = at => { const name = reader.nameAt(at); if (!seen.has(name)) { seen.add(name); names.push(name); } };
+  return {
+    names,
+    variable(index) {
+      if (index < inside) return;
+      const variable = reader.variableAt(index);
+      if (!variable) return;
+      inside = variable.end;
+      if (reader.assignedAt(index) >= 0) note(index);
+    },
+    group(open, close) {
+      for (let at = text.indexOf('$', open + 1); at >= 0 && at < close; at = text.indexOf('$', at + 1)) {
+        if (reader.assignedAt(at) > close) { note(at); continue; }
+        // 前の ++・-- が、かっこの外（開きかっこより前）にある。
+        const stepped = reader.steppedAt(at);
+        if (stepped >= 0 && stepped < open) note(at);
+      }
+    },
+  };
+}
+// 読み分けをしない走査。関門（danger-words.mjs）と大きさの見積もり（command-gate.mjs）が使う。引用符の中か、ほかの語の名前の中かを読み分けずに、
+// どの $ の位置も変数の語の始まりの候補として読む（細かい判定が引用符の境目を読み違える書き方でも、当てる側・数える側に倒す）。
+// powershellFileAssigned: 名前がファイルの場所の変数への代入の形があるか。
+export function powershellFileAssigned(text) {
+  const source = String(text ?? '');
+  if (!source.includes('$')) return false;
+  const reader = psReader(source);
+  for (let at = source.indexOf('$'); at >= 0; at = source.indexOf('$', at + 1)) if (reader.assignedAt(at) >= 0) return true;
+  return false;
+}
+// fileVariableCount: 名前がファイルの場所の変数の語の数（代入の左辺なら、細かい判定が 1 つずつ書き込み先にする。1 語にいくつも書ける: ${C:a},${C:b}=1,2）。
+export function fileVariableCount(text) {
+  const source = String(text ?? '');
+  if (!source.includes('$')) return 0;
+  const reader = psReader(source);
+  let count = 0;
+  for (let at = source.indexOf('$'); at >= 0; at = source.indexOf('$', at + 1)) if (reader.fileAt(at)) count += 1;
+  return count;
+}
+
+// ---- bash の >& 語 ----
+// >& の後ろの語が、複製・閉じる形（数字の並び・数字と -・- だけ）でなければ、その語はファイル（>& file・>&file・1>& file は、標準出力と
+// 標準エラーをファイルへ書く）。Git Bash の bash 5.2 で、一時フォルダーの守らない名前で確かめた（2026-12-17）: >&2x は 2x、>&2"y" は 2y という
+// ファイルに書く。>& 2・>&"2"・>&2- は複製、>&- は閉じる。
+// 前の番号が 1 以外（2>& file）と >>& file は bash では失敗するが、止める側に倒してファイルと読む（zsh の手引きには、標準出力と標準エラーを
+// 追記する >>& がある。zsh は、この PC では確かめていない）。
+// >&-x は、bash は「閉じる」と引数 x に読むが、これも止める側に倒して -x というファイルと読む。
+// DESCRIPTOR_WORD: 語の値（引用符と逃がしを解いた後）が複製・閉じる形か（wordsOf が使う）。
+const DESCRIPTOR_WORD = /^(?:\d+-?|-)$/;
+// descriptorAfter: 読み分けをしない形（関門の danger-words.mjs が使う）。text の from（>& の & の次の位置）から見て、複製・閉じる形か。
+// 空白の後ろの、数字の並び（行の継続を挟んでもよい）と - の後ろが、終わり・空白・区切り（; & | < > ( )）ならそう。
+// 数字の後ろの閉じの引用符は読み飛ばす（bash -c "ls >&2"・`ls >&2`。引用符の後ろに字が続く >&2"y" はファイル）。1 回の走査。
+export function descriptorAfter(text, from) {
+  let at = from;
+  while (text[at] === ' ' || text[at] === '\t') at += 1;
+  let digits = 0;
+  for (;;) {
+    const code = text.charCodeAt(at);
+    if (code >= 48 && code <= 57) { at += 1; digits += 1; continue; }
+    if (text[at] === '\\' && (text[at + 1] === '\n' || (text[at + 1] === '\r' && text[at + 2] === '\n'))) { at += text[at + 1] === '\r' ? 3 : 2; continue; }
+    break;
+  }
+  if (text[at] === '-') at += 1;
+  else if (!digits) return false;
+  while (text[at] === '"' || text[at] === "'" || text[at] === '`') at += 1;
+  return at >= text.length || /[\s;&|<>()]/.test(text[at]);
+}
+
 // 1つの区切りを語に分ける。引用符を外し、隣り合う部分（"$HOME"/.claude）は1語につなぐ。
 // リダイレクト先、コマンド置換、グループ（( ) と { }）の中身は別に集める。
 // 語とリダイレクト先は、bash の値（words・redirects）と書いたままの値（written.words・written.redirects）を同じ切れ目で両方持つ。
 // 書いたままの値が違うのは、bash の方言の引用符の外の \+普通の文字（\h）がある語だけ（bash の値は h、書いたままの値は \h）。
-function wordsOf(text, shell) {
+// assigned: PowerShell の、名前がファイルの場所の変数への代入の代入先（上の psAssignments。語の読み方は変えずに、代入先の名前だけを別に集める）。
+// spent: bash の >& の後ろの、リダイレクトの残りの語（& と後ろの語。>&2x の x、2>&1- の - も）があったか。bash の本当の読み方では、これらは
+// リダイレクトの一部で引数ではない（cp a tools/x >& /dev/null の行き先は tools/x）。今までの読み方は語（引数）に残す。unspent が真の時は語に残さない
+// （bash の本当の読み方。parseReadings が、残りの語があった入力だけ、この読み方でも分解する）。
+function wordsOf(text, shell, unspent = false) {
   const words = [], redirects = [], nested = [], writtenWords = [], writtenRedirects = [], sources = [];
+  const assignments = shell === 'powershell' && text.includes('$') ? psAssignments(text) : null;
   let word = null, written = null, quote = null, index = 0, start = 0;
+  // 直近の >& の先読みの範囲（& の位置から、先読みした語の終わりまで）。この範囲で始まる語が、リダイレクトの残りの語。
+  let spentFrom = -1, spentTo = -1, spent = false;
   // 語に足す。second は書いたままの値に足すもの（省けば同じ）。語の始まりの位置を覚え、元の文字列（sources。引用符・^ を外す前）を残す。
   const add = (value, second = value) => { if (word === null) start = index; word = (word ?? '') + value; written = (written ?? '') + second; };
-  const flush = () => { if (word !== null) { words.push(word); writtenWords.push(written); sources.push(text.slice(start, index)); } word = null; written = null; };
+  const flush = () => {
+    if (word !== null) {
+      const remainder = start >= spentFrom && start < spentTo;
+      if (remainder) spent = true;
+      if (!(remainder && unspent)) { words.push(word); writtenWords.push(written); sources.push(text.slice(start, index)); }
+    }
+    word = null; written = null;
+  };
   const readWord = () => {
     while (index < text.length && /[ \t]/.test(text[index])) index += 1;
     let value = '', second = '', inner = null;
@@ -871,6 +1235,8 @@ function wordsOf(text, shell) {
     if ((character === '(' || braceGroup) && word === null && text[index - 1] !== '$' && text[index - 1] !== '@') {
       // { } は中に空白がある時だけグループ（{} や {a,b} は語の一部）。
       const end = closingOf(text, index, shell);
+      // PowerShell の、かっこで囲んだ左辺（(${C:\x\a.txt}) = 値）。中は下で別に分解するが、代入の形は中からは見えないので、ここで読む。
+      if (assignments && character === '(' && end >= 0) assignments.group(index, end + 1);
       nested.push({ script: text.slice(index + 1, end < 0 ? text.length : end), scoped: character === '(' });
       // グループの語には目印を付け、実行されるプログラムの名前とみなさない。
       add(GROUP + text.slice(index, end < 0 ? text.length : end + 1)); index = end < 0 ? text.length : end + 1; continue;
@@ -879,7 +1245,21 @@ function wordsOf(text, shell) {
     const redirect = (word === null || character === '>') ? text.slice(index, index + 8).match(/^(?:\d+|[&*])?(?:>>?\|?)(&(?:\d+|-))?/) : null;
     if (redirect && (word === null || character === '>')) {
       flush(); index += redirect[0].length;
+      const after = index;
       if (!redirect[1]) { const target = readWord(); if (target.value || target.written) { redirects.push(target.value); writtenRedirects.push(target.written); } }
+      // bash の >& 語: 後ろの語が複製・閉じる形でなければ、その語をリダイレクトの書込み先に足す（>& file・>&file・1>& file・>&2x・>& $f）。
+      // 今までの語の読み方（& と後ろの語を引数に残す）は変えない。先読みして書込み先に足すだけで、読む位置は戻す。
+      // & の位置は、演算子が取り込んだ &数字・&- の頭か、演算子の直後。
+      // 先読みの範囲（複製・閉じる形の >& 2・2>&1- も）は覚えておき、この範囲で始まる語をリダイレクトの残りの語とする（上の flush）。
+      const ampersand = !bashDialect(shell) ? -1 : redirect[1] ? after - redirect[1].length : text[after] === '&' ? after : -1;
+      if (ampersand >= 0) {
+        const resume = index;
+        index = ampersand + 1;
+        const target = readWord();
+        spentFrom = ampersand; spentTo = index;
+        index = resume;
+        if ((target.value || target.written) && !DESCRIPTOR_WORD.test(target.value)) { redirects.push(target.value); writtenRedirects.push(target.written); }
+      }
       continue;
     }
     if (character === '<') {
@@ -891,12 +1271,14 @@ function wordsOf(text, shell) {
       readWord();
       continue;
     }
+    // PowerShell の引用符の外の変数の語。名前がファイルの場所で、代入の形なら代入先に数える（語にはそのまま足す）。
+    if (assignments && character === '$') assignments.variable(index);
     add(character); index += 1;
   }
   flush();
   // 違いが無ければ同じ配列を返す（\ の無い区切りでは、後の処理を今までと同じにする）。
   const same = words.every((each, at) => each === writtenWords[at]) && redirects.every((each, at) => each === writtenRedirects[at]);
-  return { words, redirects, nested, sources, written: same ? { words, redirects } : { words: writtenWords, redirects: writtenRedirects } };
+  return { words, redirects, nested, sources, spent, assigned: assignments ? assignments.names : [], written: same ? { words, redirects } : { words: writtenWords, redirects: writtenRedirects } };
 }
 
 // 前置き（sudo・env・xargs・poetry run など）と、環境変数の代入・変数への代入を外し、実行されるプログラムと引数を求める。
@@ -1107,16 +1489,20 @@ function assignmentsOf(command) {
 // place: cd の効く範囲の名前（場所を追う側が使う）。scope と同じ形の木で、detached の区切りとその中の { } は、親の place の下に「.d番号」の
 // 範囲を持つ（段の中の cd は段の中に効き、段の外へは「元の場所と行き先の和」として伝える。command-policy の locator、edit-records の readingTargets）。
 // scope は変えない（deploymentIntents が scope === '0' で直接書いた配備かを決めるため）。
-export function parseCommands(input, { shell = 'bash', depth = 0, env: inherited = {}, scope = '0', place = scope, ids = { next: 0 } } = {}) {
+// assigned が true の要素は、PowerShell の、名前がファイルの場所の変数への代入の代入先（redirects）だけを持つ（program・raw・text は空、args は無い）。
+// unspent: bash の >& の後ろの、リダイレクトの残りの語（wordsOf の spent）を語に残さない読み方で分解する（既定は残す。今までの読み方）。
+// 入れ子の分解にも同じ読み方を渡す。残りの語があった時は ids.spent を真にする（下の parseReadings が、もう 1 つの読み方で分解し直すかを決める）。
+export function parseCommands(input, { shell = 'bash', depth = 0, env: inherited = {}, scope = '0', place = scope, ids = { next: 0 }, unspent = false } = {}) {
   const commands = [], env = { ...inherited };
   if (depth > 6) return commands;
   let previous = null, counter = 0;
   for (const segment of splitSegments(String(input ?? ''), shell)) {
-    const { words, redirects, nested, written, sources } = wordsOf(segment.text, shell);
+    const { words, redirects, nested, written, sources, assigned, spent } = wordsOf(segment.text, shell, unspent);
+    if (spent) ids.spent = true;
     const detached = detachedSegment(segment, words, shell);
     const here = detached ? `${place}.d${++ids.next}` : place;
     // scoped の子は scope と place の両方に新しい範囲を作る。place の番号は入れ子の呼び出しをまたいで重ならないよう ids で数える。
-    const child = scoped => scoped ? { scope: `${scope}.${++counter}`, place: `${here}.${++ids.next}`, ids } : { scope, place: here, ids };
+    const child = scoped => scoped ? { scope: `${scope}.${++counter}`, place: `${here}.${++ids.next}`, ids, unspent } : { scope, place: here, ids, unspent };
     const { writtenArgs, ...command } = commandOf(words, written.words, sources, shell);
     if (command.programSource) command.programSource.called = segment.called;
     if (pathShell(command.program, shell) === 'powershell') command.args = writtenArgs;
@@ -1132,17 +1518,27 @@ export function parseCommands(input, { shell = 'bash', depth = 0, env: inherited
       else { outsidePlace = `${here}.${++ids.next}`; if (outside.session) ids.sessions.set(outside.session, outsidePlace); }
     }
     for (const block of outside ? outsideOrder(nested, command.args, outside.first) : nested) {
-      if (outside && !block.scoped) { commands.push(...parseCommands(prefix + block.script, { shell, depth: depth + 1, env, scope, place: outsidePlace, ids })); prefix = ''; continue; }
+      if (outside && !block.scoped) { commands.push(...parseCommands(prefix + block.script, { shell, depth: depth + 1, env, scope, place: outsidePlace, ids, unspent })); prefix = ''; continue; }
       commands.push(...parseCommands(block.script, { shell, depth: depth + 1, env, ...child(block.scoped) }));
     }
+    // PowerShell の、名前がファイルの場所の変数への代入（${C:\x\a.txt} = 値・$C:a += 値。wordsOf の assigned）は、その場所への書き込み。
+    // 代入先の名前をリダイレクトの書込み先に持つ、プログラムの無い要素を別に足す（リダイレクト先と同じ入口で、同じ場所を指す別の書き方・今の場所・
+    // 守る場所の判定を通す）。この区切りのコマンドの後ろに置く: 右側が先に実行されるので、右側の cd の後の場所で読む
+    // （$C:config = Set-Location .git -PassThru は .git\config に書く）。この区切り自体が落ちる時（$env:X = ${…} = 値）も残す。
+    const assignedTo = assigned.length
+      ? { program: '', raw: '', args: [], env: { ...env }, prefixSuspect: false, outOfShell: false, redirects: assigned, text: '', heredoc: '', pipedFrom: null, ends: segment.ends, detached, scope, place: here, shell, nested: depth > 0, assigned: true }
+      : null;
+    if (assignedTo) assignedTo.written = { args: assignedTo.args, redirects: assigned };
     // 以降のコマンドに効く代入: export / declare / typeset / set / setx / $env:X = … / Set-Item Env:X
     if (['export', 'declare', 'typeset', 'set', 'setx', 'set-item', 'si'].includes(command.program) || /^\$env:/i.test(command.raw)) {
       for (const [name, value] of assignmentsOf(command)) env[name] = value;
+      if (assignedTo) commands.push(assignedTo);
       previous = null; continue;
     }
     const entry = { ...command, env: { ...env, ...command.env }, redirects, text: segment.text, heredoc: segment.heredoc, pipedFrom: segment.piped ? previous : null, ends: segment.ends, detached, scope, place: here, shell, nested: depth > 0 };
     // cmd・PowerShell の cd\ は名前が空になるが、場所を変えるコマンドとして残す（attachedCd）。
     if (command.program || redirects.length || attachedCd(command.raw, shell)) commands.push(entry);
+    if (assignedTo) commands.push(assignedTo);
     previous = entry;
     for (const inner of nestedScripts(command.program, command.args, shell)) commands.push(...parseCommands(inner.script, { shell: inner.shell, depth: depth + 1, env: entry.env, ...child(inner.scoped) }));
     // シェルに渡すヒアドキュメント（bash <<EOF … EOF）の本文もコマンドとして読む。
@@ -1151,6 +1547,15 @@ export function parseCommands(input, { shell = 'bash', depth = 0, env: inherited
     }
   }
   return commands;
+}
+// コマンドの文字列の読み方の全部（それぞれ parseCommands の結果）。1 つ目は今までの読み方（bash の >& の後ろの語を引数に残す）。
+// 残りの語があった入力だけ、bash の本当の読み方（残りの語を引数に残さない。unspent）を 2 つ目に足す:
+// cp a tools/x >& /dev/null の行き先は tools/x、>& out.txt cd tools && rm x の cd は cd（Git Bash の bash 5.2 で、一時フォルダーの守らない名前で確かめた。2026-12-18）。
+// 書込み先を求める側（edit-records の shellTargets）は、どの読み方でも求めて、どれかが止めるなら止める。>& の無い入力と、>&2・2>&1 だけの入力は 1 つだけ（今までと同じ処理量）。
+export function parseReadings(input, { shell = 'bash' } = {}) {
+  const ids = { next: 0 };
+  const commands = parseCommands(input, { shell, ids });
+  return ids.spent ? [commands, parseCommands(input, { shell, unspent: true })] : [commands];
 }
 
 // ---- 外の場所を動かさない PowerShell のスクリプトブロック----

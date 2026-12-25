@@ -1,6 +1,7 @@
 // ハーネス更新後の検査とレポート。
 // 最小の fixture で (a)〜(f) の pass / fail / not-run を作り、レポートの内容と不変条件を確かめる。
 // E2E 1 本は実際のハーネスの写し（createProject → setup → session start → 次の版を apply）で (a)〜(e) が pass になることを確かめる。
+import "./helpers/real-node-env.mjs";
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

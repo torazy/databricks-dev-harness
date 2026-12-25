@@ -1,5 +1,6 @@
 // hookが止めるコマンドの判定（tools/lib/command-policy.mjs）と、その前のコマンドの分解（tools/lib/shell-parse.mjs）。
 // 規則は実行されるプログラムごとに当てる。止めるべき反例と、止めすぎの例を固定する。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';

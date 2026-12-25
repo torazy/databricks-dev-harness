@@ -1,5 +1,6 @@
 // hook（tools/agent-hook.mjs）を一時のコピーで起動する試験の補助。tests/hooks.test.mjs の fixture・invoke と同じ作り。
 // 一時フォルダーに tools/agent-hook.mjs と tools/lib だけを写し、そこで hook を起こす（ハーネス本体の hook は動かさない）。
+import "./real-node-env.mjs";
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";

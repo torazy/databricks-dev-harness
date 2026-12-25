@@ -1,3 +1,4 @@
+import "./helpers/real-node-env.mjs";
 import test, { describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, realpath, rm, readFile, mkdir, symlink, readdir, cp, rename } from "node:fs/promises";

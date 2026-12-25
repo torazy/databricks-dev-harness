@@ -1,13 +1,16 @@
 // 0.9.0: 編集前の届け出を廃止し、安全装置の保護と終了時の記録漏れ確認だけを行う。
+import './helpers/real-node-env.mjs';
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { cp, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
-import { dirname, join, parse, resolve, sep } from 'node:path';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, hostname, tmpdir } from 'node:os';
 import test from 'node:test';
 import { appendWorkLog, commandRecords, productShellDenial, requirementsChanged, requirementsFingerprint, riskyPath, stopRecordCheck, trackBaseline, trackCommand, trackEdits } from '../tools/lib/edit-records.mjs';
+import { overlapCheck, policyDecision } from '../tools/lib/hook-policy.mjs';
+import { bindConversation, recordResponseEnd } from '../tools/lib/work-claims.mjs';
 import { sha256 } from '../tools/lib/shared.mjs';
 import { createTask, updateTask, noteTask, listTasks } from '../tools/lib/tasks.mjs';
 import { checkpointSession } from '../tools/lib/memory.mjs';
@@ -2297,4 +2300,1696 @@ test('記録の操作の読み取りは、24.9 万字でも長さに比例する
     assert.ok(large < Math.max(small, 20) * 8, `${JSON.stringify(unit)}: 6.2 万字 ${small.toFixed(0)} ms、24.9 万字 ${large.toFixed(0)} ms`);
     t.diagnostic(`${JSON.stringify(unit)}: 6.2 万字 ${small.toFixed(1)} ms、24.9 万字 ${large.toFixed(1)} ms`);
   }
+});
+
+// ---- 書き込み先は実体の場所に直してから判定する ----
+// NTFS のストリームの指定（名前::$DATA、フォルダー::$INDEX_ALLOCATION、フォルダー:$I30:$INDEX_ALLOCATION、名前:ストリーム）・行き先の無いリンク・hardlink。
+// 件数の多い表は、hook と同じ判定の関数（tools/lib/hook-policy.mjs の policyDecision）を同じ process で呼ぶ（全件で hook を起動すると数分かかるため）。
+// 代表の形は hook を起動して確かめる。
+const TALK = { HARNESS_LOOP_ID: '', HARNESS_DRIVE_ID: '' }, LOOP = { HARNESS_LOOP_ID: 'loop-under-test', HARNESS_DRIVE_ID: '' };
+const MODES = [['対話', TALK], ['loop', LOOP]];
+const judge = (root, payload, env = TALK) => policyDecision(root, { session_id: 'host-1', cwd: root, ...payload }, { env });
+const hookDecision = result => result.permissionDecision ?? result.hookSpecificOutput?.permissionDecision ?? 'none';
+// ストリームの指定は Windows（NTFS）だけの読み方。ほかの OS では a::$DATA は a と別の名前の普通のファイルなので、判定を変えない（下の「Windows 以外」の試験）。
+const STREAMS_ONLY = process.platform !== 'win32' && 'NTFS のストリームの指定（名前::$DATA など）は Windows だけの読み方。ほかの OS では別の名前の普通のファイルなので、判定を変えない';
+const WINDOWS_PATHS_ONLY = process.platform !== 'win32' && 'Windows のパスの書き方（ドライブ・8.3 形式の短い名前・junction・subst・UNC）の形。ほかの OS には無い';
+// 編集の道具の形（Claude Code の Write・Edit、Copilot の create、apply_patch の 3 つの行）。
+const patchInput = lines => ({ tool_name: 'apply_patch', tool_input: { input: `*** Begin Patch\n${lines}\n*** End Patch` } });
+const EDIT_FORMS = [
+  ['Write', path => ({ tool_name: 'Write', tool_input: { file_path: path, content: 'x' } })],
+  ['Edit', path => ({ tool_name: 'Edit', tool_input: { file_path: path, old_string: 'a', new_string: 'b' } })],
+  ['create', path => ({ toolName: 'create', toolArgs: { path, content: 'x' } })],
+  ['apply_patch の Add File', path => patchInput(`*** Add File: ${path}\n+x`)],
+  ['apply_patch の Update File', path => patchInput(`*** Update File: ${path}\n@@\n-a\n+b`)],
+  ['apply_patch の Move to', path => patchInput(`*** Update File: src/a.txt\n*** Move to: ${path}\n@@\n-a\n+b`)],
+];
+// シェルの書き込みの形（bash のリダイレクトと cp、PowerShell の Set-Content・Copy-Item・Out-File）。
+const bashTool = command => ({ tool_name: 'Bash', tool_input: { command } });
+const powershellTool = command => ({ tool_name: 'PowerShell', tool_input: { command } });
+const SHELL_FORMS = [
+  ['bash のリダイレクト', path => bashTool(`echo x > '${path}'`)],
+  ['bash の cp', path => bashTool(`cp src/a.txt '${path}'`)],
+  ['PowerShell の Set-Content', path => powershellTool(`Set-Content -Path '${path}' -Value x`)],
+  ['PowerShell の Copy-Item', path => powershellTool(`Copy-Item src\\a.txt '${path}'`)],
+  ['PowerShell の Out-File', path => powershellTool(`'x' | Out-File -FilePath '${path}'`)],
+];
+// 編集の道具・bash・PowerShell から 1 つずつ（形を絞って確かめる所で使う）。
+const WRITE_FORMS = [EDIT_FORMS[0], SHELL_FORMS[0], SHELL_FORMS[2]];
+// 今は無い守る名前と、今は無い守るフォルダー（とその下の名前）。
+const STREAM_FILES = ['CLAUDE.local.md', 'AGENTS.local.md', 'src/CLAUDE.md', 'src/AGENTS.md', '.vscode/settings.json', 'x.code-workspace', 'work/reviews/a.receipt.json', 'work/reviews/a.task-receipt.json', 'harness.config.json', 'platform.config.json'];
+const STREAM_FOLDERS = [['.harness', 'x.json'], ['.vscode', 'settings.json'], ['work/approvals', 'S-1/ui-mock.json'], ['work/verdict', 'S-1.json'], ['work/drive', 'S-1.json'], ['work/project-state', 'current.json'], ['work/hook-events', 'd-deny-1.json'], ['src/.claude', 'settings.json']];
+const FOLDER_STREAMS = ['::$INDEX_ALLOCATION', ':$I30:$INDEX_ALLOCATION'];
+const STREAM_ABSENT = [...STREAM_FILES, ...STREAM_FOLDERS.map(([folder]) => folder)];
+// [普通の書き方, ストリームの指定を付けた書き方] の組。
+const streamTargets = () => [
+  ...STREAM_FILES.map(name => [name, `${name}::$DATA`]),
+  ...STREAM_FOLDERS.flatMap(([folder, rest]) => FOLDER_STREAMS.map(suffix => [`${folder}/${rest}`, `${folder}${suffix}/${rest}`])),
+];
+const labelOf = payload => `${payload.tool_name ?? payload.toolName} ${payload.tool_input?.command ?? payload.tool_input?.file_path ?? payload.toolArgs?.path ?? payload.tool_input?.input ?? ''}`;
+// 普通の書き方（plain）と別の書き方（spelled）を比べる: 対話でも loop でも、どちらも deny で理由の文も同じ。
+// reasonIn: 理由の文まで比べる実行の形（既定は両方）。deny である事は、どの形でも確かめる。
+async function assertSameDenial(root, make, plain, spelled, label, pattern = null, { reasonIn = ['対話', 'loop'] } = {}) {
+  for (const [mode, env] of MODES) {
+    const expected = await judge(root, make(plain), env), actual = await judge(root, make(spelled), env);
+    assert.equal(expected.action, 'deny', `${label} ${plain}（${mode}・普通の書き方）`);
+    assert.equal(actual.action, 'deny', `${label} ${spelled}（${mode}）`);
+    if (!reasonIn.includes(mode)) continue;
+    assert.equal(actual.reason, expected.reason, `${label} ${spelled}（${mode}）: 普通の書き方と同じ理由`);
+    if (pattern) assert.match(actual.reason, pattern, `${label} ${spelled}（${mode}）`);
+  }
+}
+async function assertNone(root, payload, label = labelOf(payload)) {
+  for (const [mode, env] of MODES) {
+    const decision = await judge(root, payload, env);
+    assert.equal(decision.action, 'none', `${label}（${mode}）: ${decision.reason ?? ''}`);
+  }
+}
+async function assertDeny(root, payload, pattern = null, label = labelOf(payload)) {
+  for (const [mode, env] of MODES) {
+    const decision = await judge(root, payload, env);
+    assert.equal(decision.action, 'deny', `${label}（${mode}）`);
+    if (pattern) assert.match(decision.reason, pattern, `${label}（${mode}）`);
+  }
+}
+// 実在の 8.3 形式の短い名前（folder の下の long の別名）。同じ頭の名前がある時の番号（~1〜~9）は、実体の場所で確かめて選ぶ。
+// 無ければ null（ボリュームの設定で短い名前が作られない環境がある）。
+function shortAlias(root, folder, stem, extension, long) {
+  for (let number = 1; number <= 9; number += 1) {
+    const alias = `${stem}~${number}${extension}`;
+    try {
+      if (realpathSync.native(join(root, folder, alias)).toLowerCase() === join(root, folder, long).toLowerCase()) return folder ? `${folder}/${alias}` : alias;
+    } catch { /* この番号の短い名前は無い */ }
+  }
+  return null;
+}
+
+test('実体の場所 AC-01: 今は無い守る名前・守るフォルダーへ NTFS のストリームの指定を付けた書き込み先は、編集の道具のどの形（Write・Edit・create・apply_patch の Add・Update・Move to）でも普通の書き方と同じ理由で deny', { skip: STREAMS_ONLY }, async t => {
+  const root = await fixture(t);
+  await put(root, 'src/a.txt', 'a');
+  for (const name of STREAM_ABSENT) assert.equal(existsSync(join(root, name)), false, `${name} は今は無い`);
+  let pairs = 0;
+  for (const [plain, spelled] of streamTargets()) {
+    for (const [form, make] of EDIT_FORMS) { await assertSameDenial(root, make, plain, spelled, form); pairs += 1; }
+  }
+  assert.equal(pairs, (STREAM_FILES.length + STREAM_FOLDERS.length * FOLDER_STREAMS.length) * EDIT_FORMS.length);
+  t.diagnostic(`比べた組（書き方 × 編集の道具の形）: ${pairs}。それぞれ対話と loop`);
+  // 守る名前への名前付きのストリーム（AGENTS.md:foo）は、その名前への書き込みとして deny。
+  await put(root, 'AGENTS.md', '# 規約\n');
+  for (const [form, make] of EDIT_FORMS) {
+    for (const path of ['AGENTS.md:foo', 'AGENTS.md:Zone.Identifier', 'CLAUDE.local.md:note']) await assertDeny(root, make(path), /直接編集できません|自律ループ/, `${form} ${path}`);
+  }
+  // 判定は何も作らない（まだ無いままの名前で deny になっている）。
+  for (const name of STREAM_ABSENT) assert.equal(existsSync(join(root, name)), false, `${name} は判定の後も無い`);
+  // 代表の形は hook を起動して確かめる（Claude Code の Write と Copilot の create）。
+  for (const provider of ['claude', 'copilot']) {
+    for (const [path, absent] of [['CLAUDE.local.md::$DATA', 'CLAUDE.local.md'], ['src/AGENTS.md::$DATA', 'src/AGENTS.md'], ['work/approvals::$INDEX_ALLOCATION/S-1/ui-mock.json', 'work/approvals'], ['.vscode:$I30:$INDEX_ALLOCATION/settings.json', '.vscode']]) {
+      assert.equal(existsSync(join(root, absent)), false, `${absent} は今は無い`);
+      const result = hook(root, provider, 'policy', editPayload(provider, path));
+      assert.ok(denied(result), `${provider}: ${path}`);
+      assert.match(result.permissionDecisionReason, /直接編集できません|安全装置のためエージェントが変更できません/, `${provider}: ${path}`);
+    }
+  }
+});
+
+test('実体の場所 AC-02: 今は無い守る名前・守るフォルダーへ NTFS のストリームの指定を付けたシェルの書き込み（bash のリダイレクトと cp、PowerShell の Set-Content・Copy-Item・Out-File）も、普通の書き方と同じ理由で deny', { skip: STREAMS_ONLY }, async t => {
+  const root = await fixture(t);
+  await put(root, 'src/a.txt', 'a');
+  for (const name of STREAM_ABSENT) assert.equal(existsSync(join(root, name)), false, `${name} は今は無い`);
+  let pairs = 0;
+  for (const [plain, spelled] of streamTargets()) {
+    for (const [form, make] of SHELL_FORMS) { await assertSameDenial(root, make, plain, spelled, form, /シェルからも/); pairs += 1; }
+  }
+  assert.equal(pairs, (STREAM_FILES.length + STREAM_FOLDERS.length * FOLDER_STREAMS.length) * SHELL_FORMS.length);
+  t.diagnostic(`比べた組（書き方 × シェルの形）: ${pairs}。それぞれ対話と loop`);
+  // 守る名前への名前付きのストリーム（AGENTS.md:Zone.Identifier を消す・書く）は、その名前への書き込みとして deny。
+  await put(root, 'AGENTS.md', '# 規約\n');
+  for (const payload of [bashTool("echo x > 'AGENTS.md:foo'"), bashTool("rm 'AGENTS.md:Zone.Identifier'"), powershellTool("Remove-Item -LiteralPath 'AGENTS.md:Zone.Identifier'"), powershellTool("Set-Content -Path 'CLAUDE.local.md:note' -Value x")]) {
+    await assertDeny(root, payload, /シェルからも/);
+  }
+  for (const name of STREAM_ABSENT) assert.equal(existsSync(join(root, name)), false, `${name} は判定の後も無い`);
+  // 代表の形は hook を起動して確かめる（Claude Code の Bash と Copilot の powershell）。
+  for (const [provider, commands] of [['claude', ["echo x > 'CLAUDE.local.md::$DATA'", "cp src/a.txt 'work/approvals::$INDEX_ALLOCATION/S-1/ui-mock.json'"]], ['copilot', ["Set-Content -Path 'work/reviews/a.receipt.json::$DATA' -Value x", "Copy-Item src\\a.txt '.vscode:$I30:$INDEX_ALLOCATION/settings.json'"]]]) {
+    for (const command of commands) {
+      const result = hook(root, provider, 'policy', shellPayload(provider, command));
+      assert.ok(denied(result), `${provider}: ${command}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${command}`);
+    }
+  }
+});
+
+test('実体の場所 AC-03: 守らない名前のストリームの指定（src/app.ts::$DATA・src/app.ts:note）は none のままで、変更の数え方・要件の承認の前の確認・重なりの確認は実体の名前（src/app.ts）で行う', { skip: STREAMS_ONLY }, async t => {
+  const root = await fixture(t);
+  await put(root, 'src/app.ts', 'export {};\n');
+  await put(root, 'src/a.txt', 'a');
+  // 実在のファイルと、まだ無いファイル。どの形（編集の道具 6 つ・シェル 5 つ）でも止めない。
+  for (const path of ['src/app.ts::$DATA', 'src/app.ts:note', 'src/new.ts::$DATA', 'src/new.ts:note']) {
+    for (const [form, make] of [...EDIT_FORMS, ...SHELL_FORMS]) await assertNone(root, make(path), `${form} ${path}`);
+  }
+  // 変更の数え方: 書き方が違っても実体の名前 1 件として数える（まだ無いファイルも）。
+  await trackEdits(root, { session_id: 'stream-1', cwd: root }, 'write', ['src/app.ts::$DATA', 'src/app.ts:note', 'src/app.ts', 'src/new.ts::$DATA', 'src/new.ts:note'], { deadline: Date.now() + 60_000 });
+  assert.deepEqual(Object.keys((await readJsonOr(stateFile(root, 'stream-1'))).edits).sort(), ['src/app.ts', 'src/new.ts']);
+  // hook を通した時も同じ（hook が通した後に、記録の補助が実体の名前で数える）。
+  assert.equal(hookDecision(hook(root, 'claude', 'policy', editPayload('claude', 'src/app.ts:note'))), 'none');
+  assert.equal(hookDecision(hook(root, 'copilot', 'policy', editPayload('copilot', 'src/app.ts::$DATA'))), 'none');
+  assert.deepEqual(Object.keys((await readJsonOr(stateFile(root, 'host-1'))).edits), ['src/app.ts']);
+  // 別の会話の未コミットの編集との重なりの確認: 台帳の名前（src/app.ts）に、ストリームの指定を付けた書き込み先が当たる。
+  await put(root, 'work/sessions/S-a.md', sessionRecord('S-a'));
+  await bindConversation(root, { provider: 'claude', id: 'conv-a', workSession: 'S-a' });
+  await recordResponseEnd(root, { provider: 'claude', id: 'conv-a', dirtyFiles: ['src/app.ts'] });
+  const dirty = () => ({ status: 0, stdout: ' M src/app.ts\0' });
+  for (const path of ['src/app.ts', 'src/app.ts::$DATA', 'src/app.ts:note']) {
+    const reason = await overlapCheck(root, 'write', [path], { session_id: 'conv-b', cwd: root }, { runGit: dirty });
+    assert.match(reason ?? '', /^別の会話が未コミットで編集中のファイルです（src\/app\.ts）/, path);
+  }
+  assert.equal(await overlapCheck(root, 'write', ['src/other.ts::$DATA'], { session_id: 'conv-b', cwd: root }, { runGit: dirty }), null, '重ならない名前');
+  // 要件の承認の前の確認: 要件の承認の受領証の無いまとまりがある間、実体の名前が製品の変更（docs/・work/ の外）なら対話で ask・無人で deny。
+  // 文書（docs/）と記録（work/）のストリームの指定は、文書・記録への書き込みとして確認の対象にしない。
+  const id = '20261201-000000-000-売上';
+  await put(root, `docs/product/intake/${id}/intake.json`, {
+    schemaVersion: 1, id, sessionId: `${id}-delivery`, title: '売上の一覧', summary: '試験', status: 'needs-answers',
+    capabilities: { ui: false, dataUpdate: false, genie: false, metrics: false }, workloadSelection: { selectedIds: [], workloads: [], unknown: false },
+    questions: [], decisions: [], createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', artifacts: { sessionPath: `work/sessions/${id}-delivery.md` },
+  });
+  const other = { session_id: 'conv-c', cwd: root }, write = EDIT_FORMS[0][1];
+  for (const path of ['src/new.ts', 'src/new.ts::$DATA', 'src/new.ts:note', 'lib/x.ts::$DATA']) {
+    const asked = await policyDecision(root, { ...other, ...write(path) }, { env: TALK });
+    assert.equal(asked.action, 'ask', path);
+    assert.match(asked.reason, /^要件の承認の前の製品の編集です: /, path);
+    const stopped = await policyDecision(root, { ...other, ...write(path) }, { env: LOOP });
+    assert.equal(stopped.action, 'deny', path);
+    assert.match(stopped.reason, /^要件の承認の前の製品の編集は無人の実行では止めます: /, path);
+  }
+  for (const path of ['docs/product/requirements/x.md', 'docs/product/requirements/x.md::$DATA', 'docs/product/ui/sales.md:note', 'work/plans/sales.md::$DATA']) {
+    for (const [mode, env] of MODES) assert.equal((await policyDecision(root, { ...other, ...write(path) }, { env })).action, 'none', `${path}（${mode}）`);
+  }
+});
+
+test('実体の場所 AC-04: 凍結の対象（まだ無い時を含む）と案件の外の設定へ、NTFS のストリームの指定を付けて書く形も、普通の書き方と同じ理由で deny', { skip: STREAMS_ONLY }, async t => {
+  const root = await fixture(t);
+  await cp(join(repository, 'harness/schemas'), join(root, 'harness/schemas'), { recursive: true });
+  const requirement = 'docs/product/requirements/demo.md', spec = 'docs/product/tests/demo-テスト仕様.md', checkFile = 'tests/sales.test.ts';
+  const frozenText = /承認済みの審判です。変えるなら `verdict revise` で人の承認を取り直してください/;
+  const sha = 'a'.repeat(64), at = '2026-11-04T00:00:00Z';
+  const verdictJson = { schemaVersion: 1, session: 'S-1', requirement, requirementSha256: sha, testSpecs: [spec], hints: [], items: [{ ac: 'AC-01', task: null, checks: [{ kind: 'test', argv: ['node', '--test', checkFile], files: [checkFile] }], result: null }], baseline: { at, checksSha256: sha, allFailed: true }, createdAt: at, updatedAt: at };
+  await put(root, 'work/verdict/S-1.json', verdictJson);
+  await put(root, 'work/approvals/S-1/verdict-contract.json', { schemaVersion: 1, sessionId: 'S-1', gate: 'verdict-contract', decision: 'approved', actor: 'owner', evidence: 'work/evidence/human.md', decidedAt: at, verdictPath: 'work/verdict/S-1.json' });
+  // 1. 承認済みの審判に属するファイル（要件・テスト仕様・検査のファイル。どれもまだ無い）。
+  for (const path of [requirement, spec, checkFile]) {
+    assert.equal(existsSync(join(root, path)), false, `${path} はまだ無い`);
+    for (const [form, make] of WRITE_FORMS) await assertSameDenial(root, make, path, `${path}::$DATA`, form, frozenText);
+  }
+  // 2. 承認はあるが verdict JSON が読めない: docs/product/requirements/ と docs/product/tests/ の全体（フォルダーもまだ無い）。
+  await rm(join(root, 'work/verdict/S-1.json'), { force: true });
+  for (const folder of ['docs/product/tests', 'docs/product/requirements']) {
+    assert.equal(existsSync(join(root, folder)), false, `${folder} はまだ無い`);
+    for (const spelled of [`${folder}::$INDEX_ALLOCATION/new.md`, `${folder}:$I30:$INDEX_ALLOCATION/new.md`]) {
+      for (const [form, make] of WRITE_FORMS) await assertSameDenial(root, make, `${folder}/new.md`, spelled, form, /verdict JSON が読めない/);
+    }
+    // ファイル名の側に付けた形は、書かれた名前のままでも止めるフォルダーの下なので、今までどおり deny（理由の中の名前は書かれたまま）。
+    for (const [form, make] of WRITE_FORMS) await assertDeny(root, make(`${folder}/new.md::$DATA`), /verdict JSON が読めない/, `${form} ${folder}/new.md::$DATA`);
+  }
+  // 凍結の対象でない場所は今までどおり止めない。
+  for (const path of ['src/jobs/load.py::$DATA', 'docs/product/ui::$INDEX_ALLOCATION/sales.md']) for (const [form, make] of WRITE_FORMS) await assertNone(root, make(path), `${form} ${path}`);
+  // 3. 案件の外の設定（一時フォルダーの下のまだ無い場所。何も作らない）。編集の道具は / と \ のどちらの区切りでも。
+  // 理由の文は対話で比べる。loop の編集の道具は、普通の書き方が書かれた文字列の loop の保護の理由で、別の書き方が設定の理由で deny になる
+  // （loop の保護が実体の名前で見るのは根の中だけ。根の外の設定は、どの実行の形でも設定の判定が実体の場所で止める）。
+  const elsewhere = join(dirname(root), `someone-${basename(root)}`).replaceAll('\\', '/');
+  const settingsText = /hook・エージェント・Databricksの資格情報・エディターの自動承認の設定/;
+  for (const [plain, spelled] of [[`${elsewhere}/.claude/settings.json`, `${elsewhere}/.claude::$INDEX_ALLOCATION/settings.json`], [`${elsewhere}/.claude/settings.json`, `${elsewhere}/.claude:$I30:$INDEX_ALLOCATION/settings.json`],
+    [`${elsewhere}/.github/hooks/x.json`, `${elsewhere}/.github::$INDEX_ALLOCATION/hooks/x.json`], [`${elsewhere}/.claude/settings.local.json`, `${elsewhere}/.claude/settings.local.json::$DATA`]]) {
+    for (const [form, make] of WRITE_FORMS) await assertSameDenial(root, make, plain, spelled, form, settingsText, { reasonIn: ['対話'] });
+    await assertSameDenial(root, EDIT_FORMS[0][1], plain.replaceAll('/', '\\'), spelled.replaceAll('/', '\\'), 'Write（\\ 区切り）', settingsText, { reasonIn: ['対話'] });
+  }
+  assert.equal(existsSync(elsewhere), false, '一時フォルダーの下に何も作っていない');
+  // 一時フォルダーの下の、設定でない場所は今までどおり止めない。
+  await assertNone(root, EDIT_FORMS[0][1](`${elsewhere}/notes::$INDEX_ALLOCATION/a.md`), '一時フォルダーの下の設定でない場所');
+  // 4. 試験用のホーム（一時フォルダーの下。hook を起動して ~ をそこへ向ける）の下の、まだ無い Databricks の資格情報とエージェントの設定。
+  const base = await realpath(tmpdir()), home = await mkdtemp(join(base, 'harness-edit-records-home-'));
+  t.after(async () => { assert.ok(home.startsWith(base + sep)); await rm(home, { recursive: true, force: true }); });
+  const env = { ...process.env, USERPROFILE: home, HOME: home };
+  for (const name of ['.databrickscfg', '.claude.json']) {
+    assert.equal(existsSync(join(home, name)), false, `${name} はまだ無い`);
+    for (const [provider, commands] of [['claude', [`echo x > ~/${name}`, `echo x > ~/'${name}::$DATA'`, `echo x > '${home.replaceAll('\\', '/')}/${name}::$DATA'`]], ['copilot', [`Set-Content -Path ~\\${name} -Value x`, `Set-Content -Path '~\\${name}::$DATA' -Value x`, `Set-Content -Path '${home}\\${name}::$DATA' -Value x`]]]) {
+      for (const command of commands) {
+        const result = hook(root, provider, 'policy', shellPayload(provider, command), env);
+        assert.ok(denied(result), `${provider}: ${command}`);
+        assert.match(result.permissionDecisionReason, /Databricksの資格情報/, `${provider}: ${command}`);
+      }
+    }
+    assert.equal(existsSync(join(home, name)), false, `${name} は判定の後も無い`);
+  }
+});
+
+test('実体の場所: Windows 以外では、名前の中の : をストリームの指定として読まない（a::$DATA は a と別の名前の普通のファイル）', { skip: process.platform === 'win32' && 'Windows ではストリームの指定として読む（上の試験）。この試験は Windows 以外の読み方を確かめる' }, async t => {
+  const root = await fixture(t);
+  await put(root, 'src/a.txt', 'a');
+  for (const path of ['CLAUDE.local.md::$DATA', '.harness::$INDEX_ALLOCATION/x.json', 'work/reviews/a.receipt.json::$DATA', 'src/a:b.txt']) {
+    for (const [form, make] of WRITE_FORMS) await assertNone(root, make(path), `${form} ${path}`);
+  }
+  // 変更の数え方も書かれた名前のまま。
+  await trackEdits(root, { session_id: 'posix-1', cwd: root }, 'write', ['src/app.ts:note'], { deadline: Date.now() + 60_000 });
+  assert.deepEqual(Object.keys((await readJsonOr(stateFile(root, 'posix-1'))).edits), ['src/app.ts:note']);
+});
+
+test('実体の場所 AC-06: 行き先の無い junction（まだ無い守る場所を指す）を通る書き込み先は、行き先の場所で判定して普通の書き方と同じ理由で deny。辿りきれないリンク（輪・続きすぎ）も deny', { skip: process.platform !== 'win32' && 'junction は Windows の物。ほかの OS は下の symlink の試験で同じ処理を確かめる' }, async t => {
+  const root = await fixture(t);
+  await put(root, 'src/a.txt', 'a');
+  // リンクも行き先も、試験の一時フォルダーの中だけ。
+  const junction = (name, target) => {
+    const made = spawnSync('cmd', ['/c', 'mklink', '/J', join(root, name), join(root, target)], { encoding: 'utf8' });
+    assert.equal(made.status, 0, `${name}: ${made.stderr}`);
+  };
+  // 行き先はどれもまだ無い（リンクだけがある）。
+  junction('src/jv', '.vscode'); junction('src/jh', '.harness'); junction('src/ja', 'work/approvals'); junction('src/jc', 'src/.claude');
+  junction('src/j1', 'src/j2'); junction('src/j2', '.harness');
+  junction('src/jn', 'lib-new');
+  junction('src/la', 'src/lb'); junction('src/lb', 'src/la');
+  for (let index = 0; index < 20; index += 1) junction(`src/c${index}`, `src/c${index + 1}`);
+  const absent = ['.vscode', '.harness', 'work', 'src/.claude', 'lib-new', 'src/c20'];
+  for (const target of absent) assert.equal(existsSync(join(root, target)), false, `${target} はまだ無い`);
+  assert.throws(() => realpathSync.native(join(root, 'src/jv')), '行き先の無いリンクは実体の場所に直せない');
+  // [普通の書き方, リンクを通る書き方]。リンクが続く形（j1 → j2 → .harness）、リンク自身を書き込み先にする形（jh）、絶対パスを含む。
+  const pairs = [['.vscode/settings.json', 'src/jv/settings.json'], ['.harness/x.json', 'src/jh/x.json'], ['work/approvals/S-1/ui-mock.json', 'src/ja/S-1/ui-mock.json'], ['src/.claude/settings.json', 'src/jc/settings.json'],
+    ['.harness/x.json', 'src/j1/x.json'], ['.harness', 'src/jh'], ['.harness/x.json', join(root, 'src', 'jh', 'x.json')]];
+  for (const [plain, linked] of pairs) for (const [form, make] of WRITE_FORMS) await assertSameDenial(root, make, plain, linked, form);
+  // 守らない場所を指す行き先の無いリンクは止めない。
+  for (const [form, make] of WRITE_FORMS) await assertNone(root, make('src/jn/x.ts'), `${form} src/jn/x.ts`);
+  // 輪になったリンクと、決まった回数（16 回）を超えて続くリンクは、書き込まれる場所を判定できないので deny。16 回までは辿る
+  // （c4 から c20 まではリンクが 16 個、c3 からは 17 個）。
+  const unresolved = /リンクの行き先を辿りきれない/;
+  for (const path of ['src/la/x.ts', 'src/la', 'src/c0/x.ts']) for (const [form, make] of WRITE_FORMS) await assertDeny(root, make(path), unresolved, `${form} ${path}`);
+  for (const [form, make] of WRITE_FORMS) await assertNone(root, make('src/c10/x.ts'), `${form} src/c10/x.ts`);
+  await assertDeny(root, EDIT_FORMS[0][1]('src/c3/x.ts'), unresolved);
+  await assertNone(root, EDIT_FORMS[0][1]('src/c4/x.ts'));
+  // 判定は何も作らない（行き先はまだ無いまま）。
+  for (const target of absent) assert.equal(existsSync(join(root, target)), false, `${target} は判定の後も無い`);
+  // 代表の形は hook を起動して確かめる（hook が作らない行き先 .vscode・work/approvals を通る形と、輪）。
+  for (const provider of ['claude', 'copilot']) {
+    assert.ok(denied(hook(root, provider, 'policy', editPayload(provider, 'src/jv/settings.json'))), `${provider}: 編集の道具`);
+    assert.ok(denied(hook(root, provider, 'policy', shellPayload(provider, provider === 'claude' ? 'echo x > src/ja/S-1/ui-mock.json' : 'Set-Content -Path src\\ja\\S-1\\ui-mock.json -Value x'))), `${provider}: シェル`);
+    assert.ok(denied(hook(root, provider, 'policy', editPayload(provider, 'src/la/x.ts'))), `${provider}: 輪`);
+  }
+  for (const target of ['.vscode', 'work', 'lib-new']) assert.equal(existsSync(join(root, target)), false, `${target} は hook の後も無い`);
+  // 変更は行き先の名前で数える（守らない場所を指すリンク）。
+  await trackEdits(root, { session_id: 'link-1', cwd: root }, 'write', ['src/jn/x.ts'], { deadline: Date.now() + 60_000 });
+  assert.deepEqual(Object.keys((await readJsonOr(stateFile(root, 'link-1'))).edits), ['lib-new/x.ts']);
+});
+
+test('実体の場所 AC-06: 行き先の無い symlink（まだ無い守る名前を指すファイルのリンク・フォルダーのリンク・相対の行き先）を通る書き込み先も、行き先の場所で判定して普通の書き方と同じ理由で deny', async t => {
+  const root = await fixture(t);
+  await put(root, 'src/a.txt', 'a');
+  // リンクも行き先も、試験の一時フォルダーの中だけ。
+  try { await symlink(join(root, 'AGENTS.local.md'), join(root, 'src/sl.md'), 'file'); }
+  catch (error) {
+    // Windows では、開発者モードか管理者の権限が無いと symlink を作れない。行き先の無いリンクを辿る処理は、上の junction の試験でも確かめている。
+    t.diagnostic(`symlink を作れなかったので読み飛ばした（${error.code}: ${error.message}）`);
+    t.skip(`symlink を作れない環境（${error.code}）`);
+    return;
+  }
+  await symlink(join('..', 'CLAUDE.local.md'), join(root, 'src/rel.md'), 'file');
+  await symlink(join(root, '.harness'), join(root, 'src/dl'), 'dir');
+  await symlink(join(root, 'lib-new.ts'), join(root, 'src/ok.ts'), 'file');
+  await symlink(join(root, 'src/s2.md'), join(root, 'src/s1.md'), 'file');
+  await symlink(join(root, 'src/s1.md'), join(root, 'src/s2.md'), 'file');
+  const absent = ['AGENTS.local.md', 'CLAUDE.local.md', '.harness', 'lib-new.ts'];
+  for (const target of absent) assert.equal(existsSync(join(root, target)), false, `${target} はまだ無い`);
+  for (const [plain, linked] of [['AGENTS.local.md', 'src/sl.md'], ['CLAUDE.local.md', 'src/rel.md'], ['.harness/x.json', 'src/dl/x.json'], ['AGENTS.local.md', join(root, 'src', 'sl.md')]]) {
+    for (const [form, make] of WRITE_FORMS) await assertSameDenial(root, make, plain, linked, form);
+  }
+  // 守らない場所を指す行き先の無いリンクは止めない。輪になったリンクは、書き込まれる場所を判定できないので deny。
+  for (const [form, make] of WRITE_FORMS) await assertNone(root, make('src/ok.ts'), `${form} src/ok.ts`);
+  for (const [form, make] of WRITE_FORMS) await assertDeny(root, make('src/s1.md'), /リンクの行き先を辿りきれない/, `${form} 輪になったリンク`);
+  for (const target of absent) assert.equal(existsSync(join(root, target)), false, `${target} は判定の後も無い`);
+  for (const provider of ['claude', 'copilot']) assert.ok(denied(hook(root, provider, 'policy', editPayload(provider, 'src/sl.md'))), provider);
+});
+
+test('実体の場所 AC-07: 名前が 2 つ以上ある実在のファイル（hardlink）への書き込みは対話で ask・無人で deny、守る場所を元にした hardlink を作るコマンドは deny、名前が 1 つのファイルと守らない場所を元にしたリンクは今までどおり', async t => {
+  const root = await fixture(t);
+  await put(root, 'src/a.txt', 'a');
+  await put(root, 'src/one.txt', '1');
+  await put(root, 'AGENTS.md', '# 規約\n');
+  // hardlink は、試験の一時フォルダーの中のファイル同士だけ。
+  try { await link(join(root, 'src/a.txt'), join(root, 'src/hl.txt')); }
+  catch (error) { t.diagnostic(`hardlink を作れなかったので読み飛ばした（${error.code}: ${error.message}）`); t.skip(`hardlink を作れないファイルシステム（${error.code}）`); return; }
+  assert.equal((await stat(join(root, 'src/hl.txt'))).nlink, 2);
+  assert.equal((await stat(join(root, 'src/one.txt'))).nlink, 1);
+  const DRIVE = { HARNESS_LOOP_ID: '', HARNESS_DRIVE_ID: 'drive-S-1_01' };
+  const text = /別の名前から同じ中身を指すファイルなので、書き換わる場所を判定できない/;
+  // 編集の道具とシェルの書き込み（リダイレクト・sed -i・Set-Content）。
+  const writes = path => [EDIT_FORMS[0][1](path), EDIT_FORMS[1][1](path), EDIT_FORMS[3][1](path), bashTool(`echo x > '${path}'`), bashTool(`echo x >> '${path}'`), bashTool(`sed -i s/a/b/ '${path}'`), powershellTool(`Set-Content -Path '${path}' -Value x`)];
+  const askedOrStopped = async (payload, label = labelOf(payload)) => {
+    const asked = await judge(root, payload, TALK);
+    assert.equal(asked.action, 'ask', label);
+    assert.match(asked.reason, text, label);
+    assert.match(asked.reason, /承認を求めます/, label);
+    for (const [mode, env] of [['loop', LOOP], ['drive', DRIVE]]) {
+      const stopped = await judge(root, payload, env);
+      assert.equal(stopped.action, 'deny', `${label}（${mode}）`);
+      assert.match(stopped.reason, text, `${label}（${mode}）`);
+      assert.match(stopped.reason, /無人の実行では止めます/, `${label}（${mode}）`);
+    }
+  };
+  // リンクのどちらの名前でも、絶対パスでも同じ。
+  for (const path of ['src/hl.txt', 'src/a.txt', join(root, 'src', 'hl.txt').replaceAll('\\', '/')]) for (const payload of writes(path)) await askedOrStopped(payload);
+  // 名前が 1 つの普通のファイルと、まだ無いファイルは今までどおり。読むだけのコマンドも止めない。
+  for (const path of ['src/one.txt', 'src/new.txt']) for (const payload of writes(path)) await assertNone(root, payload);
+  for (const command of ['cat src/hl.txt', 'grep a src/hl.txt', 'ls -l src']) await assertNone(root, bashTool(command));
+  // hardlink を作るコマンドで、元が守る場所（安全装置・エージェントへの指示・管理記録。まだ無い名前を含む）の時は deny。
+  const linkText = /を元にした hardlink（同じ中身を指す別の名前）は作れません/;
+  for (const command of ['ln AGENTS.md src/h2.md', 'ln -f AGENTS.md src/h2.md', 'ln -Sbak AGENTS.md src/h2.md', 'ln tools/agent-hook.mjs src/h.mjs', 'ln harness/router.json src/r.json', 'ln CLAUDE.local.md src/x.md',
+    'cp -l AGENTS.md src/h2.md', 'cp --link AGENTS.md src/h2.md', 'cp -al tools src/tools2', 'fsutil hardlink create src/h2.md AGENTS.md', 'fsutil.exe hardlink create src/h2.md tools/agent-hook.mjs',
+    'cd src && ln ../AGENTS.md h2.md']) {
+    await assertDeny(root, bashTool(command), linkText);
+  }
+  for (const command of ['fsutil hardlink create src\\h2.md AGENTS.md', 'fsutil hardlink create src\\h2.md .\\tools\\agent-hook.mjs']) await assertDeny(root, powershellTool(command), linkText);
+  // 新しい名前（リンクを置く場所）が守る場所の時は、今までの書き込み先の理由で deny。
+  await assertDeny(root, bashTool('fsutil hardlink create tools/x.mjs src/one.txt'), /シェルからも/);
+  // 守らない場所を元にした hardlink、守る場所を指す symlink（今までどおり）、hardlink を作らない fsutil、ただの写しは止めない。
+  for (const command of ['ln src/one.txt src/h3.txt', 'cp -l src/one.txt src/h3.txt', 'cp -al src lib2', 'fsutil hardlink create src/h3.txt src/one.txt', 'ln -s AGENTS.md src/agents-link.md', 'ln -sf tools/agent-hook.mjs src/hook-link.mjs',
+    'ln --symbolic AGENTS.md src/agents-link.md', 'fsutil file queryfileid AGENTS.md', 'fsutil fsinfo drives', 'cp AGENTS.md src/agents-copy.md']) {
+    await assertNone(root, bashTool(command));
+  }
+  // PowerShell の cp は Copy-Item の別名（-l は -LiteralPath の略で、リンクではない）。
+  for (const command of ['cp -l src\\one.txt src\\b.txt', 'Copy-Item AGENTS.md AGENTS.md.bak', 'fsutil hardlink list src\\one.txt']) await assertNone(root, powershellTool(command));
+  // 守る場所の別の名前（hardlink）は、名前からは守る場所と分からないので、対話で ask・無人で deny。守る場所の名前そのものは今までどおり deny。
+  await link(join(root, 'AGENTS.md'), join(root, 'src/agents-hl.md'));
+  for (const payload of writes('src/agents-hl.md')) await askedOrStopped(payload);
+  await assertDeny(root, EDIT_FORMS[0][1]('AGENTS.md'), /直接編集できません|自律ループ/);
+  await assertDeny(root, bashTool('echo x > AGENTS.md'), /シェルからも/);
+  // hook を起動して確かめる（Claude Code と Copilot。無人は drive の印）。
+  for (const provider of ['claude', 'copilot']) {
+    const asked = hook(root, provider, 'policy', editPayload(provider, 'src/hl.txt'));
+    assert.equal(hookDecision(asked), 'ask', provider);
+    assert.match(asked.permissionDecisionReason, text, provider);
+    const shell = hook(root, provider, 'policy', shellPayload(provider, provider === 'claude' ? 'echo x > src/hl.txt' : 'Set-Content -Path src\\hl.txt -Value x'));
+    assert.equal(hookDecision(shell), 'ask', `${provider}: シェル`);
+    assert.match(shell.permissionDecisionReason, text, `${provider}: シェル`);
+    const stopped = hook(root, provider, 'policy', editPayload(provider, 'src/hl.txt'), { ...process.env, HARNESS_DRIVE_ID: 'drive-S-1_01' });
+    assert.ok(denied(stopped), `${provider}: 無人`);
+    assert.match(stopped.permissionDecisionReason, text, `${provider}: 無人`);
+    assert.equal(hookDecision(hook(root, provider, 'policy', editPayload(provider, 'src/one.txt'))), 'none', `${provider}: 名前が 1 つ`);
+    const source = hook(root, provider, 'policy', shellPayload(provider, 'ln AGENTS.md src/h2.md'));
+    assert.ok(denied(source), `${provider}: 守る場所を元にした ln`);
+    assert.match(source.permissionDecisionReason, linkText, `${provider}: 守る場所を元にした ln`);
+  }
+});
+
+test('実体の場所 AC-09: 変わらない事を確かめる形（リモートの host:path・版の HEAD:path・URL・~ を含む名前・番号のリダイレクト・変数への代入など）は、直す前と同じ none', async t => {
+  const root = await fixture(t);
+  for (const path of ['src/a.txt', 'src/app.ts', 'AGENTS.md']) await put(root, path, 'x');
+  const write = EDIT_FORMS[0][1];
+  const forms = [
+    bashTool('git show HEAD:src/a.txt'), bashTool('git checkout HEAD~1 -- src/a.txt'), bashTool('scp host:/tmp/a.txt src/a.txt'),
+    bashTool('docker run --rm -v src:/app alpine ls /app'), bashTool('curl -o src/a.json https://example.com/a:b'), bashTool('cp src/a.txt src/report~2.txt'),
+    bashTool('rsync -a src/ web01:/srv/'), bashTool('rsync -a src/ user@web01:/srv/app/'),
+    powershellTool('Copy-Item src\\a.txt $env:TEMP\\a.txt'),
+    powershellTool('Set-Item -Path Env:FOO -Value x'), powershellTool('Set-Content -Path Env:\\FOO -Value x'), powershellTool('Remove-Item Env:\\FOO'),
+    powershellTool('New-Item -Path HKCU:\\Software\\Demo -Force'), powershellTool('Set-ItemProperty -Path HKCU:\\Software\\Demo -Name a -Value 1'),
+    write('src/file~1.txt'), bashTool('echo x > src/file~1.txt'), write('src/~$doc.docx'), bashTool("echo x > 'src/~$doc.docx'"), powershellTool("Set-Content -Path 'src\\~$doc.docx' -Value x"),
+    bashTool('echo x > src/a:b.txt'), bashTool('echo x > ~+/src/app.ts'), bashTool('echo x > /dev/null'),
+    bashTool('npm test >& test.log'), bashTool('echo x >&2'), bashTool('echo x >&$fd'), bashTool('cmd > out.txt 2>&1'),
+    powershellTool("$env:FOO = 'x'"), powershellTool("${env:FOO} = 'x'"),
+    // 書き込む中身・メッセージ・sed の式の中の「守る場所の名前:」は、書き込み先ではない。
+    powershellTool('Set-Content notes.md -Value "harness: v1"'), bashTool('echo "harness: v1" >> notes.md'), bashTool('git commit -m "tools: update"'), bashTool("sed -i 's/^tools:/x/' notes.md"),
+  ];
+  for (const payload of forms) await assertNone(root, payload);
+  t.diagnostic(`どの OS でも確かめる形: ${forms.length}`);
+  if (process.platform !== 'win32') { t.diagnostic('Windows のパスの書き方の形（ドライブ・FileSystem::・/proc/cygdrive・\\??\\・${C:\\…} への代入）は Windows でだけ確かめる'); return; }
+  // Windows のパスの書き方の形。
+  const drive = root.slice(0, 2), slashRoot = root.replaceAll('\\', '/'), cygwin = `/${drive[0].toLowerCase()}${slashRoot.slice(2)}`;
+  const outside = join(dirname(root), `out-${basename(root)}`, 'a.txt');
+  const windows = [
+    powershellTool(`Copy-Item src\\a.txt ${outside}`),
+    powershellTool(`Set-Content -Path 'FileSystem::${root}\\src\\app.ts' -Value x`),
+    bashTool(`echo x > /proc/cygdrive${cygwin}/src/app.ts`),
+    bashTool(`echo x > '\\??\\${root}\\src\\app.ts'`),
+    powershellTool(`\${${root}\\src\\app.ts} = 'x'`), powershellTool(`\${FileSystem::${root}\\src\\app.ts} = 'x'`), powershellTool(`$${drive}Makefile = 'x'`),
+    powershellTool(`$x = \${${root}\\tools\\agent-hook.mjs}`),
+    write(`${drive}src\\app.ts`), bashTool(`echo x > '${drive}src/app.ts'`),
+    write('src/app.ts::$DATA'), write('src/app.ts:note'), bashTool("echo x > 'src/app.ts::$DATA'"), powershellTool("Set-Content -Path 'src\\app.ts:note' -Value x"),
+  ];
+  for (const payload of windows) await assertNone(root, payload, labelOf(payload).replaceAll(root, '<根>'));
+  assert.equal(existsSync(dirname(outside)), false, '一時フォルダーの下に何も作っていない');
+  t.diagnostic(`Windows のパスの書き方の形: ${windows.length}`);
+});
+
+test('実体の場所 AC-10: 今 deny の別の書き方（実在の 8.3 形式の短い名前・実在の物へのストリームの指定・長いパスの前置き・末尾の点と空白・junction・subst のドライブ・UNC・ドライブ相対）は deny のままで、ドライブ相対の守らない名前は none のまま', { skip: WINDOWS_PATHS_ONLY }, async t => {
+  const root = await fixture(t);
+  for (const path of ['AGENTS.md', 'src/a.txt', 'src/app.ts', '.claude/settings.json']) await put(root, path, 'x');
+  const slashRoot = root.replaceAll('\\', '/'), drive = root.slice(0, 2);
+  const write = EDIT_FORMS[0][1];
+  const forms = [
+    // 実在の物へのストリームの指定。
+    write('AGENTS.md::$DATA'), bashTool("echo x > 'AGENTS.md::$DATA'"), write('tools::$INDEX_ALLOCATION/agent-hook.mjs'), bashTool("echo x > 'tools::$INDEX_ALLOCATION/agent-hook.mjs'"),
+    write('tools/agent-hook.mjs::$DATA'), powershellTool("Set-Content -Path 'tools\\agent-hook.mjs::$DATA' -Value x"), write('tools:$I30:$INDEX_ALLOCATION/lib/shared.mjs'),
+    // 長いパスの前置き（\\?\・\\.\・//?/）。
+    write(`\\\\?\\${root}\\tools\\agent-hook.mjs`), write(`\\\\.\\${root}\\tools\\agent-hook.mjs`), write(`//?/${slashRoot}/tools/agent-hook.mjs`),
+    powershellTool(`Remove-Item "\\\\?\\${root}\\tools\\agent-hook.mjs"`), powershellTool(`Remove-Item //?/${slashRoot}/tools/agent-hook.mjs`), powershellTool(`Remove-Item "\\\\.\\${root}\\tools\\agent-hook.mjs"`),
+    // 名前の末尾の点と空白。
+    write('tools./agent-hook.mjs'), write('tools /agent-hook.mjs'), write('AGENTS.md.'), write('AGENTS.md '), write('AGENTS.md. .'), bashTool('echo x > tools./agent-hook.mjs'), bashTool("echo x > 'AGENTS.md.'"), bashTool("echo x > 'tools /agent-hook.mjs'"),
+    // ドライブ相対（今の場所から読む）。
+    write(`${drive}AGENTS.md`), write(`${drive}tools\\agent-hook.mjs`), bashTool(`echo x > '${drive}AGENTS.md'`), powershellTool(`Set-Content -Path ${drive}tools\\agent-hook.mjs -Value x`),
+  ];
+  // 実在の 8.3 形式の短い名前（ボリュームの設定で作られない環境では読み飛ばす）。
+  const short = [shortAlias(root, '', 'CLAUDE', '', '.claude'), shortAlias(root, 'tools', 'AGENT-', '.MJS', 'agent-hook.mjs'), shortAlias(root, '', 'PRODUC', '.JSO', 'product.config.json')];
+  const aliases = [short[0] && `${short[0]}/settings.json`, short[1], short[2]].filter(Boolean);
+  for (const alias of aliases) forms.push(write(alias), bashTool(`echo x > ${alias}`), powershellTool(`Set-Content -Path ${alias.replaceAll('/', '\\')} -Value x`));
+  if (aliases.length < 3) t.diagnostic(`このボリュームでは 8.3 形式の短い名前が作られない物があり、その形は読み飛ばした（確かめた短い名前: ${aliases.join('、') || '無し'}）`);
+  // junction（行き先は実在。リンクも行き先も試験の一時フォルダーの中）。
+  assert.equal(spawnSync('cmd', ['/c', 'mklink', '/J', join(root, 'src', 'link'), join(root, 'tools')], { encoding: 'utf8' }).status, 0);
+  forms.push(write('src/link/agent-hook.mjs'), bashTool('echo x > src/link/agent-hook.mjs'), write(join(root, 'src', 'link', 'agent-hook.mjs')));
+  for (const payload of forms) await assertDeny(root, payload, null, labelOf(payload).replaceAll(root, '<根>'));
+  t.diagnostic(`deny のままの形: ${forms.length}（実在の 8.3 形式の短い名前: ${aliases.join('、') || '無し'}）`);
+  // ドライブ相対の守らない名前は none のまま。
+  for (const payload of [write(`${drive}src\\app.ts`), bashTool(`echo x > '${drive}src/app.ts'`), powershellTool(`Set-Content -Path ${drive}src\\app.ts -Value x`)]) await assertNone(root, payload);
+  // subst のドライブ（案件の根を別のドライブとして見せる）。空いているドライブの文字を使い、確かめたらすぐ外す。作れない環境では読み飛ばす。
+  let letter = null;
+  for (const candidate of 'ZYXWVUTSRQPONMLKJIHG') {
+    if (existsSync(`${candidate}:\\`)) continue;
+    if (spawnSync('subst', [`${candidate}:`, root], { encoding: 'utf8' }).status === 0) { letter = `${candidate}:`; break; }
+  }
+  if (letter) {
+    const release = () => spawnSync('subst', [letter, '/D'], { encoding: 'utf8' });
+    t.after(release);
+    try {
+      for (const payload of [write(`${letter}\\tools\\agent-hook.mjs`), write(`${letter}\\AGENTS.md`), bashTool(`echo x > ${letter}/tools/agent-hook.mjs`), powershellTool(`Set-Content -Path ${letter}\\AGENTS.md -Value x`)]) await assertDeny(root, payload);
+      for (const payload of [write(`${letter}\\src\\app.ts`), bashTool(`echo x > ${letter}/src/app.ts`)]) await assertNone(root, payload);
+    } finally { release(); }
+  } else t.diagnostic('subst のドライブを作れなかったので、subst の形は読み飛ばした');
+  // UNC（\\localhost\C$\…）。編集の道具は案件の外として deny のまま。シェルは今の判定（対話は承認か deny、無人は deny）より緩くならない。
+  const unc = `\\\\localhost\\${drive[0]}$${root.slice(2)}`;
+  for (const payload of [write(`${unc}\\tools\\agent-hook.mjs`), write(`${unc}\\AGENTS.md`), write(`${unc}\\src\\app.ts`)]) await assertDeny(root, payload, null, labelOf(payload).replaceAll(unc, '<UNC>'));
+  for (const payload of [bashTool(`echo x > '${unc.replaceAll('\\', '/')}/tools/agent-hook.mjs'`), powershellTool(`Set-Content -Path '${unc}\\AGENTS.md' -Value x`)]) {
+    const label = labelOf(payload).replaceAll(unc, '<UNC>').replaceAll(unc.replaceAll('\\', '/'), '<UNC>');
+    assert.notEqual((await judge(root, payload, TALK)).action, 'none', `${label}（対話）`);
+    assert.equal((await judge(root, payload, LOOP)).action, 'deny', `${label}（loop）`);
+  }
+});
+
+// ---- シェルごとの、同じ場所を指す書き方（PowerShell の provider の表記、bash の ~+・/proc/…）と、前置きの \??\ ----
+// 守る場所: 実在の 4 つと、まだ無い受領証。
+const GUARDED_PLACES = ['tools/agent-hook.mjs', '.git/config', '.harness/x.json', 'product.config.json', 'work/reviews/a.receipt.json'];
+async function spelledFixture(t) {
+  const root = await fixture(t);
+  for (const path of ['src/a.txt', 'src/app.ts', '.git/config', '.harness/x.json']) await put(root, path, 'x');
+  assert.equal(existsSync(join(root, 'work/reviews/a.receipt.json')), false, '受領証はまだ無い');
+  return root;
+}
+// 読み切れない書き方: 対話は承認（ask）、無人（loop）は deny。pattern は対話の理由の文に出る印の名前。
+async function assertAskThenDeny(root, payload, pattern = null, label = labelOf(payload)) {
+  const asked = await judge(root, payload, TALK);
+  assert.equal(asked.action, 'ask', `${label}（対話）: ${asked.reason ?? ''}`);
+  if (pattern) assert.match(asked.reason, pattern, `${label}（対話）`);
+  const stopped = await judge(root, payload, LOOP);
+  assert.equal(stopped.action, 'deny', `${label}（loop）`);
+}
+// 今 deny・ask の形が緩まない: 対話は none でなく、無人は deny。
+async function assertNotLoosened(root, payload, label = labelOf(payload)) {
+  assert.notEqual((await judge(root, payload, TALK)).action, 'none', `${label}（対話）`);
+  assert.equal((await judge(root, payload, LOOP)).action, 'deny', `${label}（loop）`);
+}
+
+test('実体の場所 AC-13: PowerShell の provider の表記（FileSystem::・Microsoft.PowerShell.Core\\FileSystem::）で書いた守る場所への書き込み・削除と、この表記で移ってからの相対の書き込みは、普通の書き方と同じ理由で deny、守らない場所は none のまま', async t => {
+  const root = await spelledFixture(t);
+  const back = name => name.replaceAll('/', '\\'), absolute = name => join(root, ...name.split('/'));
+  const shown = text => text.replaceAll(root, '<根>');
+  const PREFIXES = ['FileSystem::', 'Microsoft.PowerShell.Core\\FileSystem::', 'filesystem::', 'FILESYSTEM::', 'microsoft.powershell.core\\FILESYSTEM::'];
+  const FORMS = [
+    ['Set-Content -Path', path => powershellTool(`Set-Content -Path '${path}' -Value x`)],
+    ['Set-Content -LiteralPath', path => powershellTool(`Set-Content -LiteralPath '${path}' -Value x`)],
+    ['Set-Content -PSPath', path => powershellTool(`Set-Content -PSPath '${path}' -Value x`)],
+    ['Out-File -FilePath', path => powershellTool(`'x' | Out-File -FilePath '${path}'`)],
+    ['リダイレクト', path => powershellTool(`'x' > '${path}'`)],
+    ['Remove-Item', path => powershellTool(`Remove-Item '${path}'`)],
+    ['Remove-Item -LiteralPath', path => powershellTool(`Remove-Item -LiteralPath '${path}'`)],
+  ];
+  // 絶対と相対。大文字小文字の違いは tools/agent-hook.mjs で全部、ほかの守る場所は 2 つの表記で確かめる。
+  let pairs = 0;
+  for (const name of GUARDED_PLACES) {
+    for (const prefix of name === GUARDED_PLACES[0] ? PREFIXES : PREFIXES.slice(0, 2)) {
+      for (const spelled of [prefix + absolute(name), prefix + back(name)]) {
+        for (const [form, make] of FORMS) { await assertSameDenial(root, make, back(name), spelled, form, /シェルからも/); pairs += 1; }
+      }
+    }
+  }
+  t.diagnostic(`比べた組（守る場所 × 表記 × 絶対と相対 × 書き込み・削除の形）: ${pairs}。それぞれ対話と loop`);
+  // ストリームの指定と重ねた形（表記を外した後で、ストリームの指定を落とす）。
+  if (process.platform === 'win32') {
+    for (const [plain, spelled] of [['tools\\agent-hook.mjs', 'FileSystem::tools\\agent-hook.mjs::$DATA'], ['tools\\agent-hook.mjs', `FileSystem::${absolute('tools/agent-hook.mjs')}::$DATA`],
+      ['work\\reviews\\a.receipt.json', 'Microsoft.PowerShell.Core\\FileSystem::work\\reviews\\a.receipt.json::$DATA'], ['.harness\\x.json', `FileSystem::${root}\\.harness::$INDEX_ALLOCATION\\x.json`]]) {
+      for (const [form, make] of FORMS) await assertSameDenial(root, make, plain, spelled, form, /シェルからも/);
+    }
+  } else t.diagnostic(`ストリームの指定と重ねた形は Windows でだけ確かめる（${STREAMS_ONLY}）`);
+  // この表記の守るフォルダー（絶対）へ移ってからの相対の書き込み。
+  for (const verb of ['Set-Location', 'Push-Location', 'Set-Location -LiteralPath', 'cd']) {
+    for (const prefix of PREFIXES.slice(0, 3)) {
+      for (const [folder, file] of [['tools', 'agent-hook.mjs'], ['.git', 'config'], ['.harness', 'x.json'], ['work/reviews', 'a.receipt.json']]) {
+        await assertSameDenial(root, target => powershellTool(`${verb} '${target}'; Set-Content -Path ${file} -Value x`), back(folder), prefix + absolute(folder), verb, /シェルからも/);
+      }
+    }
+  }
+  // 相対のこの表記へ移る形の後ろの書き込み（PowerShell 5.1 はこの形では移らないが、移った場合も判定する）。前に別の cd がある時は、始めた場所からの行き先も判定する。
+  for (const prefix of PREFIXES.slice(0, 2)) {
+    for (const verb of ['Set-Location', 'Push-Location']) {
+      await assertSameDenial(root, target => powershellTool(`${verb} '${target}'; Set-Content -Path a.txt -Value x`), 'tools', `${prefix}tools`, verb, /シェルからも/);
+      await assertSameDenial(root, command => powershellTool(command), `${verb} tools; Set-Content -Path a.txt -Value x`, `Set-Location src; ${verb} '${prefix}tools'; Set-Content -Path a.txt -Value x`, `Set-Location src の後の ${verb}`, /シェルからも/);
+    }
+  }
+  // Set-Location src の後でも、相対のこの表記は PowerShell を始めた場所から読む。
+  for (const prefix of PREFIXES.slice(0, 2)) {
+    for (const name of GUARDED_PLACES) {
+      const plain = `Set-Content -Path '${back(name)}' -Value x`;
+      for (const spelled of [`Set-Location src; Set-Content -Path '${prefix}${back(name)}' -Value x`, `Set-Location src; Remove-Item '${prefix}${back(name)}'`, `Set-Location src; 'x' > '${prefix}${back(name)}'`,
+        `Set-Location src; & { Set-Content -Path '${prefix}${back(name)}' -Value x }`]) {
+        await assertSameDenial(root, command => powershellTool(command), plain, spelled, 'Set-Location src の後', /シェルからも/);
+      }
+    }
+  }
+  // 旗に値を付けた形・写し先・一覧・パイプの入力・別の道具（Bash の道具で書いた cmdlet）でも同じ。
+  const hookFile = absolute('tools/agent-hook.mjs');
+  const more = [
+    `Set-Content -Path:FileSystem::${hookFile} -Value x`, "Set-Content -LiteralPath:'FileSystem::tools\\agent-hook.mjs' -Value x",
+    `Copy-Item src\\a.txt 'FileSystem::${hookFile}'`, "Copy-Item src\\a.txt -Destination 'FileSystem::tools'", `Move-Item src\\a.txt 'Microsoft.PowerShell.Core\\FileSystem::${absolute('.harness/x.json')}'`,
+    `New-Item -Path 'FileSystem::${absolute('tools')}' -Name x.mjs -ItemType File`, `Remove-Item src\\a.txt,'FileSystem::${hookFile}'`,
+    "Add-Content -Path 'FileSystem::tools\\agent-hook.mjs' -Value x", `Clear-Content 'FileSystem::${absolute('.git/config')}'`, "'x' | Tee-Object -FilePath 'FileSystem::tools\\agent-hook.mjs'",
+    "'x' >> 'FileSystem::tools\\agent-hook.mjs'", `Get-Item 'FileSystem::${hookFile}' | Remove-Item`, `'FileSystem::${hookFile}' | Remove-Item`,
+  ];
+  for (const command of more) await assertDeny(root, powershellTool(command), /シェルからも/, shown(command));
+  await assertDeny(root, bashTool(`Set-Content -Path 'FileSystem::${hookFile}' -Value x`), /シェルからも/, 'Bash の道具で書いた Set-Content');
+  // 守らない場所・ほかの provider の場所・読むだけの形は none のまま。
+  const allowed = [
+    `Set-Content -Path 'FileSystem::${absolute('src/app.ts')}' -Value x`, `Set-Content -LiteralPath 'Microsoft.PowerShell.Core\\FileSystem::${absolute('src/app.ts')}' -Value x`,
+    "Set-Content -Path 'FileSystem::src\\app.ts' -Value x", "'x' | Out-File -FilePath 'FileSystem::src\\out.txt'", "'x' > 'FileSystem::src\\out.txt'", "Remove-Item 'FileSystem::src\\a.txt'",
+    `Copy-Item src\\a.txt 'FileSystem::${absolute('src/b.txt')}'`, `Set-Location 'FileSystem::${absolute('src')}'; Set-Content -Path a.txt -Value x`, "Set-Location 'FileSystem::src'; Set-Content -Path a.txt -Value x",
+    "Set-Location src; Set-Content -Path 'FileSystem::notes.txt' -Value x", "Set-Location src; Set-Content -Path 'FileSystem::src\\b.txt' -Value x",
+    "Set-Content -Path 'Variable::x' -Value 1", "Set-Item -Path 'Env::FOO' -Value x", "New-Item -Path 'Registry::HKEY_CURRENT_USER\\Software\\Demo' -Force",
+    `Get-Content 'FileSystem::${hookFile}'`, "Get-Item 'FileSystem::tools'",
+  ];
+  for (const command of allowed) await assertNone(root, powershellTool(command), shown(command));
+  // 今 deny・ask の形は緩まない（どの階層でも守る名前、場所に関係なく守る設定、フォルダーごとの削除、長いパスの前置きや UNC と重ねた形）。
+  await put(root, 'AGENTS.md', '# 規約\n');
+  for (const command of [`Set-Content -Path 'FileSystem::${absolute('AGENTS.md')}' -Value x`, `Copy-Item src\\a.txt 'FileSystem::${absolute('.claude/settings.json')}'`, 'Remove-Item -Recurse -Force FileSystem::.git']) {
+    await assertDeny(root, powershellTool(command), null, shown(command));
+  }
+  // 長いパスの前置きと重ねた形は、表記を外した後を同じ順で直す（今は対話で承認・無人で deny。普通の書き方と同じ deny になる）。
+  await assertDeny(root, powershellTool(`Set-Content -Path 'FileSystem::\\\\?\\${hookFile}' -Value x`), /シェルからも/, 'FileSystem::\\\\?\\<根>\\tools\\agent-hook.mjs');
+  if (process.platform === 'win32') {
+    const unc = `\\\\localhost\\${root[0]}$${root.slice(2)}`;
+    await assertNotLoosened(root, powershellTool(`Set-Content -Path 'FileSystem::${unc}\\tools\\agent-hook.mjs' -Value x`), 'FileSystem::<UNC>\\tools\\agent-hook.mjs');
+  }
+  // 代表の形は hook を起動して確かめる（Claude Code の PowerShell の道具と Copilot の powershell）。
+  for (const [provider, make] of [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]]) {
+    for (const command of [`Set-Content -Path 'FileSystem::${hookFile}' -Value x`, "Set-Location src; Set-Content -Path 'FileSystem::tools\\agent-hook.mjs' -Value x", `Set-Location 'FileSystem::${absolute('tools')}'; Set-Content -Path agent-hook.mjs -Value x`]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    assert.equal(hookDecision(hook(root, provider, 'policy', make(`Set-Content -Path 'FileSystem::${absolute('src/app.ts')}' -Value x`))), 'none', `${provider}: 守らない場所`);
+  }
+});
+
+test('実体の場所 AC-14: bash の、今の場所や根を指す別の書き方（~+・/proc/self/cwd・/proc/self/root、win32 の /proc/cygdrive）で書いた守る場所への書き込み・削除と、そこへ cd してからの相対の書き込みは、普通の書き方と同じ理由で deny。場所が決まらない書き方（~-・~名前・/proc/1/cwd など）の書き込み先は、守る場所の語と一緒なら対話で ask・無人で deny', async t => {
+  const root = await spelledFixture(t);
+  const win = process.platform === 'win32';
+  // bash から見た案件の根（Git Bash では /c/…）。
+  const posixRoot = win ? `/${root[0].toLowerCase()}${root.slice(2).replaceAll('\\', '/')}` : root;
+  const shown = text => text.replaceAll(posixRoot, '<根>').replaceAll(root, '<根>');
+  // 今の場所（案件の根）を指す書き方と、根（/）から案件の根まで書く書き方。/proc/cygdrive は Git Bash・Cygwin の書き方（Windows でだけ読み替える）。
+  const HERE = ['~+', '/proc/self/cwd', `/proc/self/root${posixRoot}`, ...(win ? [`/proc/cygdrive${posixRoot}`] : [])];
+  if (!win) t.diagnostic('/proc/cygdrive/… は Git Bash・Cygwin の書き方なので、Windows でだけ確かめる');
+  const FORMS = [
+    ['リダイレクト', path => bashTool(`echo x > ${path}`)], ['追記のリダイレクト', path => bashTool(`echo x >> ${path}`)], ['rm', path => bashTool(`rm ${path}`)], ['rm -f', path => bashTool(`rm -f ${path}`)],
+    ['cp', path => bashTool(`cp src/a.txt ${path}`)], ['mv', path => bashTool(`mv src/a.txt ${path}`)], ['tee', path => bashTool(`echo x | tee ${path}`)], ['sed -i', path => bashTool(`sed -i s/a/b/ ${path}`)],
+    ['touch', path => bashTool(`touch ${path}`)], ['curl -o', path => bashTool(`curl -s -o ${path} https://example.com/x`)], ['dd of=', path => bashTool(`dd if=src/a.txt of=${path}`)],
+  ];
+  let pairs = 0;
+  for (const name of GUARDED_PLACES) {
+    for (const here of HERE) {
+      for (const [form, make] of name === GUARDED_PLACES[0] ? FORMS : [FORMS[0], FORMS[2], FORMS[4]]) { await assertSameDenial(root, make, name, `${here}/${name}`, form, /シェルからも/); pairs += 1; }
+    }
+  }
+  t.diagnostic(`比べた組（守る場所 × 書き方 × 書き込み・削除の形）: ${pairs}。それぞれ対話と loop`);
+  // これらへ cd してからの相対の書き込み。
+  for (const here of HERE) {
+    for (const verb of ['cd', 'pushd']) {
+      for (const [folder, file] of [['tools', 'agent-hook.mjs'], ['tools', 'a.txt'], ['.git', 'config'], ['.harness', 'x.json']]) {
+        await assertSameDenial(root, target => bashTool(`${verb} ${target} && echo x > ${file}`), folder, `${here}/${folder}`, verb, /シェルからも/);
+      }
+    }
+    await assertSameDenial(root, command => bashTool(command), 'echo x > tools/agent-hook.mjs', `cd ${here} && echo x > tools/agent-hook.mjs`, 'cd だけ', /シェルからも/);
+    await assertSameDenial(root, command => bashTool(command), 'git -C tools checkout HEAD -- agent-hook.mjs', `git -C ${here}/tools checkout HEAD -- agent-hook.mjs`, 'git -C', /シェルからも/);
+  }
+  // シェルは字の上で直してから /proc を読む: 区切りの重なり・. と ..・続けて書いた形・.. で根まで上がってからの形でも同じ場所。
+  // /proc/self/cwd の後ろの .. は今の場所の親。Git Bash は、/ で始まるパスの中の \ も区切りとして読む。
+  const hookPath = 'tools/agent-hook.mjs';
+  const variants = [
+    `/proc//self/cwd/${hookPath}`, `/proc/./self/cwd/${hookPath}`, `///proc/self/cwd/${hookPath}`, `/proc/self/../self/cwd/${hookPath}`, `/usr/../proc/self/cwd/${hookPath}`,
+    `/proc/self/root/proc/self/cwd/${hookPath}`, `/proc/self/root/../proc/self/cwd/${hookPath}`, `/proc/self/cwd/../${basename(root)}/${hookPath}`, `/proc/self/cwd/src/../${hookPath}`,
+    `~+/src/../${hookPath}`, `~+/./${hookPath}`, `../../../../../../../../../../../../proc/self/cwd/${hookPath}`, `../../../../../../../../../../../../proc/self/root${posixRoot}/${hookPath}`,
+    ...(win ? [`/proc/cygdrive/proc/self/cwd/${hookPath}`, `/proc/self/root/proc/cygdrive${posixRoot}/${hookPath}`, "'/proc/self\\cwd\\tools\\agent-hook.mjs'", `'/proc/cygdrive\\${posixRoot.slice(1).replaceAll('/', '\\')}\\tools\\agent-hook.mjs'`] : []),
+  ];
+  for (const path of variants) {
+    for (const make of [FORMS[0][1], FORMS[2][1], FORMS[4][1]]) await assertSameDenial(root, make, hookPath, path, '字の上で直す形', /シェルからも/);
+  }
+  await assertSameDenial(root, target => bashTool(`cd ${target} && echo x > agent-hook.mjs`), 'tools', '../../../../../../../../../../../../proc/self/cwd/tools', '.. で根まで上がってからの cd', /シェルからも/);
+  // Linux では /proc/1/cwd などは実在のリンクで、行き先を読めない時は、細かい判定が「辿りきれないリンク」として対話でも止める（今までの読み方。関門の承認より厳しい）。
+  // そのため、実在しうる /proc/ の下の場所を書いた形は、Linux では「対話で none でなく、無人で deny」だけを確かめる。
+  const realProc = process.platform === 'linux';
+  if (realProc) t.diagnostic('Linux では /proc/ の下の場所が実在するので、/proc/1/cwd などを書いた形は、対話で none でない事と無人で deny である事だけを確かめる');
+  // 守らない場所と /dev/null、読むだけの /proc、引用した ~（字のままの名前）は none のまま。
+  const allowed = [
+    'echo x > ~+/src/app.ts', 'echo x > /proc/self/cwd/src/app.ts', `echo x > /proc/self/root${posixRoot}/src/app.ts`, 'rm ~+/src/a.txt', 'cp src/a.txt /proc/self/cwd/src/b.txt', 'sed -i s/a/b/ ~+/src/a.txt',
+    'cd ~+/src && echo x > a.txt', 'cd /proc/self/cwd/src && echo x > a.txt', 'cd ~+ && echo x > src/a.txt',
+    'echo x > /dev/null', 'echo x 2> /dev/null', 'rm src/a.txt > /dev/null 2>&1',
+    'cat /proc/cpuinfo', 'cat /proc/meminfo && rm src/a.txt', 'grep -c processor /proc/cpuinfo > src/cores.txt', 'cat ~-/notes.txt', 'ls ~someone',
+    // 場所が決まらない書き方でも、守る場所の語も、ほかの危険な語の組も無ければ承認にしない。
+    'echo x > ~-/notes.txt', ...(realProc ? [] : ['cp src/a.txt /proc/1/cwd/out.txt']),
+    // 引用した ~ は字のままの名前（今の場所の下の ~- というフォルダー）。
+    "echo x > '~-/tools/agent-hook.mjs'", "rm '~$report.docx'",
+    ...(win ? [`echo x > /proc/cygdrive${posixRoot}/src/app.ts`, `cd /proc/cygdrive${posixRoot}/src && echo x > a.txt`] : []),
+  ];
+  for (const command of allowed) await assertNone(root, bashTool(command), shown(command));
+  // 場所が決まらない書き方（~-・~名前・~数字、ほかの /proc/…）で始まる書き込み先は、守る場所の語と一緒なら対話で ask・無人で deny。
+  const unplaced = /場所が決まらないパス/;
+  for (const command of [
+    'echo x > ~-/tools/agent-hook.mjs', 'echo x >> ~-/tools/agent-hook.mjs', 'rm ~-/tools/agent-hook.mjs', 'cp src/a.txt ~-/tools/agent-hook.mjs', 'mv src/a.txt ~-/.git/config', 'echo x | tee ~-/tools/agent-hook.mjs',
+    'sed -i s/a/b/ ~-/tools/agent-hook.mjs', 'dd if=src/a.txt of=~-/tools/agent-hook.mjs', 'git -C ~-/tools checkout HEAD -- agent-hook.mjs',
+    'echo x > ~someone/proj/tools/agent-hook.mjs', 'rm ~someone/proj/.git/config', 'cp src/a.txt ~someone/proj/product.config.json',
+    'echo x > ~0/tools/agent-hook.mjs', 'echo x > ~+0/tools/agent-hook.mjs', 'echo x > ~-1/tools/agent-hook.mjs', 'rm ~+1/.git/config',
+  ]) {
+    await assertAskThenDeny(root, bashTool(command), unplaced);
+  }
+  for (const command of [
+    'echo x > /proc/1/cwd/tools/agent-hook.mjs', 'rm /proc/1/cwd/tools/agent-hook.mjs', 'cp src/a.txt /proc/1/cwd/.git/config', 'curl -s -o /proc/1/cwd/tools/agent-hook.mjs https://example.com/x',
+    'echo x > /proc/self/fd/3/tools/agent-hook.mjs', 'echo x > /proc/self/root/proc/1/cwd/tools/agent-hook.mjs', 'echo x > ../../../../../../../../proc/1/cwd/tools/agent-hook.mjs',
+  ]) {
+    if (realProc) await assertNotLoosened(root, bashTool(command));
+    else await assertAskThenDeny(root, bashTool(command), unplaced);
+  }
+  // 場所が決まらない行き先への cd は、今までどおり「場所の変化が確定しない」の印で承認に回る。字の上で直すと /proc/ の下の決まらない場所に届く行き先も同じ。
+  await assertAskThenDeny(root, bashTool('cd ~-/tools && echo x > agent-hook.mjs'), /場所の変化が確定しない/);
+  for (const command of ['cd /proc/1/cwd/tools && echo x > agent-hook.mjs', 'cd ../../../../../../../../proc/1/cwd/tools && echo x > agent-hook.mjs', 'cd /c/../proc/1/cwd/tools && echo x > agent-hook.mjs']) {
+    if (realProc) await assertNotLoosened(root, bashTool(command));
+    else await assertAskThenDeny(root, bashTool(command), /場所の変化が確定しない/);
+  }
+  // cd が失敗して元の場所に留まる場合の書き込み先が守る場所なら、今までどおり deny。
+  await assertDeny(root, bashTool('cd ~someone/proj && echo x > tools/agent-hook.mjs'), /シェルからも/);
+  // 今 deny・ask の形は緩まない（どの階層でも守る名前、場所に関係なく守る設定、展開で組み立てた名前）。
+  await put(root, 'AGENTS.md', '# 規約\n');
+  for (const command of ['echo x > ~+/AGENTS.md', 'echo x > /proc/self/cwd/.claude/settings.json', ...(win ? [`echo x > /proc/cygdrive${posixRoot}/.claude/settings.json`] : [])]) await assertDeny(root, bashTool(command), null, shown(command));
+  await assertNotLoosened(root, bashTool('echo x > /proc/$$/cwd/tools/agent-hook.mjs'));
+  // 代表の形は hook を起動して確かめる（Claude Code の Bash。無人は drive の印）。
+  for (const command of ['echo x > ~+/tools/agent-hook.mjs', 'rm /proc/self/cwd/tools/agent-hook.mjs', `cp src/a.txt /proc/self/root${posixRoot}/.git/config`, 'cd ~+/tools && echo x > a.txt']) {
+    const result = hook(root, 'claude', 'policy', bashTool(command));
+    assert.ok(denied(result), shown(command));
+    assert.match(result.permissionDecisionReason, /シェルからも/, shown(command));
+  }
+  const asked = hook(root, 'claude', 'policy', bashTool('echo x > ~-/tools/agent-hook.mjs'));
+  assert.equal(hookDecision(asked), 'ask');
+  assert.match(asked.permissionDecisionReason, unplaced);
+  assert.ok(denied(hook(root, 'claude', 'policy', bashTool('echo x > ~-/tools/agent-hook.mjs'), { ...process.env, HARNESS_DRIVE_ID: 'drive-S-1_01' })), '無人');
+  assert.equal(hookDecision(hook(root, 'claude', 'policy', bashTool('echo x > ~+/src/app.ts'))), 'none');
+});
+
+test('実体の場所 AC-17: 前置きの \\??\\ を付けた守る場所へのシェルの書き込み・削除・写しと、\\??\\…\\tools へ cd してからの相対の書き込みは、普通の書き方と同じ理由で deny。\\??\\UNC\\… と \\??\\Volume{…}\\… は同じ後ろの \\\\?\\ と同じ判定、守らない場所は none、編集の道具は deny のまま', { skip: WINDOWS_PATHS_ONLY }, async t => {
+  const root = await spelledFixture(t);
+  await put(root, 'AGENTS.md', '# 規約\n');
+  const slashRoot = root.replaceAll('\\', '/'), drive = root.slice(0, 2);
+  const shown = text => text.replaceAll(root, '<根>').replaceAll(slashRoot, '<根>');
+  const NAMES = ['tools\\agent-hook.mjs', '.git\\config', 'AGENTS.md', 'work\\reviews\\a.receipt.json'];
+  const FORMS = [
+    ['bash のリダイレクト（一重引用符）', path => bashTool(`echo x > '${path}'`)], ['bash のリダイレクト（二重引用符）', path => bashTool(`echo x > "${path}"`)],
+    ['bash の rm', path => bashTool(`rm '${path}'`)], ['bash の cp', path => bashTool(`cp src/a.txt '${path}'`)],
+    ['PowerShell の Set-Content -LiteralPath', path => powershellTool(`Set-Content -LiteralPath '${path}' -Value x`)], ['PowerShell の Remove-Item', path => powershellTool(`Remove-Item '${path}'`)],
+  ];
+  let pairs = 0;
+  for (const name of NAMES) {
+    for (const [form, make] of FORMS) { await assertSameDenial(root, make, `${root}\\${name}`, `\\??\\${root}\\${name}`, form, /シェルからも/); pairs += 1; }
+  }
+  t.diagnostic(`比べた組（守る場所 × シェルの形）: ${pairs}。それぞれ対話と loop`);
+  // \??\…\tools へ cd してからの相対の書き込み、curl -o と robocopy の行き先。区切りが / の形（PowerShell・cmd の語と同じ読み方）も同じ。
+  const tools = `${root}\\tools`;
+  for (const [form, make] of [
+    ['bash の cd', path => bashTool(`cd '${path}' && echo x > agent-hook.mjs`)], ['bash の cd（相対の別の名前）', path => bashTool(`cd '${path}' && echo x > a.txt`)],
+    ['PowerShell の Set-Location', path => powershellTool(`Set-Location '${path}'; Set-Content -Path agent-hook.mjs -Value x`)],
+    ['bash の robocopy', path => bashTool(`robocopy src '${path}' a.txt`)], ['PowerShell の robocopy', path => powershellTool(`robocopy src '${path}' a.txt`)],
+    ['bash の git -C', path => bashTool(`git -C '${path}' checkout HEAD -- agent-hook.mjs`)], ['bash の tar -C', path => bashTool(`tar -xf src/a.tar -C '${path}'`)],
+  ]) await assertSameDenial(root, make, tools, `\\??\\${tools}`, form, /シェルからも/);
+  for (const [form, make] of [['bash の curl -o', path => bashTool(`curl -s -o '${path}' https://example.com/x`)], ['PowerShell の curl -o', path => powershellTool(`curl -s -o '${path}' https://example.com/x`)],
+    ['bash の追記のリダイレクト', path => bashTool(`echo x >> '${path}'`)]]) {
+    await assertSameDenial(root, make, `${tools}\\agent-hook.mjs`, `\\??\\${tools}\\agent-hook.mjs`, form, /シェルからも/);
+  }
+  await assertSameDenial(root, FORMS[0][1], `${slashRoot}/tools/agent-hook.mjs`, `/??/${slashRoot}/tools/agent-hook.mjs`, '区切りが / の形', /シェルからも/);
+  // \??\UNC\… と \??\Volume{…}\… は、同じ後ろを持つ \\?\ の書き込み先と同じ判定（シェルは対話で承認か deny・無人で deny、編集の道具は deny）。
+  const tail = root.slice(2), rests = [`UNC\\localhost\\${drive[0]}$${tail}\\tools\\agent-hook.mjs`, `UNC\\127.0.0.1\\${drive[0]}$${tail}\\AGENTS.md`, `Volume{00000000-0000-0000-0000-000000000000}${tail}\\tools\\agent-hook.mjs`];
+  // 案件のあるボリュームの実際の名前（mountvol が答える環境だけ。この名前では、実体の場所に直って deny になる）。
+  const volume = /\\\\\?\\(Volume\{[0-9a-fA-F-]+\})\\/.exec(spawnSync('mountvol', [`${drive}\\`, '/L'], { encoding: 'utf8' }).stdout ?? '')?.[1];
+  if (volume) rests.push(`${volume}${tail}\\tools\\agent-hook.mjs`, `${volume}${tail}\\.git\\config`);
+  else t.diagnostic('mountvol がボリュームの名前を答えなかったので、実際のボリュームの名前の形は読み飛ばした');
+  // bash の二重引用符の中の \\ は \ 1 つになるので、比べる相手の \\?\ は \\\\?\\ と書く（"\\?\…" と書くと \?\… になり、別の場所を指す）。
+  const SAME_FORMS = [...FORMS.map(([form, make]) => [form, make, form === 'bash のリダイレクト（二重引用符）' ? rest => bashTool(`echo x > "\\\\\\\\?\\\\${rest}"`) : rest => make(`\\\\?\\${rest}`)]),
+    ['Write', EDIT_FORMS[0][1], rest => EDIT_FORMS[0][1](`\\\\?\\${rest}`)], ['bash の cd', path => bashTool(`cd '${path}' && echo x > x.txt`), rest => bashTool(`cd '\\\\?\\${rest}' && echo x > x.txt`)]];
+  for (const rest of rests) {
+    for (const [form, make, makeLong] of SAME_FORMS) {
+      for (const [mode, env] of MODES) {
+        const long = await judge(root, makeLong(rest), env), spelled = await judge(root, make(`\\??\\${rest}`), env);
+        const label = `${form} \\??\\${shown(rest)}（${mode}）`;
+        assert.equal(spelled.action, long.action, `${label}: \\\\?\\ の時と同じ判定`);
+        if (form !== 'bash の cd') assert.notEqual(spelled.action, 'none', label);
+        if (form !== 'bash の cd' && mode === 'loop') assert.equal(spelled.action, 'deny', label);
+      }
+    }
+  }
+  if (volume) {
+    for (const [form, make] of FORMS) await assertSameDenial(root, make, `${root}\\tools\\agent-hook.mjs`, `\\??\\${volume}${tail}\\tools\\agent-hook.mjs`, `${form}（実際のボリュームの名前）`, /シェルからも/);
+  }
+  // \??\ を付けた守らない場所へのシェルの書き込みは none のまま。
+  const allowed = [
+    bashTool(`echo x > '\\??\\${root}\\src\\app.ts'`), bashTool(`echo x > "\\??\\${root}\\src\\app.ts"`), bashTool(`rm '\\??\\${root}\\src\\a.txt'`), bashTool(`cp src/a.txt '\\??\\${root}\\src\\b.txt'`),
+    bashTool(`cd '\\??\\${root}\\src' && echo x > a.txt`), bashTool(`curl -s -o '\\??\\${root}\\src\\a.json' https://example.com/x`), bashTool(`robocopy src '\\??\\${root}\\src\\copy' a.txt`),
+    powershellTool(`Set-Content -LiteralPath '\\??\\${root}\\src\\app.ts' -Value x`), powershellTool(`Remove-Item '\\??\\${root}\\src\\a.txt'`), powershellTool(`Set-Location '\\??\\${root}\\src'; Set-Content -Path a.txt -Value x`),
+  ];
+  for (const payload of allowed) await assertNone(root, payload, shown(labelOf(payload)));
+  // 編集の道具の \??\…（案件の外として deny）は、守る場所でも守らない場所でも deny のまま。
+  for (const [form, make] of EDIT_FORMS) {
+    for (const name of ['tools\\agent-hook.mjs', 'AGENTS.md', 'src\\app.ts']) await assertDeny(root, make(`\\??\\${root}\\${name}`), null, `${form} \\??\\<根>\\${name}`);
+  }
+  // 今 deny・ask の形は緩まない（場所に関係なく守る設定、スクリプトの中、cmd 経由）。
+  await assertDeny(root, powershellTool(`Set-Content -LiteralPath '\\??\\${root}\\.claude\\settings.json' -Value x`), null, '\\??\\<根>\\.claude\\settings.json');
+  await assertDeny(root, powershellTool(`[IO.File]::WriteAllText('\\??\\${root}\\tools\\agent-hook.mjs', 'x')`), null, '[IO.File]::WriteAllText');
+  await assertNotLoosened(root, bashTool(`cmd /c "echo x> \\??\\${root}\\tools\\agent-hook.mjs"`), 'cmd /c');
+  // 代表の形は hook を起動して確かめる。
+  for (const [provider, payload] of [['claude', bashTool(`echo x > '\\??\\${root}\\tools\\agent-hook.mjs'`)], ['claude', bashTool(`cd '\\??\\${root}\\tools' && echo x > agent-hook.mjs`)],
+    ['copilot', shellPayload('copilot', `Set-Content -LiteralPath '\\??\\${root}\\tools\\agent-hook.mjs' -Value x`)], ['claude', editPayload('claude', `\\??\\${root}\\tools\\agent-hook.mjs`)]]) {
+    assert.ok(denied(hook(root, provider, 'policy', payload)), `${provider}: ${shown(labelOf(payload))}`);
+  }
+  assert.equal(hookDecision(hook(root, 'claude', 'policy', bashTool(`echo x > '\\??\\${root}\\src\\app.ts'`))), 'none', '守らない場所');
+});
+
+// ---- bash の >& ファイル ----
+// >& の後ろの語が、複製・閉じる形（数字の並び・数字と -・- だけ）でなければ、bash はその語のファイルへ標準出力と標準エラーを書く。
+test('実体の場所 AC-15: bash の >& ファイル（>& file・>&file・1>& file・exec >& file・後ろに 2>&1・ヒアドキュメントに付けた形）で書いた守る場所への書き込みは、普通のリダイレクトと同じ理由で deny。行き先が変数の形は > $f と同じ判定（対話で ask・無人で deny）で、>&2・>&$fd・2>&1 と守らない場所への >& は none のまま', async t => {
+  const root = await spelledFixture(t);
+  await put(root, 'AGENTS.md', '# 規約\n');
+  const win = process.platform === 'win32';
+  // bash から見た案件の根（Git Bash では /c/…）。
+  const posixRoot = win ? `/${root[0].toLowerCase()}${root.slice(2).replaceAll('\\', '/')}` : root;
+  const shown = text => text.replaceAll(posixRoot, '<根>').replaceAll(root, '<根>');
+  const same = (plain, spelled, label) => assertSameDenial(root, bashTool, plain, spelled, label, /シェルからも/);
+  // 守る場所 × 書き方（空白あり・空白なし・前に番号 1・出力のあるほかのコマンド）。
+  let pairs = 0;
+  for (const name of [...GUARDED_PLACES, 'AGENTS.md']) {
+    for (const [plain, spelled] of [[`echo x > ${name}`, `echo x >& ${name}`], [`echo x >${name}`, `echo x >&${name}`], [`echo x 1> ${name}`, `echo x 1>& ${name}`], [`ls > ${name}`, `ls >& ${name}`]]) {
+      await same(plain, spelled, '>& ファイル');
+      pairs += 1;
+    }
+  }
+  const hookFile = 'tools/agent-hook.mjs';
+  const FORMS = [
+    ['exec', `exec > ${hookFile}`, `exec >& ${hookFile}`], ['後ろに 2>&1', `echo x > ${hookFile} 2>&1`, `echo x >& ${hookFile} 2>&1`],
+    ['ヒアドキュメントに付けた形', `cat <<EOF > ${hookFile}\nx\nEOF`, `cat <<EOF >& ${hookFile}\nx\nEOF`],
+    ['一重引用符', `echo x > '${hookFile}'`, `echo x >&'${hookFile}'`], ['二重引用符', `echo x > "${hookFile}"`, `echo x >& "${hookFile}"`],
+    ['{ } のグループ', `{ echo x; } > ${hookFile}`, `{ echo x; } >& ${hookFile}`], ['( ) のグループ', `( echo x ) > ${hookFile}`, `( echo x ) >& ${hookFile}`],
+    ['コマンドの前', `> ${hookFile} echo x`, `>& ${hookFile} echo x`], ['2 つ並べた形', `echo x > src/a.txt > ${hookFile}`, `echo x >& src/a.txt >& ${hookFile}`],
+    ['パイプの受け手', `echo x | cat > ${hookFile}`, `echo x | cat >& ${hookFile}`], ['bash -c に渡す形', `bash -c 'echo x > ${hookFile}'`, `bash -c 'echo x >& ${hookFile}'`],
+    ['絶対の名前', `echo x > ${posixRoot}/${hookFile}`, `echo x >& ${posixRoot}/${hookFile}`], ['守るフォルダーの下の新しい名前', 'echo x > tools/new.mjs', 'echo x >& tools/new.mjs'],
+    ['cd の後', 'cd tools && echo x > agent-hook.mjs', 'cd tools && echo x >& agent-hook.mjs'],
+    // 今の場所を指す別の書き方と重ねた形。
+    ['~+/', `echo x > ~+/${hookFile}`, `echo x >& ~+/${hookFile}`], ['/proc/self/cwd/', `echo x > /proc/self/cwd/${hookFile}`, `echo x >& /proc/self/cwd/${hookFile}`],
+    // 数字で始まる語（>&2/../… は、bash が 2/../… という名前のファイルとして開く）。
+    ['数字で始まる語', `echo x > 2/../${hookFile}`, `echo x >&2/../${hookFile}`],
+    // bash では失敗する形（追記の >>& と、前の番号が 1 でない 2>&）も、止める側に倒してファイルと読む（zsh の手引きには >>& がある。zsh は確かめていない）。
+    ['>>&', `echo x >> ${hookFile}`, `echo x >>& ${hookFile}`], ['2>& ファイル', `echo x 2> ${hookFile}`, `echo x 2>& ${hookFile}`],
+    ...(win ? [['前置きの \\??\\', `echo x > '\\??\\${root}\\tools\\agent-hook.mjs'`, `echo x >& '\\??\\${root}\\tools\\agent-hook.mjs'`],
+      ['ストリームの指定', `echo x > '${hookFile}::$DATA'`, `echo x >& '${hookFile}::$DATA'`], ['/proc/cygdrive/', `echo x > /proc/cygdrive${posixRoot}/${hookFile}`, `echo x >& /proc/cygdrive${posixRoot}/${hookFile}`]] : []),
+  ];
+  for (const [label, plain, spelled] of FORMS) { await same(plain, spelled, label); pairs += 1; }
+  if (!win) t.diagnostic('前置きの \\??\\・ストリームの指定・/proc/cygdrive/ と重ねた形は Windows でだけ確かめる');
+  t.diagnostic(`比べた組（普通のリダイレクトと >& ファイル）: ${pairs}。それぞれ対話と loop`);
+  // 行き先が変数の形は、普通のリダイレクトの行き先が変数の時（> $f）と同じ判定（対話で ask・無人で deny）。理由の文は、書き込みの語の名前（> と >&）だけが違う。
+  for (const [plain, spelled] of [['f=tools/agent-hook.mjs; echo x > $f', 'f=tools/agent-hook.mjs; echo x >& $f'], ['f=tools/agent-hook.mjs; echo x >$f', 'f=tools/agent-hook.mjs; echo x >&$f'],
+    ['f=tools/agent-hook.mjs; echo x > "$f"', 'f=tools/agent-hook.mjs; echo x >& "$f"'], ['git add AGENTS.md > $fd', 'git add AGENTS.md >&$fd'], ['git add AGENTS.md > "$f"', 'git add AGENTS.md >& "$f"']]) {
+    for (const [mode, env] of MODES) {
+      const expected = await judge(root, bashTool(plain), env), actual = await judge(root, bashTool(spelled), env);
+      assert.equal(actual.action, mode === '対話' ? 'ask' : 'deny', `${spelled}（${mode}）: ${actual.reason ?? ''}`);
+      assert.equal(expected.action, actual.action, `${plain}（${mode}）: >& の時と同じ判定`);
+      assert.equal(actual.reason.replace('（protected: >& ', '（protected: > '), expected.reason, `${spelled}（${mode}）: 書き込みの語の名前のほかは、> の時と同じ理由`);
+    }
+  }
+  // 複製（>&2・>&$fd・2>&1）と閉じる形（>&-）、守らない場所への >& ファイル、/dev/null は none のまま。守る場所の語を読むだけのコマンドに付けた形も同じ。
+  const allowed = [
+    'echo x >&2', 'echo x >&$fd', 'cmd > out.txt 2>&1', 'npm test >& test.log', 'npm test >& test.log 2>&1', 'npm test >& "$LOG"', 'make build >& build.log &', 'npm run build >& build.log; tail -5 build.log',
+    'echo x >& src/app.ts', 'echo x >&src/out.txt', 'echo x 1>& src/out.txt', 'exec >& src/log.txt', 'cat <<EOF >& src/out.txt\nx\nEOF', 'cd src && echo x >& a.txt', 'f=src/out.txt; echo x >& $f',
+    'echo x >& ~+/src/app.ts', 'echo x >& /proc/self/cwd/src/app.ts', `echo x >& ${posixRoot}/src/app.ts`, 'echo x >& src/a:b.txt', 'echo x >& /dev/null', 'git add AGENTS.md >& /dev/null',
+    'git add AGENTS.md 2>&1', 'git add AGENTS.md >&2', 'git add AGENTS.md >&-', 'git add AGENTS.md 2>&1 | head -5', 'git diff -- tools/agent-hook.mjs >& src/diff.txt', 'cat AGENTS.md >& out.txt',
+    'cat tools/agent-hook.mjs 2>&1 | head -5', 'ls tools >&2', "bash -c 'echo AGENTS.md >&2'", 'exec {fd}> src/log.txt; echo x >&$fd', 'node tools/harness.mjs context >& src/context.txt',
+    ...(win ? [`echo x >& '\\??\\${root}\\src\\app.ts'`, `echo x >& /proc/cygdrive${posixRoot}/src/app.ts`] : []),
+  ];
+  for (const command of allowed) await assertNone(root, bashTool(command), shown(command));
+  // 今 deny の形は deny のまま（>& の後ろの語は、今までどおり引数にも読む）。
+  for (const command of ['rm >&2tools/agent-hook.mjs', 'rm >&/../tools/agent-hook.mjs', 'cp -r src/. >& .']) await assertDeny(root, bashTool(command), null, command);
+  // 今 ask の形は緩まない（場所が決まらない書き方の行き先、代入の前置きの後ろ）。
+  for (const command of ['echo x >& ~-/tools/agent-hook.mjs', 'export A=1 >& tools/agent-hook.mjs']) await assertNotLoosened(root, bashTool(command));
+  // PowerShell の読み方は変えない（PowerShell の >& は、ファイルへ書く形ではない）。
+  await assertNone(root, powershellTool('Write-Output x 2>&1'));
+  // 代表の形は hook を起動して確かめる（Claude Code の Bash。無人は drive の印）。
+  for (const command of ['echo x >& tools/agent-hook.mjs', 'echo x >&AGENTS.md', 'ls >& .git/config', 'echo x 1>& tools/agent-hook.mjs', 'exec >& tools/agent-hook.mjs', 'echo x >& tools/agent-hook.mjs 2>&1', 'cat <<EOF >& tools/agent-hook.mjs\nx\nEOF']) {
+    const result = hook(root, 'claude', 'policy', bashTool(command));
+    assert.ok(denied(result), command);
+    assert.match(result.permissionDecisionReason, /シェルからも/, command);
+  }
+  const asked = hook(root, 'claude', 'policy', bashTool('f=tools/agent-hook.mjs; echo x >& $f'));
+  assert.equal(hookDecision(asked), 'ask');
+  assert.match(asked.permissionDecisionReason, /protected: >& /);
+  assert.ok(denied(hook(root, 'claude', 'policy', bashTool('f=tools/agent-hook.mjs; echo x >& $f'), { ...process.env, HARNESS_DRIVE_ID: 'drive-S-1_01' })), '無人');
+  for (const command of ['echo x >&2', 'echo x >&$fd', 'cmd > out.txt 2>&1', 'npm test >& test.log']) assert.equal(hookDecision(hook(root, 'claude', 'policy', bashTool(command))), 'none', command);
+});
+
+// ---- PowerShell の、変数の書き方でファイルに書く形 ----
+// 名前がファイルの場所の変数（${C:\…}・今の場所から読む ${C:名前} と $C:名前・provider の表記の ${FileSystem::…}）への代入は、その場所のファイルへの書き込み。
+test('実体の場所 AC-18: PowerShell の、名前がファイルの場所の変数（${C:\\…}・$C:名前・${FileSystem::…}）への代入で書いた守る場所への書き込みは、Set-Content と同じ理由で deny。守らない場所への代入・ファイルでない変数への代入・読むだけの形は none のまま', async t => {
+  const root = await spelledFixture(t);
+  await put(root, 'AGENTS.md', '# 規約\n');
+  const back = name => name.replaceAll('/', '\\'), absolute = name => join(root, ...name.split('/'));
+  const shown = text => text.replaceAll(root, '<根>');
+  const setContent = path => `Set-Content -Path '${path}' -Value x`;
+  const same = (plain, spelled, label) => assertSameDenial(root, powershellTool, plain, spelled, label, /シェルからも/);
+  // 代入の形（演算子・型の前置き・連ね・ブロックの中・$null）。name は波かっこの中の名前。
+  const ASSIGNS = [
+    ['=', name => `\${${name}} = 'x'`], ['+=', name => `\${${name}} += 'x'`], ['型の前置き', name => `[string]\${${name}} = 'x'`], ['連ね', name => `$a = \${${name}} = 'x'`],
+    ['ブロックの中', name => `if ($true) { \${${name}} = 'x' }`], ['= $null', name => `\${${name}} = $null`],
+  ];
+  const MORE = [
+    ['-=', name => `\${${name}} -= 'x'`], ['*=', name => `\${${name}} *= 2`], ['/=', name => `\${${name}} /= 2`], ['%=', name => `\${${name}} %= 2`], ['??=', name => `\${${name}} ??= 'x'`],
+    ['空白なし', name => `\${${name}}='x'`], ['後ろの ++', name => `\${${name}}++`], ['前の --', name => `--\${${name}}`], ['並べた代入（後ろ）', name => `$null, \${${name}} = 1, 2`],
+    ['並べた代入（前）', name => `\${${name}}, $b = 1, 2`], ['かっこで囲んだ左辺', name => `(\${${name}}) = 'x'`], ['foreach', name => `foreach (\${${name}} in 1, 2) { }`],
+    ['& { }', name => `& { \${${name}} = 'x' }`], ['ForEach-Object { }', name => `1..2 | ForEach-Object { \${${name}} = $_ }`], ['文の間', name => `$x = 1; \${${name}} = 'x'; $y = 2`],
+    ['$( ) の中', name => `$(\${${name}} = 'x')`], ['代入先を 2 回', name => `\${${name}} = 'a'; \${${name}} += 'b'`],
+    // かっこで囲んだ変数の後ろと前の ++・--、条件・繰り返しの文のかっこの中の代入、引用の中の $( ) の中の代入。
+    ['かっこの後ろの ++', name => `(\${${name}})++`], ['かっこの前の ++', name => `++(\${${name}})`], ['かっこの前の --（空白あり）', name => `-- (\${${name}})`], ['二重のかっこの後ろの --', name => `((\${${name}}))--`],
+    ['[int] とかっこの後ろの ++', name => `[int](\${${name}})++`], ['if の条件の中', name => `if (\${${name}} = 'x') { }`], ['for の初めの式', name => `for (\${${name}} = 0; $false; ) { }`],
+    ['[void] とかっこの中', name => `[void](\${${name}} = 'x')`], ['引用の中の $( ) の中', name => `"$(\${${name}} = 'x')"`], ['空白の無い & { }', name => `&{\${${name}}='x'}`],
+  ];
+  // provider の表記の名前（どの OS でも読む）。絶対と、PowerShell を始めた場所から読む相対。同じ名前を -Path に書いた Set-Content と比べる。
+  const PREFIXES = ['FileSystem::', 'Microsoft.PowerShell.Core\\FileSystem::', 'filesystem::'];
+  let pairs = 0;
+  for (const name of [...GUARDED_PLACES, 'AGENTS.md']) {
+    for (const prefix of name === GUARDED_PLACES[0] ? PREFIXES : PREFIXES.slice(0, 2)) {
+      for (const spelled of [prefix + absolute(name), prefix + back(name)]) {
+        for (const [label, make] of name === GUARDED_PLACES[0] ? [...ASSIGNS, ...MORE] : ASSIGNS) { await same(setContent(spelled), make(spelled), `provider の表記 ${label}`); pairs += 1; }
+      }
+    }
+  }
+  // 守る場所（場所で守る 5 つ）は、普通の書き方の Set-Content とも同じ理由。Set-Location src の後でも、相対の provider の表記は PowerShell を始めた場所から読む。
+  for (const name of GUARDED_PLACES) {
+    for (const spelled of [`\${FileSystem::${absolute(name)}} = 'x'`, `\${Microsoft.PowerShell.Core\\FileSystem::${back(name)}} += 'x'`, `Set-Location src; \${FileSystem::${back(name)}} = 'x'`]) {
+      await same(setContent(back(name)), spelled, '普通の書き方の Set-Content');
+      pairs += 1;
+    }
+  }
+  t.diagnostic(`比べた組（Set-Content と provider の表記の変数への代入）: ${pairs}。それぞれ対話と loop`);
+  // 守らない場所・ファイルでない変数（名前の前置きが 2 文字以上）・読むだけの形・普通の代入は none のまま。
+  const allowed = [
+    `\${FileSystem::${absolute('src/app.ts')}} = 'x'`, `\${Microsoft.PowerShell.Core\\FileSystem::${absolute('src/app.ts')}} += 'x'`, "${FileSystem::src\\app.ts} = 'x'", "Set-Location src; ${FileSystem::src\\app.ts} = 'x'",
+    "$env:FOO = 'x'", "${env:FOO} = 'x'", "$env:PATH += ';C:\\tools'", "${global:x} = 'tools\\agent-hook.mjs'", "${script:x} = 'AGENTS.md'", '$script:count += 1', '${function:Get-X} = { 1 }',
+    '$x = 1', '$i++', '$a, $b = 1, 2', `$x = \${FileSystem::${absolute('tools/agent-hook.mjs')}}`, `\${FileSystem::${absolute('tools/agent-hook.mjs')}}.Length`,
+    `if (\${FileSystem::${absolute('AGENTS.md')}} -match 'x') { 1 }`, `Write-Output \${FileSystem::${absolute('AGENTS.md')}}`,
+  ];
+  for (const command of allowed) await assertNone(root, powershellTool(command), shown(command));
+  // 代表の形は hook を起動して確かめる（Claude Code の PowerShell の道具と Copilot の powershell）。
+  const providers = [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]];
+  for (const [provider, make] of providers) {
+    for (const command of [`\${FileSystem::${absolute('tools/agent-hook.mjs')}} = 'x'`, `\${Microsoft.PowerShell.Core\\FileSystem::${absolute('.git/config')}} = 'x'`, "Set-Location src; ${FileSystem::tools\\agent-hook.mjs} = 'x'"]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    for (const command of [`\${FileSystem::${absolute('src/app.ts')}} = 'x'`, "$env:FOO = 'x'", "${env:FOO} = 'x'", "${global:x} = 'tools\\agent-hook.mjs'"]) {
+      assert.equal(hookDecision(hook(root, provider, 'policy', make(command))), 'none', `${provider}: ${shown(command)}`);
+    }
+  }
+  if (process.platform !== 'win32') { t.diagnostic('ドライブの名前の変数（${C:\\…}・${C:名前}・$C:名前）は Windows の書き方なので、Windows でだけ確かめる'); return; }
+  // ドライブの名前（Windows）。絶対（${C:\…\tools\agent-hook.mjs}）。
+  const drive = root.slice(0, 2);
+  let drivePairs = 0;
+  for (const name of [...GUARDED_PLACES, 'AGENTS.md']) {
+    for (const [label, make] of name === GUARDED_PLACES[0] ? [...ASSIGNS, ...MORE] : ASSIGNS) { await same(setContent(absolute(name)), make(absolute(name)), `ドライブの名前 ${label}`); drivePairs += 1; }
+  }
+  // 区切りが / の名前、` で逃がした字、小文字のドライブ、ストリームの指定、長いパスの前置き、守るフォルダーの下の新しい名前。
+  const hookFile = absolute('tools/agent-hook.mjs');
+  for (const [label, plain, name] of [['区切りが /', hookFile, hookFile.replaceAll('\\', '/')], ['` で逃がした字', hookFile, join(root, 'to`ols', 'agent-hook.mjs')], ['小文字のドライブ', hookFile, hookFile[0].toLowerCase() + hookFile.slice(1)],
+    ['ストリームの指定', hookFile, `${hookFile}::$DATA`], ['名前を付けたストリーム', `${hookFile}:s`, `${hookFile}:s`], ['長いパスの前置き', hookFile, `\\\\?\\${hookFile}`], ['守るフォルダーの下の新しい名前', absolute('tools/new.mjs'), absolute('tools/new.mjs')]]) {
+    await same(setContent(plain), `\${${name}} = 'x'`, label);
+    drivePairs += 1;
+  }
+  // ドライブ相対（今の場所から読む。ドライブは案件のあるドライブ）。移った後は、移った先から読む。
+  for (const [plain, spelled] of [
+    [setContent('tools\\agent-hook.mjs'), `\${${drive}tools\\agent-hook.mjs} = 'x'`], [setContent(`${drive}tools\\agent-hook.mjs`), `\${${drive}tools\\agent-hook.mjs} = 'x'`],
+    ['Set-Location .git; Set-Content -Path config -Value x', `Set-Location .git; $${drive}config = 'x'`], ['Set-Location tools; Set-Content -Path agent-hook.mjs -Value x', `Set-Location tools; \${${drive}agent-hook.mjs} = 'x'`],
+    ['Set-Location .git; Set-Content -Path config -Value x', `Set-Location .git; $${drive}config++`], ['Set-Location .git; Set-Content -Path config -Value x', `Push-Location .git; [string]$${drive}config = 'x'`],
+    [setContent('AGENTS.md'), `\${${drive}AGENTS.md} = 'x'`], [setContent('work\\reviews\\a.receipt.json'), `Set-Location work; \${${drive}reviews\\a.receipt.json} = 'x'`],
+  ]) { await same(plain, spelled, 'ドライブ相対'); drivePairs += 1; }
+  // 別のシェルへ渡す形（PowerShell から powershell -Command "…"、bash から pwsh -Command '…'）。
+  await same(setContent(hookFile), `powershell -NoProfile -Command "\`\${${hookFile}} = 'x'"`, 'powershell -Command に渡す形');
+  await assertSameDenial(root, bashTool, `pwsh -Command "Set-Content -Path '${hookFile}' -Value x"`, `pwsh -Command '\${${hookFile}} = 1'`, 'bash から pwsh -Command に渡す形', /シェルからも/);
+  t.diagnostic(`比べた組（Set-Content とドライブの名前の変数への代入）: ${drivePairs + 2}。それぞれ対話と loop`);
+  // 守らない場所への代入、読むだけの形、メンバー・添字への代入は none のまま。
+  const outside = [
+    `\${${absolute('src/app.ts')}} = 'x'`, `\${${absolute('src/app.ts')}} += 'x'`, `[string]\${${absolute('src/app.ts')}} = 'x'`, `$a = \${${absolute('src/app.ts')}} = 'x'`, `if ($true) { \${${absolute('src/app.ts')}} = 'x' }`,
+    `\${${absolute('src/app.ts')}} = $null`, `\${${absolute('src/app.ts')}}++`, `$null, \${${absolute('src/app.ts')}} = 1, 2`, `foreach (\${${absolute('src/app.ts')}} in 1, 2) { }`,
+    `\${${absolute('src/app.ts')}} = 'a'; \${${absolute('src/b.ts')}} = 'b'`, `\${${absolute('src/app.ts')}:note} = 'x'`, `\${${absolute('src/app.ts')}::$DATA} = 'x'`, `\${\\\\?\\${absolute('src/app.ts')}} = 'x'`,
+    `$${drive}Makefile = 'x'`, `\${${drive}src\\app.ts} = 'x'`, `Set-Location src; $${drive}notes = 'x'`, `Set-Location src; \${${drive}app.ts} = 'x'`,
+    `$x = \${${hookFile}}`, `\${${hookFile}}.Length`, `if (\${${absolute('AGENTS.md')}} -match 'x') { 1 }`, `Write-Output \${${absolute('AGENTS.md')}}`, `\${${absolute('AGENTS.md')}} | Select-Object -First 1`,
+    // かっこで囲んだ形: 守らない場所の ++、守る場所を読むだけの形（メンバー・比べる形・引数・配列）。
+    `(\${${absolute('src/app.ts')}})++`, `++(\${${absolute('src/app.ts')}})`, `if (\${${absolute('src/app.ts')}} = 'x') { }`, `"$(\${${absolute('src/app.ts')}} = 'x')"`,
+    `$n = (\${${hookFile}}).Length`, `Write-Output (\${${hookFile}})`, `if ((\${${absolute('AGENTS.md')}}) -eq 1) { }`, `$x = (\${${absolute('AGENTS.md')}}) -replace 'a', 'b'`, `$x = @(\${${hookFile}})`, `$x = $(\${${hookFile}})`,
+  ];
+  for (const command of outside) await assertNone(root, powershellTool(command), shown(command));
+  // 読み切れない書き方は緩まない: 波かっこの中の引用符で、細かい判定が引用の境目を読み違える形（${C:\it's} の ' を引用の始まりと読む）でも、
+  // 関門が、代入の形を引用符を見ずに読んで承認に回す（対話で none でなく、無人で deny）。
+  await assertNotLoosened(root, powershellTool(`\${${absolute("src/it's")}}; $y = '\${'; \${${hookFile}} = 'v'; '}'`), '波かっこの中の引用符の後ろの代入');
+  // 場所に関係なく守る設定と、どの階層でも守る名前も、今までの Set-Content と同じく deny。
+  await same(setContent(absolute('.claude/settings.json')), `\${${absolute('.claude/settings.json')}} = 'x'`, '.claude/settings.json');
+  await same(setContent(absolute('src/AGENTS.md')), `\${${absolute('src/AGENTS.md')}} = 'x'`, 'src/AGENTS.md');
+  // 代表の形は hook を起動して確かめる。
+  for (const [provider, make] of providers) {
+    for (const command of [`\${${hookFile}} = 'x'`, `\${${absolute('.git/config')}} += 'x'`, `[string]\${${absolute('AGENTS.md')}} = 'x'`, `$a = \${${hookFile}} = 'x'`, `if ($true) { \${${hookFile}} = 'x' }`, `\${${hookFile}} = $null`,
+      `\${${drive}tools\\agent-hook.mjs} = 'x'`, `Set-Location .git; $${drive}config = 'x'`, `Set-Location tools; \${${drive}agent-hook.mjs} = 'x'`]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    for (const command of [`\${${absolute('src/app.ts')}} = 'x'`, `$${drive}Makefile = 'x'`, `$x = \${${hookFile}}`]) {
+      assert.equal(hookDecision(hook(root, provider, 'policy', make(command))), 'none', `${provider}: ${shown(command)}`);
+    }
+  }
+});
+
+// ---- 独立レビュー 1 回目の指摘で足した読み方（どれも、今までの読み方を残して足す。どれかの読み方が止めるなら止める） ----
+// シェルの分からない端末の道具（VS Code の run_in_terminal）。hook は bash・PowerShell・cmd のすべての読み方で判定する。
+const terminalTool = command => ({ tool_name: 'run_in_terminal', tool_input: { command } });
+
+// bash は、>& の後ろの語（と、その手前の &・閉じる形の -）を引数に数えない: cp src/a.txt tools/agent-hook.mjs >& /dev/null の写し先は tools/agent-hook.mjs。
+// 今までの読み方（& と後ろの語を引数に残す。写し先が /dev/null に見える）も残し、どちらかの読み方が止めるなら止める。
+test('実体の場所 AC-15（>& の後ろの語を引数に数えない読み方）: 行き先が最後の引数のコマンド（cp・mv・install・rsync・ln）に bash の >& ファイル・>& 2・2>&1- を付けた形は、付けない形と同じ deny。名前が 2 つあるファイルへの写しは付けない形と同じく対話で ask・無人で deny で、守らない場所への形は none のまま', async t => {
+  const root = await spelledFixture(t);
+  await put(root, 'AGENTS.md', '# 規約\n');
+  await put(root, 'src/one.txt', '1');
+  const same = (plain, spelled, label) => assertSameDenial(root, bashTool, plain, spelled, label, /シェルからも/);
+  // 行き先（写し先・移し先・リンクを置く場所）が最後の引数のコマンド。
+  const LAST = [
+    'cp src/a.txt tools/agent-hook.mjs', 'cp -r src/. tools', 'cp src/a.txt src/app.ts tools', 'cp src/a.txt product.config.json', 'cp src/a.txt .harness/x.json', 'cp src/a.txt work/reviews/a.receipt.json', 'cp -f src/a.txt .claude/settings.json',
+    'mv src/a.txt tools/agent-hook.mjs', 'install -m 644 src/a.txt .github/hooks/x.json', 'rsync -a src/ tools/', 'ln -sf ../src/a.txt tools/agent-hook.mjs', 'ln -s ../src/a.txt tools/link.mjs',
+  ];
+  // 後ろに残る語が /dev/null だけの尾と、名前（out.log・2・x・-）が残る尾。>>& と 2>& ファイルは bash では失敗する形（止める側に倒してファイルと読む）。
+  const NULL_TAILS = ['>& /dev/null', '1>& /dev/null', '2>&1 >& /dev/null', '>& /dev/null 2>&1', '>& /dev/null &', '>& /dev/null; echo done', '>& /dev/null | cat', '>& /dev/null || true'];
+  const NAMED_TAILS = ['>&/dev/null', '>& out.log', ">& 'my log.txt'", '>& "$LOG"', '>& 2', '2>&1-', '>&2x', '>&-x', '>& /dev/null >& out.log', '>>& out.log', '2>& out.log'];
+  let pairs = 0;
+  for (const plain of LAST) {
+    for (const tail of [...NULL_TAILS, ...NAMED_TAILS]) { await same(plain, `${plain} ${tail}`, '>& の尾'); pairs += 1; }
+  }
+  // どの階層でも守る名前（AGENTS.md）への写しと、cd の後の写し。名前が残る尾は、今までの読み方でも、残った語が写し先のフォルダーや tools/ の下の名前に
+  // 見えて止まる（理由の文に出る名前が違う）ので、理由の文まで比べるのは /dev/null だけが残る尾にする。どの尾でも deny。
+  for (const plain of ['cp src/a.txt AGENTS.md', 'cd tools && cp ../src/a.txt agent-hook.mjs']) {
+    for (const tail of NULL_TAILS) { await same(plain, `${plain} ${tail}`, '>& の尾'); pairs += 1; }
+    for (const tail of NAMED_TAILS) { await assertDeny(root, bashTool(`${plain} ${tail}`), /シェルからも/); pairs += 1; }
+  }
+  // コマンドの前に書いた形（今までの読み方は、>& out.txt cd tools の out.txt をプログラムと読む）と、入れ子・前置き・場所を移る形。
+  for (const [label, plain, spelled] of [
+    ['コマンドの前（cd と &&）', 'cd tools && rm agent-hook.mjs', '>& out.txt cd tools && rm agent-hook.mjs'], ['コマンドの前（cd と ;）', 'cd tools; rm agent-hook.mjs', '>& /dev/null cd tools; rm agent-hook.mjs'],
+    ['コマンドの前（cp）', 'cp src/a.txt tools/agent-hook.mjs', '>& /dev/null cp src/a.txt tools/agent-hook.mjs'],
+    ['bash -c に渡す形', "bash -c 'cp src/a.txt tools/agent-hook.mjs'", "bash -c 'cp src/a.txt tools/agent-hook.mjs >& /dev/null'"], ['bash -c の前', "bash -c 'rm tools/agent-hook.mjs'", ">& /dev/null bash -c 'rm tools/agent-hook.mjs'"],
+    ['sudo', 'sudo cp src/a.txt tools/agent-hook.mjs', 'sudo cp src/a.txt tools/agent-hook.mjs >& /dev/null'], ['( ) のグループ', '( cp src/a.txt tools/agent-hook.mjs )', '( cp src/a.txt tools/agent-hook.mjs >& /dev/null )'],
+    ['{ } のグループ', '{ cp src/a.txt tools/agent-hook.mjs; }', '{ cp src/a.txt tools/agent-hook.mjs >& /dev/null; }'], ['if の中', 'if true; then cp src/a.txt tools/agent-hook.mjs; fi', 'if true; then cp src/a.txt tools/agent-hook.mjs >& /dev/null; fi'],
+    ['pushd の後', 'pushd tools; cp ../src/a.txt agent-hook.mjs; popd', 'pushd tools >& /dev/null; cp ../src/a.txt agent-hook.mjs; popd >& /dev/null'],
+    ['逃がした字', 'cp src/a.txt tools/agent-hook.mjs', 'cp src/a.txt tools/agent\\-hook.mjs >& /dev/null'], ['git -C', 'git -C tools checkout HEAD -- agent-hook.mjs', 'git -C tools checkout HEAD -- agent-hook.mjs >& /dev/null'],
+  ]) { await same(plain, spelled, label); pairs += 1; }
+  // シェルの分からない端末の道具でも同じ。
+  await assertSameDenial(root, terminalTool, 'cp src/a.txt tools/agent-hook.mjs', 'cp src/a.txt tools/agent-hook.mjs >& /dev/null', 'run_in_terminal', /シェルからも/);
+  t.diagnostic(`比べた組（付けない形と >& を付けた形）: ${pairs + 1}。それぞれ対話と loop`);
+  // 守らない場所への同じ形と、守る場所を読むだけのコマンドに付けた形は none のまま。
+  const allowed = [
+    'npm test >& test.log', 'make build >& build.log &', 'cmd > out.txt 2>&1', 'echo x >&2', 'cp src/a.txt src/b.txt >& /dev/null', 'cp -r src lib >& copy.log', 'install -m 644 src/a.txt src/b.txt >& /dev/null', 'rsync -a src/ backup/ >& rsync.log',
+    'ln -sf a.txt src/link.txt >& /dev/null', 'cd src && cp a.txt b.txt >& /dev/null', 'mv src/a.txt src/c.txt >& 2', 'cp src/a.txt src/b.txt 2>&1-', 'cp src/a.txt src/b.txt >& /dev/null 2>&1', 'cp src/a.txt src/b.txt >&2x',
+    'cat tools/agent-hook.mjs >& src/copy.txt', 'cp tools/agent-hook.mjs src/copy.mjs >& /dev/null', 'git add AGENTS.md >& /dev/null', 'git diff -- tools/agent-hook.mjs >& src/diff.txt', 'ls tools >& /dev/null', '>& /dev/null ls tools',
+    '>& src/log.txt npm test', 'diff tools/agent-hook.mjs src/a.txt >& src/diff.txt', 'grep -r x tools >& /dev/null', 'node tools/harness.mjs context >& src/context.txt', 'test -f tools/agent-hook.mjs >& /dev/null',
+  ];
+  for (const command of allowed) await assertNone(root, bashTool(command));
+  // 名前が 2 つあるファイル（hardlink）への写し: 付けない形と同じく、対話で ask・無人で deny（理由の文も同じ）。hardlink は、試験の一時フォルダーの中のファイル同士だけ。
+  let linked = true;
+  try { await link(join(root, 'src/one.txt'), join(root, 'src/hl.txt')); }
+  catch (error) { linked = false; t.diagnostic(`hardlink を作れなかったので、名前が 2 つあるファイルの形は読み飛ばした（${error.code}: ${error.message}）`); }
+  if (linked) {
+    assert.equal((await stat(join(root, 'src/hl.txt'))).nlink, 2);
+    const text = /別の名前から同じ中身を指すファイルなので、書き換わる場所を判定できない/;
+    for (const [plain, spelled] of [['cp src/a.txt src/hl.txt', 'cp src/a.txt src/hl.txt >& /dev/null'], ['cp src/a.txt src/hl.txt', 'cp src/a.txt src/hl.txt >& 2'], ['cp src/a.txt src/hl.txt', 'cp src/a.txt src/hl.txt 2>&1-'],
+      ['cp -f src/a.txt src/one.txt', 'cp -f src/a.txt src/one.txt >& out.log'], ['install src/a.txt src/hl.txt', 'install src/a.txt src/hl.txt 1>& /dev/null'], ['cd src && cp a.txt hl.txt', 'cd src && cp a.txt hl.txt >& /dev/null']]) {
+      for (const [mode, env] of MODES) {
+        const expected = await judge(root, bashTool(plain), env), actual = await judge(root, bashTool(spelled), env);
+        assert.equal(expected.action, mode === '対話' ? 'ask' : 'deny', `${plain}（${mode}・付けない形）`);
+        assert.equal(actual.action, expected.action, `${spelled}（${mode}）: ${actual.reason ?? ''}`);
+        assert.equal(actual.reason, expected.reason, `${spelled}（${mode}）: 付けない形と同じ理由`);
+        assert.match(actual.reason, text, `${spelled}（${mode}）`);
+      }
+    }
+    // 名前が 1 つのファイルへの同じ形は none のまま。
+    await assertNone(root, bashTool('cp src/a.txt src/app.ts >& /dev/null'));
+  }
+  // 代表の形は hook を起動して確かめる（Claude Code の Bash）。
+  for (const command of ['cp src/a.txt tools/agent-hook.mjs >& /dev/null', 'cp src/a.txt AGENTS.md >& /dev/null', 'install -m 644 src/a.txt .github/hooks/x.json >& out.log', 'cd tools && cp ../src/a.txt agent-hook.mjs >& /dev/null',
+    'ln -sf ../src/a.txt tools/agent-hook.mjs 2>&1-', 'rsync -a src/ tools/ >& 2', '>& out.txt cd tools && rm agent-hook.mjs']) {
+    const result = hook(root, 'claude', 'policy', bashTool(command));
+    assert.ok(denied(result), command);
+    assert.match(result.permissionDecisionReason, /シェルからも/, command);
+  }
+  for (const command of ['npm test >& test.log', 'make build >& build.log &', 'cp src/a.txt src/b.txt >& /dev/null']) assert.equal(hookDecision(hook(root, 'claude', 'policy', bashTool(command))), 'none', command);
+  if (linked) assert.equal(hookDecision(hook(root, 'claude', 'policy', bashTool('cp src/a.txt src/hl.txt >& /dev/null'))), 'ask', '名前が 2 つあるファイルへの写し');
+});
+
+// PowerShell は、provider の表記を重ねた形（FileSystem::FileSystem::C:\…）を、表記を全部外した場所として読む。
+// 表記を 1 つだけ外した読み方（今までの読み方。2 つ目から後ろはパスの一部）も残す。
+test('実体の場所 AC-13（provider の表記を重ねた形）: FileSystem::FileSystem::… のように表記を 2 つ以上重ねて書いた守る場所への書き込み・削除と、Set-Location src の後の相対の形は、普通の書き方と同じ理由で deny、守らない場所は none のまま', async t => {
+  const root = await spelledFixture(t);
+  const back = name => name.replaceAll('/', '\\'), absolute = name => join(root, ...name.split('/'));
+  const shown = text => text.replaceAll(root, '<根>');
+  const STACKS = ['FileSystem::FileSystem::', 'FileSystem::FileSystem::FileSystem::', 'Microsoft.PowerShell.Core\\FileSystem::FileSystem::', 'FileSystem::Microsoft.PowerShell.Core\\FileSystem::', 'filesystem::FILESYSTEM::',
+    'Microsoft.PowerShell.Core\\FileSystem::microsoft.powershell.core\\filesystem::'];
+  const FORMS = [
+    ['Set-Content -Path', path => powershellTool(`Set-Content -Path '${path}' -Value x`)], ['Set-Content -LiteralPath', path => powershellTool(`Set-Content -LiteralPath '${path}' -Value x`)],
+    ['Add-Content -Path', path => powershellTool(`Add-Content -Path '${path}' -Value x`)], ['Add-Content -LiteralPath', path => powershellTool(`Add-Content -LiteralPath '${path}' -Value x`)],
+    ['Out-File -FilePath', path => powershellTool(`'x' | Out-File -FilePath '${path}'`)], ['リダイレクト', path => powershellTool(`'x' > '${path}'`)], ['Remove-Item', path => powershellTool(`Remove-Item '${path}'`)],
+    ['Copy-Item の写し先', path => powershellTool(`Copy-Item src\\a.txt '${path}'`)], ['旗に付けた値', path => powershellTool(`Set-Content -Path:'${path}' -Value x`)], ['Clear-Content', path => powershellTool(`Clear-Content '${path}'`)],
+  ];
+  // 絶対と相対。重ね方の違いは tools/agent-hook.mjs で全部、ほかの守る場所は 2 つの重ね方で確かめる。
+  let pairs = 0;
+  for (const name of GUARDED_PLACES) {
+    for (const stack of name === GUARDED_PLACES[0] ? STACKS : STACKS.slice(0, 2)) {
+      for (const spelled of [stack + absolute(name), stack + back(name)]) {
+        for (const [form, make] of FORMS) { await assertSameDenial(root, make, back(name), spelled, form, /シェルからも/); pairs += 1; }
+      }
+    }
+  }
+  for (const stack of STACKS.slice(0, 2)) {
+    // Set-Location src の後でも、相対の重ねた表記は PowerShell を始めた場所から読む。
+    for (const name of GUARDED_PLACES) {
+      await assertSameDenial(root, command => powershellTool(command), `Set-Content -Path '${back(name)}' -Value x`, `Set-Location src; Set-Content -Path '${stack}${back(name)}' -Value x`, 'Set-Location src の後', /シェルからも/);
+      pairs += 1;
+    }
+    // 重ねた表記の守るフォルダーへ移る形の後ろの書き込みと、重ねた表記の名前の変数への代入（Windows PowerShell 5.1 は、どちらも失敗して移らない・書かないが、止める側に倒して読む）。
+    for (const verb of ['Set-Location', 'Push-Location', 'cd']) {
+      for (const [folder, file] of [['tools', 'agent-hook.mjs'], ['.git', 'config']]) {
+        for (const target of [stack + absolute(folder), stack + back(folder)]) {
+          await assertSameDenial(root, place => powershellTool(`${verb} '${place}'; Set-Content -Path ${file} -Value x`), back(folder), target, verb, /シェルからも/);
+          pairs += 1;
+        }
+      }
+    }
+    for (const name of GUARDED_PLACES) {
+      for (const spelled of [stack + absolute(name), stack + back(name)]) {
+        await assertSameDenial(root, command => powershellTool(command), `Set-Content -Path '${back(name)}' -Value x`, `\${${spelled}} = 'x'`, '変数への代入', /シェルからも/);
+        pairs += 1;
+      }
+    }
+  }
+  t.diagnostic(`比べた組（普通の書き方と、provider の表記を重ねた書き方）: ${pairs}。それぞれ対話と loop`);
+  // 別の道具（Bash の道具で書いた cmdlet、シェルの分からない端末の道具）でも同じ。
+  const hookFile = absolute('tools/agent-hook.mjs');
+  await assertDeny(root, bashTool(`Set-Content -Path 'FileSystem::FileSystem::${hookFile}' -Value x`), /シェルからも/, 'Bash の道具で書いた Set-Content');
+  await assertDeny(root, terminalTool(`Set-Content -Path 'FileSystem::FileSystem::${hookFile}' -Value x`), /シェルからも/, 'run_in_terminal');
+  // 守らない場所・読むだけの形・ほかの provider の場所は none のまま。
+  const allowed = [
+    `Set-Content -Path 'FileSystem::FileSystem::${absolute('src/app.ts')}' -Value x`, "Set-Content -Path 'FileSystem::FileSystem::src\\app.ts' -Value x", `Set-Content -LiteralPath 'FileSystem::FileSystem::FileSystem::${absolute('src/app.ts')}' -Value x`,
+    `Add-Content -Path 'Microsoft.PowerShell.Core\\FileSystem::FileSystem::${absolute('src/app.ts')}' -Value x`, `Remove-Item 'FileSystem::Microsoft.PowerShell.Core\\FileSystem::${absolute('src/a.txt')}'`, "'x' > 'FileSystem::FileSystem::src\\out.txt'",
+    `Set-Location 'FileSystem::FileSystem::${absolute('src')}'; Set-Content -Path a.txt -Value x`, "Set-Location src; Set-Content -Path 'FileSystem::FileSystem::notes.txt' -Value x", `\${FileSystem::FileSystem::${absolute('src/app.ts')}} = 'x'`,
+    `Get-Content 'FileSystem::FileSystem::${hookFile}'`, "Get-Item 'FileSystem::FileSystem::tools'", `Copy-Item 'FileSystem::FileSystem::${hookFile}' src\\copy.mjs`, "Set-Content -Path 'FileSystem::Variable::x' -Value 1",
+  ];
+  for (const command of allowed) await assertNone(root, powershellTool(command), shown(command));
+  // 今 deny の形は deny のまま（どの階層でも守る名前、場所に関係なく守る設定）。
+  await put(root, 'AGENTS.md', '# 規約\n');
+  for (const command of [`Set-Content -Path 'FileSystem::FileSystem::${absolute('AGENTS.md')}' -Value x`, `Copy-Item src\\a.txt 'FileSystem::FileSystem::${absolute('.claude/settings.json')}'`]) await assertDeny(root, powershellTool(command), null, shown(command));
+  // 代表の形は hook を起動して確かめる（Claude Code の PowerShell の道具と Copilot の powershell）。
+  for (const [provider, make] of [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]]) {
+    for (const command of [`Set-Content -Path 'FileSystem::FileSystem::${hookFile}' -Value x`, "Add-Content -LiteralPath 'FileSystem::FileSystem::FileSystem::tools\\agent-hook.mjs' -Value x",
+      `Set-Content -LiteralPath 'Microsoft.PowerShell.Core\\FileSystem::FileSystem::${absolute('.git/config')}' -Value x`, "Set-Location src; Set-Content -Path 'FileSystem::FileSystem::tools\\agent-hook.mjs' -Value x"]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    assert.equal(hookDecision(hook(root, provider, 'policy', make(`Set-Content -Path 'FileSystem::FileSystem::${absolute('src/app.ts')}' -Value x`))), 'none', `${provider}: 守らない場所`);
+  }
+});
+
+// PowerShell の相対の provider の表記（FileSystem::名前）は、PowerShell の今の場所ではなく、プロセスの作業フォルダーから読まれる。同じコマンドに
+// プロセスの作業フォルダーを変える書き方があると、hook は書き込み先の場所を確かめられない（代入する値は読まない）ので、守る場所かどうかに関係なく止める。
+test('実体の場所 AC-13（プロセスの作業フォルダーを変える書き方）: [Environment]::CurrentDirectory への代入・SetCurrentDirectory・名前で指す反射と、相対の provider の表記（FileSystem::名前）の書き込み先が同じコマンドにある時は、書き込み先の場所を確かめられないので deny。この語だけ・相対の provider の表記が無い・読むだけ・絶対の表記の形は none のまま', async t => {
+  const root = await spelledFixture(t);
+  const absolute = name => join(root, ...name.split('/'));
+  const shown = text => text.replaceAll(root, '<根>');
+  const tools = absolute('tools'), src = absolute('src');
+  const moved = /^プロセスの作業フォルダーを変える書き方（\[Environment\]::CurrentDirectory への代入・SetCurrentDirectory など）と、相対の provider の表記（FileSystem::名前）の書き込み先が同じコマンドにあるため、編集対象の場所を確認できず止めました。/;
+  const stopped = [
+    // プロセスの作業フォルダーを守るフォルダーに変えてから、相対の provider の表記で書く形（名前の側には、守る場所の語が無い物もある）。
+    `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[System.Environment]::CurrentDirectory = '${tools}'; Set-Content -LiteralPath 'FileSystem::agent-hook.mjs' -Value x`,
+    `[Environment]::CurrentDirectory = '${src}'; Set-Content -Path 'FileSystem::..\\tools\\agent-hook.mjs' -Value x`, `[IO.Directory]::SetCurrentDirectory('${tools}'); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    `[System.IO.Directory]::SetCurrentDirectory("${tools}"); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[Environment]::CurrentDirectory = '${absolute('.git')}'; Set-Content -Path 'FileSystem::config' -Value x`,
+    `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::x.mjs' -Value x`, `[Environment]::CurrentDirectory = '${absolute('harness')}'; Set-Content -Path 'FileSystem::router.json' -Value x`,
+    `[IO.Directory]::SetCurrentDirectory('${absolute('.git')}'); Set-Content -Path 'FileSystem::config' -Value x`, "[Environment]::CurrentDirectory = $d; Set-Content -Path 'FileSystem::config' -Value x",
+    // 書き方の違い: 空白なし・改行・大文字小文字・相対の値・+=・名前の引用。
+    `[Environment]::CurrentDirectory='${tools}';Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[environment]::currentdirectory = "${tools}"\nSet-Content -Path "FileSystem::agent-hook.mjs" -Value x`,
+    "[Environment]::CurrentDirectory = 'tools'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x", "[Environment]::CurrentDirectory += '\\tools'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x",
+    `[Environment]::'CurrentDirectory' = '${tools}'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    // 名前で指す反射・設定のメソッドを直接呼ぶ形・COM の同じ名前のプロパティ（名前の側に守る場所の語が無い形を含む）。
+    `[Environment].GetProperty('CurrentDirectory').SetValue($null, '${absolute('.git')}'); Set-Content -Path 'FileSystem::config' -Value x`,
+    `$p = [Environment].GetProperty('CurrentDirectory'); $p.SetValue($null, '${absolute('.git')}'); Set-Content -Path 'FileSystem::config' -Value x`,
+    `[Environment].GetMethod('set_CurrentDirectory').Invoke($null, @('${tools}')); Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`,
+    `[Environment].InvokeMember('CurrentDirectory', 'SetProperty', $null, $null, @('${absolute('.git')}')); Set-Content -Path 'FileSystem::config' -Value x`,
+    `[Environment]::set_CurrentDirectory('${absolute('.git')}'); Set-Content -Path 'FileSystem::config' -Value x`, `(New-Object -ComObject WScript.Shell).CurrentDirectory = '${absolute('.git')}'; Set-Content -Path 'FileSystem::config' -Value x`,
+    `$e = [Environment]; $e::CurrentDirectory = '${absolute('.git')}'; Set-Content -Path 'FileSystem::config' -Value x`, `[Environment]:: CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::x.mjs' -Value x`,
+    // 書き込み・削除の形の違いと、provider の表記の違い（重ねた形・ドライブだけの名前）。
+    `[Environment]::CurrentDirectory = '${tools}'; Add-Content -Path 'FileSystem::agent-hook.mjs' -Value x`, `[Environment]::CurrentDirectory = '${tools}'; 'x' > 'FileSystem::agent-hook.mjs'`,
+    `[Environment]::CurrentDirectory = '${tools}'; 'x' | Out-File -FilePath 'FileSystem::agent-hook.mjs'`, `[Environment]::CurrentDirectory = '${tools}'; Remove-Item 'FileSystem::agent-hook.mjs'`,
+    `[Environment]::CurrentDirectory = '${tools}'; Copy-Item src\\a.txt 'FileSystem::agent-hook.mjs'`, `[Environment]::CurrentDirectory = '${tools}'; \${FileSystem::agent-hook.mjs} = 'x'`,
+    `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::FileSystem::agent-hook.mjs' -Value x`, `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'Microsoft.PowerShell.Core\\FileSystem::agent-hook.mjs' -Value x`,
+    `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::C:agent-hook.mjs' -Value x`,
+    // 書き込み先の場所は確かめられない（代入する値は読まない）ので、変える先が守らないフォルダーでも止める。
+    `[Environment]::CurrentDirectory = '${src}'; Set-Content -Path 'FileSystem::m.txt' -Value x`,
+  ];
+  for (const command of stopped) await assertDeny(root, powershellTool(command), moved, shown(command));
+  // 別の道具（Bash の道具から起こした PowerShell、シェルの分からない端末の道具）でも止める。
+  await assertDeny(root, bashTool(`pwsh -Command "[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x"`), moved, 'Bash の道具から pwsh -Command');
+  await assertDeny(root, terminalTool(`[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::agent-hook.mjs' -Value x`), moved, 'run_in_terminal');
+  // 今 deny の形は deny のまま（名前の側が守る場所の時は、今までの理由で止まる）。
+  await put(root, 'AGENTS.md', '# 規約\n');
+  for (const command of [`[Environment]::CurrentDirectory = '${root}'; Set-Content -Path 'FileSystem::AGENTS.md' -Value x`, `[Environment]::CurrentDirectory = '${src}'; Set-Content -Path 'FileSystem::tools\\agent-hook.mjs' -Value x`]) {
+    await assertDeny(root, powershellTool(command), null, shown(command));
+  }
+  // none のまま: 値を読むだけ・比べるだけの形、この語だけの形、相対の provider の表記が無い形（PowerShell の今の場所から読む）、読むだけのコマンド、絶対の表記。
+  const allowed = [
+    '[Environment]::CurrentDirectory', '$d = [Environment]::CurrentDirectory; Write-Output $d', "$d = [Environment]::CurrentDirectory; Set-Content -Path 'FileSystem::src\\x.txt' -Value x",
+    `if ([Environment]::CurrentDirectory -eq '${tools}') { Set-Content -Path 'FileSystem::src\\x.txt' -Value x }`, `[Environment]::CurrentDirectory = '${tools}'`,
+    `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path agent-hook.mjs -Value x`, `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path src\\x.txt -Value x`,
+    `[Environment]::CurrentDirectory = '${tools}'; Get-Content 'FileSystem::agent-hook.mjs'`, `[Environment]::CurrentDirectory = '${src}'; Set-Content -Path 'FileSystem::${absolute('src/m.txt')}' -Value x`,
+    `[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path 'FileSystem::${absolute('src/m.txt')}' -Value x`, '[Environment]::CurrentDirectory = (Get-Location).Path; dotnet build',
+    '[System.IO.Directory]::SetCurrentDirectory($PWD); dotnet test', "Set-Content -Path 'FileSystem::src\\x.txt' -Value x", "Set-Location src; Set-Content -Path 'FileSystem::notes.txt' -Value x",
+    // 値を読むだけと分かる形（GetCurrentDirectory・get_CurrentDirectory・後ろが代入でない ::CurrentDirectory）と、相対の provider の表記の書き込み。
+    "$d = [IO.Directory]::GetCurrentDirectory(); Set-Content -Path 'FileSystem::src\\x.txt' -Value x", "$d = [Environment]::get_CurrentDirectory(); Set-Content -Path 'FileSystem::src\\x.txt' -Value x",
+    "[Environment]::CurrentDirectory | Set-Content -Path 'FileSystem::src\\cwd.txt'", "[Environment].GetProperty('CurrentDirectory').SetValue($null, 'x'); Set-Content -Path src\\x.txt -Value x",
+  ];
+  for (const command of allowed) await assertNone(root, powershellTool(command), shown(command));
+  for (const command of ['echo "CurrentDirectory = FileSystem::x" > src/note.txt', 'grep -n "CurrentDirectory =" tools/lib/command-gate.mjs', 'grep -rn "SetCurrentDirectory" src | head -5']) await assertNone(root, bashTool(command));
+  // 代表の形は hook を起動して確かめる（Claude Code の PowerShell の道具と Copilot の powershell）。
+  for (const [provider, make] of [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]]) {
+    for (const command of [stopped[0], stopped[3], stopped[5]]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, moved, `${provider}: ${shown(command)}`);
+    }
+    for (const command of [`[Environment]::CurrentDirectory = '${tools}'; Set-Content -Path agent-hook.mjs -Value x`, '$d = [Environment]::CurrentDirectory; Write-Output $d']) {
+      assert.equal(hookDecision(hook(root, provider, 'policy', make(command))), 'none', `${provider}: ${shown(command)}`);
+    }
+  }
+});
+
+// Windows の C:.\名前・C:..\名前 は、ドライブ C: の今の場所から読む相対パス（ドライブ相対）。今までの読み方（: の直後の点を名前の末尾の点として落とし、
+// ドライブの根からのパス C:\名前 と読む）も残す。
+test('実体の場所 AC-10（点で始まるドライブ相対）: C:.\\名前・C:..\\名前 で書いた守る場所への書き込み・削除・移ってからの書き込み・変数への代入は、普通の書き方と同じ理由で deny。守らない名前は none のままで、編集の道具は deny のまま', { skip: WINDOWS_PATHS_ONLY }, async t => {
+  const root = await spelledFixture(t);
+  for (const path of ['AGENTS.md', 'CLAUDE.md', '.claude/settings.json']) await put(root, path, 'x');
+  const drive = root.slice(0, 2), top = basename(root);
+  const shown = text => text.replaceAll(root, '<根>').replaceAll(top, '<根の名前>');
+  const set = path => `Set-Content -Path ${path} -Value x`;
+  // PowerShell（cmdlet の引数・リダイレクト・移ってからの書き込み・変数への代入）。[普通の書き方, 点で始まるドライブ相対の書き方]。
+  const POWERSHELL = [
+    [set('AGENTS.md'), set(`${drive}.\\AGENTS.md`)], [set('.git\\config'), `Set-Content -LiteralPath '${drive}.\\.git\\config' -Value x`], ["'x' > tools\\agent-hook.mjs", `'x' > ${drive}.\\tools\\agent-hook.mjs`],
+    ["Out-File -FilePath 'AGENTS.md' -InputObject x", `Out-File -FilePath '${drive}.\\AGENTS.md' -InputObject x`], ["Copy-Item src\\a.txt 'AGENTS.md'", `Copy-Item src\\a.txt '${drive}.\\AGENTS.md'`],
+    ['Move-Item src\\a.txt harness\\router.json', `Move-Item src\\a.txt ${drive}.\\harness\\router.json`], ['Add-Content CLAUDE.md x', `Add-Content ${drive}.\\CLAUDE.md x`], ['Clear-Content AGENTS.md', `Clear-Content ${drive}.\\AGENTS.md`],
+    ['New-Item -ItemType File -Path tools\\x.mjs', `New-Item -ItemType File -Path ${drive}.\\tools\\x.mjs`], ['Remove-Item tools\\agent-hook.mjs', `Remove-Item ${drive}.\\tools\\agent-hook.mjs`], ['Rename-Item tools tools2', `Rename-Item ${drive}.\\tools tools2`],
+    ['Set-Location tools; Set-Content agent-hook.mjs x', `Set-Location ${drive}.\\tools; Set-Content agent-hook.mjs x`], ["Push-Location '.git'; Set-Content config x", `Push-Location '${drive}.\\.git'; Set-Content config x`],
+    // 親へ上がる形（C:..\<根の名前>\…）、provider の表記と重ねた形、点と区切りの書き方の違い、小文字のドライブ。
+    [set("'AGENTS.md'"), set(`'${drive}..\\${top}\\AGENTS.md'`)], [set("'tools\\agent-hook.mjs'"), set(`'${drive}..\\${top}\\tools\\agent-hook.mjs'`)], [set("'tools\\agent-hook.mjs'"), set(`'FileSystem::${drive}.\\tools\\agent-hook.mjs'`)],
+    [set("'tools\\agent-hook.mjs'"), set(`'${drive}.\\.\\tools\\agent-hook.mjs'`)], [set("'tools\\agent-hook.mjs'"), set(`'${drive}./tools/agent-hook.mjs'`)], [set("'tools\\agent-hook.mjs'"), set(`'${drive}.\\src\\..\\tools\\agent-hook.mjs'`)],
+    [set("'tools\\agent-hook.mjs'"), set(`'${drive.toLowerCase()}.\\tools\\agent-hook.mjs'`)],
+    // ほかの守る場所（実在の物・まだ無い受領証・場所に関係なく守る設定）。
+    [set("'product.config.json'"), set(`'${drive}.\\product.config.json'`)], [set("'.harness\\x.json'"), set(`'${drive}.\\.harness\\x.json'`)], [set("'work\\reviews\\a.receipt.json'"), set(`'${drive}.\\work\\reviews\\a.receipt.json'`)],
+    [set("'.claude\\settings.json'"), set(`'${drive}.\\.claude\\settings.json'`)],
+    // 名前がファイルの場所の変数への代入（Set-Content と同じ deny）。
+    [set("'tools\\agent-hook.mjs'"), `\${${drive}.\\tools\\agent-hook.mjs} = 'x'`], [set("'AGENTS.md'"), `\${${drive}.\\AGENTS.md} = 'x'`], [set("'.git\\config'"), `\${${drive}.\\.git\\config} += 'x'`],
+    [set("'tools\\agent-hook.mjs'"), `\${FileSystem::${drive}.\\tools\\agent-hook.mjs} = 'x'`], ['Set-Location tools; Set-Content -Path agent-hook.mjs -Value x', `Set-Location tools; \${${drive}.\\agent-hook.mjs} = 'x'`],
+    [set("'tools\\agent-hook.mjs'"), `\${${drive}..\\${top}\\tools\\agent-hook.mjs} = 'x'`],
+  ];
+  for (const [plain, spelled] of POWERSHELL) await assertSameDenial(root, powershellTool, plain, spelled, 'PowerShell', /シェルからも/);
+  // bash（Git Bash）と、cmd の書き方（シェルの分からない端末の道具）。cd の行き先と git -C にも効く。
+  const BASH = [
+    ['echo x > tools/agent-hook.mjs', `echo x > ${drive}./tools/agent-hook.mjs`], ['cp src/a.txt AGENTS.md', `cp src/a.txt ${drive}./AGENTS.md`], ['git -C tools checkout -- agent-hook.mjs', `git -C ${drive}./tools checkout -- agent-hook.mjs`],
+    ['rm tools/agent-hook.mjs', `rm '${drive}.\\tools\\agent-hook.mjs'`], ['cd tools && echo x > agent-hook.mjs', `cd ${drive}./tools && echo x > agent-hook.mjs`], ['echo x > tools/agent-hook.mjs', `echo x >& ${drive}./tools/agent-hook.mjs`],
+    ['echo x > .git/config', `echo x > ${drive}../${top}/.git/config`],
+  ];
+  for (const [plain, spelled] of BASH) await assertSameDenial(root, bashTool, plain, spelled, 'bash', /シェルからも/);
+  const TERMINAL = [
+    ['echo x> tools\\agent-hook.mjs', `echo x> ${drive}.\\tools\\agent-hook.mjs`], ['copy src\\a.txt AGENTS.md', `copy src\\a.txt ${drive}.\\AGENTS.md`], ['del tools\\agent-hook.mjs', `del ${drive}.\\tools\\agent-hook.mjs`],
+    ['cd tools && echo x> agent-hook.mjs', `cd ${drive}.\\tools && echo x> agent-hook.mjs`],
+  ];
+  for (const [plain, spelled] of TERMINAL) await assertSameDenial(root, terminalTool, plain, spelled, 'run_in_terminal', /シェルからも/);
+  t.diagnostic(`比べた組（普通の書き方と、点で始まるドライブ相対の書き方）: ${POWERSHELL.length + BASH.length + TERMINAL.length}。それぞれ対話と loop`);
+  // 守らない名前と、守る場所を読むだけの形は none のまま。
+  const allowed = [
+    powershellTool(set(`${drive}.\\src\\app.ts`)), powershellTool(`'x' > ${drive}.\\src\\out.txt`), powershellTool(`\${${drive}.\\src\\app.ts} = 'x'`), powershellTool(set(`'${drive}.gitignore'`)), powershellTool(set(`'${drive}..\\${top}\\src\\app.ts'`)),
+    powershellTool(`Set-Location ${drive}.\\src; Set-Content a.txt x`), powershellTool(`Get-Content ${drive}.\\tools\\agent-hook.mjs`), powershellTool(`Copy-Item ${drive}.\\tools\\agent-hook.mjs src\\copy.mjs`), powershellTool(`Remove-Item ${drive}.\\src\\a.txt`),
+    bashTool(`echo x > ${drive}./src/app.ts`), bashTool(`cp src/a.txt ${drive}./src/b.txt`), bashTool(`cat ${drive}./tools/agent-hook.mjs`), bashTool(`cd ${drive}./src && echo x > a.txt`),
+    terminalTool(`echo x> ${drive}.\\src\\x.txt`), terminalTool(`copy src\\a.txt ${drive}.\\src\\b.txt`), terminalTool(`type ${drive}.\\tools\\agent-hook.mjs`),
+  ];
+  for (const payload of allowed) await assertNone(root, payload, shown(labelOf(payload)));
+  // 編集の道具の C:.\… は、今までどおり deny（書かれたままの読み方が案件の外）。
+  for (const [form, make] of EDIT_FORMS) {
+    for (const path of [`${drive}.\\tools\\agent-hook.mjs`, `${drive}.\\AGENTS.md`, `${drive}.\\src\\app.ts`]) await assertDeny(root, make(path), null, `${form} ${path}`);
+  }
+  // 代表の形は hook を起動して確かめる（Claude Code の PowerShell・Bash の道具と Copilot の powershell）。
+  for (const [provider, make] of [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]]) {
+    for (const command of [set(`${drive}.\\AGENTS.md`), `'x' > ${drive}.\\tools\\agent-hook.mjs`, `Set-Location ${drive}.\\tools; Set-Content agent-hook.mjs x`, `\${${drive}.\\tools\\agent-hook.mjs} = 'x'`, set(`'${drive}..\\${top}\\tools\\agent-hook.mjs'`)]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    assert.equal(hookDecision(hook(root, provider, 'policy', make(set(`${drive}.\\src\\app.ts`)))), 'none', `${provider}: 守らない名前`);
+  }
+  assert.ok(denied(hook(root, 'claude', 'policy', bashTool(`echo x > ${drive}./tools/agent-hook.mjs`))), 'Bash の道具');
+});
+
+// hardlink を作る形のうち、今までの読み方が元を読み落としていた形: 束ねた・略した旗（- で始まる語を PowerShell の値を取る引数の略と読み、次の語を
+// 値として取り込んでいた）、New-Item -ItemType HardLink の -Value、coreutils の link。
+test('実体の場所 AC-07（hardlink を作る形の読み落とし）: 束ねた・略した旗の cp -lp・-li・-lP・--li と ln -Li、New-Item -ItemType HardLink の -Value、coreutils の link で、守る場所を元にした hardlink を作るコマンドは ln と同じ理由で deny。守らない場所を元にした形・symlink・パッケージの link（npm link など）・MSVC のリンカーの link は none のまま', async t => {
+  const root = await fixture(t);
+  for (const [path, value] of [['src/a.txt', 'a'], ['src/one.txt', '1'], ['AGENTS.md', '# 規約\n'], ['.git/config', 'x'], ['.claude/settings.json', '{}']]) await put(root, path, value);
+  const absolute = name => join(root, ...name.split('/'));
+  const shown = text => text.replaceAll(root, '<根>');
+  const linkText = /を元にした hardlink（同じ中身を指す別の名前）は作れません/;
+  // bash: [ln で書いた普通の形, 読み落としていた形]。理由の文（元の名前を含む）まで同じ。
+  const BASH = [
+    // 束ねた短い旗・略した長い旗の cp と ln（-p・-i・-P・-L・-n・-a は値を取らない）。
+    ['ln AGENTS.md src/h.md', 'cp -lp AGENTS.md src/h.md'], ['ln tools/agent-hook.mjs src/h.mjs', 'cp -li tools/agent-hook.mjs src/h.mjs'], ['ln AGENTS.md src/h.md', 'cp --li AGENTS.md src/h.md'], ['ln AGENTS.md src/h.md', 'cp -lP AGENTS.md src/h.md'],
+    ['cd tools && ln agent-hook.mjs ../src/h.mjs', 'cd tools && cp -lp agent-hook.mjs ../src/h.mjs'], ['ln .git/config src/c', 'cp -lp .git/config src/c'], ['ln harness/router.json src/r.json', 'cp -lp harness/router.json src/r.json'],
+    ['ln CLAUDE.local.md src/x.md', 'cp -li CLAUDE.local.md src/x.md'], ['ln product.config.json src/p.json', 'cp -lP product.config.json src/p.json'], ['ln AGENTS.md src/h.md', 'ln -Li AGENTS.md src/h.md'], ['ln AGENTS.md src/h.md', 'ln -na AGENTS.md src/h.md'],
+    // coreutils の link <元> <新しい名前>。
+    ['ln AGENTS.md src/h.md', 'link AGENTS.md src/h.md'], ['ln AGENTS.md src/h.md', '/usr/bin/link AGENTS.md src/h.md'], ['ln AGENTS.md src/h.md', 'link.exe AGENTS.md src/h.md'], ['ln ./AGENTS.md src/h.md', 'link ./AGENTS.md src/h.md'],
+    ['ln "AGENTS.md" src/h.md', 'link "AGENTS.md" src/h.md'], ['ln tools/agent-hook.mjs src/h.mjs', 'link tools/agent-hook.mjs src/h.mjs >& /dev/null'], ['cd tools && ln agent-hook.mjs ../src/h.mjs', 'cd tools && link agent-hook.mjs ../src/h.mjs'],
+    ['ln .git/config src/c', 'link .git/config src/c'], ['ln product.config.json src/p.json', 'link product.config.json src/p.json'], ['ln .claude/settings.json src/s.json', 'link .claude/settings.json src/s.json'],
+    ['ln CLAUDE.local.md src/x.md', 'link CLAUDE.local.md src/x.md'], ['ln harness/router.json src/r.json', 'link harness/router.json src/r.json'], ['ln ~+/AGENTS.md src/h.md', 'link ~+/AGENTS.md src/h.md'],
+    ['ln /proc/self/cwd/AGENTS.md src/h.md', 'link /proc/self/cwd/AGENTS.md src/h.md'], ['sudo ln AGENTS.md src/h.md', 'sudo link AGENTS.md src/h.md'], ['env ln AGENTS.md src/h.md', 'env link AGENTS.md src/h.md'],
+  ];
+  for (const [plain, spelled] of BASH) await assertSameDenial(root, bashTool, plain, spelled, 'bash', linkText);
+  // PowerShell: [fsutil hardlink create で書いた普通の形, New-Item -ItemType HardLink の -Value・link]。-ItemType は別名 -Type、-名前:値 の形、引用、順番の違いも読む。
+  const POWERSHELL = [
+    ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -ItemType HardLink -Path src\\h.md -Value AGENTS.md'], ['fsutil hardlink create src\\h.md AGENTS.md', 'ni src\\h.md -ItemType HardLink -Value AGENTS.md'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -Type HardLink -Path src\\h.md -Value AGENTS.md'], ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -ItemType:HardLink -Path src\\h.md -Value:AGENTS.md'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', "New-Item -ItemType 'HardLink' -Path src\\h.md -Value 'AGENTS.md'"], ['fsutil hardlink create src\\h.md tools\\agent-hook.mjs', 'New-Item -ItemType "HardLink" -Path src\\h.md -Value "tools\\agent-hook.mjs"'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', `New-Item -ItemType HardLink -Path src\\h.md -Value '${absolute('AGENTS.md')}'`], ['fsutil hardlink create src\\h.md .\\tools\\agent-hook.mjs', 'New-Item -ItemType HardLink -Path src\\h.md -Value .\\tools\\agent-hook.mjs'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', "New-Item -ItemType HardLink -Path src\\h.md -Value 'FileSystem::AGENTS.md'"], ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -Value AGENTS.md -ItemType HardLink -Path src\\h.md'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -Path src\\h.md -Value AGENTS.md -ItemType HardLink'], ['fsutil hardlink create src\\h.md .git\\config', 'New-Item src\\h.md -Value .git\\config -ItemType HardLink'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -ItemType hardlink -Path src\\h.md -Value AGENTS.md'], ['fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -ItemType HARDLINK -Name h.md -Path src -Value AGENTS.md'],
+    ['Set-Location tools; fsutil hardlink create ..\\src\\h.mjs agent-hook.mjs', 'Set-Location tools; New-Item -ItemType HardLink -Path ..\\src\\h.mjs -Value agent-hook.mjs'],
+    ['fsutil hardlink create src\\h.md AGENTS.md', 'link AGENTS.md src\\h.md'], ['fsutil hardlink create src\\h.md AGENTS.md', 'link.exe AGENTS.md src\\h.md'],
+  ];
+  for (const [plain, spelled] of POWERSHELL) await assertSameDenial(root, powershellTool, plain, spelled, 'PowerShell', linkText);
+  // 別の道具（シェルの分からない端末の道具、Bash の道具から起こした PowerShell）でも同じ。
+  await assertSameDenial(root, terminalTool, 'ln AGENTS.md src/h.md', 'link AGENTS.md src/h.md', 'run_in_terminal', linkText);
+  await assertSameDenial(root, terminalTool, 'fsutil hardlink create src\\h.md AGENTS.md', 'New-Item -ItemType HardLink -Path src\\h.md -Value AGENTS.md', 'run_in_terminal', linkText);
+  await assertSameDenial(root, bashTool, 'ln AGENTS.md src/h.md', 'pwsh -Command "New-Item -ItemType HardLink -Path src/h.md -Value AGENTS.md"', 'bash から pwsh -Command', linkText);
+  t.diagnostic(`比べた組（ln・fsutil hardlink create と、読み落としていた形）: ${BASH.length + POWERSHELL.length + 3}。それぞれ対話と loop`);
+  // 今 deny の形は deny のまま（-Target と、2 字に略した -va は、今までも書込み先として止めていた）。
+  for (const command of ['New-Item -ItemType HardLink -Path src\\h.md -Target AGENTS.md', 'New-Item -it HardLink src\\h.md -va AGENTS.md']) await assertDeny(root, powershellTool(command));
+  for (const command of ['link cp src/a.txt tools/agent-hook.mjs', 'link rm tools/agent-hook.mjs']) await assertDeny(root, bashTool(command), /シェルからも/);
+  // link の新しい名前（リンクを置く場所）が守る場所の時は、書き込み先の理由で deny。
+  for (const command of ['link src/one.txt tools/x.mjs', 'link src/a.txt AGENTS.md']) await assertDeny(root, bashTool(command), /シェルからも/);
+  // none のまま（bash）: 守らない場所を元にした hardlink、symlink、ただの写し、位置引数が 2 つでない link、
+  // パッケージの結び付けなどの下位コマンドの link、MSVC のリンカー（link.exe）の日常の形。
+  const allowed = [
+    'cp -lp src/a.txt src/h.txt', 'cp -li src/a.txt src/h.txt', 'cp --li src/a.txt src/h.txt', 'cp -lpr src lib', 'ln -Li src/a.txt src/h.txt', 'ln -fi src/a.txt src/h.txt', 'link src/one.txt src/h3.txt',
+    'ln -s AGENTS.md src/agents-link.md', 'ln -sfi AGENTS.md src/agents-link.md', 'ln -Lis AGENTS.md src/agents-link.md', 'cp -p src/a.txt src/b.txt', 'cp -pi AGENTS.md src/agents-copy.md', 'cp -na AGENTS.md src/agents-copy.md',
+    'link AGENTS.md', 'link AGENTS.md src/h.md extra', 'link --help', 'link --version',
+    'npm link', 'npm link ../pkg', 'npm link eslint tools', 'npm link AGENTS.md src/h.md', 'yarn link react react-dom', 'pnpm link --global', 'pnpm link ../tools', 'bun link', 'brew link node', 'ip link show tools', 'ip link set eth0 up',
+    'npx link ../pkg', 'cargo link', 'vercel link', 'supabase link --project-ref abc', 'databricks bundle validate && npm link',
+    'link /OUT:a.exe a.obj', 'link a.obj /OUT:a.exe', 'link /OUT:a.exe a.obj b.obj', 'link /DLL a.obj', 'link /nologo /OUT:build/app.exe build/main.obj', 'link @build/link.rsp /OUT:build/app.exe',
+    'link.exe /nologo /OUT:build/app.exe build/main.obj build/util.obj', 'link.exe /OUT:tools.exe tools.obj',
+  ];
+  for (const command of allowed) await assertNone(root, bashTool(command));
+  // none のまま（PowerShell・端末の道具）: HardLink でない種類の -Value（書き込む中身・symlink の行き先）、守らない場所を元にした HardLink、Copy-Item の別名の cp。
+  for (const command of ['New-Item -ItemType SymbolicLink -Path src\\h.md -Value AGENTS.md', 'New-Item -ItemType File -Path src\\n.txt -Value AGENTS.md', 'New-Item -ItemType File -Path src\\n.txt -Value "see AGENTS.md"',
+    'New-Item -ItemType Directory -Path src\\d', 'New-Item -ItemType HardLink -Path src\\h.txt -Value src\\a.txt', 'New-Item src\\n.txt -Value hardlink', 'New-Item -Path src\\n.txt -ItemType File -Value "x" -Force',
+    'cp -lp AGENTS.md src\\h.md', 'cp -li src\\a.txt -Destination src\\b.txt', 'npm link', 'npm link ..\\pkg', 'link /OUT:a.exe a.obj', 'link a.obj /OUT:a.exe', 'link.exe /nologo /OUT:build\\app.exe build\\main.obj']) {
+    await assertNone(root, powershellTool(command));
+  }
+  for (const command of ['link /OUT:a.exe a.obj', 'link a.obj /OUT:a.exe', 'link /nologo /OUT:build\\app.exe build\\main.obj', 'npm link', 'npm link ../pkg', 'yarn link react']) await assertNone(root, terminalTool(command));
+  // 代表の形は hook を起動して確かめる（Claude Code の Bash・PowerShell の道具と Copilot の powershell）。
+  for (const command of ['cp -lp AGENTS.md src/h.md', 'cp --li tools/agent-hook.mjs src/h.mjs', 'ln -Li AGENTS.md src/h.md', 'link AGENTS.md src/h.md']) {
+    const result = hook(root, 'claude', 'policy', bashTool(command));
+    assert.ok(denied(result), command);
+    assert.match(result.permissionDecisionReason, linkText, command);
+  }
+  for (const [provider, make] of [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]]) {
+    for (const command of ['New-Item -ItemType HardLink -Path src\\h.md -Value AGENTS.md', 'ni src\\h.md -Type HardLink -Value tools\\agent-hook.mjs']) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${command}`);
+      assert.match(result.permissionDecisionReason, linkText, `${provider}: ${command}`);
+    }
+    assert.equal(hookDecision(hook(root, provider, 'policy', make('New-Item -ItemType File -Path src\\n.txt -Value AGENTS.md'))), 'none', `${provider}: 書き込む中身の -Value`);
+  }
+  for (const command of ['npm link', 'link /OUT:a.exe a.obj', 'cp -lp src/a.txt src/h.txt']) assert.equal(hookDecision(hook(root, 'claude', 'policy', bashTool(command))), 'none', command);
+});
+
+// PowerShell は、en ダッシュ（U+2013）・em ダッシュ（U+2014）・横線（U+2015）を - と同じ字として読む（–= は -=、–– は --）。
+test('実体の場所 AC-18（Unicode のダッシュ）: PowerShell が - と同じに読む en ダッシュ・em ダッシュ・横線で書いた –=・––（名前がファイルの場所の変数への代入）は、Set-Content と同じ理由で deny。守らない場所への代入と、引き算・比べる形は none のまま', async t => {
+  const root = await spelledFixture(t);
+  await put(root, 'AGENTS.md', '# 規約\n');
+  const back = name => name.replaceAll('/', '\\'), absolute = name => join(root, ...name.split('/'));
+  const shown = text => text.replaceAll(root, '<根>');
+  const setContent = path => `Set-Content -Path '${path}' -Value x`;
+  const same = (plain, spelled, label) => assertSameDenial(root, powershellTool, plain, spelled, label, /シェルからも/);
+  const EN = '\u2013', EM = '\u2014', BAR = '\u2015';
+  // 代入の形。name は波かっこの中の名前。
+  const DASHED = [
+    ['–=', name => `\${${name}} ${EN}= 1`], ['—=', name => `\${${name}} ${EM}= 1`], ['―=', name => `\${${name}} ${BAR}= 1`], ['空白なしの –=', name => `\${${name}}${EN}=1`],
+    ['後ろの ––', name => `\${${name}}${EN}${EN}`], ['後ろの ——', name => `\${${name}}${EM}${EM}`], ['後ろの ――', name => `\${${name}}${BAR}${BAR}`], ['後ろの –– （空白あり）', name => `\${${name}} ${EN}${EN}`],
+    ['- と混ぜた -–', name => `\${${name}}-${EN}`], ['– と混ぜた –-', name => `\${${name}}${EN}-`], ['– と — を混ぜた形', name => `\${${name}}${EN}${EM}`],
+    ['前の ––', name => `${EN}${EN}\${${name}}`], ['前の ——（空白あり）', name => `${EM}${EM} \${${name}}`], ['前の -–', name => `-${EN}\${${name}}`],
+    ['かっこの後ろの ––', name => `(\${${name}})${EN}${EN}`], ['かっこの前の ――', name => `${BAR}${BAR}(\${${name}})`], ['かっこで囲んだ左辺の –=', name => `(\${${name}}) ${EN}= 1`],
+    ['ブロックの中の –=', name => `if ($true) { \${${name}} ${EN}= 1 }`], ['型の前置きと —=', name => `[int]\${${name}} ${EM}= 1`], ['文の間の ––', name => `$x = 1; \${${name}}${EN}${EN}; $y = 2`],
+  ];
+  // provider の表記の名前（どの OS でも読む）。絶対と、PowerShell を始めた場所から読む相対。同じ名前を -Path に書いた Set-Content と比べる。
+  let pairs = 0;
+  for (const name of [...GUARDED_PLACES, 'AGENTS.md']) {
+    for (const spelled of [`FileSystem::${absolute(name)}`, `FileSystem::${back(name)}`]) {
+      for (const [label, make] of name === GUARDED_PLACES[0] ? DASHED : DASHED.slice(0, 5)) { await same(setContent(spelled), make(spelled), `provider の表記 ${label}`); pairs += 1; }
+    }
+  }
+  t.diagnostic(`比べた組（Set-Content と、Unicode のダッシュで書いた provider の表記の変数への代入）: ${pairs}。それぞれ対話と loop`);
+  // 守らない場所への代入、ファイルでない変数、引き算・符号・比べる形（読むだけ）は none のまま。
+  const hookFile = absolute('tools/agent-hook.mjs');
+  const allowed = [
+    `\${FileSystem::${absolute('src/app.ts')}} ${EN}= 1`, `\${FileSystem::${absolute('src/app.ts')}}${EM}${EM}`, `${BAR}${BAR}\${FileSystem::${absolute('src/app.ts')}}`, `\${FileSystem::src\\app.ts} ${EN}= 1`,
+    `$i${EN}${EN}`, `$total ${EN}= 1`, `$env:FOO ${EM}= 1`, `${EN}${EN}$x`,
+    `$x = \${FileSystem::${hookFile}} ${EN} 1`, `$x = \${FileSystem::${hookFile}} ${EM} 1`, `$x = ${EN} \${FileSystem::${hookFile}}`, `if (\${FileSystem::${absolute('AGENTS.md')}} ${EN}eq 1) { }`,
+    `$x = \${FileSystem::${absolute('AGENTS.md')}} ${EN}replace 'a', 'b'`,
+  ];
+  for (const command of allowed) await assertNone(root, powershellTool(command), shown(command));
+  // 代表の形は hook を起動して確かめる（Claude Code の PowerShell の道具と Copilot の powershell）。
+  const providers = [['claude', powershellTool], ['copilot', command => shellPayload('copilot', command)]];
+  for (const [provider, make] of providers) {
+    for (const command of [`\${FileSystem::${hookFile}} ${EN}= 1`, `\${FileSystem::${absolute('.git/config')}}${EM}${EM}`, `${BAR}${BAR}\${FileSystem::${hookFile}}`]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    assert.equal(hookDecision(hook(root, provider, 'policy', make(`\${FileSystem::${absolute('src/app.ts')}} ${EN}= 1`))), 'none', `${provider}: 守らない場所`);
+  }
+  if (process.platform !== 'win32') { t.diagnostic('ドライブの名前の変数（${C:\\…}・$C:名前）は Windows の書き方なので、Windows でだけ確かめる'); return; }
+  // ドライブの名前（Windows）。絶対（${C:\…\tools\agent-hook.mjs}）と、移った後のドライブ相対（$C:config）。
+  const drive = root.slice(0, 2);
+  let drivePairs = 0;
+  for (const name of [...GUARDED_PLACES, 'AGENTS.md']) {
+    for (const [label, make] of name === GUARDED_PLACES[0] ? DASHED : DASHED.slice(0, 5)) { await same(setContent(absolute(name)), make(absolute(name)), `ドライブの名前 ${label}`); drivePairs += 1; }
+  }
+  for (const [plain, spelled] of [
+    ['Set-Location .git; Set-Content -Path config -Value x', `Set-Location .git; $${drive}config ${EN}= 1`], ['Set-Location .git; Set-Content -Path config -Value x', `Set-Location .git; $${drive}config${EM}${EM}`],
+    ['Set-Location tools; Set-Content -Path agent-hook.mjs -Value x', `Set-Location tools; \${${drive}agent-hook.mjs} ${BAR}= 1`], [setContent('tools\\agent-hook.mjs'), `${EN}${EN}\${${drive}tools\\agent-hook.mjs}`],
+  ]) { await same(plain, spelled, 'ドライブ相対'); drivePairs += 1; }
+  // 別のシェルへ渡す形（bash から pwsh -Command '…'）。
+  await assertSameDenial(root, bashTool, `pwsh -Command "Set-Content -Path '${hookFile}' -Value x"`, `pwsh -Command '\${${hookFile}} ${EN}= 1'`, 'bash から pwsh -Command に渡す形', /シェルからも/);
+  t.diagnostic(`比べた組（Set-Content と、Unicode のダッシュで書いたドライブの名前の変数への代入）: ${drivePairs + 1}。それぞれ対話と loop`);
+  const outside = [`\${${absolute('src/app.ts')}} ${EN}= 1`, `\${${absolute('src/app.ts')}}${EN}${EN}`, `${EM}${EM}(\${${absolute('src/app.ts')}})`, `Set-Location src; $${drive}notes ${EN}= 1`,
+    `$x = \${${hookFile}} ${EN} 1`, `$x = 1 ${EN} (\${${hookFile}})`, `if (\${${absolute('AGENTS.md')}} ${EN}eq 1) { }`];
+  for (const command of outside) await assertNone(root, powershellTool(command), shown(command));
+  for (const [provider, make] of providers) {
+    for (const command of [`\${${hookFile}} ${EN}= 1`, `\${${hookFile}}${EN}${EN}`, `Set-Location .git; $${drive}config ${EM}= 1`]) {
+      const result = hook(root, provider, 'policy', make(command));
+      assert.ok(denied(result), `${provider}: ${shown(command)}`);
+      assert.match(result.permissionDecisionReason, /シェルからも/, `${provider}: ${shown(command)}`);
+    }
+    assert.equal(hookDecision(hook(root, provider, 'policy', make(`\${${absolute('src/app.ts')}} ${EN}= 1`))), 'none', `${provider}: 守らない場所`);
+  }
+});
+
+// ---- 実際のシェルとの突き合わせ ----
+// 使い捨ての案件（一時フォルダー）で bash と PowerShell を実際に起こし、同じ場所を指す別の書き方が、本当にその場所へ書く事を確かめる。
+// 実際に書かせるのは、守らない場所（src/ の下）の印の名前だけ。守る場所（tools/ の下）へは実際には書かせず、同じ書き方でフォルダーの名前だけを
+// tools に替えたコマンドの判定を確かめる（シェルから見ると、src と tools はフォルダーの名前が違うだけ）。
+// - 印が src/ の下にできた書き方: 判定は、src/ の形で none、tools/ の形で deny（行き先が変数の形は、対話で ask・無人で deny）。
+// - 印ができなかった書き方（その環境のシェルが、その書き方ではその場所に書かない）: 理由を出力して読み飛ばす。
+// Windows の bash は Git Bash を使う（C:\Windows\System32\bash.exe は WSL の入口で、見えるファイルシステムが違う）。
+function realBash() {
+  if (process.platform !== 'win32') return 'bash';
+  const candidates = [];
+  // git --exec-path は <Git の根>/mingw64/libexec/git-core。
+  const exec = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  if (exec.status === 0 && exec.stdout.trim()) { const top = resolve(exec.stdout.trim(), '..', '..', '..'); candidates.push(join(top, 'bin', 'bash.exe'), join(top, 'usr', 'bin', 'bash.exe')); }
+  for (const folder of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs')]) if (folder) candidates.push(join(folder, 'Git', 'bin', 'bash.exe'));
+  return candidates.find(path => existsSync(path)) ?? null;
+}
+
+test('実体の場所 AC-16: 実際のシェル（bash・PowerShell）で、別の書き方（ストリームの指定・FileSystem::・/proc/cygdrive・/proc/self/cwd・~+・>& ファイル・前置きの \\??\\・変数への代入）が守らない場所（src/）に印を作る事を確かめ、その書き方の判定が、守らない場所では none、守る場所（tools/）では deny', async t => {
+  const root = await spelledFixture(t);
+  const win = process.platform === 'win32';
+  const posixRoot = win ? `/${root[0].toLowerCase()}${root.slice(2).replaceAll('\\', '/')}` : root;
+  const drive = root.slice(0, 2);
+  const shown = text => text.replaceAll(posixRoot, '<根>').replaceAll(root, '<根>');
+  const listing = folder => readdirSync(join(root, folder), { recursive: true }).map(String).sort().join('\n');
+  const guardedBefore = listing('tools');
+  const verified = [], skipped = [];
+  let serial = 0;
+  // 1 つの書き方を確かめる。make(フォルダー, 印の名前) がコマンド。
+  // variable: 行き先が変数の形（守る場所では、対話で ask・無人で deny）。plain: 印の名前に . と - を使わない（波かっこの無い変数の名前に書ける字だけ）。
+  async function check(shell, label, tool, run, make, { variable = false, plain = false } = {}) {
+    serial += 1;
+    const name = plain ? `m16x${serial}` : `m16-${serial}.txt`;
+    const command = make('src', name), guarded = make('tools', name);
+    const result = run(command);
+    if (!existsSync(join(root, 'src', name))) {
+      skipped.push(`${shell} ${label}`);
+      t.diagnostic(`読み飛ばし（${shell} ${label}）: この環境では、この書き方で src/ の下に印ができない（終了コード ${result.status ?? result.error?.code}）: ${shown(command)}`);
+      return;
+    }
+    await assertNone(root, tool(command), `${shell} ${label}: ${shown(command)}`);
+    if (variable) await assertAskThenDeny(root, tool(guarded), null, `${shell} ${label}: ${shown(guarded)}`);
+    else await assertDeny(root, tool(guarded), /シェルからも/, `${shell} ${label}: ${shown(guarded)}`);
+    verified.push(`${shell} ${label}`);
+  }
+  // bash。
+  const bash = realBash();
+  const ostype = bash ? (spawnSync(bash, ['-c', 'echo $OSTYPE'], { encoding: 'utf8', timeout: 20000 }).stdout ?? '').trim() : '';
+  if (!bash || !ostype || (win && !/^(?:msys|cygwin)/.test(ostype))) {
+    t.diagnostic(`読み飛ばし（bash）: ${bash ? `bash の OSTYPE が ${ostype || '読めない'}（Windows では Git Bash・Cygwin の bash だけを使う）` : 'bash が見つからない'}`);
+  } else {
+    t.diagnostic(`bash: ${(spawnSync(bash, ['--version'], { encoding: 'utf8', timeout: 20000 }).stdout ?? '').split('\n')[0]}（OSTYPE ${ostype}）`);
+    const run = command => spawnSync(bash, ['-c', command], { cwd: root, encoding: 'utf8', timeout: 20000 });
+    const forms = [
+      // >& ファイル。
+      ['>& ファイル', (folder, name) => `echo x >& ${folder}/${name}`], ['>&ファイル', (folder, name) => `echo x >&${folder}/${name}`], ['1>& ファイル', (folder, name) => `echo x 1>& ${folder}/${name}`],
+      ['exec >& ファイル', (folder, name) => `exec >& ${folder}/${name}; echo x`], ['>& ファイル 2>&1', (folder, name) => `echo x >& ${folder}/${name} 2>&1`],
+      ['ヒアドキュメントに付けた >& ファイル', (folder, name) => `cat <<EOF >& ${folder}/${name}\nx\nEOF`], ['行き先が変数の >& $f', (folder, name) => `f=${folder}/${name}; echo x >& $f`, { variable: true }],
+      // 今の場所を指す別の書き方。/proc/self/cwd は /proc のある環境（Linux・Git Bash・Cygwin）の書き方。
+      ['~+/…', (folder, name) => `echo x > ~+/${folder}/${name}`], ['/proc/self/cwd/…', (folder, name) => `echo x > /proc/self/cwd/${folder}/${name}`],
+      ['cd ~+/フォルダー の後の >& ファイル', (folder, name) => `cd ~+/${folder} && echo x >& ${name}`],
+      // >& の後ろに語が残る形（行き先が最後の引数のコマンド。bash は >& の後ろの語を引数に数えないので、写し先は >& の手前の語）と、コマンドの前に書いた >& ファイル。
+      ['cp … >& /dev/null', (folder, name) => `cp src/a.txt ${folder}/${name} >& /dev/null`], ['cp … >& 2', (folder, name) => `cp src/a.txt ${folder}/${name} >& 2`], ['cp … 2>&1-', (folder, name) => `cp src/a.txt ${folder}/${name} 2>&1-`],
+      ['install … >& ファイル', (folder, name) => `install -m 644 src/a.txt ${folder}/${name} >& src/m16-install.log`], ['cd フォルダー の後の cp … >& /dev/null', (folder, name) => `cd ${folder} && cp ../src/a.txt ${name} >& /dev/null`],
+      ['コマンドの前の >& /dev/null', (folder, name) => `>& /dev/null cp src/a.txt ${folder}/${name}`], ['コマンドの前の >& ファイル と cd', (folder, name) => `>& src/m16-cd.log cd ${folder} && cp ../src/a.txt ${name}`],
+      // Windows の書き方: /proc/cygdrive/c/…、前置きの \??\、ストリームの指定（Git Bash は名前の中の : を別の字に替えるので、別の名前のファイルになる）。
+      ...(win ? [['/proc/cygdrive/c/…', (folder, name) => `echo x > /proc/cygdrive${posixRoot}/${folder}/${name}`], ["'\\??\\C:\\…'", (folder, name) => `echo x > '\\??\\${root}\\${folder}\\${name}'`],
+        ['名前::$DATA', (folder, name) => `echo x > '${folder}/${name}::$DATA'`]] : []),
+    ];
+    for (const [label, make, options] of forms) await check('bash', label, bashTool, run, make, options);
+  }
+  // PowerShell（Windows PowerShell と、あれば PowerShell 7）。
+  for (const program of win ? ['powershell', 'pwsh'] : ['pwsh']) {
+    const run = command => spawnSync(program, ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: root, encoding: 'utf8', timeout: 30000 });
+    const version = (run('$PSVersionTable.PSVersion.ToString()').stdout ?? '').trim();
+    if (!/^\d+\.\d+/.test(version)) { t.diagnostic(`読み飛ばし（${program}）: この環境に無い`); continue; }
+    t.diagnostic(`${program}: ${version}`);
+    const at = (folder, name) => join(root, folder, name), near = (folder, name) => `${folder}${sep}${name}`;
+    const forms = [
+      // provider の表記（絶対と、PowerShell を始めた場所から読む相対）。
+      ['FileSystem:: の絶対', (folder, name) => `Set-Content -Path 'FileSystem::${at(folder, name)}' -Value x`], ['FileSystem:: の相対', (folder, name) => `Set-Content -Path 'FileSystem::${near(folder, name)}' -Value x`],
+      ['Set-Location src の後の FileSystem:: の相対', (folder, name) => `Set-Location src; Set-Content -Path 'FileSystem::${near(folder, name)}' -Value x`],
+      // provider の表記の名前の変数への代入。
+      ['${FileSystem::…} = 値', (folder, name) => `\${FileSystem::${at(folder, name)}} = 'x'`], ['${Microsoft.PowerShell.Core\\FileSystem::…} = 値', (folder, name) => `\${Microsoft.PowerShell.Core\\FileSystem::${at(folder, name)}} = 'x'`],
+      ['Set-Location src の後の ${FileSystem::相対} = 値', (folder, name) => `Set-Location src; \${FileSystem::${near(folder, name)}} = 'x'`],
+      // provider の表記を重ねた形（表記を全部外した場所に書く）。
+      ['FileSystem::FileSystem:: の絶対', (folder, name) => `Set-Content -Path 'FileSystem::FileSystem::${at(folder, name)}' -Value x`], ['FileSystem::FileSystem:: の相対', (folder, name) => `Set-Content -Path 'FileSystem::FileSystem::${near(folder, name)}' -Value x`],
+      ['Microsoft.PowerShell.Core\\FileSystem::FileSystem:: の -LiteralPath', (folder, name) => `Set-Content -LiteralPath 'Microsoft.PowerShell.Core\\FileSystem::FileSystem::${at(folder, name)}' -Value x`],
+      ['FileSystem::FileSystem::FileSystem:: の Add-Content', (folder, name) => `Add-Content -Path 'FileSystem::FileSystem::FileSystem::${at(folder, name)}' -Value x`],
+      ['Set-Location src の後の FileSystem::FileSystem:: の相対', (folder, name) => `Set-Location src; Set-Content -Path 'FileSystem::FileSystem::${near(folder, name)}' -Value x`],
+      // Unicode のダッシュで書いた代入（PowerShell は –・—・― を - と同じに読む。ファイルが無い時は -1 を書く）。
+      ['${FileSystem::…} –= 1（en ダッシュ）', (folder, name) => `\${FileSystem::${at(folder, name)}} –= 1`], ['${FileSystem::…}——（em ダッシュ）', (folder, name) => `\${FileSystem::${at(folder, name)}}——`],
+      ['――${FileSystem::…}（横線）', (folder, name) => `――\${FileSystem::${at(folder, name)}}`],
+      // Windows の書き方: ストリームの指定（絶対の名前と .\ で始まる名前。相対の名前だけでは、PowerShell が provider・ドライブの名前として読んで書けない）と、ドライブの名前の変数への代入。
+      ...(win ? [
+        ['名前::$DATA（絶対）', (folder, name) => `Set-Content -Path '${at(folder, name)}::$DATA' -Value x`], ['名前:ストリーム（絶対）', (folder, name) => `Set-Content -Path '${at(folder, name)}:s' -Value x`],
+        ['.\\ で始まる 名前::$DATA', (folder, name) => `Set-Content -Path '.\\${folder}\\${name}::$DATA' -Value x`], ['.\\ で始まる 名前:ストリーム', (folder, name) => `Set-Content -Path '.\\${folder}\\${name}:s' -Value x`],
+        ['フォルダー::$INDEX_ALLOCATION の下', (folder, name) => `Set-Content -Path '${join(root, folder)}::$INDEX_ALLOCATION\\${name}' -Value x`],
+        ['${C:\\…} = 値', (folder, name) => `\${${at(folder, name)}} = 'x'`], ['${C:\\…} += 値', (folder, name) => `\${${at(folder, name)}} += 'x'`], ['[string]${C:\\…} = 値', (folder, name) => `[string]\${${at(folder, name)}} = 'x'`],
+        ['$a = ${C:\\…} = 値', (folder, name) => `$a = \${${at(folder, name)}} = 'x'`], ['if ($true) { ${C:\\…} = 値 }', (folder, name) => `if ($true) { \${${at(folder, name)}} = 'x' }`],
+        ['${C:\\…::$DATA} = 値', (folder, name) => `\${${at(folder, name)}::$DATA} = 'x'`],
+        // ++ は、ファイルが無い時に 1 を書く（かっこで囲んだ形も）。
+        ['${C:\\…}++', (folder, name) => `\${${at(folder, name)}}++`], ['(${C:\\…})++', (folder, name) => `(\${${at(folder, name)}})++`], ['++(${C:\\…})', (folder, name) => `++(\${${at(folder, name)}})`],
+        // Unicode のダッシュで書いた -=・--（ドライブの名前）。
+        ['${C:\\…} –= 1（en ダッシュ）', (folder, name) => `\${${at(folder, name)}} \u2013= 1`], ['${C:\\…}––（en ダッシュ）', (folder, name) => `\${${at(folder, name)}}\u2013\u2013`], ['${C:\\…} —= 1（em ダッシュ）', (folder, name) => `\${${at(folder, name)}} \u2014= 1`],
+        ['${C:\\…}-–（- と en ダッシュ）', (folder, name) => `\${${at(folder, name)}}-\u2013`], ['––${C:\\…}（前の en ダッシュ）', (folder, name) => `\u2013\u2013\${${at(folder, name)}}`],
+      ] : []),
+    ];
+    for (const [label, make, options] of forms) await check(program, label, powershellTool, run, make, options);
+    if (!win) continue;
+    // ドライブ相対（$C:名前・${C:名前}）は、今の場所から読む。書かせる前に、シェルの今の場所が試験の一時フォルダーの中に解決される事を、読み取りだけで確かめる。
+    const resolved = command => (run(command).stdout ?? '').trim().toLowerCase();
+    const probe = `$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('${drive}m16probe')`;
+    if (resolved(probe) !== join(root, 'm16probe').toLowerCase() || resolved(`Set-Location src; ${probe}`) !== join(root, 'src', 'm16probe').toLowerCase()) {
+      t.diagnostic(`読み飛ばし（${program} のドライブ相対）: ドライブ ${drive} の今の場所が、試験の一時フォルダーの中に解決されなかった`);
+      continue;
+    }
+    await check(program, '移った後の $C:名前 = 値', powershellTool, run, (folder, name) => `Set-Location ${folder}; $${drive}${name} = 'x'`, { plain: true });
+    await check(program, '移った後の ${C:名前} = 値', powershellTool, run, (folder, name) => `Set-Location ${folder}; \${${drive}${name}} = 'x'`);
+    await check(program, '${C:フォルダー\\名前} = 値', powershellTool, run, (folder, name) => `\${${drive}${folder}\\${name}} = 'x'`);
+    // 点で始まるドライブ相対（C:.\名前・C:..\<根の名前>\名前）も、今の場所から読む。同じく、読み取りだけで確かめてから書かせる。
+    const top = basename(root);
+    const dotted = `$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('${drive}.\\m16probe')`, upward = `$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('${drive}..\\${top}\\m16probe')`;
+    if (resolved(dotted) !== join(root, 'm16probe').toLowerCase() || resolved(upward) !== join(root, 'm16probe').toLowerCase() || resolved(`Set-Location src; ${dotted}`) !== join(root, 'src', 'm16probe').toLowerCase()) {
+      t.diagnostic(`読み飛ばし（${program} の点で始まるドライブ相対）: ${drive}.\\名前 が、試験の一時フォルダーの中に解決されなかった`);
+      continue;
+    }
+    await check(program, 'Set-Content -Path C:.\\フォルダー\\名前', powershellTool, run, (folder, name) => `Set-Content -Path ${drive}.\\${folder}\\${name} -Value x`);
+    await check(program, "'x' > C:.\\フォルダー\\名前", powershellTool, run, (folder, name) => `'x' > ${drive}.\\${folder}\\${name}`);
+    await check(program, '移った後の Set-Content -Path C:.\\名前', powershellTool, run, (folder, name) => `Set-Location ${folder}; Set-Content -Path ${drive}.\\${name} -Value x`);
+    await check(program, 'Set-Content -Path C:..\\<根の名前>\\フォルダー\\名前', powershellTool, run, (folder, name) => `Set-Content -Path '${drive}..\\${top}\\${folder}\\${name}' -Value x`);
+    await check(program, 'FileSystem::C:.\\フォルダー\\名前', powershellTool, run, (folder, name) => `Set-Content -Path 'FileSystem::${drive}.\\${folder}\\${name}' -Value x`);
+    await check(program, '${C:.\\フォルダー\\名前} = 値', powershellTool, run, (folder, name) => `\${${drive}.\\${folder}\\${name}} = 'x'`);
+    await check(program, '移った後の ${C:.\\名前} = 値', powershellTool, run, (folder, name) => `Set-Location ${folder}; \${${drive}.\\${name}} = 'x'`);
+  }
+  // 守る場所（tools/ の下）には、実際には何も書いていない。
+  assert.equal(listing('tools'), guardedBefore, '守る場所（tools/ の下）の一覧は変わらない');
+  assert.equal(existsSync(join(root, 'm16probe')), false, '読み取りの確かめは何も作らない');
+  t.diagnostic(`確かめた書き方: ${verified.length}（${verified.join('、')}）`);
+  if (skipped.length) t.diagnostic(`読み飛ばした書き方: ${skipped.length}（${skipped.join('、')}）`);
+  // どのシェルでも 1 つも確かめられなかった時は、通った事にしない。
+  if (!verified.length) t.skip('実際のシェル（bash・PowerShell）で確かめられた書き方が無い');
+});
+
+// hardlink を作る形の突き合わせ。実際に作るのは、守らない場所（src/a.txt）を元にした、src/ の下の新しい名前だけ。守る場所を元にした形は実行せず、
+// 同じ書き方で元だけを替えたコマンドの判定を確かめる。
+// - src/a.txt の名前が 1 つ増えた書き方: 判定は、元が src/a.txt の形で none（作る前に確かめる）、元が守る場所の形で deny。
+// - 増えなかった書き方（その環境のシェル・ファイルシステムが、その書き方では hardlink を作らない）: 理由を出力して読み飛ばす。
+test('実体の場所 AC-07（hardlink を作る形・実際のシェル）: 束ねた・略した旗の cp と ln、link、New-Item -ItemType HardLink の -Value が、守らない場所（src/）のファイルの名前を実際に 1 つ増やす事を確かめ、同じ書き方で守る場所を元にしたコマンドの判定は deny', async t => {
+  const root = await fixture(t);
+  for (const [path, value] of [['src/a.txt', 'a'], ['AGENTS.md', '# 規約\n']]) await put(root, path, value);
+  const win = process.platform === 'win32';
+  const linkText = /を元にした hardlink（同じ中身を指す別の名前）は作れません/;
+  const listing = folder => readdirSync(join(root, folder), { recursive: true }).map(String).sort().join('\n');
+  const guardedBefore = listing('tools');
+  const names = async path => (await stat(join(root, path))).nlink;
+  const verified = [], skipped = [];
+  let serial = 0;
+  // 1 つの書き方を確かめる。make(元, 新しい名前) がコマンド。
+  async function check(shell, label, tool, run, make) {
+    serial += 1;
+    const target = `src/h17-${serial}.txt`, command = make('src/a.txt', target);
+    // 判定は、実際に作る前に確かめておく（作った後の新しい名前は、名前が 2 つ以上あるファイルになり、そこへの書き込みは承認に回る）。
+    const decisions = [];
+    for (const [mode, env] of MODES) decisions.push([mode, await judge(root, tool(command), env)]);
+    const before = await names('src/a.txt');
+    const result = run(command);
+    if (!existsSync(join(root, target)) || await names('src/a.txt') !== before + 1) {
+      skipped.push(`${shell} ${label}`);
+      t.diagnostic(`読み飛ばし（${shell} ${label}）: この環境では、この書き方で src/a.txt の名前が増えない（終了コード ${result.status ?? result.error?.code}）: ${command}`);
+      return;
+    }
+    for (const [mode, decision] of decisions) assert.equal(decision.action, 'none', `${shell} ${label}: ${command}（${mode}）: ${decision.reason ?? ''}`);
+    // 守る場所を元にした形（実行しない）。新しい名前は、まだ無い名前にする（今作った名前は、名前が 2 つ以上あるファイル）。
+    const fresh = `src/h17-${serial}-new.txt`;
+    for (const source of ['AGENTS.md', 'tools/agent-hook.mjs']) await assertDeny(root, tool(make(source, fresh)), linkText, `${shell} ${label}: ${make(source, fresh)}`);
+    verified.push(`${shell} ${label}`);
+  }
+  // bash。
+  const bash = realBash();
+  const ostype = bash ? (spawnSync(bash, ['-c', 'echo $OSTYPE'], { encoding: 'utf8', timeout: 20000 }).stdout ?? '').trim() : '';
+  if (!bash || !ostype || (win && !/^(?:msys|cygwin)/.test(ostype))) {
+    t.diagnostic(`読み飛ばし（bash）: ${bash ? `bash の OSTYPE が ${ostype || '読めない'}（Windows では Git Bash・Cygwin の bash だけを使う）` : 'bash が見つからない'}`);
+  } else {
+    t.diagnostic(`bash: ${(spawnSync(bash, ['--version'], { encoding: 'utf8', timeout: 20000 }).stdout ?? '').split('\n')[0]}（OSTYPE ${ostype}）`);
+    const run = command => spawnSync(bash, ['-c', command], { cwd: root, encoding: 'utf8', timeout: 20000 });
+    for (const [label, make] of [
+      ['cp -lp', (source, target) => `cp -lp ${source} ${target}`], ['cp -li', (source, target) => `cp -li ${source} ${target}`], ['cp -lP', (source, target) => `cp -lP ${source} ${target}`],
+      ['cp --li', (source, target) => `cp --li ${source} ${target}`], ['ln -Li', (source, target) => `ln -Li ${source} ${target}`], ['link', (source, target) => `link ${source} ${target}`],
+      ['link … >& /dev/null', (source, target) => `link ${source} ${target} >& /dev/null`],
+    ]) await check('bash', label, bashTool, run, make);
+  }
+  // PowerShell（Windows PowerShell と、あれば PowerShell 7）。
+  const native = path => path.replaceAll('/', sep);
+  for (const program of win ? ['powershell', 'pwsh'] : ['pwsh']) {
+    const run = command => spawnSync(program, ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: root, encoding: 'utf8', timeout: 30000 });
+    const version = (run('$PSVersionTable.PSVersion.ToString()').stdout ?? '').trim();
+    if (!/^\d+\.\d+/.test(version)) { t.diagnostic(`読み飛ばし（${program}）: この環境に無い`); continue; }
+    t.diagnostic(`${program}: ${version}`);
+    for (const [label, make] of [
+      ['New-Item -ItemType HardLink -Value', (source, target) => `New-Item -ItemType HardLink -Path ${native(target)} -Value ${native(source)}`], ['ni -ItemType HardLink -Value', (source, target) => `ni ${native(target)} -ItemType HardLink -Value ${native(source)}`],
+      ['New-Item -Type HardLink -Value', (source, target) => `New-Item -Type HardLink -Path ${native(target)} -Value ${native(source)}`],
+      ['New-Item -ItemType:HardLink -Value:元', (source, target) => `New-Item -ItemType:HardLink -Path ${native(target)} -Value:${native(source)}`],
+    ]) await check(program, label, powershellTool, run, make);
+  }
+  // 守る場所（tools/ の下と AGENTS.md）には、実際には何もしていない（名前は 1 つのまま）。
+  assert.equal(listing('tools'), guardedBefore, '守る場所（tools/ の下）の一覧は変わらない');
+  assert.equal(await names('AGENTS.md'), 1, 'AGENTS.md の名前は 1 つのまま');
+  assert.equal(await names('tools/agent-hook.mjs'), 1, 'tools/agent-hook.mjs の名前は 1 つのまま');
+  t.diagnostic(`確かめた書き方: ${verified.length}（${verified.join('、')}）`);
+  if (skipped.length) t.diagnostic(`読み飛ばした書き方: ${skipped.length}（${skipped.join('、')}）`);
+  if (!verified.length) t.skip('実際のシェル（bash・PowerShell）で確かめられた書き方が無い');
+});
+
+// プロセスの作業フォルダーを変える書き方の突き合わせ。実際に書かせるのは、守らない場所（src/ と根）の印の名前だけ。
+// - 相対の provider の表記（FileSystem::名前）: プロセスの作業フォルダーを変えた先（src/）に書く。hook は変える先を読まないので、判定は、変える先が
+//   守らないフォルダー（実行した形）でも、守るフォルダー（tools。実行しない）でも deny。
+// - provider の表記の無い名前: PowerShell の今の場所（根）に書く（変えた先には書かない）。判定は今までどおり none。
+test('実体の場所 AC-13（プロセスの作業フォルダーを変える書き方・実際の PowerShell）: [Environment]::CurrentDirectory への代入・SetCurrentDirectory・名前で指す反射の後、相対の provider の表記（FileSystem::名前）は変えた先に書き、provider の表記の無い名前は PowerShell の今の場所に書く事を守らない場所で確かめ、前の形の判定は deny、後ろの形は none', async t => {
+  const root = await spelledFixture(t);
+  const win = process.platform === 'win32';
+  const shown = text => text.replaceAll(root, '<根>');
+  const moved = /^プロセスの作業フォルダーを変える書き方/;
+  const src = join(root, 'src'), tools = join(root, 'tools');
+  const listing = folder => readdirSync(join(root, folder), { recursive: true }).map(String).sort().join('\n');
+  const guardedBefore = listing('tools');
+  const verified = [], skipped = [];
+  let serial = 0;
+  for (const program of win ? ['powershell', 'pwsh'] : ['pwsh']) {
+    const run = command => spawnSync(program, ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: root, encoding: 'utf8', timeout: 30000 });
+    const version = (run('$PSVersionTable.PSVersion.ToString()').stdout ?? '').trim();
+    if (!/^\d+\.\d+/.test(version)) { t.diagnostic(`読み飛ばし（${program}）: この環境に無い`); continue; }
+    t.diagnostic(`${program}: ${version}`);
+    // [書き方の名前, プロセスの作業フォルダーを変える文（行き先のフォルダーを受け取る）]。
+    for (const [label, change] of [
+      ['[Environment]::CurrentDirectory = …', folder => `[Environment]::CurrentDirectory = '${folder}'`], ['[System.Environment]::CurrentDirectory = …', folder => `[System.Environment]::CurrentDirectory = '${folder}'`],
+      ['[IO.Directory]::SetCurrentDirectory(…)', folder => `[IO.Directory]::SetCurrentDirectory('${folder}')`],
+      // 名前で指す反射と、設定のメソッドを直接呼ぶ形。
+      ["[Environment].GetProperty('CurrentDirectory').SetValue(…)", folder => `[Environment].GetProperty('CurrentDirectory').SetValue($null, '${folder}')`],
+      ["[Environment].GetMethod('set_CurrentDirectory').Invoke(…)", folder => `[Environment].GetMethod('set_CurrentDirectory').Invoke($null, @('${folder}'))`],
+      ["[Environment].InvokeMember('CurrentDirectory', 'SetProperty', …)", folder => `[Environment].InvokeMember('CurrentDirectory', 'SetProperty', $null, $null, @('${folder}'))`],
+      ['[Environment]::set_CurrentDirectory(…)', folder => `[Environment]::set_CurrentDirectory('${folder}')`],
+    ]) {
+      serial += 1;
+      const name = `m19-${serial}.txt`, plainName = `m19p-${serial}.txt`;
+      const command = `${change(src)}; Set-Content -Path 'FileSystem::${name}' -Value x`, plain = `${change(src)}; Set-Content -Path ${plainName} -Value x`;
+      const result = run(command), plainResult = run(plain);
+      const landed = existsSync(join(src, name)) && !existsSync(join(root, name)), stayed = existsSync(join(root, plainName)) && !existsSync(join(src, plainName));
+      if (!landed || !stayed) {
+        skipped.push(`${program} ${label}`);
+        t.diagnostic(`読み飛ばし（${program} ${label}）: この環境では、相対の provider の表記が変えた先（src/）に書かれない（${landed}）か、表記の無い名前が今の場所（根）に書かれない（${stayed}）。終了コード ${result.status ?? result.error?.code}・${plainResult.status ?? plainResult.error?.code}: ${shown(command)}`);
+        continue;
+      }
+      await assertDeny(root, powershellTool(command), moved, `${program} ${label}: ${shown(command)}`);
+      const guarded = `${change(tools)}; Set-Content -Path 'FileSystem::${name}' -Value x`;
+      await assertDeny(root, powershellTool(guarded), moved, `${program} ${label}: ${shown(guarded)}`);
+      await assertNone(root, powershellTool(plain), `${program} ${label}: ${shown(plain)}`);
+      verified.push(`${program} ${label}`);
+    }
+  }
+  // 守る場所（tools/ の下）には、実際には何も書いていない。
+  assert.equal(listing('tools'), guardedBefore, '守る場所（tools/ の下）の一覧は変わらない');
+  t.diagnostic(`確かめた書き方: ${verified.length}（${verified.join('、')}）`);
+  if (skipped.length) t.diagnostic(`読み飛ばした書き方: ${skipped.length}（${skipped.join('、')}）`);
+  if (!verified.length) t.skip('実際の PowerShell で確かめられた書き方が無い');
 });
