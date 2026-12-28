@@ -500,3 +500,67 @@ test('回答の記録の ID の列は問い Q だけを定義し、取り込ん�
   // 前提の印の行の答えは「分からない」でも、版の列で画面からの答えに数える（今の hasScreenAnswer の決まりのまま）。
   assert.ok(hasScreenAnswer(model, 'ISS-04'));
 });
+
+// ---- 画面の移り変わりの知らせ（次の手つき）と入口の語の知らせ ----
+
+// 画面の移り変わりの表の行を rows に置き換えた材料（rows が空なら見出しだけの表）。
+function withTransitionRows(rows, sources = SOURCES) {
+  const pattern = /(\| 操作 \| 元の画面 \| 行き先の画面 \| 条件 \| 未決 \|\n\|---\|---\|---\|---\|---\|\n)(?:\|[^\n]*\n)+/;
+  return sources.map(source => {
+    if (source.path !== '21-機能と画面.md') return source;
+    assert.ok(pattern.test(source.text), '材料に画面の移り変わりの表がある');
+    return { path: source.path, text: source.text.replace(pattern, (_, header) => `${header}${rows.map(row => `${row}\n`).join('')}`) };
+  });
+}
+// 画面の行（種類 UI）を全部 不採用 にした材料（画面の無い製品の代わり）。
+function withoutScreens(sources = SOURCES) {
+  const pattern = /^(\| [^|\n]+ \| UI-\d+ \| [^|\n]+ \| [^|\n]+ \| )(?:合意待ち|提案)( \|)/gm;
+  return sources.map(source => {
+    if (source.path !== '21-機能と画面.md') return source;
+    assert.equal((source.text.match(pattern) ?? []).length, 10, '材料の画面の行は 10 件');
+    return { path: source.path, text: source.text.replace(pattern, '$1不採用$2') };
+  });
+}
+const flowNotices = sources => check(sources).notices.filter(entry => entry.code === 'model-warning' && /^screen-transitions-missing/.test(entry.detail));
+
+test('画面の移り変わりの知らせ: 表が無い時も、表はあるのに行が 0 で画面の行がある時も、次の手（列の名前・入口の書き方・作り直すコマンド）を付けて 1 件出す。画面の行が無ければ出さない', async () => {
+  const { screenFlowState } = await import('../tools/lib/requirements-checks.mjs');
+  assert.deepEqual(flowNotices(SOURCES), [], '行のある材料では出ない');
+  const noTable = broken('21-機能と画面.md', '| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |', '| 動き | 元 | 先 | 条件 | 未決 |');
+  const cases = [
+    ['表が無い', noTable],
+    ['見出しだけの表', withTransitionRows([])],
+    ['雛形の行だけ', withTransitionRows(['| 未確定 | 未確定 | 未確定 | 未確定 | 未確定 |'])],
+    ['該当なしの行だけ', withTransitionRows(['| 該当なし（理由） | — | — | — | — |'])],
+  ];
+  for (const [label, sources] of cases) {
+    const found = flowNotices(sources);
+    assert.equal(found.length, 1, `${label}: 知らせは 1 件`);
+    assert.equal(found[0].document, '21-機能と画面.md', label);
+    for (const word of ['次の手:', '操作・元の画面・行き先の画面', '（はじめ）', '画面が 1 つでも', 'requirements views --tier 2|3 --write']) assert.ok(found[0].detail.includes(word), `${label}: 「${word}」がある（${found[0].detail}）`);
+    assert.equal(screenFlowState(parseRequirementSet(sources)).transitions, 0, label);
+    // 知らせは失敗にしない（雛形の行だけの時の失敗は、今ある雛形の残りの点検 template-row-left だけ）。
+    assert.deepEqual(codes(check(sources).errors), label === '雛形の行だけ' ? ['template-row-left'] : [], label);
+  }
+  // 画面の行が無い（全部 不採用）なら、行が 0 でも出さない。
+  assert.deepEqual(flowNotices(withTransitionRows([], withoutScreens())), []);
+  assert.deepEqual(screenFlowState(parseRequirementSet(withoutScreens())).screens, []);
+});
+
+test('入口の語の知らせ: 移り変わりの行の画面が、画面の表の ID でも「（はじめ）」でもない時は、行ごとに知らせる（失敗にしない）。ID と「（はじめ）」だけの材料では出ない', () => {
+  const unknownOf = sources => check(sources).notices.filter(entry => entry.code === 'model-warning' && /^screen-transition-unknown-screen/.test(entry.detail));
+  assert.deepEqual(unknownOf(SOURCES), []);
+  const sources = withTransitionRows([
+    '| アプリを開く | 開始 | UI-03 注文の一覧 | — | — |',
+    '| 月を選ぶ | UI-06 | UI-06 | — | — |',
+    '| メニューで選ぶ | （はじめ） | 売上の画面 | — | — |',
+    '| 帳票を出す | UI-06 | RP-01 | — | — |',
+  ]);
+  const found = unknownOf(sources);
+  assert.equal(found.length, 3, JSON.stringify(found));
+  assert.match(found[0].detail, /（開始）。図では別の画面として描かれる。入口は「（はじめ）」、画面は ID で書く$/);
+  assert.match(found[1].detail, /（売上の画面）/);
+  assert.match(found[2].detail, /（RP-01）/, '画面の表の ID でない ID（帳票）も知らせる');
+  for (const entry of found) assert.equal(entry.document, '21-機能と画面.md');
+  assert.ok(!check(sources).errors.some(entry => /screen-transition/.test(`${entry.code}${entry.detail}`)), '失敗にはしない');
+});

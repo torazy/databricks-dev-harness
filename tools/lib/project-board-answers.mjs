@@ -143,16 +143,16 @@ export function createRequirementAnswers(root) {
     return { person: value.person, version: value.version, sheet: value.sheet, figures: value.figures, data: value.data };
   }
 
-  /** 絵 1 枚の SVG の文字（名前は頁の絵の一覧にある物だけ）。 */
-  async function figure(name) {
+  /**
+   * 答える人 1 人の頁の絵 1 枚の SVG の文字（名前はその人の頁の絵の一覧にある物だけ）。
+   * 絵は人ごとに違う事がある（「図で全体を見る」の図は、その人に伏せている文を写したセルの文だけを替える）ので、必ずその人の絵を返す。
+   */
+  async function figure(name, person) {
     const found = await requireContext();
     if (typeof name !== 'string' || name === '') refuse(400, '絵の名前（name）を指定してください。');
-    found.list ??= listAnswerPages(found.files, found.options);
-    for (const entry of found.list) {
-      const value = page(found, entry.person);
-      if (value.figures.includes(name) && typeof value.svgs[name] === 'string') return value.svgs[name];
-    }
-    refuse(404, `絵「${name}」は回答の頁の絵にありません。`);
+    const value = page(found, person);
+    if (value.figures.includes(name) && typeof value.svgs[name] === 'string') return value.svgs[name];
+    refuse(404, `絵「${name}」は、${person} の回答の頁の絵にありません。`);
   }
 
   /**

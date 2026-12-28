@@ -13,6 +13,7 @@ import {
   redact,
 } from "./shared.mjs";
 import { inspectCmdEntryMachine } from "./cmd-entry.mjs";
+import { freshnessNotice } from "./freshness.mjs";
 
 const MINIMUM_CLI = [1, 6, 0];
 const MAXIMUM_CLI_EXCLUSIVE = [2, 0, 0];
@@ -490,6 +491,11 @@ export async function doctorDatabricks(root, options = {}, dependencies = {}) {
   let cmdEntry = null;
   try { cmdEntry = (dependencies.cmdEntry ?? inspectCmdEntryMachine)(); } catch { cmdEntry = null; }
   if (cmdEntry?.entry) notices.push({ id: "cmd-entry", detail: cmdEntryNotice(cmdEntry.execPath ?? process.execPath) });
+  // 見直しの期日を過ぎた文書・台帳・知見がある時だけ出す（ファイルを読むだけ。dependencies.today は試験で差し替える日付）。
+  try {
+    const stale = await freshnessNotice(root, { today: dependencies.today });
+    if (stale) notices.push({ id: "standards-freshness", detail: stale });
+  } catch { /* 知らせを作れなくても doctor は止めない */ }
 
   const failures = checks.filter((item) => item.status === "fail").length;
   const warnings = checks.filter((item) => item.status === "warn").length;

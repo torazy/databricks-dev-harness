@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { readRequirementSources } from '../tools/lib/requirements-model.mjs';
 import { ANSWER_PAGE_ASSETS, listApprovalSheets, renderAnswerPageData, renderRequirementViews } from '../tools/lib/requirements-views.mjs';
 import { runAnswerPage, runAnswerScript } from './helpers/fake-dom.mjs';
@@ -146,7 +147,46 @@ test('答えの無い問い・書き込みの無い絵・印の無い行・伏�
   assert.match(text, /^確かめていない \d+ 件: /m);
 });
 
-test('書き出す頁に、書き出しの JSON をそのまま写せる読み取り専用の欄があり、答えを変えるたびに変わる。保存のボタンはファイル名と保存の場所を出す', () => {
+// 開き方の判定（共有の JS の中の純粋な関数）を、文字から取り出して単独で動かす。
+function openWayJudge() {
+  const source = /^function losesAnswersOnClose\(protocol\) \{[\s\S]*?^\}/m.exec(ANSWER_PAGE_ASSETS.script);
+  assert.ok(source, '共有の JS に、開き方の判定の関数 losesAnswersOnClose(protocol) がある');
+  return vm.runInNewContext(`(${source[0]})`);
+}
+const OPEN_WAY_NOTICE = 'この開き方では、閉じると答えが残りません。Edge か Chrome で開いてください';
+
+test('開き方の判定: file:・http:・https: は答えが残る開き方、ほかの番地（アプリの中のブラウザーの claude-preview-page: など）は残らない開き方。番地が読めない時は知らせない', () => {
+  const loses = openWayJudge();
+  for (const protocol of ['file:', 'http:', 'https:', 'FILE:', 'Https:']) assert.equal(loses(protocol), false, `${protocol} は残る`);
+  for (const protocol of ['claude-preview-page:', 'data:', 'blob:', 'about:', 'vscode-webview:', 'content:']) assert.equal(loses(protocol), true, `${protocol} は残らない`);
+  for (const protocol of [undefined, null, '', 0, {}]) assert.equal(loses(protocol), false, `${String(protocol)} は判定できないので知らせない`);
+});
+
+test('閉じると答えが残らない開き方の時だけ、「はじめに」の一番上に知らせと開くファイルの名前を出す（file・http・https では出さない）', () => {
+  const page = VIEWS.get('回答-倉庫担当.html');
+  const introOf = protocol => runAnswerPage(page, protocol === undefined ? {} : { location: { protocol } }).document.getElementById('s-intro');
+  for (const protocol of ['file:', 'http:', 'https:', undefined]) {
+    assert.ok(!introOf(protocol).textContent.includes('閉じると答えが残りません'), `${protocol} では知らせを出さない`);
+    assert.match(introOf(protocol).textContent, /同じブラウザーで開き直せば続きから答えられます/, `${protocol} では続きから答えられると言う`);
+  }
+  for (const protocol of ['claude-preview-page:', 'data:']) {
+    const intro = introOf(protocol);
+    const first = intro.children[0];
+    assert.ok(first.textContent.includes(OPEN_WAY_NOTICE), `${protocol} では節の一番上の部品が知らせ`);
+    assert.ok(first.textContent.includes('回答-倉庫担当.html'), '開くファイルの名前を出す');
+    assert.doesNotMatch(intro.textContent, /同じブラウザーで開き直せば続きから答えられます/, '残らない開き方では、続きから答えられると言わない');
+  }
+});
+
+test('残らない開き方の知らせは board の頁（共有の JS を http で動かす形）でも、http・https なら出ない', () => {
+  for (const protocol of ['http:', 'https:']) {
+    const screen = openBoardLike('倉庫担当', { location: { protocol } });
+    assert.ok(!screen.document.getElementById('s-intro').textContent.includes('閉じると答えが残りません'));
+  }
+});
+
+// 期待を変えた理由: 頁はファイルが届いたかを知れないので、「保存しました」と言い切らず、確かめる所と無い時の手を出す。
+test('書き出す頁に、書き出しの JSON をそのまま写せる読み取り専用の欄があり、答えを変えるたびに変わる。保存のボタンは届いたと言い切らず、ファイル名・確かめる場所・無い時の手を出す', () => {
   const screen = open('倉庫担当');
   screen.go('書き出す');
   const out = screen.document.getElementById('s-out');
@@ -168,12 +208,15 @@ test('書き出す頁に、書き出しの JSON をそのまま写せる読み�
   assert.equal(after.questions[0].id, first.id);
   assert.equal(after.questions[0].choice, 'unknown', '欄の JSON に答えが入る');
   assert.notEqual(area.value, JSON.stringify(before, null, 1));
-  // 保存のボタン: ファイル名とダウンロードの場所を出す。
+  // 保存のボタン: ファイル名と確かめる場所、無い時の手（文字を写す）を出す。届いたとは言わない。
   screen.go('書き出す');
   const save = screen.dom.byText(screen.document.getElementById('s-out'), 'button', '答えを file に保存する');
   save.click();
   const name = `回答-倉庫担当-${screen.data.version}.json`;
-  assert.ok(screen.document.getElementById('s-out').textContent.includes(`保存しました: ${name}（ブラウザーのダウンロードの場所に保存しました）`), '保存しました にファイル名と場所が出る');
+  const shown = screen.document.getElementById('s-out').textContent;
+  assert.ok(shown.includes(`書き出しました。ダウンロードの場所に ${name} があるか確かめてください。`), '書き出した事と、確かめる場所・ファイル名が出る');
+  assert.match(shown, /無い時は、「文字を写す」を押して/, '無い時の手が同じ所に出る');
+  assert.doesNotMatch(shown, /保存しました/, '届いたと言い切らない');
 });
 
 test('伏せた重い行（◆）は、書き出しの counts と画面の頭の数で重い側（印の無い ◆ の前提）に数え、確かめていない軽い行に数えない', () => {
@@ -234,7 +277,7 @@ test('画面の文字に中の値（ask・free・unknown・rec・start）が単�
       else if (!['svg', 'script', 'template'].includes(child.tagName) && child.getAttribute('id') !== 'export-json') collect(child);
     }
   };
-  for (const id of ['status', 'nav', 's-intro', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out']) {
+  for (const id of ['status', 'nav', 's-intro', 's-refs', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out']) {
     // 節を順に開いて、その時の文字を集める（書き出す頁は開いた時に作る）。
     collect(screen.document.getElementById(id));
   }
@@ -454,7 +497,7 @@ test('伏せた行の文は、回答用紙の md と、まだ承認できない�
 });
 
 // board の回答の頁のように、見立てを埋めないデータと、呼ばれた順を記録する出す側で共有の JS を動かす。
-function openBoardLike(person) {
+function openBoardLike(person, globals = {}) {
   const board = renderAnswerPageData(SOURCES, { tier: 3, person });
   const calls = { reveal: [], save: [] };
   const dom = runAnswerScript({
@@ -467,6 +510,7 @@ function openBoardLike(person) {
       saveNote: 'board が受けて取り込みます。',
       save: (json, name, report) => { calls.save.push({ json, name }); report('　送りました。'); },
     }),
+    globals,
   });
   const { document, find, findAll, byText } = dom;
   const nav = document.getElementById('nav');
@@ -553,4 +597,90 @@ test('回答の画面の止め: 準備中の頁のデータでは、共有の画
   assert.equal(findAll(document.getElementById('nav'), node => node.tagName === 'button').length, 0, '節の移りのボタンを作らない');
   for (const id of ['s-qs', 's-ai', 's-out']) assert.equal(document.getElementById(id).textContent, '', `${id} は空`);
   assert.deepEqual(saved, []);
+});
+
+// ---- 図で全体を見る（答えなくてよい） ----
+
+test('図で全体を見る: 上の段に節があり、絵が 0 枚の人にも業務の今とこれから・画面の移り変わりの図が出る。書き込みの欄は無く、書き出しの「確かめていない」と絵の数に入らない', () => {
+  const screen = open('IT');
+  assert.deepEqual(screen.data.figs, [], '材料の IT は、絵で確かめる絵が 0 枚');
+  const shown = screen.data.refs;
+  assert.ok(shown.length >= 3);
+  const before = screen.exported();
+  screen.go('図で全体を見る');
+  const section = screen.document.getElementById('s-refs');
+  assert.ok(section.classList.contains('on'), '節が開く');
+  assert.match(section.textContent, /図で全体を見る（答えなくてよい）/);
+  assert.match(section.textContent, /AI の案で、見ても承認にはなりません。ここは答えなくて構いません。/);
+  const drawn = screen.dom.findAll(section, node => node.tagName === 'svg').map(node => node.getAttribute('data-source'));
+  assert.deepEqual(drawn, shown.map(figure => `fig-${figure.n}`), '参考の図を、頁の中の絵から順に出す');
+  for (const title of ['今とこれから', '画面の移り変わり']) assert.ok(screen.dom.byText(section, 'h3', title), `${title} の図の題がある`);
+  assert.equal(screen.dom.findAll(section, node => ['textarea', 'input', 'button'].includes(node.tagName)).length, 0, '答える部品を置かない');
+  // 書き出しは変わらない（絵の行も、確かめていないの一覧も増えない）。
+  const after = screen.exported();
+  assert.deepEqual(after, before);
+  assert.ok(!after.items.some(item => item.startsWith('絵 ')), '参考の図は「書き込みなし = 確かめていない」に数えない');
+  assert.doesNotMatch(after.text, /今とこれから|画面の移り変わり/);
+});
+
+test('図で全体を見る: まだ伏せている行の文を写したセルのある図も絵として出し、節の冒頭に、替えた所と見られる時（「答えてほしいこと」に答えて AI が取り込んだ後の画面）を言う 1 文を出す（画面の文字に伏せた文が出ない）。替えた所が無い頁には出さない', () => {
+  // 今とこれからの表の関連の列を外し（絵がどのまとまりにも結ばない）、経理に伏せている行の名前をセルに書いた材料。
+  const replaceOnce = (sources, path, from, to) => sources.map(source => {
+    if (source.path !== path) return source;
+    assert.equal(source.text.split(from).length - 1, 1, `${path} に「${from}」がちょうど 1 か所ある`);
+    return { path, text: source.text.replace(from, to) };
+  });
+  const unlinked = replaceOnce(SOURCES, '20-業務フロー.md', '| 業務 | 今（Excel と電話） | これから | 関連 | 未決 |', '| 業務 | 今（Excel と電話） | これから | 理由 | 未決 |');
+  const hiddenId = JSON.parse(renderRequirementViews(unlinked, { tier: 3 }).get('作った記録.json')).answerSheets.find(sheet => sheet.answerer === '経理').hidden[0];
+  assert.ok(hiddenId, '経理に伏せた行がある');
+  // 伏せた行の名前（正本の定義の行の先頭の列）。
+  const text = SOURCES.flatMap(source => source.text.split('\n')).find(line => line.startsWith('| ') && line.includes(`| ${hiddenId} |`)).split('|')[1].trim();
+  assert.ok([...text].length >= 6, `伏せた行の名前: ${text}`);
+  const views = renderRequirementViews(replaceOnce(unlinked, '20-業務フロー.md', '管理者が Excel の商品表を直す（仮定）', text), { tier: 3 });
+  const page = views.get('回答-経理.html');
+  const data = pageData(page);
+  const entry = data.refs.find(figure => figure.name === '業務-今とこれから.svg');
+  assert.ok(Number.isInteger(entry.n) && !Object.hasOwn(entry, 'withheld'), '図ごと隠さない');
+  const dom = runAnswerPage(page);
+  dom.byText(dom.document.getElementById('nav'), 'button', '図で全体を見る').click();
+  const section = dom.document.getElementById('s-refs');
+  const card = dom.findAll(section, node => node.tagName === 'div' && node.classList.contains('card')).find(node => node.textContent.includes('今とこれから'));
+  assert.ok(card, '図のカードがある');
+  assert.equal(data.refsNote, '「（答えの後に出ます）」の所は、「答えてほしいこと」に答えて AI が取り込んだ後の画面で見られます');
+  assert.ok(section.textContent.includes(data.refsNote), '節の冒頭に 1 文が出る');
+  assert.ok(section.textContent.indexOf(data.refsNote) < section.textContent.indexOf('今とこれから'), '図より前に出る');
+  assert.ok(dom.byText(dom.document.getElementById('nav'), 'button', '答えてほしいこと'), '文が言う節が上の段にある');
+  assert.ok(!card.textContent.includes('上の問い'), '問いは「上」に無い');
+  assert.equal(dom.findAll(card, node => node.tagName === 'svg').length, 1, '絵は出す');
+  assert.ok(new RegExp(`<template id="fig-${entry.n}">[\\s\\S]*?（答えの後に出ます）[\\s\\S]*?</template>`).test(page), 'セルの文だけが替わった絵');
+  assert.equal(dom.findAll(section, node => node.tagName === 'svg').length, data.refs.length, '参考の図は全部、絵として出る');
+  assert.ok(!page.replace(/<script id="data" type="application\/json">[\s\S]*?<\/script>/, '').includes(text), '頁の本文と絵に伏せた文が出ない');
+  assert.ok(!section.textContent.includes(text), '節の文字に伏せた文が出ない');
+});
+
+test('はじめにの最初のボタン: 自分が確かめる絵が 0 枚で全体の図がある人は「全体の図から始める」で「図で全体を見る」に着く。空の「絵で確かめる」には、絵が無い事と全体の図の場所を書き、「2 枚を並べて比べる」は絵が 2 枚以上の時だけ出す', () => {
+  // 絵 0 枚・参考の図あり（保存してある実物の組は、答える人の全員がこの形）。
+  const none = open('IT');
+  assert.deepEqual(none.data.figs, []);
+  assert.ok(none.data.refs.some(figure => Number.isInteger(figure.n)));
+  const intro = none.document.getElementById('s-intro');
+  assert.equal(none.dom.byText(intro, 'button', '絵から始める'), null, '空の節へ行くボタンは出さない');
+  none.dom.byText(intro, 'button', '全体の図から始める').click();
+  const refs = none.document.getElementById('s-refs');
+  assert.ok(refs.classList.contains('on'), '最初のボタンで「図で全体を見る」が開く');
+  assert.ok(none.dom.findAll(refs, node => node.tagName === 'svg').length >= 1, '着いた節に図がある');
+  assert.ok(!none.document.getElementById('s-figs').classList.contains('on'));
+  const empty = none.document.getElementById('s-figs');
+  assert.ok(empty.textContent.includes('あなたが主に確かめる絵はありません。全体の図は「図で全体を見る」にあります。'), empty.textContent);
+  assert.equal(none.dom.findAll(empty, node => node.tagName === 'details').length, 0, '絵が 0 枚なら「2 枚を並べて比べる」を出さない');
+  // 絵が 2 枚以上の人は今までどおり。
+  const some = open('倉庫担当');
+  assert.ok(some.data.figs.length >= 2);
+  const first = some.document.getElementById('s-intro');
+  assert.equal(some.dom.byText(first, 'button', '全体の図から始める'), null);
+  some.dom.byText(first, 'button', '絵から始める').click();
+  const figs = some.document.getElementById('s-figs');
+  assert.ok(figs.classList.contains('on'));
+  assert.equal(some.dom.findAll(figs, node => node.tagName === 'details').length, 1);
+  assert.ok(!figs.textContent.includes('あなたが主に確かめる絵はありません'));
 });

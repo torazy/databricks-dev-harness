@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { allocateIds, REQUIREMENTS_DIRECTORY } from './product-documents.mjs';
 import { ANSWER_IMPORT_RECORD_NAME, checkAnswerImports, screenAnswerLookup } from './requirements-checks.mjs';
 import { parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
-import { HEAVY_NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
+import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
 import { atomicWrite, exists, pathInside } from './shared.mjs';
 
 export const INTAKE_ANSWERER = '依頼した人';
@@ -126,6 +126,20 @@ export async function writeIntakeIssues(root, manifest, humanQuestions, brief = 
     const row = new RegExp(`^(\\| [^|\\n]* \\| [^|\\n]* \\| ${entry.aspect.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\|(?:[^|\\n]*\\|){4})[^|\\n]*\\|[ \\t]*$`, 'm');
     overall = overall.replace(row, (_, head) => `${head} ${ids[index]} |`);
   });
+  // 雛形のままの観点の行（決めること・ID の列が「未確定」）にだけ、番号・答える人・出どころ・状態を置く。
+  // 軽い観点は値を「未確定」のまま残す（AI が値を書くまで non-functional-aspect-uncovered が止める）。重い観点は値を空にして未決にする。
+  // AI や人が既に書いた行（ID の列が「未確定」でない行）は変えない。
+  const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const templateAspectRow = aspect => new RegExp(`^\\| 未確定 \\| 未確定 \\| ${escaped(aspect)} \\|(?:[^|\\n]*\\|){4}([^|\\n]*)\\|[ \\t]*$`, 'm');
+  const left = NON_FUNCTIONAL_ASPECTS.filter(aspect => templateAspectRow(aspect).test(overall));
+  if (left.length) {
+    const { NF: nfIds } = await allocateIds(root, { NF: left.length });
+    left.forEach((aspect, index) => {
+      overall = overall.replace(templateAspectRow(aspect), (_, issue) => (HEAVY_NON_FUNCTIONAL_ASPECTS.includes(aspect) && /^ISS-\d+$/.test(issue.trim())
+        ? `| ${aspect} | ${nfIds[index]} | ${aspect} |  | ${INTAKE_ANSWERER} | AI の提案 | 未決 | ${issue.trim()} |`
+        : `| ${aspect} | ${nfIds[index]} | ${aspect} | 未確定 | ${INTAKE_ANSWERER} | AI の提案 | 提案 | — |`));
+    });
+  }
   await atomicWrite(overallPath, overall);
   const map = {};
   plan.forEach((entry, index) => { if (entry.question) (map[entry.question] ??= []).push(ids[index]); });

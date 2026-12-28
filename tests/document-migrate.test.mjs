@@ -343,7 +343,8 @@ test('計画: 形 3 の組が無ければ、計画のフォルダーに雛形の
     assert.match(text, new RegExp(`^created: ${NOW.toISOString().replace(/\.\d{3}Z$/, 'Z')}$`, 'm'), `${name}: 作った時刻は計画の時刻`);
   }
   const product = await read(root, `${draft}/00-製品.md`);
-  assert.match(product, /^# 在庫 — 製品$/m, '製品の名前（product.config.json が無ければ移す依頼の題）');
+  // 題は「<製品名> — 目的と範囲」（雛形の題を変えた。見ている中身は今までどおり、製品の名前が題に入ること）。
+  assert.match(product, /^# 在庫 — 目的と範囲$/m, '製品の名前（product.config.json が無ければ移す依頼の題）');
   // 「答える人」の表は、読み取りがまとまりを読める列（材料の書き直し済みの 00-製品 と同じ列）。
   assert.match(product, /## 答える人\n\n\| 呼び名 \| 誰か \| 主に読むまとまり \|\n\|---\|---\|---\|/);
   assert.doesNotMatch(product, /\| 答える範囲 \| 答え方 \|/);

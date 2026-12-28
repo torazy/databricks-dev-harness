@@ -14,6 +14,7 @@ section { display:none; }
 section.on { display:block; }
 .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin:12px 0; }
 .card.heavy { border-left:5px solid var(--heavy); }
+.card.notice { border-left:5px solid var(--warn); background:#fffaeb; }
 .tag { display:inline-block; font-size:12px; border-radius:10px; padding:0 8px; margin-right:6px; }
 .tag.heavy { background:#fee4e2; color:var(--heavy); }
 .tag.id { background:#eef2f7; color:var(--sub); }
@@ -43,3 +44,4 @@ pre.raw { white-space:pre-wrap; font:inherit; font-size:14px; }
 table { border-collapse:collapse; width:100%; }
 td, th { border-bottom:1px solid var(--line); padding:4px 8px; text-align:left; vertical-align:top; font-size:14px; }
 @media (max-width:800px) { .cmp { grid-template-columns:1fr; } .row { grid-template-columns:1fr; } }
+section h2 { font-size:16px; margin:8px 0 0; }

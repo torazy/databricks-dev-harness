@@ -18,6 +18,8 @@ const REASON = {
   cloudDelete: 'クラウドのストレージ（S3・GCS・Azure Blob など）の再帰的な削除やバケット・コンテナーの削除は、戻せないため利用者の判断が必要です。対象・影響・戻し方を説明し、判断を仰いでください。' + NO_BYPASS,
   bundleDestroy: 'Bundleの破棄や、既存のリソースとの紐付けの変更は利用者の判断が必要な操作です。影響と戻し方を説明し、判断を仰いでください。' + NO_BYPASS,
   fullRefresh: 'パイプラインの完全な再処理（full refresh）は、ストリーミングの状態を消してデータを失うことがあるため、利用者の判断が必要です。影響と戻し方を説明し、判断を仰いでください。' + NO_BYPASS,
+  // 止まるのは旗を付けた行だけ。人が打つのは hook が止めていない旗の無い行（CLI の確認に人が答える）なので、NO_BYPASS と食い違わない。
+  deployApproval: '配備の確認を飛ばす旗（--auto-approve・--force・--force-lock）を付けた配備（bundle deploy・apps deploy・pipelines deploy）は、資源の削除・作り直しや権限の取り消し、別の枝・ほかの人の配備の上書きを、人が読まないまま進めるため、利用者の判断が必要です。旗を外した同じ1行を実行してください（旗の無い dev への配備は今までどおり実行できます）。CLI が確認を求めて止まったら（--auto-approve が飛ばす確認）、その出力と databricks bundle plan -t 配備先 --profile プロファイル の結果（何が消え・作り直され・取り消されるか）を利用者に見せてください。消えて困る物が設定に無いだけなら、設定に足してやり直します。それでも進める時は、利用者が自分の対話できる端末で、旗の無い同じ1行を打って CLI の確認に答えます。--force・--force-lock が飛ばすのは問いではなく検査で、旗の無い行は誤りで終わります。その時は原因を直してください: 枝の誤りは Bundle の設定の枝と今の枝を合わせる、workspace 側で書き換えられたという誤りは書き換えられた物を利用者に見せる、ロックの誤りは進行中の配備が終わるのを待ち、誰の配備かを利用者に確かめる。原因を直せない時に旗を付けて進めるかは、利用者が決めて自分で行います（AI は旗を付けた行を実行せず、その写しを利用者に打ってもらうことも頼まない）。' + NO_BYPASS,
   delete: 'Databricks上のリソース（カタログ・スキーマ・テーブル・ボリューム・ファイル・アプリ・ジョブ・パイプライン・シークレットなど）の削除は、戻せないため利用者の判断が必要です。対象・影響・戻し方を説明し、判断を仰いでください。' + NO_BYPASS,
   recursive: 'フォルダーごとの削除（rm -r・Remove-Item -Recurse・rd /s・find -delete など）は、対象と戻し方を確認する別の手順が必要です。依存関係やビルドの出力は削除せず、npm ci やビルドのやり直しなど、作り直すコマンドを使ってください。' + NO_BYPASS,
   permissions: '権限・所有者の変更（grants・permissions・ACL・グループの所属・owner）は、影響の範囲を確認したうえで利用者の判断が必要です。' + NO_BYPASS,
@@ -102,6 +104,12 @@ const pipedSql = command => command.pipedFrom ? [command.pipedFrom.raw, ...comma
 const DATABRICKS_VALUED = /^(?:-t|--target|-p|--profile|--var|-o|--output|--log-level|--log-file|--log-format|--timeout|--json|-e|--environment|--key|--source-code-path|--mode|--host|--warehouse|--warehouse-id|--catalog|--schema|--name|--owner|--file|--path|--job-id|--run-id|--pipeline-id|--project|--branch|--limit|--page-token|--filter)$/i;
 // 読み取りの操作。これより後ろの語は操作の名前ではなく引数とみなす。
 const READ_ACTION = /^(?:list|get|get-[\w-]+|list-[\w-]+|export|export-dir|describe|status|search|show|summary|validate|ls|cat|tail|whoami|version|help|current-user|me|query|tools)$/;
+// 配備の確認を飛ばす旗。Databricks CLI v1.33.0 の原文: cmd/bundle/deploy.go:36-41（--force・--force-lock・--auto-approve）、
+// cmd/apps/deploy_bundle.go:74-79（同じ 3 つ）、cmd/pipelines/deploy.go:32-34（--force-lock・--auto-approve）。
+// --auto-approve は資源の削除・作り直しと grants の取り消しの確認（対話の問い）を飛ばす。--force は Git の枝の検査と workspace 側の変更の検査、
+// --force-lock は配備のロックの検査（ほかの配備が進行中でも割り込む）を飛ばす（この 2 つは問いが無く、旗なしでは誤りで終わる）。3 つとも短い形・環境変数の形は無い。
+// 値つきは bool として読まれる: =false・=0・=f は旗が無いのと同じなので止めない。=true・=1・値が空・読めない値は止める。
+const DEPLOY_SKIP_FLAG = /^--(?:auto-approve|force|force-lock)(?:=(?!(?:0|f|false)$).*)?$/i;
 function databricksContext(command) {
   const { args, env } = command, words = [];
   const separator = args.indexOf('--');
@@ -109,6 +117,21 @@ function databricksContext(command) {
     const token = args[index];
     if (token.startsWith('-')) { if (DATABRICKS_VALUED.test(token)) index += 1; continue; }
     words.push(token.toLowerCase());
+  }
+  // 配備の確認を飛ばす旗の判定だけに使う読み方（scan）。-- で止めない: CLI（pflag）は値を取る旗の直後の語を、-- でも値として読む
+  // （--log-file -- --auto-approve は「ログの先 = --、auto-approve = true」）。配備の動詞は位置の引数を取らないので、-- の後ろも旗として数える。
+  // 値を取る旗の値として読んだ語は含めない（--var --force の --force は値）。
+  // loose[i]: words[i] が、値を取るかどうか分からない旗（= が無く、DATABRICKS_VALUED にも無い。-c abc・--progress-format json・--select x など）の
+  // 直後の語で、その旗の値かもしれない時に true。CLI（cobra の stripFlags）は知らない旗の次の語を値として飛ばして動詞を探す。--debug は真偽の旗。
+  const scan = { words: [], flags: [], loose: [] };
+  for (let index = 0, afterFlag = false; index < args.length; index += 1) {
+    const token = args[index];
+    if (token.startsWith('-')) {
+      scan.flags.push(token);
+      if (DATABRICKS_VALUED.test(token)) { index += 1; afterFlag = false; } else afterFlag = !token.includes('=') && !/^--debug$/i.test(token);
+      continue;
+    }
+    scan.words.push(token.toLowerCase()); scan.loose.push(afterFlag); afterFlag = false;
   }
   // 操作の名前（例: tables delete、account groups patch）。読み取りの操作の後ろは含めない。
   const path = [];
@@ -124,10 +147,22 @@ function databricksContext(command) {
   // 接続先を直接変える環境変数は、どのworkspaceか判定できないものとして扱う。
   const unknownWorkspace = Object.keys(env).some(key => /^DATABRICKS_(?:HOST|TOKEN|CLIENT_ID|CLIENT_SECRET|CONFIG_FILE|ACCOUNT_ID|AUTH_TYPE|AZURE_\w+|GOOGLE_\w+)$|^ARM_(?:CLIENT_ID|CLIENT_SECRET|TENANT_ID)$/i.test(key)) || flagValues(args, null, 'host').length > 0;
   return {
-    words, path, targets, profiles, explicitProfiles, vars, unknownWorkspace,
+    words, scan, path, targets, profiles, explicitProfiles, vars, unknownWorkspace,
     json: unescapeJson(flagValues(args, null, 'json').join('\n')),
     passthrough: separator < 0 ? [] : args.slice(separator + 1),
   };
+}
+// 配備の動詞（bundle|apps|pipelines の次が deploy）かを、語の位置に頼らずに見る。旗の値かもしれない語（scan.loose）は、
+// 値として飛ばす読みと語として数える読みの両方を試し、どちらかで配備になれば配備とみなす（止める側に倒す）。
+// 値でありえない語は飛ばさないので、bundle run deploy（資源の名前が deploy）や bundle run job -- deploy は配備と読まない。
+function scanIsDeploy({ words, loose }) {
+  const walk = (index, stage) => {
+    if (index >= words.length) return false;
+    const hit = stage === 0 ? /^(?:bundle|apps|pipelines)$/.test(words[index]) : words[index] === 'deploy';
+    if (hit && (stage === 1 || walk(index + 1, 1))) return true;
+    return loose[index] && walk(index + 1, stage);
+  };
+  return walk(0, 0);
 }
 function bundleModeAppsDeploy(args) {
   let positional = 0;
@@ -229,6 +264,10 @@ function databricksViolation(command, options = {}) {
   const devOnly = context.targets.length === 1 && context.targets[0].toLowerCase() === 'dev' && !context.profiles.some(prodLike) && !context.vars.some(prodLike) && !context.unknownWorkspace;
   const prodScoped = context.targets.some(prodLike) || context.profiles.some(prodLike) || context.unknownWorkspace;
   if (command.args.some(token => /^--full-refresh/i.test(token)) || /"full_refresh(?:_selection)?"\s*:\s*(?:true|\[\s*")/i.test(context.json)) return REASON.fullRefresh;
+  // 配備の確認を飛ばす旗は、決め事の有無・配備先にかかわらず同じ理由で止める（決め事の分岐より前。旗の値として読んだ語は見ない）。
+  // 動詞と旗は -- で止めない読み方（scan）で見る。-- が値として食べられる形（--log-file -- …）と、
+  // 動詞の前に値つきの旗を書いた形（--progress-format json bundle deploy …、bundle -c abc deploy …）で抜けないため。
+  if (scanIsDeploy(context.scan) && context.scan.flags.some(token => DEPLOY_SKIP_FLAG.test(token))) return REASON.deployApproval;
   const deployAction = deployActionOf(group, action);
   // 決め事がある（または読めない）案件: 役割と規則で判断する。無い案件: 配備先の名前（dev）で判断し、プロファイルの明示も求める。
   if (deployAction && options.platform && options.platform.status !== 'absent') return platformDeployViolation(command, context, deployAction, options.platform);

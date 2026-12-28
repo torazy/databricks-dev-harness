@@ -227,7 +227,32 @@ export async function allocateIds(root, needs, { createRecord = false } = {}) {
 
 // AI が正本に行を足す時の採番（`requirements id --kind 種類 [--count N]`）。依頼の作成と同じロックで直列にし、配った番号を記録に書く。
 // 正本の組（採番の記録）が無い案件では断る（形 2 の案件の ID は依頼の作成が配る）。
-export async function allocateRequirementIds(root, { kind, count = 1 } = {}) {
+export async function allocateRequirementIds(root, { kind, count = 1, kinds } = {}) {
+  // --kinds G=1,BR=2,…: 複数の種類を 1 回で採る。返り値は { ids: { 種類: [番号…] }, record }。
+  let needs = null;
+  if (kinds !== undefined) {
+    if (kind !== undefined) throw new Error('requirements id の --kinds は --kind・--count と一緒に指定できません。');
+    const form = `requirements id の --kinds は「種類=数」をカンマで区切って指定してください（例: --kinds G=1,BR=2,FN=3。種類は ${REQUIREMENT_ID_KINDS.join('・')}、数は 1〜50、同じ種類は 1 回）。`;
+    if (typeof kinds !== 'string' || !kinds.trim()) throw new Error(form);
+    needs = {};
+    for (const part of kinds.split(',')) {
+      const match = /^\s*([A-Z]+)\s*=\s*(\d+)\s*$/.exec(part);
+      if (!match || !REQUIREMENT_ID_KINDS.includes(match[1]) || Object.hasOwn(needs, match[1])) throw new Error(form);
+      const number = Number(match[2]);
+      if (!Number.isSafeInteger(number) || number < 1 || number > 50) throw new Error(form);
+      needs[match[1]] = number;
+    }
+  }
+  if (needs) {
+    const missingSet = async () => {
+      if (!await exists(pathInside(root, ID_RECORD_PATH))) throw new Error(`要件の正本の組（${ID_RECORD_PATH}）がありません。requirements id は形 3 の正本の組がある案件だけで使えます（作るには intake create に --tier 2 か --tier 3 を付けます）。`);
+    };
+    await missingSet();
+    return withWaitingLock(pathInside(root, 'docs/product/intake/.create'), async () => {
+      await missingSet();
+      return { ids: await allocateIds(root, needs), record: ID_RECORD_PATH };
+    }, { label: '依頼の作成' });
+  }
   if (typeof kind !== 'string' || !REQUIREMENT_ID_KINDS.includes(kind)) throw new Error(`requirements id の --kind は ${REQUIREMENT_ID_KINDS.join('・')} のどれか 1 つを指定してください。`);
   const number = typeof count === 'number' ? count : /^\d+$/.test(String(count)) ? Number(count) : NaN;
   if (!Number.isSafeInteger(number) || number < 1 || number > 50) throw new Error('requirements id の --count は 1〜50 の整数にしてください。');

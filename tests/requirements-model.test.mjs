@@ -317,3 +317,31 @@ test('未決の仮の答えの先頭の候補の記号（「C。…」）を、�
   const colon = parseRequirementSet(replaced(sources, '30-未決.md', '| B。発送日。', '| B: 発送日。'));
   assert.deepEqual([issue(colon, 'ISS-04').recommendationLabel, issue(colon, 'ISS-04').recommendation.slice(0, 3)], ['B', '発送日']);
 });
+
+// 雛形の表（画面の移り変わり）を足したので、空欄の印だけの行を図にしない。
+test('空欄の印だけの行（雛形の「未確定」の行・「該当なし（理由）| — | —」の行）は、画面の移り変わり・状態の移り変わり・今とこれからに入れない。ふつうの行は入る。片方だけ空欄の行は、移り変わりの行に数えず screenTransitionsOpen に入る', async () => {
+  const sources = await fixtureSources();
+  const base = parseRequirementSet(sources);
+  assert.ok(base.screenTransitions.length > 0 && base.stateTransitions.length > 0 && base.businessFlow.length > 0, '材料に 3 つの表の行がある');
+  const SCREEN = '| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |\n|---|---|---|---|---|\n';
+  const STATE = '| 元の状態 | 出来事 | 次の状態 | 誰が | 決まり | 未決 |\n|---|---|---|---|---|---|\n';
+  const FLOW = '| 業務 | 今（Excel と電話） | これから | 関連 | 未決 |\n|---|---|---|---|---|\n';
+  let changed = replaced(sources, '21-機能と画面.md', SCREEN, `${SCREEN}| 未確定 | 未確定 | 未確定 | 未確定 | 未確定 |\n| 該当なし（画面が無い） | — | — | — | — |\n`);
+  changed = replaced(changed, '10-注文の受付.md', STATE, `${STATE}| 未確定 | 未確定 | 未確定 | 未確定 | 未確定 | 未確定 |\n`);
+  changed = replaced(changed, '20-業務フロー.md', FLOW, `${FLOW}| 未確定 | 未確定 | 未確定 | 未確定 | 未確定 |\n| — | 今のやり方 | これからのやり方 | — | — |\n`);
+  const model = parseRequirementSet(changed);
+  assert.deepEqual(model.screenTransitions.map(row => row.action), base.screenTransitions.map(row => row.action), '画面の移り変わりは足す前と同じ行');
+  assert.deepEqual(model.stateTransitions.map(row => row.event), base.stateTransitions.map(row => row.event), '状態の移り変わりは足す前と同じ行');
+  assert.deepEqual(model.businessFlow.map(row => row.task), base.businessFlow.map(row => row.task), '今とこれからは足す前と同じ行');
+  // 表はあるので、表が無い知らせは出ない。
+  assert.ok(!model.warnings.some(warning => warning.code === 'screen-transitions-missing'));
+  // 片方だけが空欄の印の行は、書きかけとして落とさないが、移り変わりの行には数えない（screenTransitionsOpen に入る。点検が知らせる）。
+  const half = parseRequirementSet(replaced(sources, '21-機能と画面.md', SCREEN, `${SCREEN}| 月を選ぶ | UI-06 | — | — | — |\n`));
+  assert.equal(half.screenTransitions.length, base.screenTransitions.length);
+  assert.deepEqual(half.screenTransitionsOpen.map(row => [row.action, row.from, row.to, row.openSide]), [['月を選ぶ', 'UI-06', '—', 'to']]);
+  assert.deepEqual(base.screenTransitionsOpen, []);
+  // 表の行が雛形の行だけの時は、移り変わりは 0 行（図を作らない）。
+  const only = sources.map(source => (source.path === '21-機能と画面.md'
+    ? { path: source.path, text: source.text.replace(/(\| 操作 \| 元の画面 \| 行き先の画面 \| 条件 \| 未決 \|\n\|---\|---\|---\|---\|---\|\n)(?:\|[^\n]*\n)+/, '$1| 未確定 | 未確定 | 未確定 | 未確定 | 未確定 |\n') } : source));
+  assert.deepEqual(parseRequirementSet(only).screenTransitions, []);
+});

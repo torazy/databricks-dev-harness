@@ -2073,3 +2073,76 @@ test("cmd の読み直し AC-07: 環境に _VOLTA_TOOL_RECURSION がある hook 
     }
   }
 });
+
+// ---- 配備の確認を飛ばす旗（--auto-approve・--force・--force-lock）: 最終の判定（policyDecision）で、対話でも無人でも deny ----
+test("配備の確認を飛ばす旗を付けた配備は、Claude Code と Copilot の入力・案件と案件でない場・対話と無人（loop・drive）のどれでも deny になり、旗の無い dev への配備は対話と loop で今のとおり何も出さない", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  const talk = { HARNESS_LOOP_ID: "", HARNESS_SESSION_ID: "", HARNESS_DRIVE_ID: "", HARNESS_DRIVE_TASK: "" };
+  const inputsOf = (root, command) => [
+    ["claude Bash", { tool_name: "Bash", tool_input: { command }, cwd: root }],
+    ["claude PowerShell", { tool_name: "PowerShell", tool_input: { command }, cwd: root }],
+    ["copilot bash", { toolName: "bash", toolArgs: { command }, cwd: root }],
+    ["copilot powershell（文字列の引数）", { toolName: "powershell", toolArgs: JSON.stringify({ command }), cwd: root }],
+    ["シェルの分からない端末", { tool_name: "run_in_terminal", tool_input: { command }, cwd: root }],
+  ];
+  const flagged = [
+    "databricks bundle deploy -t dev --profile DEV --auto-approve", "databricks bundle deploy -t dev --profile DEV --force", "databricks bundle deploy -t dev --profile DEV --force-lock",
+    "databricks bundle deploy -t dev --profile DEV --auto-approve=true", "databricks apps deploy -t dev --profile DEV --auto-approve", "databricks pipelines deploy -t dev --profile DEV --auto-approve",
+    "mywrap databricks bundle deploy -t dev --profile DEV --auto-approve",
+    // 値を取る旗の値に -- を書いた形（CLI は -- を値として読み、後ろの旗は効く）。
+    "databricks bundle deploy -t dev --profile DEV --log-file -- --auto-approve", "databricks pipelines deploy -t dev --profile DEV --log-file -- --auto-approve",
+    // 動詞の前に、値を取る旗の一覧に無い値つきの旗を空白区切りで書いた形（CLI は次の語を値として飛ばして配備の動詞に届く）。
+    "databricks --progress-format json bundle deploy -t dev --profile DEV --auto-approve", "databricks bundle --progress-format json deploy -t dev --profile DEV --force",
+    "databricks -c abc bundle deploy -t dev --profile DEV --force", "databricks bundle -c abc deploy -t dev --profile DEV --auto-approve",
+    "databricks --cluster-id abc bundle deploy -t dev --profile DEV --force-lock", "databricks bundle --select jobs.etl deploy -t dev --profile DEV --auto-approve",
+    "databricks --plan plan.json bundle deploy -t dev --profile DEV --auto-approve",
+  ];
+  for (const [place, root] of [["案件でない場", plain], ["案件", product]]) {
+    for (const command of flagged) {
+      for (const [label, input] of inputsOf(root, command)) {
+        for (const [mode, env] of [["対話", talk], ["loop", { ...talk, ...LOOP }], ["drive", { ...talk, ...DRIVE }]]) {
+          const decision = await policyDecision(root, input, { env });
+          assert.equal(decision.action, "deny", `${place} ${label} ${mode}: ${command}`);
+          // 対話と loop は新しい理由。drive は databricks ごとの無人の deny（今のまま）。
+          if (mode !== "drive") assert.match(decision.reason, /配備の確認を飛ばす旗/, `${place} ${label} ${mode}: ${command}`);
+        }
+      }
+    }
+    // 旗の無い dev への配備は、対話と loop で今のとおり（何も出さない）。
+    for (const command of ["databricks bundle deploy -t dev --profile DEV", "databricks apps deploy -t dev --profile DEV"]) {
+      for (const [label, input] of inputsOf(root, command)) {
+        for (const [mode, env] of [["対話", talk], ["loop", { ...talk, ...LOOP }]]) {
+          assert.equal((await policyDecision(root, input, { env })).action, "none", `${place} ${label} ${mode}: ${command}`);
+        }
+      }
+    }
+    // 文字列の中の旗は、対話で何も出さない。
+    for (const command of ["git commit -m \"hook: databricks bundle deploy --auto-approve と --force を止める\"", "grep -rn \"bundle deploy --auto-approve\" vendor"]) {
+      assert.equal((await policyDecision(root, { tool_name: "Bash", tool_input: { command }, cwd: root }, { env: talk })).action, "none", `${place}: ${command}`);
+    }
+  }
+  // 基盤の決め事（platform.config.json）と配備前の確認の合格の記録がある案件でも、hook 全体（同じ process の policyDecision と、子で起こす hook）で deny。
+  const ruled = await platformProject(t);
+  const ruledEnv = { DATABRICKS_CONFIG_PROFILE: "", DATABRICKS_HOST: "" };
+  for (const command of ["databricks bundle deploy -t dev --profile DEV --auto-approve", "databricks bundle deploy -t dev --profile DEV --force", "databricks bundle deploy -t dev --profile DEV --force-lock",
+    "databricks --progress-format json bundle deploy -t dev --profile DEV --auto-approve", "databricks bundle -c abc deploy -t dev --profile DEV --force"]) {
+    for (const [label, input] of inputsOf(ruled, command)) {
+      for (const [mode, env] of [["対話", talk], ["loop", { ...talk, ...LOOP }]]) {
+        const decision = await policyDecision(ruled, input, { env: { ...env, ...ruledEnv } });
+        assert.equal(decision.action, "deny", `決め事のある案件 ${label} ${mode}: ${command}`);
+        assert.match(decision.reason, /配備の確認を飛ばす旗/, `決め事のある案件 ${label} ${mode}: ${command}`);
+        assert.doesNotMatch(decision.reason, /決め事/, `決め事のある案件 ${label} ${mode}: ${command}`);
+      }
+    }
+  }
+  for (const [provider, shell] of [["claude", "bash"], ["copilot", "powershell"]]) {
+    for (const command of ["databricks bundle deploy -t dev --profile DEV --auto-approve", "databricks --progress-format json bundle deploy -t dev --profile DEV --force"]) {
+      const denied = invoke(ruled, provider, shellPayload(provider, shell, command, { cwd: ruled }), ruledEnv);
+      assertDenied(denied, `決め事のある案件（子の hook）${provider}: ${command}`);
+      assert.match(reasonOf(denied), /配備の確認を飛ばす旗/, `${provider}: ${command}`);
+    }
+    // 旗の無い dev への配備は、決め事のある案件でも今のとおり通る。
+    assertNothing(invoke(ruled, provider, shellPayload(provider, shell, "databricks bundle deploy -t dev --profile DEV", { cwd: ruled }), ruledEnv), provider, `決め事のある案件の旗の無い配備 ${provider}`);
+  }
+});

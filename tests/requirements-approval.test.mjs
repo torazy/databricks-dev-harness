@@ -21,7 +21,7 @@ import {
 import { REQUIREMENTS_SET_FILES } from '../tools/lib/product-documents.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
 import { readRequirementAcceptance } from '../tools/lib/requirement-acceptance.mjs';
-import { NON_FUNCTIONAL_ASPECTS, rowWeight, unitsOf } from '../tools/lib/requirements-weight.mjs';
+import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, rowWeight, unitsOf } from '../tools/lib/requirements-weight.mjs';
 import { addIntakeQuestion, createIntake, undecidedAnswers } from '../tools/lib/intake.mjs';
 import { runVerdictCommand, frozenVerdictArtifacts } from '../tools/lib/verdict.mjs';
 import { approveViaBoard } from './helpers/approval-route.mjs';
@@ -1102,15 +1102,18 @@ test('雛形のまま（AC-07）: intake create --tier 2 の直後は承認で�
   const status = await requirementApprovalStatus(root, m.artifacts.requirementPath);
   assert.equal(status.canApprove, false);
   assert.ok(status.templateRows.length > 0, '雛形の行の残りを数える');
-  assert.deepEqual(status.uncoveredAspects.map(row => row.id), [...NON_FUNCTIONAL_ASPECTS], '12 の観点を全部数える');
+  // 展開が重い 6 観点の行に番号と未決の ID を置くので、覆っていない観点は軽い 6 つになった（重い 6 つは、道具が立てた承認を止める未決が今までどおり止める）。
+  assert.deepEqual(status.uncoveredAspects.map(row => row.id), NON_FUNCTIONAL_ASPECTS.filter(aspect => !HEAVY_NON_FUNCTIONAL_ASPECTS.includes(aspect)), '値の無い軽い 6 観点を数える');
+  assert.ok(status.stopping.length >= HEAVY_NON_FUNCTIONAL_ASPECTS.length, `重い 6 観点の未決は承認を止める物に残る（${status.stopping.length} 件）`);
   assert.ok(status.reasons.some(reason => /雛形の「未確定」のままの行・節 \d+ 件/.test(reason)));
-  assert.ok(status.reasons.some(reason => reason.startsWith('覆っていない非機能の観点 12 件')));
+  assert.ok(status.reasons.some(reason => reason.startsWith('覆っていない非機能の観点 6 件')));
   const views = join(root, 'docs/product/requirements/表示');
   const sheet = await readFile(join(views, '承認の1枚-在庫.md'), 'utf8');
   assert.ok(!sheet.includes('承認できます。') && sheet.includes('まだ承認できません。'));
-  assert.match(sheet, /覆っていない非機能の観点: 12 件/);
+  assert.match(sheet, /覆っていない非機能の観点: 6 件/);
   await assert.rejects(readFile(join(views, '回答-未確定.html')), { code: 'ENOENT' }, '答える人「未確定」の回答の画面は作らない');
-  await assert.rejects(approve(root, m), /覆っていない非機能の観点 12 件/);
+  // 覆っていない観点は軽い 6 つ。重い 6 つは、承認を止める未決と印の無い重い前提として同じ断りの文に出る（止めは残る）。
+  await assert.rejects(approve(root, m), /承認を止める未決 \d+ 件（[^）]*）。印の無い重い前提 6 件（NF-07、NF-08、NF-09、NF-10、NF-11、NF-12）。[^\n]*覆っていない非機能の観点 6 件/);
   // 雛形を埋めると、この止めは外れる（ほかの止めは無い組）。
   await fillRequirementTemplate(root);
   const filled = await requirementApprovalStatus(root, m.artifacts.requirementPath);
@@ -1359,8 +1362,13 @@ test('intake approve（段 2）: 受領証の artifactHashes に、まとまり�
 
 const FUNCTIONS = 'docs/product/requirements/21-機能と画面.md';
 // 共有の正本の機能と画面に、在庫の要求（REQ-01）に結ぶ機能 FN-01 と、その画面 UI-01 を書く。
-const writeFunctions = root => writeFile(join(root, FUNCTIONS),
-  `${front('機能と画面')}# 機能と画面\n\n## 機能\n\n| 機能 | ID | 要求 | 出どころ | 状態 |\n|---|---|---|---|---|\n| 在庫の引き当て | FN-01 | REQ-01 | 依頼 | 合意 |\n\n## 画面\n\n| 画面 | ID | 機能 | 誰が使う | 状態 |\n|---|---|---|---|---|\n| 注文の入力 | UI-01 | FN-01 | 受注担当 | 合意 |\n`);
+// 画面の行があるので、画面の移り変わりの表（入口の 1 行）も書く（画面があるのに移り変わりの行が 0 のまとまりは承認できない）。
+// 画面の表は文書の最後に置いたままにする（addScreen が最後の表に画面の行を足す）。
+// 承認の 1 枚に画面の移り変わりの絵が足されるので、表示も作り直す（古い承認の 1 枚のままでは intake approve が断る）。
+const writeFunctions = async root => { await writeFile(join(root, FUNCTIONS),
+  `${front('機能と画面')}# 機能と画面\n\n## 機能\n\n| 機能 | ID | 要求 | 出どころ | 状態 |\n|---|---|---|---|---|\n| 在庫の引き当て | FN-01 | REQ-01 | 依頼 | 合意 |\n\n## 画面の移り変わり\n\n| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |\n|---|---|---|---|---|\n| アプリを開く | （はじめ） | UI-01 | — | — |\n\n## 画面\n\n| 画面 | ID | 機能 | 誰が使う | 状態 |\n|---|---|---|---|---|\n| 注文の入力 | UI-01 | FN-01 | 受注担当 | 合意 |\n`);
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+};
 // まとまり（題）に結ぶ要求の文書（要求/REQ-NN-<題>.md の front matter の まとまり が題の物）の { path, id }。無ければ null。
 async function requirementDocumentOf(root, unit) {
   const directory = join(root, 'docs/product/requirements/要求');
@@ -2063,4 +2071,115 @@ test('承認した範囲の確かめ（AC-08）: まとまりの文書の行の�
   const stale = (await verdict(root, 'status', '--session', session)).report;
   assert.match(stale.reason, /intake approve --id <依頼の ID>/);
   assert.doesNotMatch(stale.reason, /--gate requirement-scope/);
+});
+
+// ---- 画面があるのに画面の移り変わりの行が 0 のまとまりは承認できない（回答の画面は止めない） ----
+
+// 合成の 21: 機能 FN-01（在庫の要求 REQ-01 に結ぶ）と、その下の表（画面・帳票）と、画面の移り変わりの表。
+// transitions が null なら表ごと無い。rows は画面の表の行、reports は帳票の表の行。
+function functionsDoc({ transitions = null, rows = ['| 注文の入力 | UI-01 | FN-01 | 合意 | — |'], reports = [] } = {}) {
+  const table = (title, header, body) => (body.length ? `\n## ${title}\n\n${header}\n${body.join('\n')}\n` : '');
+  return `${front('機能と画面')}# 機能と画面\n\n## 機能\n\n| 機能 | 機能ID | 要求 | 状態 | 未決 |\n|---|---|---|---|---|\n| 在庫の引き当て | FN-01 | REQ-01 | 合意 | — |\n`
+    + table('画面', '| 画面 | 画面ID | 機能 | 状態 | 未決 |\n|---|---|---|---|---|', rows)
+    + table('帳票・出力', '| 帳票・出力 | 帳票ID | 機能 | 状態 | 未決 |\n|---|---|---|---|---|', reports)
+    + (transitions === null ? '' : `\n## 画面の移り変わり\n\n| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |\n|---|---|---|---|---|\n${transitions.map(row => `${row}\n`).join('')}`);
+}
+const withFunctions = options => ({ ...baseFiles(), '21-機能と画面.md': functionsDoc(options) });
+const ENTRY_ROW = '| アプリを開く | （はじめ） | UI-01 | — | — |';
+
+test('承認の止め（画面の移り変わり）: 画面の行があるまとまりは、移り変わりの行が 0 の間は承認できない（表が無い・見出しだけ・該当なしの行だけ）。行が 1 つあれば外れる', () => {
+  for (const [label, transitions] of [['表が無い', null], ['見出しだけ', []], ['該当なしの行だけ', ['| 該当なし（理由） | — | — | — | — |']]]) {
+    const stock = blockersOf(withFunctions({ transitions }), '在庫');
+    assert.deepEqual(ids(stock.screenTransitionsMissing), ['UI-01'], label);
+    assert.equal(stock.canApprove, false, label);
+    assert.match(stock.screenTransitionsMissing[0].detail, /画面の移り変わりの表に行が無い/);
+    // ほかの止めは増やさない（雛形の残り・回答の画面の止めに入れない）。
+    assert.deepEqual([stock.templateRows, stock.stopping, stock.unmarkedHeavy], [[], [], []], label);
+    // 画面が結ばないまとまり（出荷）は止めない。
+    const ship = blockersOf(withFunctions({ transitions }), '出荷');
+    assert.deepEqual([ship.screenTransitionsMissing, ship.canApprove], [[], true], label);
+  }
+  const written = blockersOf(withFunctions({ transitions: [ENTRY_ROW] }), '在庫');
+  assert.deepEqual([written.screenTransitionsMissing, written.canApprove], [[], true], '入口の 1 行で外れる（画面が 1 つでも書ける）');
+  // 21 が無い組（材料の初め）は今までどおり承認できる。
+  assert.deepEqual([blockersOf(baseFiles()).screenTransitionsMissing, blockersOf(baseFiles()).canApprove], [[], true]);
+});
+
+test('承認の止め（画面の移り変わり）: 帳票だけの組と、不採用の画面だけの組は止めない。どのまとまりにも結ばない画面は全部のまとまりで数える', () => {
+  const reportsOnly = withFunctions({ rows: [], reports: ['| 月次の一覧 | RP-01 | FN-01 | 合意 | — |'] });
+  for (const unit of ['在庫', '出荷']) assert.deepEqual([blockersOf(reportsOnly, unit).screenTransitionsMissing, blockersOf(reportsOnly, unit).canApprove], [[], true], `帳票だけ・${unit}`);
+  const closed = withFunctions({ rows: ['| 注文の入力 | UI-01 | FN-01 | 不採用 | — |'] });
+  assert.deepEqual([blockersOf(closed, '在庫').screenTransitionsMissing, blockersOf(closed, '在庫').canApprove], [[], true], '不採用の画面は数えない');
+  const unlinked = withFunctions({ rows: ['| 共通のメニュー | UI-02 | — | 合意 | — |'] });
+  for (const unit of ['在庫', '出荷']) assert.deepEqual(ids(blockersOf(unlinked, unit).screenTransitionsMissing), ['UI-02'], `結ばない画面・${unit}`);
+});
+
+test('承認の止め（画面の移り変わり）: 承認の 1 枚は「まだ承認できません」と件数・画面の ID・人が AI に伝える文を出す。回答の画面は準備中にならない', () => {
+  const missing = renderRequirementViews(sourcesOf(withFunctions({ transitions: null })), { tier: 2 });
+  const stock = missing.get('承認の1枚-在庫.md');
+  assert.match(stock, /^まだ承認できません。$/m);
+  assert.match(stock, /^- 画面の移り変わりの表に行が無い: 画面 1 件（UI-01）（AI が 21-機能と画面 に書くまで、承認できません。次の手: AI に「21-機能と画面 に画面の移り変わりの表を書いて、表示を作り直してください」と伝える）$/m);
+  assert.match(missing.get('承認の1枚-出荷.md'), /^承認できます。$/m);
+  assert.doesNotMatch(missing.get('承認の1枚-出荷.md'), /画面の移り変わりの表に行が無い/, '止めない まとまり には行を出さない');
+  // 回答の画面は止めない（準備中の頁にしない。止めた問いも無い）。
+  const record = JSON.parse(missing.get('作った記録.json'));
+  assert.ok(record.answerSheets.length > 0);
+  for (const sheet of record.answerSheets) {
+    assert.equal(sheet.held, undefined, `${sheet.answerer} の問いを止めない`);
+    assert.doesNotMatch(missing.get(sheet.sheet), /準備中/);
+    assert.match(missing.get(sheet.page), /<script id="data"/, `${sheet.answerer} の回答の画面は動く頁のまま`);
+  }
+  // 行を書くと、承認の 1 枚は承認できるに変わり、画面の移り変わりの絵が載る。
+  const written = renderRequirementViews(sourcesOf(withFunctions({ transitions: [ENTRY_ROW] })), { tier: 2 });
+  assert.match(written.get('承認の1枚-在庫.md'), /^承認できます。$/m);
+  assert.doesNotMatch(written.get('承認の1枚-在庫.md'), /画面の移り変わりの表に行が無い/);
+  assert.match(written.get('承認の1枚-在庫.md'), /!\[絵 1\. 画面の移り変わり\]\(図\/画面の移り変わり\.svg\)/);
+  assert.ok(written.has('図/画面の移り変わり.svg') && !missing.has('図/画面の移り変わり.svg'));
+});
+
+test('intake approve（画面の移り変わり）: 画面があるのに行が 0 なら断って次の手（表の足し方）を出し、行を書いて表示を作り直すと通る。承認の後に表示だけが古くても承認は古くならない', async t => {
+  const { root, stock } = await twoUnits(t);
+  const dir = join(root, 'docs/product/requirements');
+  await writeFunctions(root);
+  const full = await readFile(join(root, FUNCTIONS), 'utf8');
+  const stripped = full.replace(/\n## 画面の移り変わり\n\n(?:\|[^\n]*\n)+/, '');
+  assert.notEqual(stripped, full, '材料から画面の移り変わりの表を外した');
+  await writeFile(join(root, FUNCTIONS), stripped);
+  const run = await withCli(root);
+  const viewed = run('requirements', 'views', '--tier', '2', '--write');
+  assert.equal(viewed.status, 0, viewed.stderr);
+  // 図が無い（画面の行があるのに移り変わりの図が無い）時の出力: next の先頭に表を書く手。tell に画面の移り変わりは書かない。
+  const out = JSON.parse(viewed.stdout);
+  assert.match(out.next, /^画面の行が 1 件あるのに、画面の移り変わりの図がありません。回答の画面を渡す前に、21-機能と画面 の「画面」の表の後ろに「画面の移り変わり」の表を足す/);
+  assert.match(out.next, /requirements views --tier 2 --write/, '段を入れた文');
+  assert.ok(!String(out.tell ?? '').includes('画面の移り変わり'));
+  const status = await requirementApprovalStatus(root, stock.artifacts.requirementPath);
+  assert.equal(status.canApprove, false);
+  assert.deepEqual(ids(status.screenTransitionsMissing), ['UI-01']);
+  const refusal = await approve(root, stock).then(() => null, error => error.message);
+  assert.match(refusal, /承認を止める物が残っています: 画面の移り変わりの表に行が無い（画面 1 件: UI-01）。/);
+  assert.match(refusal, /次の手: AI が 21-機能と画面 の「画面」の表の後ろに「画面の移り変わり」の表を足す（列は 操作・元の画面・行き先の画面。[\s\S]*入口の行の元の画面は「（はじめ）」にする。/);
+  assert.doesNotMatch(refusal, /次の手: 回答の画面を作り直して/, '理由に合わない次の手は出さない');
+  await assert.rejects(readFile(join(root, 'work/approvals', stock.sessionId, 'product-intent.json')), { code: 'ENOENT' });
+  // 行を書いて表示を作り直すと通る。出力の tell は図の場所（絶対パス）を持つ。
+  await writeFile(join(root, FUNCTIONS), full);
+  const rewritten = JSON.parse(run('requirements', 'views', '--tier', '2', '--write').stdout);
+  assert.match(rewritten.tell, /^図を \d+ 枚作りました（[^）]*画面の移り変わり[^）]*）。/);
+  assert.match(rewritten.tell, /承認にはなりません/);
+  const place = /: (.+\.html)$/m.exec(rewritten.tell.split('\n')[0])?.[1] ?? rewritten.tell.split('\n').find(line => line.startsWith('- '));
+  assert.ok(place && place.includes(join(root, 'docs', 'product', 'requirements', '表示')), `tell の場所は絶対パス: ${rewritten.tell}`);
+  assert.match(rewritten.next, /tell の文を添える/);
+  await approve(root, stock);
+  assert.equal((await approvalScopeStatus(root, stock.sessionId)).state, 'current');
+  // 承認の後に、表示（承認の 1 枚）だけが前の道具の物でも、失敗は表示の違いだけで、承認した範囲の要確認にはならない。作り直すと消える。
+  // （合成の材料が初めから持つ失敗は、表示を古くする前の点検の結果と比べて除く。）
+  const codesOf = result => [...new Set(JSON.parse(result.stdout).errors.map(entry => entry.code))].sort();
+  const before = codesOf(run('requirements', 'check', '--tier', '2'));
+  assert.ok(!before.includes('views-differ') && !before.includes('approval-scope-changed'), before.join(','));
+  const sheetPath = join(dir, '表示/承認の1枚-在庫.md');
+  await writeFile(sheetPath, (await readFile(sheetPath, 'utf8')).replace(/\n## 絵（[\s\S]*?(?=\n## )/, ''));
+  assert.deepEqual(codesOf(run('requirements', 'check', '--tier', '2')), [...before, 'views-differ'].sort(), '増える失敗は表示の違いだけ');
+  assert.equal((await approvalScopeStatus(root, stock.sessionId)).state, 'current');
+  await writeRequirementViews(dir, { tier: 2 });
+  assert.deepEqual(codesOf(run('requirements', 'check', '--tier', '2')), before, '作り直すと、表示の違いが消える');
 });

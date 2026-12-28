@@ -114,6 +114,20 @@ async function readPhase() {
   return { phase: phase?.result?.active ? phase : null, timedOut };
 }
 
+// 最初の応答の型（tools/lib/first-response.mjs）。案件が空で、会話の最初の依頼の時に、依頼の時の文へ型を渡す
+// （振り分けが新しい製品かつ define と読んだ時は文を型に替え、ほかは今の文の後ろに条件つきで足す）。
+// 読み込めない・案件が空かを読めない・上限の時間を過ぎた時は null（何も変えない）。読みは readdir と stat だけ。
+const FIRST_RESPONSE_TIMEOUT_MS = 1500;
+// 戻り値 { module, state } | null と、時間切れかどうか。
+async function readFirstResponse() {
+  let timer, timedOut = false;
+  const loaded = await Promise.race([
+    import("./lib/first-response.mjs").then(async (module) => ({ module, state: await module.firstResponseState(root) })),
+    new Promise((done) => { timer = setTimeout(() => { timedOut = true; done(null); }, FIRST_RESPONSE_TIMEOUT_MS); }),
+  ]).catch(() => null).finally(() => clearTimeout(timer));
+  return { first: loaded, timedOut };
+}
+
 async function stdinJson() {
   let raw = "";
   // UTF-8 として読む（塊の境目で多バイト文字を割らない。塊ごとに文字列にすると 64KB の境目の文字が U+FFFD になる）。
@@ -173,6 +187,8 @@ function assembleContext(head, work, ledger, tail) {
 async function contextMessage() {
   // 案件の工程は作業の状況と並べて読む（上限 PHASE_TIMEOUT_MS。時間切れ・失敗の時は塊を足さない）。
   const phasing = readPhase();
+  // Copilot の控え: 依頼の時の文がモデルに届かない版のため、案件が空の時だけ決まりの文に 1 行足す（ほかの provider と、空でない案件・案件でない根には足さない）。
+  const firsting = provider === "copilot" ? readFirstResponse() : null;
   // additionalContextには上限があるため、状況表示は件数と文字数を絞る。
   const state = await workState(root, { session: options.session || process.env.HARNESS_SESSION_ID, sessionLimit: 5, taskLimit: 5, textLimit: 200, conversation: hookConversation });
   // 判断の台帳（有効な判断）・未整理の候補・compact の後の 1 行。読めない時は足さない（開始を妨げない）。
@@ -188,17 +204,24 @@ async function contextMessage() {
   const { phase, timedOut } = await phasing;
   let phaseBlock = "";
   try { phaseBlock = phase ? phase.module.renderPhaseBlock(phase.result) : ""; } catch { phaseBlock = ""; }
+  let fallback = "", firstTimedOut = false;
+  if (firsting) try {
+    const { first, timedOut: late } = await firsting;
+    firstTimedOut = late;
+    if (first && first.module.projectIsEmpty(first.state)) fallback = first.module.copilotFallbackLine(first.state.materials.length);
+  } catch { fallback = ""; }
   const message = assembleContext([
     "Databricks開発ハーネス:",
     responseLanguage,
-    "- 変更を伴う依頼では AGENTS.md と harness/skills/orchestrate-work/SKILL.md を読み、修正の大きさ（小・中・大）で進め方と確認量を決める。相談・調査だけなら作業記録は不要。ただし会話で決まったこと（判断・人の答え・訂正・やらないこと）は判断の台帳に残す（node tools/harness.mjs decision add）。",
+    "- 変更を伴う依頼では harness/skills/orchestrate-work/SKILL.md を読み（新しく作る依頼で、依頼の時の案内に「最初の応答の型」がある時は型が先。AGENTS.md は文脈にあれば読み直さない）、修正の大きさ（小・中・大）で進め方と確認量を決める。相談・調査だけなら作業記録は不要。ただし会話で決まったこと（判断・人の答え・訂正・やらないこと）は判断の台帳に残す（node tools/harness.mjs decision add）。",
     "- 会話は記憶ではない。まとまった作業は work/sessions/ の作業記録に残す。3件以下の小さな変更の作業ログ（work/log/）は終了時にhookが自動で残すため、記録コマンドは不要（説明を足す時だけ log）。3件を超える変更（シェルでの改名・移動・一括置換も数える）は、開いている作業記録があれば終了前にその作業記録へ session checkpoint で残す（log では済まない）。作業記録が無ければ log でよい。記録や確認のコマンドを利用者に頼まない。編集前の届け出は不要。",
     "- サブエージェントへの依頼文は日本語で書き、報告も日本語で求める。利用者への説明は普段使う言葉で書き、内部用語やhashを判断材料にしない。",
     "- ハーネス自体の設計は docs/harness/、開発中アプリの要件・設計は docs/product/。画面は Databricks Apps と実際の部品で作り、見た目だけ似せたHTMLで承認を取らない（詳細: docs/harness/operations/UI_RUNTIME_FIDELITY.md）。",
+    ...(fallback ? [fallback] : []),
     await platformStatusLine(root).catch(() => "基盤の決め事: 確認できません"),
     ...(phaseBlock ? [phaseBlock] : []),
   ], renderWorkState(state), decisions.ledger, decisions.tail);
-  return { message, phaseTimedOut: timedOut };
+  return { message, phaseTimedOut: timedOut || firstTimedOut };
 }
 // policy（ツールを呼ぶ前）の判定は tools/lib/hook-policy.mjs（関門と今の細かい判定の厳しい方）。ここは結果を JSON で返し、記録の補助を残すだけ。
 
@@ -268,6 +291,8 @@ if (action === "context") {
   await touchHookConversation(root, input, "responding");
   // 案件の工程（上限 PHASE_TIMEOUT_MS。抜き書きと並べて読む）。失敗・時間切れ・例外の時は何も足さない。
   const phasing = readPhase();
+  // 最初の応答の型のための、案件が空かの読み（抜き書き・工程と並べて読む。上限 FIRST_RESPONSE_TIMEOUT_MS）。
+  const firsting = readFirstResponse();
   // 注目する作業記録の抜き書き。上限 2 秒。失敗・時間切れ・例外の時は何も足さない。
   let focusTimer, focusTimedOut = false;
   const focus = await Promise.race([routeFocus(root, { session: options.session || process.env.HARNESS_SESSION_ID, conversation: hookConversation }),
@@ -278,9 +303,9 @@ if (action === "context") {
   // 工程の 1 行（120 字以内）。作業記録の選択に依らないので、進行中の作業記録が 2 件以上でも出る。
   const renderLine = (lineOptions) => { try { return phase ? phase.module.renderPhaseLine(phase.result, lineOptions) : ""; } catch { return ""; } };
   let phaseLine = renderLine({ buildRequest: false });
-  let hint;
+  let hint, selected = null;
   try {
-    const selected = await resolveRoute(root, prompt);
+    selected = await resolveRoute(root, prompt);
     const hinted = selected.reason !== "no-keyword-default";
     hint = !hinted
       ? `作業の入口の手がかりはありません。続きの依頼なら該当する作業記録から再開し、新しい依頼なら ${selected.skill} から始める。`
@@ -306,8 +331,27 @@ if (action === "context") {
     // 配備に関わる依頼では、基盤の決め事の有無を知らせる。
     if (selected.id === "release") hint += `${await platformStatusLine(root).catch(() => "")}。`;
   } catch { hint = "作業の入口を推定できませんでした。harness/router.json と skill を確認してください。"; }
-  const timedOut = focusTimedOut || phaseTimedOut;
-  emitContext("UserPromptSubmit", `${responseLanguage}\n${hint}推定は実行の許可ではありません。続きの依頼なら該当する作業記録と今の段階から再開し、やり直さない。確認は修正の大きさに合わせる。${phaseLine ? "\n" + phaseLine : ""}${focusLine ? "\n" + focusLine : ""}`,
+  let routeMessage = `${responseLanguage}\n${hint}推定は実行の許可ではありません。続きの依頼なら該当する作業記録と今の段階から再開し、やり直さない。確認は修正の大きさに合わせる。${phaseLine ? "\n" + phaseLine : ""}${focusLine ? "\n" + focusLine : ""}`;
+  // 最初の応答の型: 案件が空（依頼の記録・製品の文書・作業記録が 0 件）で、進行中の作業記録の読みが時間内に「無い」と済み、この会話でまだ型を渡していない時。
+  // - 振り分けが新しい製品（newProduct）かつ入口が define と読んだ依頼だけ、入口の推定・関門の案内・終わりの文の代わりに型を置く
+  //   （「define-work で言い直しと問いで止まり」は、型の「skill を読まず」と逆を向くため）。
+  // - ほかの依頼は、上の文を 1 字も変えずに残し、その後ろに前置きの 1 文と型を足す（新しく作る依頼かは AI が意味で決める。配備・レビュー・障害の案内を消さない）。
+  // 明示の intent・作業記録の指定・無人の起動（自律ループ・駆動役）では型も促しも足さない。型を渡した会話の次の依頼で、依頼の記録・製品の文書・作業記録がまだ無ければ、促しの 1 行を後ろへ足す。
+  // 読めない・時間切れ・例外の時は上の文のまま（関門・承認・policy の判定には関わらない）。
+  let firstTimedOut = false;
+  try {
+    const { first, timedOut: late } = await firsting;
+    firstTimedOut = late;
+    if (first) {
+      const blocked = Boolean(options.intent || options.session || process.env.HARNESS_SESSION_ID || process.env.HARNESS_LOOP_ID || process.env.HARNESS_DRIVE_ID);
+      const plan = await first.module.firstResponsePlan(root, input, { prompt, state: first.state, selected, blocked,
+        focusNone: !focusTimedOut && !phaseTimedOut && focus?.kind === "none" && !phase });
+      if (plan.kind === "template") routeMessage = `${responseLanguage}\n${plan.text}`;
+      else if (plan.kind === "append" || plan.kind === "nudge") routeMessage += `\n${plan.text}`;
+    }
+  } catch { /* 型の補助。失敗しても今の文を出す */ }
+  const timedOut = focusTimedOut || phaseTimedOut || firstTimedOut;
+  emitContext("UserPromptSubmit", routeMessage,
     // 時間切れの時は読み取りが残るので、出力を書き終えてから終わる（hook の timeout で出力ごと捨てられないように。書き終えの合図が来なければ 3 秒で終わる）。
     timedOut ? () => process.exit(0) : undefined);
   if (timedOut) setTimeout(() => process.exit(0), 3000).unref();

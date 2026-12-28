@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -11,6 +12,7 @@ import { createIntake } from "../tools/lib/intake.mjs";
 import { approvedRequirementState, APPROVED_STATE_DEADLINE_MS } from "../tools/lib/project-phase.mjs";
 import { applyScaffold, planScaffold } from "../tools/lib/scaffold.mjs";
 import { writeJson, readJson } from "../tools/lib/shared.mjs";
+import { isHarnessSource } from "../tools/lib/project-presence.mjs";
 // 言い方の振り分けの試験の根。resolveRoute は案件（product.config.json のある根）で承認された要件が無いと作る系（build・mock-ui）を
 // 要件定義へ回すので、作業フォルダー（案件の中で回すと案件の根）では呼ばない。開発元と同じく案件の印の無い一時の根に、
 // 振り分けの表と作業の目録だけを置いて呼ぶ。案件の状態による振り分けは、下の productRoot で材料を作って確かめる。
@@ -84,6 +86,76 @@ test("新しい製品を作る言い方は要件定義（define）へ先回り�
   assert.equal((await resolveRoute(wordingRoot, "ハーネスに更新の仕組みを作って")).id, "improve-harness");
   // 明示の intent が勝つ。
   assert.equal((await resolveRoute(wordingRoot, "分析アプリを作りたい", { intent: "build" })).id, "build");
+});
+// newProduct は、理由（reason）とは別に「新しい製品を作る言い方に当たったか」を返す（hook の「最初の応答の型」が使う）。
+// 依頼の例の 1 行だけなら new-product。「まず要件…」を続けた形は discussion-first だが、newProduct は true。
+test("resolveRoute は newProduct を返す。理由が discussion-first・明示の intent の時も、言い方が当たれば true。振り分けは変わらない", async () => {
+  const readme = await resolveRoute(wordingRoot, "売上訂正を登録でき、部門別の推移を分析できるアプリを作って。");
+  assert.deepEqual([readme.id, readme.reason, readme.newProduct], ["define", "new-product", true]);
+  const discussion = await resolveRoute(wordingRoot, "売上訂正を登録でき、部門別の推移を分析できるアプリを作って。まず要件と画面モックを作成し、私が承認したら実装まで進めて。");
+  assert.deepEqual([discussion.id, discussion.reason, discussion.newProduct], ["define", "discussion-first", true]);
+  const explicit = await resolveRoute(wordingRoot, "売上分析のアプリを作りたい", { intent: "build" });
+  assert.deepEqual([explicit.id, explicit.reason, explicit.newProduct], ["build", "explicit-intent", true]);
+  for (const prompt of ["売上表の列幅を広げて", "アプリを直して", "続きをお願いします", "ハーネスの集計ツールを開発したい", "売上を見える化したい"]) {
+    assert.equal((await resolveRoute(wordingRoot, prompt)).newProduct, false, prompt);
+  }
+});
+
+// 案内の文書（README・USAGE・HTML ガイド）に載せる新しい製品の依頼の例そのものを、振り分けの材料にする。
+// 文は docs/USAGE.md の引用から読む（文書の例を変えたら、この試験の 1 行も変える。4 つの文書がそろうことは tests/docs.test.mjs が見る）。
+test("案内の文書の依頼の例の 1 行は、新しい製品の入口（define）と、業務アプリ・分析の区分に当たる", async t => {
+  const request = "売上訂正を登録でき、部門別の推移を分析できるアプリを作って。";
+  const usage = (await readFile(join(repository, "docs/USAGE.md"), "utf8")).replaceAll("\r\n", "\n");
+  assert.ok(usage.split("\n").includes(`> ${request}`), "docs/USAGE.md の依頼の例がこの試験の 1 行と同じ");
+  // HTML ガイドの引用のうちアプリを作る依頼は、どれも新しい製品の入口に当たる（前後に別の文を付けた合成の文は当たらない）。
+  const site = await readFile(join(repository, "docs/site/index.html"), "utf8");
+  const siteQuotes = [...site.matchAll(/<blockquote>([\s\S]*?)<\/blockquote>/g)].map(match => match[1]).filter(quote => /アプリを作/.test(quote));
+  assert.ok(siteQuotes.length >= 1, "docs/site/index.html にアプリを作る依頼の例がある");
+  for (const quote of siteQuotes) assert.equal((await resolveRoute(wordingRoot, quote)).reason, "new-product", `docs/site/index.html の例: ${quote}`);
+  // 作ったばかりの案件（承認された要件が無い根。依頼の記録が無い時とある時）でも、同じ 1 行は新しい製品の入口に当たる。
+  for (const options of [{ noIntake: true }, {}]) {
+    const inProduct = await resolveRoute(await productRoot(t, options), request);
+    assert.equal(inProduct.id, "define", JSON.stringify(options)); assert.equal(inProduct.reason, "new-product", JSON.stringify(options));
+  }
+  const route = await resolveRoute(wordingRoot, request);
+  assert.equal(route.id, "define"); assert.equal(route.skill, "define-work"); assert.equal(route.reason, "new-product");
+  assert.deepEqual(route.workload.selectedIds, ["rich-app", "analysis"]);
+  assert.deepEqual((await resolveWorkloads(repository, request)).selectedIds, ["rich-app", "analysis"]);
+});
+// README の作れる範囲の表は人に通じる呼び名で書く。区分の id と呼び名・段の対応はここに持ち、台帳（harness/workloads.json）の
+// 16 区分と過不足なく合うこと、段の線が台帳の scaffold と手引き（PLATFORM_PLAYBOOK）の対応表が自分で書いている線に合うことを見る。
+const SCOPE_TIERS = [
+  { name: "質問・雛形・確かめまでそろう", items: { "rich-app": "業務アプリ・分析画面" } },
+  { name: "質問と下書きの雛形まで（作り方は Databricks 公式の手順に任せる）", items: { lakebase: "取引データの登録・更新（Lakebase）", api: "API", analysis: "Notebook・SQL の分析", "data-pipeline": "データの加工・更新", genie: "Genie", "metric-view": "共通の指標" } },
+  { name: "案内だけ", items: { ingestion: "データの取り込み", dashboard: "AI/BI ダッシュボード", ml: "機械学習", "model-serving": "モデルの提供", rag: "RAG", agent: "AI エージェント・MCP", governance: "権限・ガバナンス", sharing: "データ共有", automation: "ジョブ・自動化" } },
+];
+test("README の作れる範囲の 3 段の表は、台帳の 16 区分と過不足なく合い、段の線が scaffold と手引きの対応表に合う", async () => {
+  const catalog = await loadWorkloads(repository);
+  const tierOf = new Map(SCOPE_TIERS.flatMap((tier, index) => Object.keys(tier.items).map(id => [id, index])));
+  // 対応の表と台帳: 16 区分が 1 回ずつ。
+  assert.equal(catalog.workloads.length, 16);
+  assert.deepEqual([...tierOf.keys()].sort(), catalog.workloads.map(item => item.id).sort(), "試験の対応の表の id が台帳の 16 区分と同じ");
+  assert.equal(SCOPE_TIERS.reduce((count, tier) => count + Object.keys(tier.items).length, 0), 16, "同じ区分を 2 つの段に置かない");
+  // 段の線: 「案内だけ」は雛形（scaffold）の無い区分、上の 2 段は雛形のある区分。画面の試作まで持つ業務アプリは 1 段目。
+  for (const item of catalog.workloads) assert.equal(tierOf.get(item.id) === 2, item.scaffold === null, `${item.id}: 「案内だけ」の段は scaffold が無い区分と同じ`);
+  assert.equal(tierOf.get(catalog.workloads.find(item => item.scaffold === "app").id), 0, "画面の雛形（scaffold: app）の区分は 1 段目");
+  // 手引きの対応表も同じ線: 「案内だけ」の区分の自動生成の範囲は「要件・設計・公式技能経路」だけで、ほかの区分はそれだけではない。
+  const playbook = (await readFile(join(repository, "docs/harness/operations/PLATFORM_PLAYBOOK.md"), "utf8")).replaceAll("\r\n", "\n");
+  const generated = new Map(playbook.split("\n").filter(line => /^\| [a-z-]+ \|/.test(line)).map(line => line.split("|").map(cell => cell.trim())).map(cells => [cells[1], cells[3]]));
+  assert.deepEqual([...generated.keys()].sort(), [...tierOf.keys()].sort(), "手引きの対応表も 16 区分");
+  for (const [id, tier] of tierOf) assert.equal(tier === 2, generated.get(id) === "要件・設計・公式技能経路", `${id}: 手引きの「自動生成の範囲」と段が合う（${generated.get(id)}）`);
+  // README（案件では持ち物なので見ない）と、開発元にある配布用の正本の表。
+  const readmes = [...(await isHarnessSource(repository) ? ["README.md"] : []), ...(await isHarnessSource(repository) && existsSync(join(repository, "docs/development")) ? ["development/distribution/README.md"] : [])];
+  for (const path of readmes) {
+    const text = (await readFile(join(repository, path), "utf8")).replaceAll("\r\n", "\n");
+    const table = text.match(/^\| 段 \| 作る物 \| ハーネスがそろえる物 \|\n\|---\|---\|---\|\n((?:\|[^\n]*\|\n)+)/m);
+    assert.ok(table, `${path}: 作れる範囲の表がある`);
+    const rows = table[1].trimEnd().split("\n").map(row => row.split("|").map(cell => cell.trim()));
+    assert.deepEqual(rows.map(cells => cells[1]), SCOPE_TIERS.map(tier => tier.name), `${path}: 段の名前と順`);
+    for (const [index, tier] of SCOPE_TIERS.entries()) assert.deepEqual(rows[index][2].split("、"), Object.values(tier.items), `${path}: 「${tier.name}」の段の作る物`);
+    // 表には呼び名を書き、区分の id を並べない。
+    for (const id of tierOf.keys()) assert.ok(!table[0].includes(id), `${path}: 表に区分の id（${id}）を書かない`);
+  }
 });
 test("新しい製品の言い方の広がり: 「を」の省略・欲しい・開発／作成したい・ダッシュボード・Web アプリ・英語も define。既存を直す依頼は new-product にしない", async () => {
   // build（keyword-hint）や mock-ui に流れていた言い方。

@@ -158,6 +158,8 @@ import { idDocumentKind, readIdDocument } from './id-documents.mjs';
  * @property {FlowRow[]} businessFlow
  * @property {StateTransition[]} stateTransitions
  * @property {ScreenTransition[]} screenTransitions
+ * @property {(ScreenTransition & { openSide: 'from'|'to' })[]} screenTransitionsOpen
+ *   元の画面か行き先の画面の片方だけが空欄の印（未確定・— など）の行。移り変わりの行の数に数えない（openSide は空欄の側）。
  * @property {ScreenContent[]} screenContents
  * @property {DataExample[]} dataExamples
  * @property {DataMatrix|null} dataMatrix
@@ -725,7 +727,8 @@ export function parseRequirementSet(files) {
       for (const row of table.rows) {
         const columns = rowColumns(table.header, row.cells);
         const task = textOrNull(columns['業務']);
-        if (task === null) continue;
+        // 「業務」が空欄の印（空・—・未確定・なし）の行は、雛形の行か書きかけなので、今とこれからの行に入れない（図にしない）。
+        if (task === null || EMPTY_CELL.test(task)) continue;
         businessFlow.push({
           task, now: textOrNull(columns[nowLabel]), nowLabel, future: textOrNull(columns['これから']),
           related: refsOf(columns, table.header, { names: ['関連', '要求'] }, kinds), issues: refsOf(columns, table.header, { names: ['未決'] }, kinds),
@@ -744,6 +747,8 @@ export function parseRequirementSet(files) {
       for (const row of table.rows) {
         const columns = rowColumns(table.header, row.cells);
         const fromText = String(columns[from]).trim();
+        // 元の状態と次の状態の両方が空欄の印の行（雛形の「未確定」の行）は、移り変わりでない（図にしない）。
+        if (EMPTY_CELL.test(fromText) && EMPTY_CELL.test(String(columns['次の状態']).trim())) continue;
         stateTransitions.push({
           unit: document.unit, document: document.path, line: row.line, from: fromText, event: String(columns[event]).trim(), to: String(columns['次の状態']).trim(),
           initial: fromText === INITIAL, actor: pick(columns, table.header, { names: ['誰が'] }),
@@ -754,18 +759,23 @@ export function parseRequirementSet(files) {
   }
 
   // 画面の移り変わりと画面の中身（21-機能と画面）。
-  const screenTransitions = [], screenContents = [];
+  const screenTransitions = [], screenTransitionsOpen = [], screenContents = [];
   for (const document of ofPart('機能と画面')) {
     const transitionTables = document.body.tables.filter(table => ['操作', '元の画面', '行き先の画面'].every(name => table.header.includes(name)));
     if (!transitionTables.length) warn(document.path, 'screen-transitions-missing', '画面の移り変わりの表（列: 操作・元の画面・行き先の画面）');
     for (const table of transitionTables) {
       for (const row of table.rows) {
         const columns = rowColumns(table.header, row.cells);
-        const from = String(columns['元の画面']).trim();
-        screenTransitions.push({
-          action: String(columns['操作']).trim(), from, to: String(columns['行き先の画面']).trim(), initial: from === INITIAL,
+        const from = String(columns['元の画面']).trim(), to = String(columns['行き先の画面']).trim();
+        // 雛形の空欄の印だけの行（未確定）と「該当なし（理由）| — | —」の行は、移り変わりでない（図にしない）。
+        if (EMPTY_CELL.test(from) && EMPTY_CELL.test(to)) continue;
+        // 元の画面か行き先の画面の片方だけが空欄の印の行は、まだ移り変わりになっていない（行の数に数えず、図の箱にもしない）。
+        // 文は落とさず、screenTransitionsOpen に入れて、図の下の一覧の終わりに出す。
+        const openSide = EMPTY_CELL.test(from) ? 'from' : EMPTY_CELL.test(to) ? 'to' : null;
+        (openSide ? screenTransitionsOpen : screenTransitions).push({
+          action: String(columns['操作']).trim(), from, to, initial: from === INITIAL,
           condition: pick(columns, table.header, { names: ['条件'] }), issues: refsOf(columns, table.header, { names: ['未決'] }, kinds),
-          document: document.path, line: row.line, columns,
+          document: document.path, line: row.line, columns, ...(openSide ? { openSide } : {}),
         });
       }
     }
@@ -826,7 +836,7 @@ export function parseRequirementSet(files) {
 
   return {
     schemaVersion: MODEL_SCHEMA_VERSION, documents, ignored, units, definitions, relations, incoming, duplicates, undefinedReferences,
-    answerers, issues, examples, answers, businessFlow, stateTransitions, screenTransitions, screenContents, dataExamples, dataMatrix, changes,
+    answerers, issues, examples, answers, businessFlow, stateTransitions, screenTransitions, screenTransitionsOpen, screenContents, dataExamples, dataMatrix, changes,
     tables, warnings, functionLinks,
     // 表の外の行（見出しを含む）。雛形の節が「未確定」のまま残っていないかの点検（requirements-checks.mjs の templateGaps）が読む。
     prose: canonical.flatMap(document => document.body.prose.map(entry => ({ document: document.path, part: document.part, line: entry.line, section: entry.section, text: entry.text }))),

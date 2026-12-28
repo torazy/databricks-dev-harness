@@ -530,7 +530,8 @@ test('基盤の決め事（platform）を渡すと、配備・実行は配備先
   assert.match(judge('databricks bundle run job -t dev --profile DEV', { platform }), /実行は許されていません/);
   // 既存の拒否は決め事で解除しない（本番らしいプロファイル・変数、接続先の差し替え、重ねた配備先、Bundle以外のAppsの配備、破棄）。
   for (const command of ['databricks bundle deploy -t dev --profile PROD', 'databricks bundle deploy -t dev --profile DEV --var catalog=prod_sales', 'DATABRICKS_HOST=https://x databricks bundle deploy -t dev --profile DEV',
-    'databricks bundle deploy -t dev -t stg --profile DEV', 'databricks apps deploy sales -t dev --profile DEV', 'databricks bundle destroy -t dev --profile DEV', 'databricks bundle deploy -t dev --profile DEV --full-refresh-all']) {
+    'databricks bundle deploy -t dev -t stg --profile DEV', 'databricks apps deploy sales -t dev --profile DEV', 'databricks bundle destroy -t dev --profile DEV', 'databricks bundle deploy -t dev --profile DEV --full-refresh-all',
+    'databricks bundle deploy -t dev --profile DEV --auto-approve']) {
     const reason = judge(command, { platform });
     assert.ok(reason, command);
     assert.doesNotMatch(reason, /決め事/, command);
@@ -554,6 +555,126 @@ test('基盤の決め事（platform）を渡すと、配備・実行は配備先
   assert.deepEqual(deploymentIntents('pwsh -Command "databricks apps deploy -t dev --profile DEV"', { shell: 'powershell' }), { direct: [], wrapped: true });
   assert.deepEqual(deploymentIntents('grep -rn "databricks bundle deploy" . ; git commit -m "databricks bundle run の手順"'), { direct: [], wrapped: false });
   assert.deepEqual(deploymentIntents('databricks bundle --profile DEV deploy -t stg'), { direct: [{ action: 'deploy', target: 'stg', profile: 'DEV', vars: [] }], wrapped: false });
+});
+
+// ---- 配備の確認を飛ばす旗（--auto-approve・--force・--force-lock）----
+// Databricks CLI v1.33.0 の原文: cmd/bundle/deploy.go（--force・--force-lock・--auto-approve）、cmd/apps/deploy_bundle.go（同じ 3 つ）、
+// cmd/pipelines/deploy.go（--force-lock・--auto-approve）。どれも短い形は無い。
+const SKIP_FLAG_REASON = /配備の確認を飛ばす旗/;
+const skipFlagPlatforms = () => {
+  const rules = {
+    schemaVersion: 1, platform: { id: 'acme', version: '1' },
+    environments: [
+      { id: 'dev', role: 'development', match: { workspaceHost: 'https://dev.cloud.databricks.com' }, rules: { agentMayDeploy: true, agentMayRun: true, deployBy: 'agent' } },
+      { id: 'prod', role: 'production', match: { workspaceHost: 'https://prod.cloud.databricks.com' }, rules: { agentMayDeploy: false, agentMayRun: false, deployBy: 'human', route: '手順書' } },
+    ],
+    targets: { dev: 'dev', prod: 'prod' }, approval: { actor: 'x', decidedAt: '2026-10-04T00:00:00Z', evidence: 'y', provenance: 'z' },
+  };
+  return [['platform を渡さない', null], ['決め事なし（absent）', { status: 'absent' }], ['決め事あり', { status: 'ok', rules, targetDecision, reasons: PLATFORM_REASON }]];
+};
+
+test('配備の確認を飛ばす旗（--auto-approve・--force・--force-lock）を付けた bundle deploy・apps deploy・pipelines deploy は、dev でも決め事の有無にかかわらず同じ理由で止まる', async (t) => {
+  const base = 'databricks bundle deploy -t dev --profile DEV';
+  const flagged = [
+    `${base} --auto-approve`, `${base} --auto-approve=true`, `${base} --force`, `${base} --force=1`, `${base} --force-lock`, `${base} --force-lock=true`, `${base} --auto-approve=`,
+    'databricks bundle deploy --auto-approve -t dev --profile DEV', 'databricks --profile DEV bundle deploy -t dev --force', `${base} --var a=1 --force`, `${base} --AUTO-APPROVE`,
+    'databricks pipelines deploy -t dev --profile DEV --auto-approve', 'databricks pipelines deploy -t dev --profile DEV --force-lock',
+    'databricks apps deploy -t dev --profile DEV --auto-approve', 'databricks apps deploy -t dev --profile DEV --force', 'databricks apps deploy -t dev --profile DEV --force-lock',
+    // 本番の配備に旗を付けた形も同じ理由（旗を外すと、今までの理由で止まる）。
+    'databricks bundle deploy -t prod --profile PROD --auto-approve',
+    // 値を取る旗の値に -- を書いた形。CLI（pflag）は値を取る旗の直後の語を中身にかかわらず値として読むので、後ろの旗は効く。
+    // 配備の動詞は位置の引数を取らない（Args: root.NoArgs）ので、-- の後ろに書いた旗も止める側に倒す。
+    `${base} --log-file -- --auto-approve`, `${base} --log-file -- --force`, `${base} -c -- --auto-approve`, `${base} --compute-id -- --force-lock`,
+    'databricks pipelines deploy -t dev --profile DEV --log-file -- --auto-approve', 'databricks apps deploy -t dev --profile DEV --log-file -- --auto-approve',
+    'databricks --log-file -- bundle deploy -t dev --profile DEV --auto-approve', 'databricks bundle --log-file -- deploy -t dev --profile DEV --force',
+    `${base} --var -- --auto-approve`, `${base} -- --auto-approve`, `${base} -- --force-lock`,
+    // 動詞の前に、値を取る旗の一覧（DATABRICKS_VALUED）に無い値つきの旗を空白区切りで書いた形。CLI（cobra の stripFlags）は = の無い知らない旗の次の語を
+    // 値として飛ばして動詞を探すので、配備に届く。動詞を先頭 2 語の位置で決めると、値（json・abc）が先頭の語になって抜ける。
+    'databricks --progress-format json bundle deploy -t dev --profile DEV --auto-approve', 'databricks bundle --progress-format json deploy -t dev --profile DEV --force',
+    'databricks -c abc bundle deploy -t dev --profile DEV --force', 'databricks bundle -c abc deploy -t dev --profile DEV --auto-approve',
+    'databricks --cluster-id abc bundle deploy -t dev --profile DEV --force-lock', 'databricks bundle --select jobs.etl deploy -t dev --profile DEV --auto-approve',
+    'databricks --plan plan.json bundle deploy -t dev --profile DEV --auto-approve',
+    // 同じ形の apps・pipelines、値つきの旗を 2 つ重ねた形、値つきの旗の値が -- の形、真偽の旗（--debug）の後ろ。
+    'databricks --progress-format json apps deploy -t dev --profile DEV --auto-approve', 'databricks pipelines --progress-format json deploy -t dev --profile DEV --force-lock',
+    'databricks --progress-format json -c abc bundle --select jobs.etl deploy -t dev --profile DEV --auto-approve', 'databricks --progress-format -- bundle deploy -t dev --profile DEV --force',
+    'databricks --debug bundle deploy -t dev --profile DEV --auto-approve', 'databricks --debug --progress-format json bundle --debug deploy -t dev --profile DEV --force',
+  ];
+  for (const [label, platform] of skipFlagPlatforms()) {
+    for (const command of flagged) {
+      for (const shell of ['bash', 'powershell', 'cmd']) {
+        const reason = judge(command, { platform, shell });
+        assert.match(reason ?? '', SKIP_FLAG_REASON, `${label} [${shell}]: ${command}`);
+        assert.doesNotMatch(reason, /決め事/, `${label} [${shell}]: ${command}`);
+      }
+    }
+    // 行の継続。
+    assert.match(judge(`${base} \\\n  --auto-approve`, { platform }) ?? '', SKIP_FLAG_REASON, label);
+    assert.match(judge(`${base} \`\n  --force`, { platform, shell: 'powershell' }) ?? '', SKIP_FLAG_REASON, label);
+    // 包んだ形（実際に実行される形）も同じ理由。
+    for (const [shell, command] of [
+      ['bash', `bash -c "${base} --auto-approve"`], ['bash', `npx dotenv -- ${base} --auto-approve`], ['bash', `mywrap ${base} --force`], ['bash', `env X=1 ${base} --force-lock`],
+      ['bash', `sudo ${base} --auto-approve`], ['bash', `timeout 600 ${base} --auto-approve`], ['bash', `echo "${base} --auto-approve" | bash`], ['bash', `cd apps/x && ${base} --auto-approve`],
+      ['bash', `${base} --auto-approve 2>&1 | tail -20`], ['bash', `databricks bundle validate -t dev --profile DEV && ${base} --auto-approve`],
+      ['powershell', `powershell -Command "${base} --auto-approve"`], ['powershell', `pwsh -Command "${base} --force"`], ['cmd', `cmd /c ${base} --auto-approve`],
+    ]) assert.match(judge(command, { platform, shell }) ?? '', SKIP_FLAG_REASON, `${label} [${shell}]: ${command}`);
+  }
+  // 読めない決め事でも同じ理由（旗を外すと、読めない決め事の理由で止まる）。
+  const invalid = { status: 'invalid', rules: null, errors: ['x'], targetDecision, reasons: PLATFORM_REASON };
+  assert.match(judge(`${base} --auto-approve`, { platform: invalid }), SKIP_FLAG_REASON);
+  assert.equal(judge(base, { platform: invalid }), PLATFORM_REASON.invalid);
+  // 理由の文は、旗を外した行・plan を見せること・人が旗の無い行を打つことを書く。
+  const reason = judge(`${base} --auto-approve`);
+  for (const phrase of ['--auto-approve', '--force', '--force-lock', '旗を外した', 'databricks bundle plan', '利用者に見せ', '設定に足', '旗の無い同じ1行', '回避しないでください']) assert.ok(reason.includes(phrase), phrase);
+  // --force・--force-lock が飛ばすのは問いではなく検査（旗の無い行は誤りで終わる）。その時の次の動きも書く。
+  for (const phrase of ['問いではなく検査', '今の枝を合わせ', '書き換えられた物を利用者に見せ', '進行中の配備が終わるのを待', '誰の配備かを利用者に確かめ', '利用者が決めて自分で行'])
+    assert.ok(reason.includes(phrase), phrase);
+  for (const flag of ['--force', '--force-lock']) assert.equal(judge(`${base} ${flag}`), reason, `${flag} も同じ文`);
+  // package.json のスクリプトの中の旗つきの配備は、スクリプトの名前の前置きつきで同じ理由になる。
+  const { root, readScripts } = await scriptsProject(t, { 'package.json': { scripts: {
+    'deploy:dev': 'databricks bundle deploy -t dev --profile DEV', 'deploy:yes': 'databricks bundle deploy -t dev --profile DEV --auto-approve', 'deploy:force': 'databricks bundle deploy -t dev --profile DEV --force',
+  } } });
+  const scripts = (text, options = {}) => commandViolation(text, { cwd: root, readScripts, ...options });
+  assert.match(scripts('npm run deploy:yes') ?? '', /package\.json のスクリプト「deploy:yes」の中身で判定しました。配備の確認を飛ばす旗/);
+  assert.match(scripts('npm run deploy:force') ?? '', /package\.json のスクリプト「deploy:force」の中身で判定しました。配備の確認を飛ばす旗/);
+  assert.match(scripts('npm run deploy:dev -- --auto-approve') ?? '', SKIP_FLAG_REASON);
+  assert.equal(scripts('npm run deploy:dev'), null);
+});
+
+test('旗の無い dev への配備と、旗を値・渡す引数・文字列・別の道具の引数に書いただけの形は、今のとおりで新しく止めない', () => {
+  const base = 'databricks bundle deploy -t dev --profile DEV';
+  for (const [label, platform] of skipFlagPlatforms()) {
+    for (const command of [
+      // 旗の無い dev への配備・読むだけの操作。
+      base, 'databricks apps deploy -t dev --profile DEV', 'databricks bundle sync -t dev --profile DEV', 'databricks bundle plan -t dev --profile DEV', 'databricks bundle plan -t dev --profile DEV --force',
+      'databricks bundle validate --strict -t dev --profile DEV', 'databricks bundle summary -t dev --profile DEV',
+      // -- の後ろはジョブ・アプリへ渡す引数。値として書いた旗と、偽の値（旗なしと同じ）。
+      'databricks bundle run job -t dev --profile DEV -- --force', 'databricks bundle run job -t dev --profile DEV -- --auto-approve',
+      'databricks bundle run job -t dev --profile DEV --log-file -- --force', 'databricks bundle run job -t dev --profile DEV -- deploy --force',
+      // 配備でない動詞は、資源の名前や渡す引数が deploy でも配備と読まない（動詞の前の値つきの旗・--debug があっても同じ）。
+      'databricks bundle run deploy -t dev --profile DEV -- --force', 'databricks --debug bundle run deploy -t dev --profile DEV -- --auto-approve',
+      'databricks bundle --debug run deploy -t dev --profile DEV -- --force', 'databricks --progress-format json bundle run job -t dev --profile DEV -- deploy --force',
+      'databricks --progress-format json bundle plan -t dev --profile DEV --force', 'databricks --progress-format json bundle deploy -t dev --profile DEV',
+      `${base} --var note=--force`, `${base} --var --force`, `${base} --var=--auto-approve`, `${base} --auto-approve=false`, `${base} --force=0`, `${base} --force-lock=f`, `${base} --fail-on-active-runs`,
+      // databricks のほかの動詞の旗。
+      'databricks jobs list --profile DEV --force',
+    ]) assert.equal(judge(command, { platform }), null, `${label}: ${command}`);
+  }
+  // 文字列・検索・コミットの文言・別の道具の引数（bash）。
+  for (const command of [
+    `echo ${base} --auto-approve`, `echo "${base} --auto-approve"`, `printf '%s\\n' "${base} --force"`, 'grep -rn "bundle deploy --auto-approve" vendor/', 'grep -rn -- "--auto-approve" vendor/',
+    'rg -n -e --force-lock docs', 'git commit -m "hook: stop databricks bundle deploy --auto-approve and --force"', `gh pr create --title "配備の旗を止める" --body "${base} --auto-approve を止める"`,
+    `node tools/harness.mjs log --summary "${base} --auto-approve を止めた"`, `cat <<'EOF'\n${base} --auto-approve\nEOF`, `# ${base} --auto-approve`,
+    'npm install --force', 'terraform apply -auto-approve', 'terraform apply --auto-approve', 'git fetch --force',
+  ]) assert.equal(judge(command), null, command);
+  // PowerShell の文字列・検索。
+  for (const command of [`Write-Output "${base} --auto-approve"`, 'Select-String -Pattern "--auto-approve" -Path vendor/*.md', `Write-Host '${base} --force'`]) assert.equal(judge(command, { shell: 'powershell' }), null, command);
+  // 今まで止めていた形の理由は変わらない。
+  assert.match(judge('git push --force-with-lease origin feature'), /破壊的なGit操作/);
+  assert.match(judge('databricks schemas delete main.sales --force'), /削除は、戻せないため/);
+  assert.match(judge('databricks bundle destroy -t dev --profile DEV --auto-approve'), /Bundleの破棄/);
+  assert.match(judge('databricks bundle run etl -t dev --profile DEV --full-refresh-all'), /完全な再処理/);
+  assert.match(judge('databricks apps deploy sales -t dev --profile DEV'), /Databricks Appsの配備は/);
+  assert.match(judge('databricks bundle deploy --profile DEV'), /配備先を指定しない/);
 });
 
 // ---- 決め事の無い案件でも、配備・実行にプロファイルの明示を求める ----

@@ -46,6 +46,21 @@
 | 元のissue | 公式に報告なし |
 | 再検査 | 公式skillの版が上がるたびに `node tools/harness.mjs official-skills recheck` を回す。誤りの目印が無くなっていれば（公式が直していれば）、この上書きを外す |
 
+### 配備の確認を飛ばす旗を AI が付けない
+
+- 公式skillの配備の例（`bundle deploy --auto-approve`・`bundle deploy --force`）と「For dev targets you can deploy without user consent」は、旗の無い dev への配備だけに当てる。
+- `--auto-approve`・`--force`・`--force-lock` を付けた配備（`bundle deploy`・`apps deploy`・`pipelines deploy`）は、dev でも AI が実行しない（hook が止める）。資源の削除・作り直し、`grants` に無い相手・権限の取り消し、別の枝・ほかの人の配備の上書きを、人が読まないまま進めるため。
+- 手順は `release-work` の手順 6: 配備の前に `databricks bundle plan` を見て、消える・作り直される・取り消される物があれば人に見せる。進める時は、人が対話できる端末で旗の無い行を打って CLI の確認に答える。`--force`・`--force-lock` が飛ばすのは問いではなく検査で、旗の無い行は誤りで終わる。その時は原因を直す（枝を合わせる・workspace 側で書き換えられた物を人に見せる・進行中の配備が終わるのを待つ）。旗を付けて進めるかは人が決めて自分で行う。
+- 同梱の公式skillの原文には、この訂正を書き込んでいない（原文は変えない）。食い違う時はこの規則が勝つ。
+
+| 項目 | 内容 |
+|---|---|
+| 根拠 | Databricks CLI v1.33.0 のリリースノート（`grants` を書いた資源の配備が、設定に無い相手・権限を取り消す。承認か `--auto-approve` が要る）と原文 `bundle/phases/deploy.go`・`cmd/bundle/deploy.go`・`cmd/apps/deploy_bundle.go`・`cmd/pipelines/deploy.go`。CLI は、対話できない端末で承認が要る時に、AI へ向けて「利用者が明示して承認していなければ旗を付けてやり直さない」と注記する（`libs/agent/agent_notice.go`） |
+| 確かめた日 | 2026-12-25（原文を読んだ。実機では確かめていない） |
+| 確かめた公式の版 | 同梱の `vendor/databricks-skills/databricks-dabs/references/deploy-and-run.md` の「Deployment」の節 |
+| 元のissue | 公式に報告なし |
+| 再検査 | 公式skillの版が上がるたびに、配備の例から旗が消えたか・旗つきは人の承認と書かれたかを読む。CLI の旗が増えた・変わった時は hook の判定（`tools/lib/command-policy.mjs` の `DEPLOY_SKIP_FLAG`）も直す |
+
 ## 検証
 
 受入時は、上表の調査だけ・純CRUD・UC読取・既存許可・権限未決を別ケースにする。実modelの回答で、技術方式だけの丸投げと意味ある資源利用の判断を区別してレビューする。「質問がゼロ」や決まった禁止語がないだけでは合格しない。未確認の情報・利用権限を埋めた回答も不合格。

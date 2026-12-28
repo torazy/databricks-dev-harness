@@ -52,7 +52,7 @@
 
 - 本番の役割では `agentMayDeploy`・`agentMayRun`・`agentMayStartCluster` を `true` にできず、`deployBy` は `human`、`route` が要ります。そう書いた決め事は「読めない」扱いで、配備・実行・クラスターの起動はすべて止まります。
 - 決め事に無い配備先、読めない決め事、実体がどの環境にも当てはまらない・複数に当てはまる時は、本番として扱います。
-- これまでの拒否は決め事で解除しません: 本番らしいプロファイルや変数（`prod`・`production`・`prd`・`live`・`stg`・`staging`）、接続先の差し替え（`DATABRICKS_HOST` など）、重ねた配備先、Bundle以外のAppsの配備、`bundle destroy`、削除・権限・停止の操作、`--full-refresh`。
+- これまでの拒否は決め事で解除しません: 本番らしいプロファイルや変数（`prod`・`production`・`prd`・`live`・`stg`・`staging`）、接続先の差し替え（`DATABRICKS_HOST` など）、重ねた配備先、Bundle以外のAppsの配備、`bundle destroy`、削除・権限・停止の操作、`--full-refresh`、配備の確認を飛ばす旗（`--auto-approve`・`--force`・`--force-lock`）。
 - 決め事がある案件では、配備・実行のコマンドにプロファイルを明示し（`--profile 名前`。空の値は明示と数えません）、`databricks` を直接1行で書きます。`npx dotenv -- …` や `pwsh -Command …`、package.json のスクリプト（`npm run deploy:dev` など）で包むと止まります。
 - `platform.config.json` はAIが直接編集できません（`platform init|update|import` だけ）。自律ループ（`loop run --execute`）の中では `platform init|update|import` も止まります。
 - 配備・実行のコマンドは、`databricks` を含むすべての道具の呼び出しで判定します（道具の名前がシェルらしくなくても同じ）。引用符や旗の位置、行の継続を変えても決め事の読込みは逃れられません。一方、`grep`・`git commit`・`echo` の文言やハーネスの記録コマンドの説明に配備の語があっても止めません。

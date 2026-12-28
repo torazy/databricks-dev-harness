@@ -32,7 +32,8 @@ function openBoardPage(person, { recorded = {}, prototypes } = {}) {
     calls.push({ path, method: options.method, headers: { ...options.headers }, body: options.body });
     const url = new URL(path, 'http://127.0.0.1');
     if (url.pathname === '/api/requirements/sheet') return reply(200, { person: board.person, version: board.version, sheet: board.sheet, figures: board.figures, data: board.data });
-    if (url.pathname === '/api/requirements/figure') return reply(200, board.svgs[url.searchParams.get('name')], 'image/svg+xml');
+    // board と同じく、絵は答える人ごとに引く（person が違えば返さない）。
+    if (url.pathname === '/api/requirements/figure') return url.searchParams.get('person') === person ? reply(200, board.svgs[url.searchParams.get('name')], 'image/svg+xml') : reply(400, { error: '答える人（person）を指定してください。' });
     if (url.pathname === '/api/requirements/reveal') {
       const input = JSON.parse(options.body);
       // board と同じく、受けた最初の答えを覚え、after の問いの最初の答えをすべて受けた伏せた行の文を rows で返す。
@@ -122,7 +123,7 @@ test('board の出す側: 書き出しは /api/requirements/answer に JSON で�
   const svgs = page.findAll(figs, node => node.tagName === 'svg');
   assert.ok(svgs.length >= page.board.data.figs.length, `絵の数 ${svgs.length}`);
   assert.equal(page.findAll(figs, node => node.tagName === 'script').length, 0, '絵の script は外す');
-  assert.ok(page.calls.some(call => call.path.startsWith('/api/requirements/figure?name=')));
+  assert.ok(page.calls.some(call => call.path.startsWith('/api/requirements/figure?person=')));
 });
 
 test('board の出す側: board が返した最初の答えで、画面の「最初の答え」と書き出しの firstChoice・sawAi を決める（下書きが空で、前と違う答えで見立てを開き直しても）', async () => {
@@ -333,4 +334,25 @@ test('board の出す側: 答える人の一覧は、準備中の人を「準備
     assert.match(item.textContent, /準備中: AI が雛形を埋めて回答の画面を作り直すまで答えられません/);
     assert.doesNotMatch(item.textContent, /問い 0 件/);
   }
+});
+
+// ---- 図で全体を見る（board の頁） ----
+
+test('board の出す側: 「図で全体を見る」の図も、自分の源の API（/api/requirements/figure）から名前で受け、script を外して入れる。絵が 0 枚の人にも出る', async () => {
+  const page = openBoardPage('IT');
+  await settleAll();
+  assert.deepEqual(page.board.data.figs, []);
+  const shown = page.board.data.refs;
+  assert.ok(shown.some(figure => figure.name === '業務-今とこれから.svg') && shown.some(figure => figure.name === '画面の移り変わり.svg'));
+  page.go('図で全体を見る');
+  await settleAll();
+  const section = page.document.getElementById('s-refs');
+  assert.match(section.textContent, /図で全体を見る（答えなくてよい）/);
+  assert.equal(page.findAll(section, node => node.tagName === 'svg').length, shown.length, '参考の図を全部入れる');
+  assert.equal(page.findAll(section, node => node.tagName === 'script').length, 0, '絵の script は外す');
+  const figureCalls = page.calls.filter(call => call.path.startsWith('/api/requirements/figure?')).map(call => new URL(call.path, 'http://127.0.0.1').searchParams);
+  const asked = figureCalls.map(params => params.get('name'));
+  assert.deepEqual([...asked].sort(), shown.map(figure => figure.name).sort(), '頁の絵の一覧にある名前だけを聞く');
+  assert.ok(figureCalls.length > 0 && figureCalls.every(params => params.get('person') === 'IT'), '絵は、答える人を付けて聞く（人ごとに絵が違う事がある）');
+  for (const call of page.calls) assert.equal(call.headers['X-Board-Token'], TOKEN);
 });

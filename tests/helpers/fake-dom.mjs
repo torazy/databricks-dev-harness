@@ -150,9 +150,10 @@ class FakeDocument {
  * 回答の画面の HTML から、静的な部品（id のある要素・template の絵・データの script）を偽の DOM に作り、
  * 画面の script（属性の無い <script>）を node:vm で動かす。
  * @param {string} page  回答の画面の HTML
+ * @param {object} [globals]  文脈に足す物（location など。渡さなければ location は無い）
  * @returns {{ document: FakeDocument, storage: Map<string, string>, find: Function, findAll: Function, byText: Function }}
  */
-export function runAnswerPage(page) {
+export function runAnswerPage(page, globals = {}) {
   const document = new FakeDocument();
   const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(page);
   if (!scriptMatch) throw new Error('回答の画面に、属性の無い script が無い。');
@@ -186,6 +187,7 @@ export function runAnswerPage(page) {
     navigator: {},
     Blob: class { constructor(parts) { this.parts = parts; } },
     URL: { createObjectURL: () => 'blob:fake' },
+    ...globals,
   };
   vm.runInNewContext(scriptMatch[1], context, { filename: 'answer-page.js' });
   const findAll = (root, predicate) => root.descendants().filter(predicate);
@@ -195,7 +197,7 @@ export function runAnswerPage(page) {
 }
 
 // 回答の画面の静的な要素（requirements-answer-page.html の本文の id のある要素と同じ物）。
-const ANSWER_PAGE_ELEMENTS = Object.freeze([['h1', 'h1'], ['div', 'status'], ['nav', 'nav'], ...['s-intro', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out'].map(id => ['section', id])]);
+const ANSWER_PAGE_ELEMENTS = Object.freeze([['h1', 'h1'], ['div', 'status'], ['nav', 'nav'], ...['s-intro', 's-refs', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out'].map(id => ['section', id])]);
 
 /**
  * 共有の画面の JS（requirements-answer-page.js の文字）を、渡した出す側（adapter）と一緒に偽の DOM の上で動かす。

@@ -167,5 +167,6 @@ export async function resolveRoute(root, prompt, options = {}) {
   }
   const route = router.routes.find(item => item.id === id);
   const heuristicSkill = router.routes.find(item => item.id === heuristicId)?.skill ?? null;
-  return { ...route, workload, reason, heuristicId, heuristicSkill };
+  // newProduct: 新しい製品を作る言い方に当たったか（reason が discussion-first の時も返す。hook の「最初の応答の型」が使う。振り分けの判定は変えない）。
+  return { ...route, workload, reason, heuristicId, heuristicSkill, newProduct };
 }

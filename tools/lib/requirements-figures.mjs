@@ -23,6 +23,8 @@ export { isOpenIssue };
  * @property {string[]} issues  絵の中の「？n」が指す答えの無い未決の ID。n 番目（1 から）が issues[n-1]。
  * @property {string} svg
  * @property {string[]} sourceTexts  この絵に写した正本のセルの文字（描いた順。重複は除く）。
+ * @property {string[]} legendTexts  sourceTexts のうち、「？n」の凡例にだけ出る未決の題（絵の本体のセルには無い文）。
+ * @property {string[]} wholeTexts  画面の絵で「・」で切って写す部品（絞り込み・ボタン・入力・表）の、切る前のセル全体（sourceTexts には入れない）。
  */
 
 export const FIGURE_KINDS = Object.freeze(['business-flow', 'state', 'screen-flow', 'screen']);
@@ -161,15 +163,49 @@ function svgDocument(sheet, { marker, title, background = [] }) {
 }
 
 // 絵ごとの「？n」の番号と、写した文字の記録。
-function createRecorder(openIssues) {
-  const numbers = new Map(), texts = [], seen = new Set();
+// redact は、図に写す文を受け取って、図に書く文を返す関数（表示の側が、答える前の人に見せない文を替える時に渡す）。
+// 当てるのは copy の 1 か所だけ。凡例の未決の題（copyLegend。その人に聞く問いそのもの）には当てない。渡さなければ文はそのまま。
+// redactWhole は、「・」で切って写す部品の、切る前のセル全体に当てる関数（copyWhole）。渡さなければ redact を当てる。
+function createRecorder(openIssues, redact = null, redactWhole = redact) {
+  const numbers = new Map(), texts = [], seen = new Set(), legend = [], redacted = [], whole = [];
+  const record = text => {
+    const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+    if (value && !seen.has(value)) { seen.add(value); texts.push(value); }
+    return value;
+  };
   return {
     numbers,
     texts,
+    // 凡例にだけ出る未決の題（絵の本体のセルには無い文）。
+    legend,
+    // redact が替えた、元の文（重複は除く。描いた順）。
+    redacted,
     copy(text) {
+      const value = record(text);
+      if (!redact || !value) return value;
+      const shown = String(redact(value) ?? '').replace(/\s+/g, ' ').trim();
+      if (shown !== value && !redacted.includes(value)) redacted.push(value);
+      return shown;
+    },
+    // 「・」で切って 1 つずつ写す部品（絞り込み・ボタン・入力・表）の、切る前のセル全体（描いた順。重複は除く）。
+    whole,
+    // 切る前のセル全体に redactWhole を当てる（切った 1 つずつは短くて、同じ文でも当たらない事があるため）。替わる時は替えた文を返し、
+    // 部品はその 1 つだけを描く。替わらない時（redact を渡さない時を含む）は null を返し、今までどおり切って 1 つずつ copy に通す。
+    // 表示の側は、全体には「同じ文」の決まりだけの関数を渡す（8 字の連なりは、切った 1 つずつにだけ当てる）。
+    copyWhole(text) {
       const value = String(text ?? '').replace(/\s+/g, ' ').trim();
-      if (value && !seen.has(value)) { seen.add(value); texts.push(value); }
-      return value;
+      if (value && !whole.includes(value)) whole.push(value);
+      if (!redactWhole || !value) return null;
+      const shown = String(redactWhole(value) ?? '').replace(/\s+/g, ' ').trim();
+      if (shown === value) return null;
+      if (!redacted.includes(value)) redacted.push(value);
+      return shown;
+    },
+    // 凡例の未決の題を写す。凡例は絵の最後に描くので、ここで初めて出る文は凡例にだけある。
+    copyLegend(text) {
+      const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+      if (value && !seen.has(value)) legend.push(value);
+      return record(value);
     },
     mark(ids) {
       return ids.filter(id => openIssues.has(id)).map(id => {
@@ -200,7 +236,7 @@ function drawLegend(sheet, recorder, issueById, x, y, maxUnits) {
   let top = y + 8;
   top += sheet.lines(x, top, ['？n は、まだ答えの無い未決に結ばれた所です。'], { size: 12, fill: '#4a5568' });
   for (const [id, number] of recorder.numbers) {
-    const title = recorder.copy(issueById.get(id).title);
+    const title = recorder.copyLegend(issueById.get(id).title);
     top += sheet.lines(x, top, wrapText(`？${number} ${id}: ${title}`, maxUnits), { size: 12, fill: '#2d3748' }) + 2;
   }
   return top;
@@ -276,58 +312,347 @@ function drawBusinessFlow(context) {
 }
 
 // ---- 状態・画面の移り変わり ----
-// 「元 ─ 出来事・操作 → 行き先」を、元ごとにまとめて上から並べる（線が重ならず、1 行ずつ読める）。
+// 普通の遷移図にする: 箱は画面（状態）ごとに 1 つ、操作（出来事）は番号つきの矢印、番号の中身は図の下の一覧。
+// 箱は（はじめ）からの近さで上から下へ段に並べ、1 段に GRAPH_PER_ROW 個を超える分は次の行へ送る。
+// 線は縦と横だけ。行の間の通り道と、左右の外側だけを通る（箱の上を通らない）。同じ所を 2 本の線が重なって走らない:
+//   箱の下の縁の口は 16 の倍数、上の縁の口は 16 の倍数 + 8 に置き（通り道の中の縦の線が重ならない）、
+//   通り道の中の横の線と外側の縦の線は、重なる物どうしを別の筋に分ける。
 
-function drawGraph(context, { title, kindName, edges, nodeLabel }) {
+const GRAPH_SLOT = 16, GRAPH_TRACK = 22, GRAPH_PAD = 26, GRAPH_BADGE = 18, GRAPH_PER_ROW = 4, GRAPH_BOX_WIDTH = 160, GRAPH_PAGE = 860;
+const snapUp = value => Math.ceil(value / GRAPH_SLOT) * GRAPH_SLOT;
+const hitsRect = (a, b, gap) => a.x - gap < b.x + b.width && a.x + a.width + gap > b.x && a.y - gap < b.y + b.height && a.y + a.height + gap > b.y;
+// 重なる区間を別の筋に分ける（first の付いた物から、次に始まりの順に、空いている最初の筋へ）。筋の数を返す。
+function packTracks(runs, gap) {
+  const tracks = [];
+  for (const run of runs.slice().sort((a, b) => (b.first ?? 0) - (a.first ?? 0) || (a.lo < b.lo ? -1 : a.lo > b.lo ? 1 : a.order - b.order))) {
+    let track = tracks.findIndex(list => list.every(other => other.hi + gap <= run.lo || run.hi + gap <= other.lo));
+    if (track < 0) { track = tracks.length; tracks.push([]); }
+    tracks[track].push(run);
+    run.track = track;
+  }
+  return tracks.length;
+}
+// 真ん中から外へ、間隔 step で並べた位置（lo〜hi の中）。
+function outward(middle, lo, hi, step) {
+  if (lo > hi) return [middle];
+  const start = Math.min(hi, Math.max(lo, middle)), found = [start];
+  for (let offset = step; start - offset >= lo || start + offset <= hi; offset += step) {
+    if (start - offset >= lo) found.push(start - offset);
+    if (start + offset <= hi) found.push(start + offset);
+  }
+  return found;
+}
+
+/**
+ * 図の配置を決める（座標は左上を 0,0 とした整数）。
+ * @param {{ from: string, to: string }[]} edges  表の順。n 番目（1 から）が番号 n。
+ * @param {(node: string) => string} labelOf  箱に書く文字。
+ */
+function planGraph(edges, labelOf) {
+  const names = [];
+  for (const edge of edges) for (const node of [edge.from, edge.to]) if (!names.includes(node)) names.push(node);
+  // 段: はじめ（無ければ表の最初の行の元）からの近さ。そこからたどれない物は、その下にまとめる。
+  const start = names.includes(INITIAL) ? INITIAL : names[0];
+  const rank = new Map(), order = [];
+  const spread = (roots, base) => {
+    const queue = [];
+    for (const root of roots) if (!rank.has(root)) { rank.set(root, base); queue.push(root); }
+    for (let index = 0; index < queue.length; index += 1) {
+      order.push(queue[index]);
+      for (const edge of edges) if (edge.from === queue[index] && !rank.has(edge.to)) { rank.set(edge.to, rank.get(queue[index]) + 1); queue.push(edge.to); }
+    }
+  };
+  spread([start], 0);
+  const reached = new Set(order);
+  const entered = node => edges.some(edge => edge.to === node && edge.from !== node);
+  const base = Math.max(...rank.values()) + 1;
+  spread(names.filter(node => !rank.has(node) && !entered(node)), base);
+  for (const node of names) if (!rank.has(node)) spread([node], base);
+
+  const layers = new Map();
+  for (const node of order) { if (!layers.has(rank.get(node))) layers.set(rank.get(node), []); layers.get(rank.get(node)).push(node); }
+  const rows = [];
+  for (const key of [...layers.keys()].sort((a, b) => a - b)) for (let index = 0; index < layers.get(key).length; index += GRAPH_PER_ROW) rows.push(layers.get(key).slice(index, index + GRAPH_PER_ROW));
+  const rowOf = new Map();
+  rows.forEach((row, index) => row.forEach(node => rowOf.set(node, index)));
+
+  // 同じ元と先の操作は 1 本の矢印にまとめる。
+  const groups = [], byPair = new Map();
+  edges.forEach((edge, index) => {
+    const key = JSON.stringify([edge.from, edge.to]);
+    if (!byPair.has(key)) { byPair.set(key, { from: edge.from, to: edge.to, numbers: [], self: edge.from === edge.to, order: groups.length }); groups.push(byPair.get(key)); }
+    byPair.get(key).numbers.push(index + 1);
+  });
+  for (const group of groups) { group.label = group.numbers.join('・'); group.badgeWidth = Math.round(12 + textUnits(group.label) * 12); }
+  const links = groups.filter(group => !group.self), loops = new Map(groups.filter(group => group.self).map(group => [group.from, group]));
+
+  // 矢印が出入りする縁と、通る通り道（通り道 c は行 c の上。行 c の下は c + 1）。
+  const demand = new Map(names.map(node => [node, { top: 0, bottom: 0 }]));
+  for (const link of links) {
+    const a = rowOf.get(link.from), b = rowOf.get(link.to);
+    link.sourceSide = a > b ? 'top' : 'bottom'; link.targetSide = a < b ? 'top' : 'bottom';
+    link.sourceChannel = a > b ? a : a + 1; link.targetChannel = a < b ? b : b + 1;
+    link.direct = link.sourceChannel === link.targetChannel;
+    link.adjacent = Math.abs(a - b) === 1;
+    demand.get(link.from)[link.sourceSide] += 1; demand.get(link.to)[link.targetSide] += 1;
+  }
+  const need = node => GRAPH_SLOT * (Math.max(demand.get(node).top, demand.get(node).bottom) + 1);
+  // 箱の幅は、矢印の多い箱だけ広げる（はじめは小さい丸い箱）。
+  const widthOf = node => Math.max(node === INITIAL ? 96 : GRAPH_BOX_WIDTH, need(node));
+  const gap = Math.max(48, snapUp(Math.max(0, ...[...loops.values()].map(loop => loop.badgeWidth)) + 28));
+
+  // 箱の横の位置（どれも 16 の倍数）と高さ。
+  const span = row => row.reduce((sum, node) => sum + widthOf(node), 0) + (row.length - 1) * gap;
+  const widest = Math.max(...rows.map(span));
+  const boxes = new Map(), rowHeight = [];
+  rows.forEach((row, index) => {
+    let x = Math.floor((widest - span(row)) / 2 / GRAPH_SLOT) * GRAPH_SLOT;
+    for (const node of row) {
+      const width = widthOf(node);
+      boxes.set(node, { node, row: index, x, width, initial: node === INITIAL, detached: !reached.has(node), lines: wrapText(labelOf(node), (width - 16) / 13) });
+      x += width + gap;
+    }
+    rowHeight.push(Math.max(row.some(node => loops.has(node)) ? 44 : 32, ...row.map(node => boxes.get(node).lines.length * lineHeight(13) + 14)));
+  });
+  const center = node => boxes.get(node).x + boxes.get(node).width / 2;
+
+  // 同じ画面の中の操作の輪と番号は、箱の右の脇に置く。
+  const loopReach = node => (loops.has(node) ? 8 + loops.get(node).badgeWidth + 6 : 0);
+  const innerLeft = Math.min(...[...boxes.values()].map(box => box.x));
+  const innerRight = Math.max(...[...boxes.values()].map(box => box.x + box.width + loopReach(box.node)));
+
+  // 段を飛ばす矢印が通る縦の道: 通る行の全部で箱の間が空いている所（中の道）か、左右の外側。横に走る長さが短い方を選ぶ。
+  // 間の行では箱と輪から 14 離す。元と先の行では箱の縁から 6 離せばよい（その行の帯は通らない。縁の口は箱の端から 8 以上内側）。
+  const blocked = rows.map(row => row.map(node => [boxes.get(node).x - 14, boxes.get(node).x + boxes.get(node).width + loopReach(node) + 14]));
+  const edged = rows.map(row => row.map(node => [boxes.get(node).x - 6, boxes.get(node).x + boxes.get(node).width + 6]));
+  const lanes = [], sides = { left: 0, right: 0 };
+  for (const link of links) if (!link.direct) {
+    const a = rowOf.get(link.from), b = rowOf.get(link.to), from = center(link.from), to = center(link.to);
+    const lo = Math.min(link.sourceChannel, link.targetChannel), hi = Math.max(link.sourceChannel, link.targetChannel);
+    const travel = x => Math.abs(from - x) + Math.abs(to - x);
+    let best = null;
+    for (let x = Math.ceil(innerLeft / 4) * 4; x <= innerRight; x += 4) {
+      if ([edged[a], edged[b], ...blocked.slice(Math.min(a, b) + 1, Math.max(a, b))].some(row => row.some(([start, end]) => x > start && x < end))) continue;
+      if (lanes.some(lane => Math.abs(lane.x - x) < 12 && lane.lo <= hi && lane.hi >= lo)) continue;
+      if (best === null || travel(x) < travel(best)) best = x;
+    }
+    const leftCost = travel(innerLeft - 20 - 16 * sides.left), rightCost = travel(innerRight + 20 + 16 * sides.right);
+    if (best !== null && travel(best) <= Math.min(leftCost, rightCost)) { link.lane = best; lanes.push({ x: best, lo, hi }); continue; }
+    link.side = leftCost < rightCost ? 'left' : rightCost < leftCost ? 'right' : sides.right <= sides.left ? 'right' : 'left';
+    sides[link.side] += 1;
+  }
+
+  // 縁の口。行き先の横の位置の順に、縁の幅に均して割り当てる（1 つなら真ん中）。
+  const ends = new Map();
+  const addEnd = (node, side, end) => { const key = JSON.stringify([node, side]); if (!ends.has(key)) ends.set(key, []); ends.get(key).push(end); };
+  const toward = (link, other) => (link.direct ? center(other) : link.lane ?? (link.side === 'left' ? -Infinity : Infinity));
+  for (const link of links) {
+    addEnd(link.from, link.sourceSide, { link, at: 'sourceX', toward: toward(link, link.to) });
+    addEnd(link.to, link.targetSide, { link, at: 'targetX', toward: toward(link, link.from) });
+  }
+  const assign = (list, slots) => {
+    const chosen = list.map((end, index) => slots[Math.round((index + 1) * (slots.length + 1) / (list.length + 1)) - 1]);
+    list.slice().sort((a, b) => (a.toward < b.toward ? -1 : a.toward > b.toward ? 1 : a.link.order - b.link.order)).forEach((end, index) => { end.link[end.at] = chosen[index]; });
+  };
+  const slotsOf = (box, offset) => { const slots = []; for (let x = box.x + (offset || GRAPH_SLOT); x <= box.x + box.width - (offset || GRAPH_SLOT); x += GRAPH_SLOT) slots.push(x); return slots; };
+  for (const node of names) assign(ends.get(JSON.stringify([node, 'bottom'])) ?? [], slotsOf(boxes.get(node), 0));
+  // 隣の行へのまっすぐな矢印: 上の箱の下の口の真下が、下の箱の縁に当たる時は、折らずに下ろす。
+  const straightAt = new Map(names.map(node => [node, []]));
+  for (const link of links) if (link.direct && link.adjacent) {
+    const upperAt = link.sourceSide === 'bottom' ? 'sourceX' : 'targetX', lowerAt = upperAt === 'sourceX' ? 'targetX' : 'sourceX';
+    const lower = boxes.get(upperAt === 'sourceX' ? link.to : link.from);
+    if (link[upperAt] >= lower.x + 12 && link[upperAt] <= lower.x + lower.width - 12) { link.straight = true; link[lowerAt] = link[upperAt]; straightAt.get(lower.node).push(link[upperAt]); }
+  }
+  for (const node of names) {
+    const list = (ends.get(JSON.stringify([node, 'top'])) ?? []).filter(end => !end.link.straight);
+    const all = slotsOf(boxes.get(node), GRAPH_SLOT / 2);
+    const clear = all.filter(x => straightAt.get(node).every(taken => Math.abs(taken - x) > GRAPH_SLOT / 2));
+    assign(list, clear.length >= list.length ? clear : all);
+  }
+
+  // 通り道の中の横の線を筋に分け、通り道の高さと、行の縦の位置を決める。
+  const runs = rows.map(() => []).concat([[]]);
+  for (const link of links) {
+    if (link.straight) continue;
+    // 同じ行の箱どうしの矢印（両端が上の箱の下の縁）は、上の筋から割り当てる（ほかの矢印と交わりにくい）。
+    if (link.direct) { link.sourceRun = link.targetRun = { lo: Math.min(link.sourceX, link.targetX), hi: Math.max(link.sourceX, link.targetX), order: link.order, first: link.sourceSide === link.targetSide ? 1 : 0 }; runs[link.sourceChannel].push(link.sourceRun); continue; }
+    const reach = x => (link.lane !== undefined ? { lo: Math.min(x, link.lane), hi: Math.max(x, link.lane), order: link.order } : link.side === 'left' ? { lo: -Infinity, hi: x, order: link.order } : { lo: x, hi: Infinity, order: link.order });
+    link.sourceRun = reach(link.sourceX); link.targetRun = reach(link.targetX);
+    runs[link.sourceChannel].push(link.sourceRun); runs[link.targetChannel].push(link.targetRun);
+  }
+  // まっすぐな矢印の番号は、通り道の上の帯と下の帯（横の線を通さない所）に置けるようにする。同じ箱に付く本数だけ上の帯を高くする。
+  const straightCount = new Map();
+  for (const link of links) if (link.straight) for (const node of [link.from, link.to]) { const key = JSON.stringify([link.sourceChannel, node]); straightCount.set(key, (straightCount.get(key) ?? 0) + 1); }
+  const channelTop = [], rowTop = [], band = [];
+  let y = 0;
+  runs.forEach((list, channel) => {
+    const tracks = packTracks(list, 12);
+    const stacked = Math.max(0, ...names.map(node => straightCount.get(JSON.stringify([channel, node])) ?? 0));
+    band.push(stacked ? 22 + 24 * stacked : GRAPH_PAD);
+    channelTop.push(y);
+    y += tracks ? band[channel] + (tracks - 1) * GRAPH_TRACK + (stacked ? 38 : GRAPH_PAD) : channel > 0 && channel < rows.length ? Math.max(48, band[channel] + 14) : 0;
+    if (channel < rows.length) { rowTop.push(y); y += rowHeight[channel]; }
+  });
+  const height = y;
+  for (const box of boxes.values()) { box.y = rowTop[box.row]; box.height = rowHeight[box.row]; }
+  const trackY = (channel, run) => channelTop[channel] + band[channel] + run.track * GRAPH_TRACK;
+
+  // 外側の縦の線を筋に分ける。
+  const outer = { left: [], right: [] };
+  for (const link of links) if (link.side) {
+    const y1 = trackY(link.sourceChannel, link.sourceRun), y2 = trackY(link.targetChannel, link.targetRun);
+    link.outer = { lo: Math.min(y1, y2), hi: Math.max(y1, y2), order: link.order };
+    outer[link.side].push(link.outer);
+  }
+  const leftTracks = packTracks(outer.left, 12), rightTracks = packTracks(outer.right, 12);
+  const left = leftTracks ? innerLeft - 20 - 16 * (leftTracks - 1) - 28 : innerLeft;
+  const right = rightTracks ? innerRight + 20 + 16 * (rightTracks - 1) + 28 : innerRight;
+
+  // 矢印の点。
+  const edgeY = (node, side) => boxes.get(node).y + (side === 'top' ? 0 : boxes.get(node).height);
+  for (const link of links) {
+    const y1 = edgeY(link.from, link.sourceSide), y2 = edgeY(link.to, link.targetSide);
+    if (link.straight) link.points = [[link.sourceX, y1], [link.targetX, y2]];
+    else if (link.direct) { const at = trackY(link.sourceChannel, link.sourceRun); link.points = [[link.sourceX, y1], [link.sourceX, at], [link.targetX, at], [link.targetX, y2]]; }
+    else {
+      const x = link.lane ?? (link.side === 'left' ? innerLeft - 20 - 16 * link.outer.track : innerRight + 20 + 16 * link.outer.track);
+      const a = trackY(link.sourceChannel, link.sourceRun), b = trackY(link.targetChannel, link.targetRun);
+      link.points = [[link.sourceX, y1], [link.sourceX, a], [x, a], [x, b], [link.targetX, b], [link.targetX, y2]];
+    }
+  }
+  for (const [node, loop] of loops) {
+    const box = boxes.get(node), edge = box.x + box.width, at = box.y + Math.round(box.height / 2), out = edge + 8 + Math.round(loop.badgeWidth / 2);
+    loop.points = [[edge, at - 14], [out, at - 14], [out, at + 14], [edge, at + 14]];
+    loop.badge = { x: edge + 8, y: at - GRAPH_BADGE / 2, width: loop.badgeWidth, height: GRAPH_BADGE };
+  }
+  const segmentsOf = group => group.points.slice(1).map((point, index) => {
+    const [x1, y1] = group.points[index], [x2, y2] = point;
+    return { x: Math.min(x1, x2), y: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1), flat: y1 === y2, tip: index === group.points.length - 2 ? (y2 > y1 ? 'bottom' : 'top') : null };
+  });
+  for (const group of groups) group.segments = segmentsOf(group);
+
+  // 番号の印: 自分の線の上で、箱・ほかの印・ほかの線に当たらない所を探す（横の線の真ん中から。次に縦の線）。
+  // 縦の線では、線を印の真ん中に通す置き方のほかに、隣の線を避けて印を左か右へ寄せる置き方も試す。
+  const placed = [...loops.values()].map(loop => loop.badge);
+  const boxList = [...boxes.values()];
+  for (const link of links) {
+    const width = link.badgeWidth, others = groups.filter(group => group !== link).flatMap(group => group.segments);
+    const ordered = link.segments.slice().sort((a, b) => Number(b.flat) - Number(a.flat) || (b.width + b.height) - (a.width + a.height));
+    let best = null, bestCost = Infinity;
+    search: for (const segment of ordered) {
+      const spots = segment.flat
+        ? outward(Math.round(segment.x + segment.width / 2), Math.ceil(segment.x + width / 2 + 4), Math.floor(segment.x + segment.width - width / 2 - 4), 8).map(x => ({ x: Math.round(x - width / 2), y: segment.y - GRAPH_BADGE / 2 }))
+        : outward(Math.round(segment.y + segment.height / 2), segment.y + 12 + (segment.tip === 'top' ? 10 : 0), segment.y + segment.height - 12 - (segment.tip === 'bottom' ? 10 : 0), 6).flatMap(at => [Math.round(segment.x - width / 2), segment.x + 6 - width, segment.x - 6].map(x => ({ x, y: at - GRAPH_BADGE / 2 })));
+      for (const spot of spots.slice(0, 240)) {
+        const badge = { ...spot, width, height: GRAPH_BADGE };
+        if (badge.x < left + 2 || badge.x + width > right - 2 || boxList.some(box => hitsRect(badge, box, 4)) || placed.some(other => hitsRect(badge, other, 4))) continue;
+        const cost = others.filter(other => hitsRect(badge, other, 3)).length;
+        if (cost < bestCost) { best = badge; bestCost = cost; }
+        if (cost === 0) break search;
+      }
+    }
+    // 空きが無い時（箱と印を避けられない事は、通り道の幅から起きない見込み）は、最初の横の線の真ん中に置く。
+    link.badge = best ?? { x: Math.round(ordered[0].x + ordered[0].width / 2 - width / 2), y: Math.round(ordered[0].y + ordered[0].height / 2) - GRAPH_BADGE / 2, width, height: GRAPH_BADGE };
+    placed.push(link.badge);
+  }
+
+  const shift = point => [point[0] - left, point[1]];
+  return {
+    width: right - left, height, start, reached,
+    boxes: boxList.map(box => ({ ...box, x: box.x - left })),
+    arrows: groups.map(group => ({ label: group.label, points: group.points.map(shift), badge: { ...group.badge, x: group.badge.x - left } })),
+  };
+}
+
+// openEdges は、元か先の片方がまだ決まっていない行（{ label, note, issues, fromLabel, toLabel }）。箱と矢印にはせず、図の下の一覧の終わりに出す。
+// markEdges は、？n の番号を振る順を決める行（{ from, to, issues }。openEdges の行を表の順で混ぜた物。渡さなければ edges）。
+function drawGraph(context, { title, kindName, eventName, noteName, edges, nodeLabel, openEdges = [], markEdges = edges, openTitle = '' }) {
   const { recorder, issueById } = context;
   const sheet = createSheet(context.marker);
-  const leftX = 16, leftWidth = 190, nodeUnits = 12.5, arrowX1 = leftX + leftWidth + 10, arrowX2 = 566, labelUnits = 26, rightX = arrowX2 + 8, rightWidth = 190, badgeX = rightX + rightWidth + 10;
-  const nodes = [];
-  for (const edge of edges) for (const node of [edge.from, edge.to]) if (!nodes.includes(node)) nodes.push(node);
-  // 並び: はじめ → そこから表の順にたどった順 → 残りは表に出た順。
-  const order = nodes.includes(INITIAL) ? [INITIAL] : [];
-  for (let index = 0; index < order.length; index += 1) for (const edge of edges) if (edge.from === order[index] && !order.includes(edge.to)) order.push(edge.to);
-  for (const node of nodes) if (!order.includes(node)) order.push(node);
-  const real = order.filter(node => node !== INITIAL);
+  const plan = edges.length ? planGraph(edges, nodeLabel) : { boxes: [], arrows: [], width: 0, height: 0, start: INITIAL, reached: new Set() };
+  const real = plan.boxes.filter(box => box.node !== INITIAL).map(box => box.node);
+  const names = list => list.map(node => nodeLabel(node)).join('・');
+  // ？n の番号は、前の描き方と同じ順で振る（元ごとにまとめる。（はじめ）→ そこから表の順にたどった順 → 残りは表に出た順）。
+  // 回答用紙の md が「絵 n の ？m」をこの順で写すので、順を変えると回答用紙の版が変わり、書き出し済みの答えが取り込めなくなる。
+  const marking = markEdges.some(edge => edge.from === INITIAL || edge.to === INITIAL) ? [INITIAL] : [];
+  for (let index = 0; index < marking.length; index += 1) for (const edge of markEdges) if (edge.from === marking[index] && !marking.includes(edge.to)) marking.push(edge.to);
+  for (const edge of markEdges) for (const node of [edge.from, edge.to]) if (!marking.includes(node)) marking.push(node);
+  for (const source of marking) for (const edge of markEdges) if (edge.from === source) recorder.mark(edge.issues);
 
   let y = 12;
   y += sheet.lines(16, y, wrapText(title, 64), { size: 15, 'font-weight': 'bold' }) + 4;
-  const realLabels = real.map(node => nodeLabel(node));
-  y += sheet.lines(16, y, wrapText(`${kindName}は ${real.length} つ: ${realLabels.join('・')}。左の${kindName}から、矢印の上の${kindName === '状態' ? '出来事' : '操作'}で、右の${kindName}へ移ります。`, 66), { fill: '#4a5568' }) + 10;
+  y += sheet.lines(16, y, wrapText(edges.length ? `${kindName}は ${real.length} つ: ${names(real)}。箱が${kindName}、矢印が${eventName}です。矢印の番号は、図の下の一覧の番号です。`
+    : `元と先の両方が決まった${eventName}が、正本の表にまだありません（箱と矢印はまだ描けません）。`, 66), { fill: '#4a5568' }) + 14;
 
-  for (const source of order) {
-    const outgoing = edges.filter(edge => edge.from === source);
-    if (!outgoing.length) continue;
-    const groupTop = y;
-    for (const edge of outgoing) {
-      const labelLines = wrapText(edge.label, labelUnits);
-      const noteLines = edge.note === null ? [] : wrapText(edge.note, labelUnits + 2);
-      const labelHeight = labelLines.length * lineHeight(12) + noteLines.length * lineHeight(11);
-      const targetLines = wrapText(nodeLabel(edge.to), nodeUnits);
-      const targetHeight = Math.max(32, targetLines.length * lineHeight(13) + 12);
-      const arrowY = y + Math.max(labelHeight + 14, targetHeight / 2 + 6);
-      let labelTop = arrowY - 8 - labelHeight;
-      labelTop += sheet.lines((arrowX1 + arrowX2) / 2, labelTop, labelLines, { size: 12, anchor: 'middle', fill: '#2d3748' });
-      if (noteLines.length) sheet.lines((arrowX1 + arrowX2) / 2, labelTop, noteLines, { size: 11, anchor: 'middle', fill: '#718096' });
-      sheet.line(arrowX1, arrowY, arrowX2, arrowY, { stroke: '#4a5568', 'stroke-width': 1.4, 'marker-end': sheet.arrow });
-      const self = edge.to === edge.from;
-      sheet.rect(rightX, arrowY - targetHeight / 2, rightWidth, targetHeight, { rx: edge.to === INITIAL ? 16 : 6, fill: self ? '#ffffff' : '#e8f0fc', stroke: '#7aa2e3', 'stroke-dasharray': self ? '4 3' : undefined });
-      sheet.lines(rightX + 10, arrowY - targetLines.length * lineHeight(13) / 2 - 3, targetLines);
-      const badgeHeight = drawBadges(sheet, badgeX, arrowY - 10, recorder.mark(edge.issues));
-      y = Math.max(arrowY + targetHeight / 2, arrowY - 10 + badgeHeight) + 12;
+  // 図（線 → 箱 → 番号の印の順に描く）。
+  const ox = 16 + Math.max(0, Math.floor((GRAPH_PAGE - plan.width) / 2)), oy = y;
+  for (const arrow of plan.arrows) {
+    sheet.items.push(`<path${attributes({ d: arrow.points.map((point, index) => `${index ? 'L' : 'M'}${ox + point[0]},${oy + point[1]}`).join(''), fill: 'none', stroke: '#4a5568', 'stroke-width': 1.4, 'marker-end': sheet.arrow })}/>`);
+  }
+  for (const box of plan.boxes) {
+    sheet.rect(ox + box.x, oy + box.y, box.width, box.height, { rx: box.initial ? 16 : 6, fill: box.initial ? '#f1f3f6' : '#e8f0fc', stroke: box.initial ? '#b8c0cc' : '#7aa2e3', 'stroke-dasharray': box.detached ? '4 3' : undefined });
+    sheet.lines(ox + box.x + box.width / 2, oy + box.y + (box.height - box.lines.length * lineHeight(13)) / 2 - 2, box.lines, { anchor: 'middle', 'font-weight': 'bold' });
+  }
+  for (const arrow of plan.arrows) {
+    sheet.rect(ox + arrow.badge.x, oy + arrow.badge.y, arrow.badge.width, arrow.badge.height, { rx: 9, fill: '#ffffff', stroke: '#4a5568' });
+    sheet.lines(ox + arrow.badge.x + arrow.badge.width / 2, oy + arrow.badge.y + 1, [arrow.label], { size: 12, anchor: 'middle', 'font-weight': 'bold', fill: '#2d3748' });
+  }
+  sheet.extend(ox + plan.width, oy + plan.height);
+  y = oy + plan.height + 18;
+
+  // 図の下の一覧: 番号・操作（出来事）・どこから → どこへ・条件（誰が）・未決の印。表の順。
+  const numberX = 16, eventX = 52, eventUnits = 20, moveX = 326, moveUnits = 18, noteX = 556, noteUnits = 17, badgeX = 776, listRight = 876;
+  const head = { size: 12, 'font-weight': 'bold', fill: '#4a5568' };
+  sheet.lines(numberX, y, ['番号'], head); sheet.lines(eventX, y, [eventName], head); sheet.lines(moveX, y, ['どこから → どこへ'], head); sheet.lines(noteX, y, [noteName], head);
+  y += sheet.lines(badgeX, y, ['未決'], head) + 6;
+  edges.forEach((edge, index) => {
+    sheet.line(numberX, y, listRight, y, { stroke: '#e2e8f0' });
+    const top = y + 6;
+    const eventLines = wrapText(edge.label, eventUnits);
+    const moveLines = [...wrapText(nodeLabel(edge.from), moveUnits), ...wrapText(`→ ${nodeLabel(edge.to)}`, moveUnits)];
+    const noteLines = edge.note === null ? [] : wrapText(edge.note, noteUnits);
+    sheet.lines(numberX, top, [`${index + 1}.`], { 'font-weight': 'bold' });
+    const heights = [
+      sheet.lines(eventX, top, eventLines),
+      sheet.lines(moveX, top + 1, moveLines, { size: 12, fill: '#2d3748' }),
+      sheet.lines(noteX, top + 1, noteLines, { size: 12, fill: '#4a5568' }),
+      drawBadges(sheet, badgeX, top - 1, recorder.mark(edge.issues)),
+    ];
+    y = top + Math.max(...heights) + 6;
+  });
+  sheet.line(numberX, y, listRight, y, { stroke: '#e2e8f0' });
+  y += 6;
+  // 元か先の片方がまだ決まっていない行（箱・矢印・番号にしない。文は落とさない）。
+  if (openEdges.length) {
+    y += sheet.lines(numberX, y + 4, wrapText(openTitle, 66), { size: 12, 'font-weight': 'bold', fill: '#4a5568' }) + 8;
+    for (const edge of openEdges) {
+      sheet.line(numberX, y, listRight, y, { stroke: '#e2e8f0' });
+      const top = y + 6;
+      sheet.lines(numberX, top, ['・'], { 'font-weight': 'bold' });
+      const heights = [
+        sheet.lines(eventX, top, wrapText(edge.label, eventUnits)),
+        sheet.lines(moveX, top + 1, [...wrapText(edge.fromLabel, moveUnits), ...wrapText(`→ ${edge.toLabel}`, moveUnits)], { size: 12, fill: '#2d3748' }),
+        sheet.lines(noteX, top + 1, edge.note === null ? [] : wrapText(edge.note, noteUnits), { size: 12, fill: '#4a5568' }),
+        drawBadges(sheet, badgeX, top - 1, recorder.mark(edge.issues)),
+      ];
+      y = top + Math.max(...heights) + 6;
     }
-    const sourceLines = wrapText(nodeLabel(source), nodeUnits);
-    const sourceTextHeight = sourceLines.length * lineHeight(13);
-    if (y - groupTop - 12 < sourceTextHeight + 16) y = groupTop + sourceTextHeight + 28;
-    const initial = source === INITIAL;
-    sheet.rect(leftX, groupTop + 4, leftWidth, y - groupTop - 12, { rx: initial ? 16 : 6, fill: initial ? '#f1f3f6' : '#e8f0fc', stroke: initial ? '#b8c0cc' : '#7aa2e3' });
-    sheet.lines(leftX + 12, groupTop + 4 + (y - groupTop - 12 - sourceTextHeight) / 2 - 3, sourceLines, { 'font-weight': 'bold' });
+    sheet.line(numberX, y, listRight, y, { stroke: '#e2e8f0' });
     y += 6;
   }
+
+  const says = text => { y += sheet.lines(16, y + 4, wrapText(text, 66), { fill: '#4a5568' }) + 6; };
+  if (plan.start !== INITIAL) says(`（はじめ）の行が表に無いので、表の最初の行の「${nodeLabel(plan.start)}」を一番上に置いています。`);
   const ends = real.filter(node => !edges.some(edge => edge.from === node));
-  if (ends.length) y += sheet.lines(16, y + 4, wrapText(`${ends.map(node => nodeLabel(node)).join('・')}から先へ移る${kindName === '状態' ? '出来事' : '操作'}はありません。`, 66), { fill: '#4a5568' }) + 6;
-  if (edges.some(edge => edge.from === edge.to)) y += sheet.lines(16, y + 4, [`点線の箱: 移った後も同じ${kindName}のまま（${kindName}は変わりません）。`], { fill: '#4a5568' }) + 6;
-  y += sheet.lines(16, y + 4, [`この絵に無い移り変わりは、正本の表に書かれていない物です（無いと決めたのではありません）。`], { size: 12, fill: '#718096' }) + 4;
+  if (ends.length) says(`${names(ends)}から先へ移る${eventName}はありません。`);
+  const entered = node => edges.some(edge => edge.to === node && edge.from !== node);
+  const lonely = real.filter(node => node !== plan.start && !entered(node));
+  if (lonely.length) says(`${names(lonely)}へ移る${eventName}は、正本の表にありません（どこからも行けない${kindName}です。点線の箱）。`);
+  const detached = real.filter(node => !plan.reached.has(node) && entered(node));
+  if (detached.length) says(`${names(detached)}は、${nodeLabel(plan.start)}からたどっても行けません（点線の箱）。`);
+  if (edges.some(edge => edge.from === edge.to)) says(`箱の脇の輪の矢印: 移った後も同じ${kindName}のまま（${kindName}は変わりません）。`);
+  if (plan.arrows.some(arrow => arrow.label.includes('・'))) says(`番号が 2 つ以上の矢印: 同じ${kindName}から同じ${kindName}へ移る${eventName}を、1 本にまとめています。`);
+  y += sheet.lines(16, y + 4, ['この絵に無い移り変わりは、正本の表に書かれていない物です（無いと決めたのではありません）。'], { size: 12, fill: '#718096' }) + 4;
   drawLegend(sheet, recorder, issueById, 16, y, 66);
   return sheet;
 }
@@ -366,6 +691,9 @@ function drawScreen(context, screenId, contents) {
     // 「・」で並べる部品（絞り込み・ボタン・入力・表）は 1 つずつを写す。ほかはセル全体を写す。
     const listed = ['絞り込み', 'ボタン', '入力', '表'].includes(part);
     const text = listed ? content.content : recorder.copy(content.content);
+    // 切る部品は、先にセル全体を redactWhole（無ければ redact）に当てる。当たれば、替えた文 1 つだけを描く（切った物は写さない）。
+    const replacedWhole = listed ? recorder.copyWhole(content.content) : null;
+    const itemsOf = () => (replacedWhole === null ? splitItems(text).map(value => recorder.copy(value)) : [replacedWhole]);
     const top = y;
     const numbers = recorder.mark(content.issues);
     if (part === '見出し') {
@@ -376,7 +704,7 @@ function drawScreen(context, screenId, contents) {
       if (!button) { sheet.lines(x, y + 5, ['絞り込み:'], { fill: '#4a5568' }); x += 72; }
       const startX = x, pillMax = 240;
       let rowHeight = 0;
-      for (const item of splitItems(text).map(value => recorder.copy(value))) {
+      for (const item of itemsOf()) {
         const lines = wrapText(item, (pillMax - 28) / 13);
         const pillWidth = Math.min(pillMax, Math.max(...lines.map(line => textUnits(line))) * 13 + 28);
         const pillHeight = lines.length * lineHeight(13) + 10;
@@ -389,14 +717,14 @@ function drawScreen(context, screenId, contents) {
       }
       y += rowHeight + 12;
     } else if (part === '入力') {
-      for (const item of splitItems(text).map(value => recorder.copy(value))) {
+      for (const item of itemsOf()) {
         const labelHeight = sheet.lines(left, y + 4, wrapText(item, 12));
         sheet.rect(left + 190, y, 300, 28, { rx: 4, fill: '#ffffff', stroke: '#a0aec0' });
         y += Math.max(34, labelHeight + 10);
       }
       y += 4;
     } else if (part === '表') {
-      const columns = splitItems(text).map(value => recorder.copy(value));
+      const columns = itemsOf();
       const example = matchExample(model, columns);
       const cellWidth = Math.floor(contentWidth / Math.max(1, columns.length));
       const cellUnits = (cellWidth - 12) / 12;
@@ -572,8 +900,11 @@ export function assertSafeFigures(figures) {
 /**
  * 正本のモデルから絵を作る（純粋な関数）。並びは 今とこれから → 状態（まとまりの順）→ 画面の移り変わり → 画面（ID の順）。
  * @param {import('./requirements-model.mjs').RequirementModel} model
- * @param {{ transform?: (svg: string, figure: Omit<RequirementFigure, 'svg'>) => string }} [options]
+ * @param {{ transform?: (svg: string, figure: Omit<RequirementFigure, 'svg'>) => string, redact?: (text: string) => string, redactWhole?: (text: string) => string }} [options]
  *   transform: 描いた SVG に表示の側で手を加える時の関数（安全の検査はその後に当てる）。
+ *   redact: 図に写す文（正本のセルの文字）を受け取って、図に書く文を返す関数。凡例の未決の題には当てない。渡した時だけ、絵に
+ *   redactedTexts（替えた元の文）が付く。渡さない時の絵は、この口が無い時と同じ（docs/product の下に書く図のファイルは渡さない側）。
+ *   redactWhole: 画面の絵で「・」で切って写す部品の、切る前のセル全体に当てる関数（redact と一緒に渡す。渡さなければ redact を当てる）。
  * @returns {RequirementFigure[]}
  */
 export function renderRequirementFigures(model, options = {}) {
@@ -592,15 +923,16 @@ export function renderRequirementFigures(model, options = {}) {
   };
   const add = (kind, base, title, units, screens, draw) => {
     const name = nameFor(base);
-    const recorder = createRecorder(openIssues);
+    const redact = typeof options.redact === 'function' ? options.redact : null;
+    const recorder = createRecorder(openIssues, redact, redact && typeof options.redactWhole === 'function' ? options.redactWhole : redact);
     const marker = markerId(name);
     const context = { model, recorder, issueById, marker };
     const drawn = draw(context);
     const { sheet, background = [] } = drawn.sheet ? drawn : { sheet: drawn };
     let svg = svgDocument(sheet, { marker, title, background });
-    const figure = { name, kind, title, units, screens, issues: [...recorder.numbers.keys()], sourceTexts: recorder.texts };
+    const figure = { name, kind, title, units, screens, issues: [...recorder.numbers.keys()], sourceTexts: recorder.texts, legendTexts: recorder.legend, wholeTexts: recorder.whole };
     if (typeof options.transform === 'function') svg = String(options.transform(svg, { ...figure }));
-    figures.push({ ...figure, svg });
+    figures.push({ ...figure, svg, ...(typeof options.redact === 'function' ? { redactedTexts: recorder.redacted } : {}) });
   };
 
   // 今とこれから（製品で 1 枚）。
@@ -622,12 +954,12 @@ export function renderRequirementFigures(model, options = {}) {
     const { unit, rows } = stateGroups.get(key);
     const units = sortUnits([...(unit ? [unit] : []), ...rows.flatMap(row => row.rules.flatMap(unitsOf))]);
     add('state', `状態-${key}`, `状態の移り変わり: ${key}`, units, [], context => drawGraph(context, {
-      title: `状態の移り変わり: ${key}（矢印の上が出来事と、それをする人）`,
-      kindName: '状態',
+      title: `状態の移り変わり: ${key}（箱が状態、矢印が出来事。番号は下の一覧）`,
+      kindName: '状態', eventName: '出来事', noteName: '誰が',
       edges: rows.map(row => ({
         from: row.from, to: row.to, issues: row.issues,
         label: context.recorder.copy(row.event),
-        note: row.actor === null ? null : `誰が: ${context.recorder.copy(row.actor)}`,
+        note: row.actor === null ? null : context.recorder.copy(row.actor),
       })),
       nodeLabel: node => context.recorder.copy(node),
     }));
@@ -641,18 +973,33 @@ export function renderRequirementFigures(model, options = {}) {
   };
 
   // 画面の移り変わり（製品で 1 枚）。
-  if (model.screenTransitions.length) {
-    const screens = [...new Set(model.screenTransitions.flatMap(row => [row.from, row.to]).filter(node => node !== INITIAL).map(node => firstId(node) ?? node))].sort(compareIds);
+  // 元の画面か行き先の画面の片方だけが空欄の印の行（model.screenTransitionsOpen）は、箱にも矢印にもしない（「未確定」「—」という
+  // 名前の箱を描かない）。文は図の下の一覧の終わりに出す。？n の番号を振る順は、その行も表の順に入れて決める（回答用紙の版を変えない）。
+  const openRows = model.screenTransitionsOpen ?? [];
+  if (model.screenTransitions.length || openRows.length) {
+    const nodesOf = row => ({ from: row.initial ? INITIAL : firstId(row.from) ?? row.from, to: firstId(row.to) ?? row.to });
+    const allRows = [...model.screenTransitions, ...openRows].sort((a, b) => (a.document === b.document ? a.line - b.line : 0));
+    const screens = [...new Set(allRows.flatMap(row => [row.openSide === 'from' ? INITIAL : row.from, row.openSide === 'to' ? INITIAL : row.to]).filter(node => node !== INITIAL).map(node => firstId(node) ?? node))].sort(compareIds);
     const units = sortUnits(screens.flatMap(unitsOf));
     add('screen-flow', '画面の移り変わり', '画面の移り変わり', units, screens, context => drawGraph(context, {
-      title: '画面の移り変わり（矢印の上が操作、その下が条件）',
-      kindName: '画面',
+      title: '画面の移り変わり（箱が画面、矢印が操作。番号は下の一覧）',
+      kindName: '画面', eventName: '操作', noteName: '条件',
       edges: model.screenTransitions.map(row => ({
         from: row.initial ? INITIAL : firstId(row.from) ?? row.from, to: firstId(row.to) ?? row.to, issues: row.issues,
         label: context.recorder.copy(row.action),
-        note: row.condition === null ? null : `条件: ${context.recorder.copy(row.condition)}`,
+        note: row.condition === null ? null : context.recorder.copy(row.condition),
       })),
       nodeLabel: node => screenLabel(context, node),
+      markEdges: allRows.map(row => ({ ...nodesOf(row), issues: row.issues })),
+      openTitle: '行き先（または元の画面）がまだ決まっていない操作',
+      openEdges: openRows.map(row => {
+        const open = text => context.recorder.copy(text) || '—';
+        return {
+          issues: row.issues, label: context.recorder.copy(row.action), note: row.condition === null ? null : context.recorder.copy(row.condition),
+          fromLabel: row.openSide === 'from' ? open(row.from) : screenLabel(context, nodesOf(row).from),
+          toLabel: row.openSide === 'to' ? open(row.to) : screenLabel(context, nodesOf(row).to),
+        };
+      }),
     }));
   }
 

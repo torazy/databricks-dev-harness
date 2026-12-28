@@ -10,7 +10,7 @@ import { localizeNewSession } from "./session-state.mjs";
 import { approvedVerdictContract } from "./verdict.mjs";
 import { documentFormat, frontMatterValue } from "./document-format.mjs";
 import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
-import { intakeNextStep, PRODUCT_KEPT_STEP, setWithoutIntakeStep } from "./requirements-next-steps.mjs";
+import { intakeFillGuide, intakeNextStep, PRODUCT_KEPT_STEP, setWithoutIntakeStep } from "./requirements-next-steps.mjs";
 // 依頼を作る時だけ Git を読む（会話の終わりの点検が読む intake-brief.mjs には Git の読み取りを置かない）。
 import { uncommittedAtCreate } from "./intake-brief-git.mjs";
 import { BRIEF_GATE, BRIEF_ITEMS, BRIEF_STEPS, briefCreateNextStep, briefExpanded, briefItem, briefNextStep, briefOutlineState, briefRows, briefSheet, briefStatus, briefVersion, emptyBrief, existingDocumentsAtCreate, hasBriefLedger, isUnknownAnswer, outlineOpenProblems, readBriefAgreement, rowProvenance, unownedRequirementCount, unrestatedUnknowns } from "./intake-brief.mjs";
@@ -531,7 +531,7 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
   await writeJson(join(root, "docs", "product", "intake", id, "intake.json"), manifest);
   const notes = layoutNotes(layout);
   // 形 3 は、回答の画面を渡す前に雛形を埋める次の手（requirements-next-steps.mjs）。
-  console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, ...manifest.artifacts, ...(manifest.designPath ? { design: manifest.designPath } : {}), created: manifest.createdDocuments, ...(notes.length ? { notes } : {}), ...(format === 3 ? { next: intakeNextStep(tier) } : {}) }, null, 2));
+  console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, ...manifest.artifacts, ...(manifest.designPath ? { design: manifest.designPath } : {}), created: manifest.createdDocuments, ...(notes.length ? { notes } : {}), ...(format === 3 ? { next: intakeNextStep(tier), ...intakeFillGuide() } : {}) }, null, 2));
   return manifest;
 }
 
@@ -1946,6 +1946,8 @@ async function expandIntakeLocked(root, { path, manifest }) {
   console.log(JSON.stringify({ id: manifest.id, stage: "expanded", intake: `docs/product/intake/${manifest.id}/intake.json`, session: sessionPath, ...manifest.artifacts,
     created: manifest.createdDocuments, closedQuestions, closedVia, briefIssues: manifest.briefIssues ?? [],
     ...(sheet ? { fromBrief: { text: "合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を 00-製品 と最初の要求の文書の説明に入れた", confirmedAssumptions: sheet.assumptions.length, chosen: sheet.chosen.length, unknowns: sheet.unknowns.length } } : {}),
-    ...(notes.length ? { notes } : {}), next: productKept ? `${PRODUCT_KEPT_STEP} → ${intakeNextStep(manifest.tier)}` : intakeNextStep(manifest.tier) }, null, 2));
+    ...(notes.length ? { notes } : {}), next: productKept ? `${PRODUCT_KEPT_STEP} → ${intakeNextStep(manifest.tier)}` : intakeNextStep(manifest.tier),
+    // 埋める所・この段で読まない物・番号の採り方（出力の最後。next の近く）。
+    ...intakeFillGuide() }, null, 2));
   return manifest;
 }

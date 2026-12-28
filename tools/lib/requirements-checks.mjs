@@ -101,6 +101,7 @@ import { documentFormat } from './document-format.mjs';
 import { FORMAT3_DIRECTORY, markdownLines, productDocumentShape } from './document-shape.mjs';
 import { compareCodePoints, compareIds, parseRelationCell, parseRespondent } from './requirements-model.mjs';
 import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, isAiAdded, isFunctionalRequirement, isOpenIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
+import { SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
 import { ASK_PREFIX, NO_TEXT_ANSWER, UNDECIDED_ANSWER_TERMS, UNKNOWN_ANSWER, askAnswer } from './requirements-answer-words.mjs';
 
 export const CHECK_ERROR_CODES = Object.freeze([
@@ -829,7 +830,22 @@ export function checkRequirements({ files, model, tier, answerImportRecord = nul
   // 要求の文書の属する先（まとまり）が無い・まとまりに無い名前は失敗にする（受入条件の読み手と同じ規則で「属する」を決めるため）。
   for (const warning of model.warnings) {
     if (UNIT_WARNINGS.includes(warning.code)) fail('requirement-unit-invalid', warning.document, null, null, `${warning.code}: ${warning.missing}（要求の文書の まとまり の欄を、まとまりの文書の題と同じにする）`);
-    else notice('model-warning', warning.document, null, null, `${warning.code}: ${warning.missing}`);
+    // 画面の移り変わりの表が無い知らせには、次の手（表の足し方）を付ける。
+    else notice('model-warning', warning.document, null, null, `${warning.code}: ${warning.missing}${warning.code === SCREEN_TRANSITIONS_CODE ? `。次の手: ${SCREEN_TRANSITIONS_STEP}` : ''}`);
+  }
+  // 表はあるのに使える行が 0 で、画面の行がある時も、同じ知らせを出す（AI が行だけ消した時に黙らない）。画面の行が無ければ出さない。
+  const flow = screenFlowState(model);
+  if (flow.screens.length && !flow.transitions && !model.warnings.some(warning => warning.code === SCREEN_TRANSITIONS_CODE)) {
+    notice('model-warning', flow.screens[0].document, null, null,
+      `${SCREEN_TRANSITIONS_CODE}: 画面の移り変わりの表に行が無い（画面 ${flow.screens.length} 件）。次の手: ${SCREEN_TRANSITIONS_STEP}`);
+  }
+  // 移り変わりの行の画面が、画面の表の ID でも「（はじめ）」でもない（図では別の画面として描かれる）。
+  // 元か先の片方だけが空欄の印の行（open）は、箱にならず、行の数にも数えないので、そう言い分ける。
+  for (const row of flow.unknown) {
+    notice('model-warning', row.document, row.line, null,
+      `screen-transition-unknown-screen: 画面の移り変わりの行の画面が、画面の表の ID でも「（はじめ）」でもない（${row.words.join('、')}）。${row.open
+        ? '片方が空欄の印の行は、移り変わりの行に数えず、図では箱にせずに一覧の終わりに出る。元の画面と行き先の画面を、画面の ID か「（はじめ）」で書く'
+        : '図では別の画面として描かれる。入口は「（はじめ）」、画面は ID で書く'}`);
   }
   // 要求 → 機能の結び付きが、要求の文書の 機能 の欄と 21 の機能の行の 要求 の列（旧い組）の両方にあって、機能の組が違う。
   for (const [id, link] of Object.entries(model.functionLinks ?? {}).sort((a, b) => compareIds(a[0], b[0]))) {
@@ -973,8 +989,35 @@ export function screenDecidedAnswers(model, verified = []) {
   return model.answers.filter(answer => insideSections(answer, verified) && !isImportedMarkRow(answer) && !blank(answer.answer) && !UNDECIDED_ANSWER.test(answer.answer));
 }
 
+// ---- 画面の移り変わり（点検の知らせと承認の止めが同じ物を数える） ----
+
+const SCREEN_TRANSITIONS_CODE = 'screen-transitions-missing';
+const SCREEN_INITIAL = '（はじめ）';
+/**
+ * 画面の行と画面の移り変わりの行の今の姿（純粋な関数）。
+ * screens は画面の行（種類 UI。不採用・取り下げを除く）。transitions は移り変わりの行の数（空欄の印だけの行と、元の画面か
+ * 行き先の画面の片方だけが空欄の印の行は数えない。モデルが分けている）。
+ * unknown は、元の画面か行き先の画面が、画面の表の ID（セルの最初の ID）でも「（はじめ）」でもない行（words はその語。
+ * 片方だけが空欄の印の行も入る。知らせは出す）。
+ * @returns {{ screens: object[], transitions: number, unknown: { document: string, line: number, words: string[] }[] }}
+ */
+export function screenFlowState(model) {
+  const screens = Object.values(model.definitions).filter(definition => definition.kind === 'UI' && adopted(definition)).sort((a, b) => compareIds(a.id, b.id));
+  const isScreen = text => { const id = /[A-Z]+-\d+/.exec(text)?.[0]; return Boolean(id) && model.definitions[id]?.kind === 'UI'; };
+  const unknown = [];
+  const openRows = new Set(model.screenTransitionsOpen ?? []);
+  const rows = [...(model.screenTransitions ?? []), ...openRows].sort((a, b) => (a.document === b.document ? a.line - b.line : 0));
+  for (const row of rows) {
+    const words = [...new Set([row.from, row.to].filter(text => text !== SCREEN_INITIAL && !isScreen(text)))];
+    if (words.length) unknown.push({ document: row.document, line: row.line, words: words.map(word => word || '空'), ...(openRows.has(row) ? { open: true } : {}) });
+  }
+  return { screens, transitions: (model.screenTransitions ?? []).length, unknown };
+}
+
 // ---- 承認の止め（まとまりごと） ----
 //
+//   screenTransitionsMissing  このまとまりに画面の行（種類 UI。不採用・取り下げを除く。どのまとまりにも結ばない画面は全部のまとまりに数える）が
+//                       あるのに、製品の画面の移り変わりの行が 0 の時の、その画面の行。回答の画面は止めない（templateGaps に入れない）
 // 承認を止める物（どれか 1 件でも残れば canApprove: false）:
 //   stopping            開いた未決で、承認の列が 止める（全部）か、このまとまりを含む 止める（…）
 //   unreadable          開いた未決で、承認の列が読めない（このまとまりに及ぶか、どのまとまりにも及ばない物）
@@ -1161,6 +1204,7 @@ export function answerScreenHolds(model) {
  *   verified は checkAnswerImports の verified。unit はまとまりの名前（model.units の name）。
  * @returns {{ unit: string, stopping: Blocker[], unreadable: Blocker[], heavyWithoutScreen: Blocker[], unmarkedHeavy: Blocker[],
  *   lightUnconfirmed: string[], templateRows: Blocker[], uncoveredAspects: Blocker[], heavyAspectProvisional: Blocker[], answererMissing: Blocker[],
+ *   screenTransitionsMissing: Blocker[],
  *   canApprove: boolean }}  Blocker は { id, document, line, detail }。並びは ID の順（templateGaps の 4 つは templateGaps の順）。
  */
 export function approvalBlockers({ model, verified = [], unit } = {}) {
@@ -1221,11 +1265,16 @@ export function approvalBlockers({ model, verified = [], unit } = {}) {
   // 雛形の残り・覆っていない非機能の観点・重い観点の仮の答え・答える人の無い未決（点検と同じ templateGaps。まとまりへの割り当ては
   // unitFillGaps。回答の画面の止め answerScreenHolds も同じ関数を使う）。
   const { templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing } = unitFillGaps(model, unit);
+  // 画面があるのに画面の移り変わりの行が 0（図ができない）。AI が表を書くまで承認しない。帳票・処理・連携だけのまとまりは止めない。
+  const flow = screenFlowState(model);
+  const screenTransitionsMissing = flow.transitions ? [] : flow.screens.filter(definition => inUnit(definition.id))
+    .map(definition => entry(definition, `画面の行があるのに、画面の移り変わりの表に行が無い（${definition.name}）`));
   return {
+    screenTransitionsMissing,
     unit, stopping, unreadable, heavyWithoutScreen, unmarkedHeavy, laterUnconfirmed, lightUnconfirmed, lightStopping,
     templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing,
     canApprove: !stopping.length && !unreadable.length && !heavyWithoutScreen.length && !unmarkedHeavy.length && !laterUnconfirmed.length
-      && !templateRows.length && !uncoveredAspects.length && !heavyAspectProvisional.length && !answererMissing.length,
+      && !templateRows.length && !uncoveredAspects.length && !heavyAspectProvisional.length && !answererMissing.length && !screenTransitionsMissing.length,
   };
 }
 

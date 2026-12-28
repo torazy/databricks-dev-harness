@@ -12,7 +12,7 @@ import { dirname, join, sep } from 'node:path';
 import process from 'node:process';
 import { exists, readJson } from '../tools/lib/shared.mjs';
 import { ANSWER_BOARD_ASSETS, BOARD_ASSETS, BODY_LIMIT, CONTENT_SECURITY_POLICY, parseBoardPort, startProjectBoard } from '../tools/lib/project-board-server.mjs';
-import { ANSWER_PAGE_ASSETS, answerPageData, renderAnswerPageData, writeRequirementViews } from '../tools/lib/requirements-views.mjs';
+import { ANSWER_PAGE_ASSETS, FIGURE_REDACTED_TEXT, answerPageData, renderAnswerPageData, writeRequirementViews } from '../tools/lib/requirements-views.mjs';
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
 import { readProjectBoardState, REQUIREMENT_VIEWS_WITHHELD_NOTE } from '../tools/lib/project-board-state.mjs';
 import { PROTOTYPE_LINKS_PATH, setPrototypeLink } from '../tools/lib/requirements-prototype.mjs';
@@ -494,7 +494,7 @@ test('回答の頁: /answer の殻に script・style の中身・style 属性・
   assert.doesNotMatch(html.text, /<style\b|\sstyle\s*=/i);
   assert.doesNotMatch(html.text, /\son[a-z]+\s*=/i);
   for (const match of html.text.matchAll(/\s(?:src|href)="([^"]+)"/g)) assert.match(match[1], /^\/[a-z.-]+$/, match[1]);
-  for (const id of ['h1', 'status', 'nav', 's-intro', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out']) assert.match(html.text, new RegExp(`id="${id}"`), id);
+  for (const id of ['h1', 'status', 'nav', 's-intro', 's-refs', 's-figs', 's-walk', 's-qs', 's-ai', 's-next', 's-out']) assert.match(html.text, new RegExp(`id="${id}"`), id);
   const js = await send(b.port, { path: '/answer.js' });
   const css = await send(b.port, { path: '/answer.css' });
   const adapter = await send(b.port, { path: '/answer-board.js' });
@@ -604,7 +604,7 @@ test('回答の頁の守り: /api/requirements* も token・Host・Origin・JSON
   const cases = [
     ['一覧の token 無し', () => send(b.port, { path: '/api/requirements' }), 403],
     ['頁の token 無し', () => send(b.port, { path: `/api/requirements/sheet?person=${encodeURIComponent('経理')}` }), 403],
-    ['絵の token 無し', () => send(b.port, { path: `/api/requirements/figure?name=${encodeURIComponent(page.figures[0])}` }), 403],
+    ['絵の token 無し', () => send(b.port, { path: `/api/requirements/figure?person=${encodeURIComponent('経理')}&name=${encodeURIComponent(page.figures[0])}` }), 403],
     ['見立ての token 無し', () => send(b.port, { method: 'POST', path: '/api/requirements/reveal', body: reveal, headers: { 'Content-Type': 'application/json' } }), 403],
     ['見立ての違う token', () => requirementsPost(b, '/api/requirements/reveal', reveal, { 'X-Board-Token': `${b.token}x` }), 403],
     ['見立ての違う Host', () => requirementsPost(b, '/api/requirements/reveal', reveal, { Host: `evil.example:${b.port}` }), 403],
@@ -656,11 +656,51 @@ test('回答の頁: 頁のデータに見立てが無く、重い問いの見立
   assert.ok(secrets.length > 0, '材料に見立ての文がある');
   // 絵は一覧にある名前だけ。
   const page = await pageOf(root, '倉庫担当');
-  const svg = await api(b, `/api/requirements/figure?name=${encodeURIComponent(page.figures[0])}`);
+  const figureOf = (person, name) => api(b, `/api/requirements/figure?person=${encodeURIComponent(person)}&name=${encodeURIComponent(name)}`);
+  const svg = await figureOf('倉庫担当', page.figures[0]);
   assert.equal(svg.status, 200);
   assert.match(svg.headers['content-type'], /^image\/svg\+xml/);
   assert.match(svg.text, /^<svg\b/);
-  for (const name of ['../00-製品.md', '無い絵.svg', '']) assert.equal((await api(b, `/api/requirements/figure?name=${encodeURIComponent(name)}`)).status, name ? 404 : 400, name);
+  for (const name of ['../00-製品.md', '無い絵.svg', '']) assert.equal((await figureOf('倉庫担当', name)).status, name ? 404 : 400, name);
+  // 絵は人ごとに引く。答える人が無い・居ない要求は断る（ほかの人の絵を返さない）。
+  assert.equal((await api(b, `/api/requirements/figure?name=${encodeURIComponent(page.figures[0])}`)).status, 400, '答える人が無い');
+  assert.equal((await figureOf('居ない人', page.figures[0])).status, 404, '居ない人');
+  // 人ごとの絵: セルの文を替えた人（材料の経理の 画面-UI-04）には替えた絵、替えの無い人には 表示/図/ と同じ絵を返す。
+  // どの人のどの絵も、その人の頁のデータ（renderAnswerPageData の svgs）と同じ文字。
+  let replacedPeople = 0, plainPeople = 0;
+  for (const { person } of summary.people) {
+    const own = await pageOf(root, person);
+    const sheet = (await api(b, `/api/requirements/sheet?person=${encodeURIComponent(person)}`)).json;
+    let marks = 0;
+    for (const name of sheet.figures) {
+      const served = await figureOf(person, name);
+      assert.equal(served.status, 200, `${person} ${name}`);
+      assert.equal(served.text, own.svgs[name], `${person} ${name}: その人の絵を返す`);
+      const file = await readFile(join(root, SET, '表示', '図', name), 'utf8');
+      if (served.text.includes(FIGURE_REDACTED_TEXT)) { marks += 1; assert.notEqual(served.text, file, `${person} ${name}: 替えた絵は 表示/図/ と違う`); }
+      else assert.equal(served.text, file, `${person} ${name}: 替えの無い絵は 表示/図/ と同じ`);
+    }
+    // 断りの 1 文（refsNote）がある頁には替えた絵があり、無い頁には 1 枚も無い（頁の文と絵が合う）。
+    assert.equal(marks > 0, typeof sheet.data.refsNote === 'string', `${person}: 断りの文と絵の替えが合う`);
+    if (marks) replacedPeople += 1; else plainPeople += 1;
+  }
+  assert.ok(replacedPeople > 0 && plainPeople > 0, '材料に、替えのある人と無い人の両方が居る');
+  // 同じ名前の絵でも、替えのある人（経理）と無い人（依頼者）で返りが違う。
+  const [mine, others] = [await figureOf('経理', '画面-UI-04.svg'), await figureOf('IT', '画面-UI-04.svg')];
+  assert.ok(mine.text.includes(FIGURE_REDACTED_TEXT) && !mine.text.includes('受け付けた時の単価を出'), '経理には替えた絵');
+  assert.ok(!others.text.includes(FIGURE_REDACTED_TEXT) && others.text.includes('受け付けた時の単価を出'), 'IT にはそのままの絵');
+  // 図で全体を見る: 参考の図（その人の絵に出ていない図）も頁のデータの refs と絵の名前の一覧にあり、同じ口から受けられる。
+  for (const { person } of summary.people) {
+    const sheet = (await api(b, `/api/requirements/sheet?person=${encodeURIComponent(person)}`)).json;
+    const shown = sheet.data.refs;
+    assert.deepEqual(sheet.figures, [...sheet.data.figs.map(figure => figure.name), ...shown.map(figure => figure.name)], `${person} の絵の名前の一覧`);
+    assert.ok(shown.every(figure => Number.isInteger(figure.n) && !Object.hasOwn(figure, 'withheld')), `${person}: 参考の図は全部、番号を持つ（図ごと隠さない）`);
+  }
+  const reference = (await api(b, `/api/requirements/sheet?person=${encodeURIComponent('IT')}`)).json.data.refs.find(figure => figure.name === '画面の移り変わり.svg');
+  assert.ok(reference && Number.isInteger(reference.n), '絵が 0 枚の人にも、画面の移り変わりが参考の図にある');
+  const flow = await figureOf('IT', reference.name);
+  assert.equal(flow.status, 200);
+  assert.match(flow.text, /^<svg\b/);
   assert.equal((await api(b, `/api/requirements/sheet?person=${encodeURIComponent('居ない人')}`)).status, 404);
   // 重い問い: 答えが無い・候補に無い・版が違うと断る。
   const heavy = page.data.qs.find(question => question.heavy && page.reveals[question.id].ai?.label);

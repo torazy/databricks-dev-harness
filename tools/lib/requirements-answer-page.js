@@ -10,6 +10,7 @@
 //                           見立てを埋めない出す側（board）は、問いの ai・rec を持たせず、hasAi（重い問いに見立てがあるか）・hasRec（軽い問いにおすすめがあるか）を置く。
 //   figure(n)               絵 n（D.figs の n）を出す要素を返す（file は template の写し、board は自分の源から受けた SVG の文字を
 //                           DOMParser で読み、動く物・外を指す物を外してから importNode で入れた要素）。無ければ null。
+//                           参考の図（D.refs）も同じ口で出す（n は D.figs の続きの番号）。
 //   reveal(q, choice, done) 問い q の見立てを出す。choice は見立てを開く前の答え（最初の答え）。done(view) か done(null, 理由の文)。
 //                           view は { ai: { label, text }|null, rec: string|null, first?: string }（重い問いは ai、軽い問いは rec を使う）。
 //                           first は出す側が受けた順で決めた、その問いの最初の答え（表示の記号か free・unknown・ask）。
@@ -32,6 +33,15 @@ function begin(AD) { AD.load(function (D) { run(AD, D); }); }
 if (window[NAME]) begin(window[NAME]);
 else document.addEventListener('DOMContentLoaded', function () { if (window[NAME]) begin(window[NAME]); });
 
+// 開き方の判定（純粋な関数）: 頁の番地の種類 protocol（location.protocol）から、閉じると答えが残らない開き方かを返す。
+// file:・http:・https: は、同じ番地で開き直せば下書きが残る。ほかの種類（アプリの中のブラウザーが毎回ちがう番地で開く時など）は、
+// 開き直すと下書きが見つからない。番地の種類が読めない時（文字でない・空）は判定できないので、残らないとは言わない。
+function losesAnswersOnClose(protocol) {
+  if (typeof protocol !== 'string' || protocol === '') return false;
+  var kind = protocol.toLowerCase();
+  return kind !== 'file:' && kind !== 'http:' && kind !== 'https:';
+}
+
 function run(AD, D) {
 // 準備中の画面（AI が埋める物が残る間。requirements-views.mjs の止め）: 問い・書き出しの口を出さず、件数と人が AI に伝える 1 文だけを出す
 if (D.preparing) {
@@ -43,6 +53,10 @@ if (D.preparing) {
   return;
 }
 var KEY = 'answer:' + D.person + ':' + D.version;
+// 閉じると答えが残らない開き方か（「はじめに」の一番上で知らせる）
+var LOSES = losesAnswersOnClose(typeof location !== 'undefined' && location ? location.protocol : undefined);
+// 開くファイルの名前（回答用紙の名前から。例: 回答用紙-倉庫担当.md → 回答-倉庫担当.html）
+function pageName() { return String(D.sheet || ('回答用紙-' + D.person + '.md')).replace(/^回答用紙-/, '回答-').replace(/\.md$/, '.html'); }
 // 答え。未回答は null のまま（お任せにしない）
 var A = { qs: {}, marks: {}, figs: {}, walks: [], walkNote: '', figNote: '', other: '' };
 try { var saved = localStorage.getItem(KEY); if (saved) A = Object.assign(A, JSON.parse(saved)); } catch (e) { /* file:// で使えない時は下書きを残さない */ }
@@ -130,7 +144,9 @@ function status() {
   s.appendChild(el('span', null, ['絵への書き込み ', el('b', { text: String(c.figDone) })]));
 }
 
-var SECS = [['s-intro', 'はじめに'], ['s-figs', '絵で確かめる'], ['s-walk', '画面をたどる'], ['s-qs', '答えてほしいこと'], ['s-ai', 'AI が足したこと'], ['s-next', '次に聞くこと・言葉'], ['s-out', '書き出す']];
+// 図で全体を見る（s-refs）: 答えなくてよい参考の図。この節の要素が無い殻（前の版の殻）では、節も上の段のボタンも作らない
+var SECS = [['s-intro', 'はじめに'], ['s-refs', '図で全体を見る'], ['s-figs', '絵で確かめる'], ['s-walk', '画面をたどる'], ['s-qs', '答えてほしいこと'], ['s-ai', 'AI が足したこと'], ['s-next', '次に聞くこと・言葉'], ['s-out', '書き出す']]
+  .filter(function (s) { return !!document.getElementById(s[0]); });
 function show(id) {
   SECS.forEach(function (s) { document.getElementById(s[0]).classList.toggle('on', s[0] === id); });
   Array.prototype.forEach.call(document.querySelectorAll('nav button'), function (b) { b.setAttribute('aria-current', String(b.dataset.s === id)); });
@@ -145,21 +161,49 @@ document.getElementById('h1').textContent = D.title;
 document.title = D.title;
 
 // はじめに
+// 自分が確かめる絵が 0 枚で、「図で全体を見る」に出せる図が 1 枚以上ある
+var FIRST_REFS = !D.figs.length && (Array.isArray(D.refs) ? D.refs : []).some(function (f) { return f.n != null; });
 (function () {
   var s = document.getElementById('s-intro');
+  if (LOSES) s.appendChild(el('div', { cls: 'card notice', role: 'alert' }, [
+    el('p', null, [el('b', { text: 'この開き方では、閉じると答えが残りません。Edge か Chrome で開いてください。' })]),
+    el('p', { text: '開くファイル: ' + pageName() }),
+    el('p', { cls: 'muted', text: 'このまま答える時は、閉じる前に必ず「書き出す」で答えを渡してください。' })
+  ]));
   s.appendChild(el('div', { cls: 'card' }, [
     el('p', { text: 'この画面で答えます。ファイルを書き換える必要はありません。答えは最後の「書き出す」で、AI に渡す形にします。' }),
     el('ul', null, D.head.map(function (h) { return el('li', { text: h.replace(/\(.*?\.md.*?\)/g, '') }); })),
     el('p', { cls: 'muted', text: '◆ は重い問い・重い前提です（戻せない・影響が広い・業務の決まり・範囲・権限と個人情報）。◆ の問いには、おすすめを置いていません。答えた後に「AI の見立てを見る」で AI の考えを出します。答えないまま書き出した所は「確かめていない」と数え、「そのとおり」とは扱いません。' }),
-    el('p', { cls: 'muted', text: '途中でやめても、同じブラウザーで開き直せば続きから答えられます（このパソコンの中だけに残ります）。' }),
-    el('button', { cls: 'btn main', text: '絵から始める', onclick: function () { show('s-figs'); } })
+    LOSES ? null : el('p', { cls: 'muted', text: '途中でやめても、同じブラウザーで開き直せば続きから答えられます（このパソコンの中だけに残ります）。' }),
+    // 自分が確かめる絵が 0 枚で、全体の図がある人は、「図で全体を見る」から始める（空の「絵で確かめる」に着かせない）
+    FIRST_REFS ? el('button', { cls: 'btn main', text: '全体の図から始める', onclick: function () { show('s-refs'); } })
+      : el('button', { cls: 'btn main', text: '絵から始める', onclick: function () { show('s-figs'); } })
   ]));
+})();
+
+// 図で全体を見る（答えなくてよい）: その人の「絵で確かめる」に出ていない図（業務の今とこれから・画面の移り変わりなど）。
+// 書き込みの欄は置かない（答えの数・書き出しに入れない）。図は全部を絵として出す。図の中の文を替えた所がある時（D.refsNote）だけ、
+// 節の冒頭にその 1 文を出す
+(function () {
+  var s = document.getElementById('s-refs');
+  if (!s) return;
+  var refs = Array.isArray(D.refs) ? D.refs : [];
+  s.appendChild(el('h2', { text: D.refsTitle || '図で全体を見る（答えなくてよい）' }));
+  s.appendChild(el('p', { cls: 'muted', text: '要件の表から自動で描いた図です。AI の案で、見ても承認にはなりません。ここは答えなくて構いません。違う所や、足りない画面・操作に気づいたら、「絵で確かめる」の「絵全体について」か、問いの補足の欄に書いてください。' }));
+  if (D.refsNote) s.appendChild(el('p', { cls: 'muted', text: D.refsNote }));
+  if (!refs.length) s.appendChild(el('p', { cls: 'muted', text: 'ここに出す図は、まだありません。' }));
+  refs.forEach(function (f) {
+    s.appendChild(el('div', { cls: 'card' }, [
+      el('h3', { text: f.title }),
+      figNode(f.n)
+    ]));
+  });
 })();
 
 // 絵で確かめる: 1 枚ずつ書き込める。2 枚を並べて比べられる
 (function () {
   var s = document.getElementById('s-figs');
-  s.appendChild(el('p', { cls: 'muted', text: '正本の表から道具が描いた絵です。画面は低い精度の見本で（見た目は試作で決めます）、表の行は架空の例です。違う所・足りない画面や操作・例の数字のおかしな所を、絵ごとに書いてください。' }));
+  s.appendChild(el('p', { cls: 'muted', text: '要件の表から自動で描いた絵です。画面は低い精度の見本で（見た目は試作で決めます）、表の行は架空の例です。違う所・足りない画面や操作・例の数字のおかしな所を、絵ごとに書いてください。' }));
   // 並べて比べる
   var left = el('select'), right = el('select');
   D.figs.forEach(function (f) { left.appendChild(el('option', { value: f.n, text: '絵 ' + f.n + '. ' + f.title.replace(/^絵 \d+\.\s*/, '') })); right.appendChild(el('option', { value: f.n, text: '絵 ' + f.n + '. ' + f.title.replace(/^絵 \d+\.\s*/, '') })); });
@@ -169,7 +213,9 @@ document.title = D.title;
   left.addEventListener('change', drawCmp); right.addEventListener('change', drawCmp);
   var cmpCard = el('details', { cls: 'card' }, [el('summary', { text: '2 枚を並べて比べる' }), el('p', null, ['左: ', left, '　右: ', right]), cmp]);
   cmpCard.addEventListener('toggle', function () { if (cmpCard.open) drawCmp(); });
-  s.appendChild(cmpCard);
+  // 並べて比べるのは、絵が 2 枚以上の時だけ
+  if (D.figs.length > 1) s.appendChild(cmpCard);
+  if (!D.figs.length) s.appendChild(el('p', { cls: 'card', text: 'あなたが主に確かめる絵はありません。' + ((Array.isArray(D.refs) ? D.refs : []).length ? '全体の図は「図で全体を見る」にあります。' : '') }));
   D.figs.forEach(function (f) {
     var ta = el('textarea', { placeholder: '絵 ' + f.n + ' で違う所・足りない所（無ければ「無し」と書くと、確かめたことになります）' });
     ta.value = A.figs[f.n] || '';

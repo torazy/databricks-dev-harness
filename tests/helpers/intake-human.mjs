@@ -190,12 +190,18 @@ export async function fillRequirementTemplate(root, { tier = 2, keepIntakeIssues
     const before = (await readFile(path, 'utf8')).replace(/\r\n/g, '\n');
     let text = /^part: 未決$/m.test(before) && !keepIntakeIssues ? withoutIntakeIssueRows(before) : before;
     for (const [from, to] of PRODUCT_FILLS) text = text.replace(from, to);
-    text = text.replace(new RegExp(`^\\| 未確定 \\| 未確定 \\| (${NON_FUNCTIONAL_ASPECTS.join('|')}) \\|.*$`, 'gm'), (line, aspect) => {
-      nf += 1;
+    // 観点の行は 2 通り: 雛形のまま（ID の列が「未確定」。前の版で展開した組）と、展開が番号・答える人・出どころ・状態を置いた行
+    // （決めることの欄が観点の名前のまま、ID が NF-NN、値が「未確定」か空）。置かれた番号はそのまま使い、採り直さない。
+    const aspects = NON_FUNCTIONAL_ASPECTS.join('|');
+    text = text.replace(new RegExp(`^\\| (?:未確定 \\| 未確定 \\| (${aspects})|(${aspects}) \\| (NF-\\d+) \\| \\2 \\| (?:未確定)? *\\| 依頼した人 \\| AI の提案 \\| (?:提案|未決)) \\|.*$`, 'gm'), (line, templateAspect, placedAspect, placedId) => {
+      const aspect = templateAspect ?? placedAspect;
+      if (!placedId) nf += 1;
+      const id = placedId ?? `NF-${String(nf).padStart(2, '0')}`;
       // 人に聞く重い観点の未決（intake create が未決の列に書いた ID）を残す時は、値を空にして未決の ID で覆う。
+      // 残さない時は、未決の列の ISS も消す（未決の行を消すので、残すと無い ID の参照になる）。
       const issue = keepIntakeIssues ? /\| (ISS-\d+) \|\s*$/.exec(line)?.[1] : null;
-      if (issue) return `| ${aspect}の扱い | NF-${String(nf).padStart(2, '0')} | ${aspect} | — | 依頼した人 | 依頼 | 合意待ち | ${issue} |`;
-      return `| ${aspect}の扱い | NF-${String(nf).padStart(2, '0')} | ${aspect} | 該当なし（合成の試験の材料） | 依頼した人 | 依頼 | 合意 | — |`;
+      if (issue) return `| ${aspect}の扱い | ${id} | ${aspect} | — | 依頼した人 | 依頼 | 合意待ち | ${issue} |`;
+      return `| ${aspect}の扱い | ${id} | ${aspect} | 該当なし（合成の試験の材料） | 依頼した人 | 依頼 | 合意 | — |`;
     });
     // 観点の列の無い前の組（移した組など）は、非機能の節の終わりに観点の表を足す。
     const section = text.indexOf('\n## 非機能\n');
@@ -209,6 +215,8 @@ export async function fillRequirementTemplate(root, { tier = 2, keepIntakeIssues
     const title = /^# (.+)$/m.exec(text)?.[1]?.trim() ?? '依頼';
     text = text.replace(/^\| 未確定 \| (REQ-\d+) \|(.*)$/gm, (_, id, rest) => `| ${title}を行う | ${id} |${rest.replaceAll('| 未確定 ', '| — ').replace(/\| 未確定 \|$/, '| — |')}`);
     text = text.split('\n').filter(line => !/^\| 未確定 \|/.test(line)).join('\n');
+    // データを持たない形: 「機能とデータの対応」の表は、見出しの行（2 列目が「未確定」）と区切りの行ごと消す（展開の出力の fill と雛形の文と同じ形）。
+    text = text.replace(/^\| 機能 \| 未確定 \|\n\|---\|---\|\n(?!\|)/m, '');
     if (text !== before) await writeFile(path, text);
   }
   // 要求の文書（要求/REQ-NN-<題>.md。intake create の段 2・3 が最初の 1 件を作る）: front matter の「未確定」と、業務での使われ方の

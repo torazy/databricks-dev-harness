@@ -29,7 +29,7 @@ import { compareCodePoints, compareIds, downstreamOf, parseRequirementSet, readR
 import { APPROVAL_SCOPE_ERROR_CODE, compareApprovalSheet, extractRequirementScope, writeRequirementViews } from './requirements-views.mjs';
 import { VIEW_DIRECTORY_NAME } from './requirements-model.mjs';
 import { exists, parseFrontmatter, pathInside } from './shared.mjs';
-import { AI_FILL_STEP } from './requirements-next-steps.mjs';
+import { AI_FILL_STEP, SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
 
 export const REQUIREMENT_SET_DIRECTORY = 'docs/product/requirements';
 export const SCOPE_METHOD = 'requirements-scope/1';
@@ -100,6 +100,7 @@ export async function requirementApprovalStatus(root, unitPath) {
     blockers.uncoveredAspects.length ? `覆っていない非機能の観点 ${blockers.uncoveredAspects.length} 件（${list(blockers.uncoveredAspects)}）` : null,
     blockers.heavyAspectProvisional.length ? `仮の答えを置いた重い非機能の観点 ${blockers.heavyAspectProvisional.length} 件（${list(blockers.heavyAspectProvisional)}）` : null,
     blockers.answererMissing.length ? `答える人が決まっていない未決 ${blockers.answererMissing.length} 件（${list(blockers.answererMissing)}）` : null,
+    blockers.screenTransitionsMissing.length ? `画面の移り変わりの表に行が無い（画面 ${blockers.screenTransitionsMissing.length} 件: ${list(blockers.screenTransitionsMissing)}）` : null,
   ].filter(Boolean);
   // 理由ごとの次の手（同じ手は 1 回だけ）。
   const nextSteps = [...new Set([
@@ -107,6 +108,7 @@ export async function requirementApprovalStatus(root, unitPath) {
     blockers.stopping.length || blockers.heavyWithoutScreen.length || blockers.unmarkedHeavy.length ? NEXT_STEPS.screen : null,
     blockers.laterUnconfirmed.length ? NEXT_STEPS.deferral : null,
     blockers.unreadable.length ? NEXT_STEPS.unreadable : null,
+    blockers.screenTransitionsMissing.length ? NEXT_STEPS.screenTransitions : null,
     importErrors.length ? NEXT_STEPS.importIntegrity : null,
   ].filter(Boolean))];
   return {
@@ -144,6 +146,8 @@ export const NEXT_STEPS = Object.freeze({
   deferral: '回答の画面を作り直して（requirements views --tier 2|3 --write）その問いに答える人に渡し、「〈ID〉は〈決める時〉に決めてよい」の印をもらって requirements import で取り込む（× ？ なら AI が決める時を作る前に直す）',
   // 承認の 1 枚が無いか古い
   staleSheet: '表示を作り直して（requirements views --tier 2|3 --write）、作り直した承認の 1 枚を人に見せてから承認し直す',
+  // 画面があるのに画面の移り変わりの表に行が無い（文は requirements-next-steps.mjs の SCREEN_TRANSITIONS_STEP。点検の知らせの次の手と同じ文）
+  screenTransitions: `AI が ${SCREEN_TRANSITIONS_STEP}`,
   unreadable: 'AI が未決の「承認」の列を「止める（まとまり名）」「止める（全部）」「止めない」のどれかに直す',
   importIntegrity: '回答の記録の「画面からの取り込み」の節か取り込みの記録（取り込みの記録.json）の書き換えを git で戻す（requirements check の answer-import-* の行に場所がある）',
   unrecorded: 'docs/product/requirements/変更/ の記録の「触れる ID」の表に、変わった ID を書く',

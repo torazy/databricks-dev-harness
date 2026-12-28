@@ -150,20 +150,19 @@
     },
     {
       "id": "genie",
-      "title": "Genie Space / conversation",
+      "title": "Genie Agent (formerly Genie space) / conversation",
       "patterns": [
         "(\\bgenie\\b|ジーニー)"
       ],
       "skills": [
-        "databricks-agent-bricks",
         "databricks-dbsql"
       ],
       "scaffold": "genie",
-      "boundary": "Genie governed natural-language analytics; generic agents are not automatically Genie.",
+      "boundary": "Genie governed natural-language analytics; generic agents are not automatically Genie. The official skill databricks-genie-agents is installed by the Databricks CLI and is not bundled with the harness.",
       "questions": [
         {
           "id": "Q-30",
-          "question": "Unity Catalog対象、既存/新規space、代表質問と期待SQL/答え、曖昧さ/権限不足、非決定的評価の合格基準は何ですか。",
+          "question": "Unity Catalog対象、既存/新規のGenie Agent（旧space）、代表質問と期待SQL/答え、曖昧さ/権限不足、非決定的評価の合格基準は何ですか。",
           "category": "genie"
         }
       ],
@@ -295,12 +294,11 @@
         "(エージェント|\\bagents?\\b|\\bmcp\\b|agent\\s*bricks)"
       ],
       "skills": [
-        "databricks-agent-bricks",
         "databricks-mlflow-evaluation",
         "databricks-ai-functions"
       ],
       "scaffold": null,
-      "boundary": "Explicit tool authority, identity and managed/custom MCP boundary; no automatic autonomous writes.",
+      "boundary": "Explicit tool authority, identity and managed/custom MCP boundary; no automatic autonomous writes. Supervisor Agent and Knowledge Assistant are legacy; prefer Genie Agents (low-code) or the Agent Bricks CLI (code).",
       "questions": [
         {
           "id": "Q-130",
@@ -310,7 +308,8 @@
       ],
       "verification": "Tool schema, refusal, injection, budget and trace fixtures; live identity and evaluation.",
       "sources": [
-        "https://docs.databricks.com/aws/en/generative-ai/"
+        "https://docs.databricks.com/aws/en/generative-ai/",
+        "https://docs.databricks.com/aws/en/agents/legacy"
       ]
     },
     {

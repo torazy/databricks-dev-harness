@@ -20,7 +20,7 @@ import { AUTONOMOUS_ENV_KEYS } from '../tools/lib/human-route.mjs';
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
 import { answerScreenHolds, PRODUCT_REQUIRED_SECTIONS, templateGaps } from '../tools/lib/requirements-checks.mjs';
 import { checkRequirementSet, listAnswerPages, readAnswerImportRecordText, writeRequirementViews } from '../tools/lib/requirements-views.mjs';
-import { AI_FILL_CODES, AI_FILL_STEP, BEFORE_BRIEF_CODE, BEFORE_BRIEF_ONLY_NOTE, BEFORE_BRIEF_STEP, beforeBriefNextSteps, INTAKE_NEXT_STEP, intakeNextStep, PRODUCT_KEPT_STEP, requirementsNextSteps, BEFORE_BRIEF_REMOVE, SCREEN_NOT_YET, SET_WITHOUT_INTAKE_CODE, SET_WITHOUT_INTAKE_KNOWN, setWithoutIntakeLine, setWithoutIntakeStep, UNOWNED_LATER_NOTE } from '../tools/lib/requirements-next-steps.mjs';
+import { AI_FILL_CODES, AI_FILL_STEP, BEFORE_BRIEF_CODE, BEFORE_BRIEF_ONLY_NOTE, BEFORE_BRIEF_STEP, beforeBriefNextSteps, INTAKE_NEXT_STEP, intakeNextStep, PRODUCT_KEPT_STEP, requirementsNextSteps, BEFORE_BRIEF_REMOVE, SCREEN_NOT_YET, SET_WITHOUT_INTAKE_CODE, SET_WITHOUT_INTAKE_KNOWN, setWithoutIntakeLine, setWithoutIntakeStep, UNOWNED_LATER_NOTE, NO_SOURCE_NOTE, WRITING_FORMS } from '../tools/lib/requirements-next-steps.mjs';
 import { requirementsStopMessage, requirementsStopReason } from '../tools/lib/requirements-stop.mjs';
 import { agreeBriefAsHuman, BRIEF_ANSWERS, createBriefIntake, createThroughBrief, expandBriefIntake, fillRequirementTemplate, setBriefAsHuman } from './helpers/intake-human.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
@@ -490,7 +490,8 @@ test('AC-06: 出どころの分からない組が雛形のまま（AI が埋め�
   const plainLines = plain.stderr.split(/\r?\n/).filter(Boolean);
   assert.match(plainLines[0], /^回答の画面の止め: AI が埋める物が残るまとまりの問いを出していません（/);
   assert.ok(plainLines[1].startsWith('次の手（') && plainLines[1].endsWith(`: ${AI_FILL_STEP.replaceAll('2|3', '2')}。`), plain.stderr);
-  assert.deepEqual(plainLines.slice(2), [`${SCREEN_NOT_YET}。`]);
+  // 雛形の行が残る時の次の手の後ろに、書き方の行（使わない表なら行を消す）と「ソースは読まない」の 1 行が付いた（今までの行は同じ）。
+  assert.deepEqual(plainLines.slice(2), [`${SCREEN_NOT_YET}。`, `書き方（template-row-left）: ${WRITING_FORMS['template-row-left']}。`, NO_SOURCE_NOTE]);
   await rm(join(root, SET, '表示'), { recursive: true, force: true });
   const create = run('intake', 'create', '--tier', '2', '--title', SECOND.title, '--summary', SECOND.summary, '--workload', 'api');
   assert.equal(create.status, 0, create.stderr);
@@ -516,7 +517,8 @@ test('AC-06: 出どころの分からない組が雛形のまま（AI が埋め�
   const expandedLines = expanded.stderr.split(/\r?\n/).filter(Boolean);
   assert.match(expandedLines[0], /^回答の画面の止め: AI が埋める物が残るまとまりの問いを出していません（/);
   assert.ok(expandedLines[1].startsWith('次の手（') && expandedLines[1].endsWith(`: ${AI_FILL_STEP.replaceAll('2|3', '2')}。`), expanded.stderr);
-  assert.deepEqual(expandedLines.slice(2), [`${SCREEN_NOT_YET}。`]);
+  // 展開の後は、雛形を埋める次の手の後ろに、書き方の行と「ソースは読まない」の 1 行が付く（今までの行は同じ）。
+  assert.deepEqual(expandedLines.slice(2), [`${SCREEN_NOT_YET}。`, `書き方（template-row-left）: ${WRITING_FORMS['template-row-left']}。`, NO_SOURCE_NOTE]);
   assert.ok(!expanded.stderr.includes(UNOWNED_LATER_NOTE));
   assert.doesNotMatch(expanded.stderr, /set-without-intake|依頼の記録の無い要件の文書/);
 });
@@ -719,6 +721,10 @@ test('道具の次の手: 骨子の合意の前の依頼がある時は「骨子
     `${SCREEN_NOT_YET}。`,
     '次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。',
     '次の手（undefined-reference）: 表示/点検の結果.md の場所を読み、正本の行を直す。',
+    // 失敗の種類ごとの「次に書く物の形」の行と、「ソースは読まない」の 1 行が後ろに付いた（今までの 4 行は同じ文・同じ順）。
+    `書き方（template-row-left）: ${WRITING_FORMS['template-row-left']}。`,
+    `書き方（undefined-reference）: ${WRITING_FORMS['undefined-reference']}。`,
+    NO_SOURCE_NOTE,
   ]);
   assert.deepEqual(requirementsNextSteps(['template-row-left', 'views-differ', 'undefined-reference'], 2, { brief: [] }), plain);
   assert.deepEqual(beforeBriefNextSteps([]), []);

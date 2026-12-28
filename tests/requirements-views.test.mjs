@@ -17,6 +17,9 @@ import {
 import { isAiAdded, isOpenIssue, issueUnits, issueWeight, rowWeight, unitsOf } from '../tools/lib/requirements-weight.mjs';
 import { ANSWER_EXPORT_FORMAT, importAnswerExport } from '../tools/lib/requirements-import.mjs';
 import { ANSWER_IMPORT_RECORD_SCHEMA_VERSION, answerImportSections, approvalBlockers, decidedBeforeBuild, isDeferredHeavyIssue, markRowFingerprint } from '../tools/lib/requirements-checks.mjs';
+import { renderRequirementFigures } from '../tools/lib/requirements-figures.mjs';
+import { SCREEN_TRANSITIONS_STEP } from '../tools/lib/requirements-next-steps.mjs';
+import { APPROVAL_FIGURE_NOTE, APPROVAL_REDACTED_PREFIX, FIGURE_REDACTED_NOTE, FIGURE_REDACTED_TEXT, REFERENCE_FIGURES_TITLE, figureGuideMessages, figureRedactionReport, figureTextMatcher } from '../tools/lib/requirements-views.mjs';
 import { installWorkloadCatalog } from './helpers/workloads.mjs';
 import { withMarkPrints } from './helpers/mark-prints.mjs';
 
@@ -167,8 +170,11 @@ test('回答の画面には、答える人の主に読むまとまりに関わ�
   assert.ok(names.includes('画面-UI-06.svg'), '月次の売上の画面は載る');
   assert.ok(!names.includes('画面-UI-01.svg'), '商品の管理だけの画面は載らない');
   assert.ok(!views.get('回答-経理.html').includes('id="fig-0"'));
-  assert.equal((views.get('回答-経理.html').match(/<template id="fig-/g) ?? []).length, names.length);
-  assert.deepEqual(pageData(views.get('回答-IT.html')).figs, [], '主に読むまとまりが無い人には絵を載せない');
+  // 頁に埋める絵は、絵で確かめる絵（figs）と、図で全体を見るに出す参考の図（refs の全部）だけ（参考の図が足された）。
+  const shown = accounting.refs;
+  assert.equal((views.get('回答-経理.html').match(/<template id="fig-/g) ?? []).length, names.length + shown.length);
+  assert.ok(!accounting.refs.some(figure => names.includes(figure.name)), '絵で確かめる絵は、参考の図に重ねて出さない');
+  assert.deepEqual(pageData(views.get('回答-IT.html')).figs, [], '主に読むまとまりが無い人には絵を載せない（絵で確かめるは 0 枚のまま）');
 });
 
 test('正本のセルに </script> を入れても、回答の画面の JSON の外へ出ない', () => {
@@ -888,9 +894,17 @@ test('board の回答の頁のデータは見立て（重い問いの ai・軽�
     assert.equal(board.version, full.sheet.version, '版は作った記録と同じ');
     assert.equal(board.page, full.sheet.page);
     assert.equal(board.sheet, full.data.sheet);
-    assert.deepEqual(board.figures, full.data.figs.map(figure => figure.name));
+    // 絵の名前の一覧は、絵で確かめる絵（figs）の後ろに、参考の図（refs の全部）。番号 n で引ける順。
+    assert.deepEqual(board.figures.slice(0, full.data.figs.length), full.data.figs.map(figure => figure.name));
+    assert.deepEqual(board.figures.slice(full.data.figs.length), full.data.refs.map(figure => figure.name));
+    for (const figure of [...full.data.figs, ...full.data.refs]) assert.equal(board.figures[figure.n - 1], figure.name, `${figure.name} は番号 ${figure.n} で引ける`);
     const views = renderRequirementViews(SOURCES, { tier: 3 });
-    for (const name of board.figures) assert.equal(board.svgs[name], views.get(`図/${name}`), `${name} は表示/図/ と同じ`);
+    // セルの文を替えた参考の図だけは、替えた後の絵を返す（ほかは表示/図/ と同じバイト）。
+    const redrawn = new Set(figureRedactionReport(SOURCES, { tier: 3 }).pages.find(entry => entry.person === answerer.name).redactions.map(entry => entry.figure));
+    for (const name of board.figures) {
+      if (redrawn.has(name)) assert.ok(board.svgs[name].includes(FIGURE_REDACTED_TEXT) && full.data.refs.some(figure => figure.name === name), `${name} は、セルの文を替えた参考の図`);
+      else assert.equal(board.svgs[name], views.get(`図/${name}`), `${name} は表示/図/ と同じ`);
+    }
     const json = JSON.stringify(board.data);
     for (const question of full.data.qs) {
       const shown = board.data.qs.find(entry => entry.id === question.id);
@@ -1020,4 +1034,546 @@ test('まだ承認できない承認の 1 枚は、要求の表でも答え待�
   // 伏せた要求の行は、ID と状態は残し、文だけを伏せる。
   const sheet = views.get(approvals.find(entry => entry.unit === '安全と運用').md);
   assert.match(sheet, /\| （答えの後に書きます） \| REQ-21 \|/);
+});
+
+// ---- 回答の画面の「図で全体を見る」・承認の 1 枚のまとまりに結ばない絵・図の場所の案内 ----
+
+const sha256Of = text => createHash('sha256').update(text, 'utf8').digest('hex');
+// 直す前の道具（next 5b74b95c）で、同じ材料から作った回答用紙の版と md の sha256（答える人の順）。
+const SHEETS_BEFORE = [
+  ['依頼者', '73883cb8f8bf', 'dfe85cb994b91835e3dba15884a8ac1914093c93cd07a690ca36ae9328ac39fc', 6, 28.1],
+  ['受注担当', '8c981b52c680', '3149518f1902892b5e1709219fd876e5b9c066086306b43cf692aedcc17cf0e6', 7, 29.8],
+  ['倉庫担当', '8ebd0f682d14', '1fcde2cb6cea742b877ce9d23c805f6ed684e8cf19dca29c08e1314ed7e2fe24', 4, 28.2],
+  ['経理', '2912b5e3484f', 'fe7e08201b9b3d37e6a1eef05743b820e0c9345e314ffa5c29284f53949f7d39', 3, 29.2],
+  ['IT', '472cbe1c8c55', '472cbe1c8c55adb0ba7677144612243154a1d0aa07648d4c67ca8efe0014de7e', 0, 11.7],
+];
+// 同じく、画面の移り変わりの表を持たない材料（表の見出しを変えた物）の版。
+const SHEETS_BEFORE_WITHOUT_FLOW = [['依頼者', '6e2d4d2901f0'], ['受注担当', '8c835f052efd'], ['倉庫担当', 'c1cac42ce352'], ['経理', '9ba91e8d4095'], ['IT', '472cbe1c8c55']];
+const withoutFlowTable = () => replaced(SOURCES, '21-機能と画面.md', '| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |', '| 動き | 元 | 先 | 条件 | 未決 |');
+
+test('図で全体を見る を足しても、回答用紙の md・版・絵の枚数・目安の分は直す前と同じ（書き出し済みの答えがそのまま取り込める）。画面の移り変わりの表が無い材料でも版は同じで、準備中にならない', () => {
+  const views = renderRequirementViews(SOURCES, { tier: 3 });
+  const record = JSON.parse(views.get('作った記録.json'));
+  assert.deepEqual(record.answerSheets.map(sheet => [sheet.answerer, sheet.version, sha256Of(views.get(sheet.sheet)), sheet.figures, sheet.minutes]), SHEETS_BEFORE);
+  for (const sheet of record.answerSheets) {
+    assert.ok(!views.get(sheet.sheet).includes('図で全体を見る'), `${sheet.sheet} に参考の図の節を書かない`);
+    assert.equal(pageData(views.get(sheet.page)).version, sheet.version);
+  }
+  const without = JSON.parse(renderRequirementViews(withoutFlowTable(), { tier: 3 }).get('作った記録.json'));
+  assert.deepEqual(without.answerSheets.map(sheet => [sheet.answerer, sheet.version]), SHEETS_BEFORE_WITHOUT_FLOW);
+  assert.ok(without.answerSheets.every(sheet => sheet.held === undefined), '画面の移り変わりの表が無くても、回答の画面は止めない');
+});
+
+test('回答の画面の「図で全体を見る」: その人の絵で確かめるに出ていない図を全部（業務の今とこれから・画面の移り変わりを含む）参考の図として持ち、絵が 0 枚の人にも出る。答えの数と書き出しの絵は変えない', () => {
+  const views = renderRequirementViews(SOURCES, { tier: 3 });
+  const all = JSON.parse(views.get('作った記録.json')).figures;
+  const REDACTIONS = figureRedactionReport(SOURCES, { tier: 3 });
+  for (const answerer of MODEL.answerers) {
+    const page = views.get(`回答-${answerer.name}.html`);
+    const data = pageData(page);
+    assert.equal(data.refsTitle, REFERENCE_FIGURES_TITLE);
+    assert.ok(!Object.hasOwn(data, 'refsWithheld') && data.refs.every(figure => !Object.hasOwn(figure, 'withheld')), '図ごと隠す仕組みは無い');
+    assert.deepEqual([...data.figs.map(figure => figure.name), ...data.refs.map(figure => figure.name)].sort(), [...all].sort(), `${answerer.name}: 図の全部が、絵で確かめるか図で全体を見るのどちらかにある`);
+    // 参考の図の番号は絵の続きで、頁の中の template の絵を指す（セルの文を替えていない絵は、表示/図/ と同じ SVG）。
+    const redrawn = new Set(REDACTIONS.pages.find(entry => entry.person === answerer.name).redactions.map(entry => entry.figure));
+    assert.equal(Object.hasOwn(data, 'refsNote'), redrawn.size > 0, `${answerer.name}: 替えた所がある時だけ、冒頭の 1 文を持つ`);
+    data.refs.forEach((figure, index) => {
+      assert.equal(figure.n, data.figs.length + index + 1);
+      const template = new RegExp(`<template id="fig-${figure.n}">([\\s\\S]*?)</template>`).exec(page);
+      assert.ok(template, `${answerer.name} の ${figure.name} の絵が頁にある`);
+      if (redrawn.has(figure.name)) assert.ok(template[1].includes(FIGURE_REDACTED_TEXT) && template[1].includes('<svg'), `${answerer.name} の ${figure.name} は、セルの文を替えた絵`);
+      else assert.equal(template[1].trim(), views.get(`図/${figure.name}`).replace(/^<\?xml[^>]*\?>\s*/, '').trim());
+    });
+    assert.match(page, /<section id="s-refs"><\/section>/);
+    // 答えの数・書き出しに入る絵（figs）と、たどる画面は、参考の図を数えない。
+    assert.deepEqual(Object.values(data.screens).filter(n => n > data.figs.length), []);
+  }
+  const it = pageData(views.get('回答-IT.html'));
+  assert.deepEqual(it.figs, []);
+  for (const name of ['業務-今とこれから.svg', '画面の移り変わり.svg']) assert.ok(it.refs.some(figure => figure.name === name && Number.isInteger(figure.n)), `絵が 0 枚の人にも ${name} が出る`);
+  assert.equal(listAnswerPages(SOURCES, { tier: 3 }).find(entry => entry.person === 'IT').figures, 0, '一覧の絵の数（答える絵）は変えない');
+});
+
+// 今とこれからの表から「関連」の列を外した材料（雛形の列のまま。絵はどのまとまりにも結ばない）。
+const FLOW_HEADER = '| 業務 | 今（Excel と電話） | これから | 関連 | 未決 |';
+const unlinkedFlow = (sources = SOURCES) => replaced(sources, '20-業務フロー.md', FLOW_HEADER, '| 業務 | 今（Excel と電話） | これから | 理由 | 未決 |');
+// その材料で、経理にまだ伏せている行の名前を、今とこれからの表のセルに書いた材料と、その名前。
+function flowWithHiddenText() {
+  const base = unlinkedFlow();
+  const hidden = JSON.parse(renderRequirementViews(base, { tier: 3 }).get('作った記録.json')).answerSheets.find(sheet => sheet.answerer === '経理').hidden;
+  assert.ok(hidden.length > 0, '経理に伏せた行がある');
+  const id = hidden[0], name = MODEL.definitions[id].name;
+  assert.ok([...name].length >= 6 && !name.includes('|'), `伏せた行の名前: ${name}`);
+  return { id, name, sources: replaced(base, '20-業務フロー.md', '管理者が Excel の商品表を直す（仮定）', name) };
+}
+
+// 図の中の文（タグと空白を除く）と、2 つの文に共通する一番長い連なりの字数（空白と記号を除いて比べる）。
+const figureLetters = text => String(text).replace(/<[^>]*>/g, '').replace(/[\s\p{P}\p{S}]+/gu, '');
+function longestSharedRun(output, hiddenText) {
+  const text = figureLetters(output), hidden = [...figureLetters(hiddenText)];
+  let longest = 0;
+  for (let start = 0; start < hidden.length; start += 1) {
+    let length = longest + 1;
+    while (start + length <= hidden.length && text.includes(hidden.slice(start, start + length).join(''))) { longest = length; length += 1; }
+  }
+  return longest;
+}
+const outsideData = page => page.replace(/<script id="data" type="application\/json">[\s\S]*?<\/script>/, '');
+const sentData = data => JSON.stringify({ ...data, ai: data.ai.map(({ rowText, ...rest }) => rest) });
+const FLOW_FIGURE = '業務-今とこれから.svg';
+// 承認の 1 枚の md と HTML で絵が同じ: md が指す絵のファイルは全部 表示/ にあり、HTML に同じ順で埋めた絵と同じ文字。
+// 断りの 1 文（FIGURE_REDACTED_NOTE）がある 1 枚は、md が指す絵のどれかに替えた文があり、無い 1 枚は全部 表示/図/ の絵のまま。
+function assertApprovalFiguresMatch(views, unitName, label) {
+  const md = views.get(`承認の1枚-${unitName}.md`), html = views.get(`承認の1枚-${unitName}.html`);
+  const files = [...md.matchAll(/^!\[絵 \d+\. [^\]]*\]\(図\/([^)]*)\)$/gm)].map(match => match[1]);
+  const embedded = [...html.matchAll(/<figure><figcaption>[^<]*<\/figcaption>([\s\S]*?)<\/figure>/g)].map(match => match[1].trim());
+  assert.equal(files.length, embedded.length, `${label}: md と HTML の絵の枚数が同じ`);
+  let marks = 0;
+  files.forEach((file, index) => {
+    const text = views.get(`図/${file}`);
+    assert.equal(typeof text, 'string', `${label}: md が指す 図/${file} が表示にある`);
+    assert.equal(text.replace(/^<\?xml[^>]*\?>\s*/, '').trim(), embedded[index], `${label}: 図/${file} は HTML の ${index + 1} 枚目と同じ絵`);
+    if (text.includes(FIGURE_REDACTED_TEXT)) { marks += 1; assert.ok(file.startsWith(`${APPROVAL_REDACTED_PREFIX}${unitName}-`), `${label}: 替えた絵は別の名前（${file}）`); }
+    else assert.ok(!file.startsWith(APPROVAL_REDACTED_PREFIX), `${label}: 替えていない絵は 表示/図/ の絵のまま（${file}）`);
+  });
+  assert.equal(marks > 0, md.includes(FIGURE_REDACTED_NOTE), `${label}: md の断りの文と、md が指す絵の替えが合う`);
+  assert.equal(html.includes(FIGURE_REDACTED_NOTE), md.includes(FIGURE_REDACTED_NOTE), `${label}: 断りの文は md と HTML で同じ`);
+}
+// 頁の中の、参考の図 name の絵（template の中身）。
+function pageFigure(page, data, name) {
+  const entry = data.refs.find(figure => figure.name === name);
+  assert.ok(entry && Number.isInteger(entry.n), `${name} が参考の図にあり、番号を持つ`);
+  const template = new RegExp(`<template id="fig-${entry.n}">([\\s\\S]*?)</template>`).exec(page);
+  assert.ok(template, `${name} の絵が頁にある`);
+  return template[1];
+}
+
+test('図で全体を見る: 図は全員に必ず絵として出す（図ごと隠さない）。その人にまだ伏せている行の文を写したセルの文だけが「（答えの後に出ます）」に替わり、節の冒頭に 1 文が出る。伏せた文は HTML・データ・board の応答のどこにも入らない。伏せていない人の絵は 表示/図/ と同じ', () => {
+  const { id, name, sources } = flowWithHiddenText();
+  const views = renderRequirementViews(sources, { tier: 3 });
+  const record = JSON.parse(views.get('作った記録.json'));
+  assert.ok(record.answerSheets.find(sheet => sheet.answerer === '経理').hidden.includes(id), '書き足した後も経理に伏せている');
+  const svg = views.get(`図/${FLOW_FIGURE}`);
+  assert.ok(svg.replace(/\s+/g, '').includes(name.replace(/\s+/g, '').slice(0, 6)), '表示/図/ の絵には、書き足した文が入っている（redact を渡さない側）');
+  assert.ok(!svg.includes(FIGURE_REDACTED_TEXT));
+  const marker = svg.replace(/^<\?xml[^>]*\?>\s*/, '').trim();
+  const report = figureRedactionReport(sources, { tier: 3 });
+  let replacedPeople = 0, plainPeople = 0;
+  for (const sheet of record.answerSheets) {
+    const page = views.get(sheet.page), data = pageData(page);
+    // 図の枚数は人によらず減らない: 全部の図が、絵で確かめるか図で全体を見るのどちらかに、番号と絵つきで出る。
+    assert.deepEqual([...data.figs, ...data.refs].map(figure => figure.name).sort(), [...record.figures].sort(), `${sheet.answerer}: 図の全部が出る`);
+    assert.equal((page.match(/<template id="fig-/g) ?? []).length, record.figures.length, `${sheet.answerer}: 図の全部が絵として頁にある`);
+    assert.ok(data.refs.every(figure => Number.isInteger(figure.n) && !Object.hasOwn(figure, 'withheld')));
+    const picture = pageFigure(page, data, FLOW_FIGURE);
+    const board = renderAnswerPageData(sources, { tier: 3, person: sheet.answerer });
+    assert.deepEqual(board.figures, [...data.figs, ...data.refs].map(figure => figure.name), `${sheet.answerer}: board の絵の一覧も全部`);
+    const mine = report.pages.find(entry => entry.person === sheet.answerer).redactions.filter(entry => entry.figure === FLOW_FIGURE);
+    if (!sheet.hidden.includes(id)) {
+      plainPeople += 1;
+      assert.deepEqual(mine.filter(entry => entry.hidden === name), []);
+      assert.ok(picture.trim() === marker && board.svgs[FLOW_FIGURE] === svg, `${sheet.answerer} には、替えていない絵が出る`);
+      continue;
+    }
+    replacedPeople += 1;
+    assert.ok(mine.some(entry => entry.cell === name && entry.hidden === name), `${sheet.answerer}: 替えたセルと、当たった伏せた文が測りに出る`);
+    assert.equal(data.refsNote, FIGURE_REDACTED_NOTE);
+    assert.equal(FIGURE_REDACTED_NOTE, '「（答えの後に出ます）」の所は、「答えてほしいこと」に答えて AI が取り込んだ後の画面で見られます');
+    assert.ok(picture.includes(FIGURE_REDACTED_TEXT) && picture.includes('<svg'), `${sheet.answerer}: 絵は出て、セルの文だけが替わる`);
+    // 替わるのはそのセルだけ（ほかのセルの文は絵に残る）。
+    assert.ok(figureLetters(picture).includes(figureLetters('管理者が商品を登録・変更する')) || figureLetters(picture).length > 40, `${sheet.answerer}: ほかの文は残る`);
+    for (const [kind, output] of [['HTML の本文と絵', outsideData(page)], ['データ', sentData(data)]]) assert.ok(!output.includes(name), `${sheet.answerer} の ${kind} に、伏せた ${id} の文が出ない`);
+    const { hiddenRows, ...sent } = board;
+    assert.ok(!JSON.stringify(sent).includes(name), `${sheet.answerer} の board の応答（頁のデータ・絵）に伏せた文が出ない`);
+    assert.ok(board.svgs[FLOW_FIGURE].includes(FIGURE_REDACTED_TEXT) && !Object.values(board.svgs).some(text => text.includes(name)), `${sheet.answerer}: board は替えた後の絵を返す`);
+  }
+  assert.ok(replacedPeople >= 1 && plainPeople >= 1, `替える人 ${replacedPeople}・替えない人 ${plainPeople}`);
+  // 替えた所が無い頁には、冒頭の 1 文を出さない。
+  const base = renderRequirementViews(unlinkedFlow(), { tier: 3 });
+  const baseReport = figureRedactionReport(unlinkedFlow(), { tier: 3 });
+  for (const entry of baseReport.pages) assert.equal(Object.hasOwn(pageData(base.get(`回答-${entry.person}.html`)), 'refsNote'), entry.redactions.length > 0, entry.person);
+  assert.ok(baseReport.pages.some(entry => entry.redactions.length === 0));
+});
+
+// 伏せた行の文を、少し変えて・一部だけ写した形（独立レビュー 1〜3 回目の形）。8 字以上の連なりを写したセルは替わる。
+test('図で全体を見る・承認の 1 枚: 伏せた行の文の 8 字以上の連なりを写したセル（後ろの一部・記号違い・長いセルの中・1 字だけ変えた文）は替わり、その連なりは頁の本文・頁のデータ・board の応答・まだ承認できない承認の 1 枚の md と HTML のどこにも出ない。図の枚数は減らない', () => {
+  const base = unlinkedFlow();
+  const id = 'BR-07', full = MODEL.definitions[id].name;
+  assert.equal(full, '売上の金額 = 数量 × 注文の時の単価。取消の注文は入れない');
+  const squeeze = text => text.replace(/<[^>]*>/g, '').replace(/\s+/g, '');
+  const forms = [
+    ['1 字だけ変えた文', '売上の金額 = 数量 × 注文の時の単価。取消の注文は入れません', '注文の時の単価。取消の注文は入れ'],
+    ['後ろの一部だけ', '月次では、取消の注文は入れない', '取消の注文は入れない'],
+    ['記号と空白を変えた文', '売上の金額＝数量×注文の時の単価 、 取消の注文は入れない', '取消の注文は入れない'],
+    ['要の句だけを長いセルに写した文', '管理者が月を選んで画面で見て、CSV を出して受け取る人へ渡す。売上には取消の注文は入れない', '取消の注文は入れない'],
+    ['要の句を長いセルの中ほどに写した文', '月次の売上の一覧では、集計の対象から取消の注文は入れない事にして、経理が月末に確かめて渡す', '取消の注文は入れない'],
+    ['伏せた文の前半だけ', '売上の金額 = 数量 × 注文の時の単価で出して、月ごとに足す', '売上の金額 = 数量 × 注文の時の単価'],
+  ];
+  const plain = renderRequirementViews(base, { tier: 3 });
+  const plainData = pageData(plain.get('回答-経理.html'));
+  const figureCount = html => (html.match(/<figure>/g) ?? []).length;
+  for (const [label, cell, needle] of forms) {
+    const sources = replaced(base, '20-業務フロー.md', '管理者が Excel の商品表を直す（仮定）', cell);
+    const views = renderRequirementViews(sources, { tier: 3 });
+    const sheet = JSON.parse(views.get('作った記録.json')).answerSheets.find(entry => entry.answerer === '経理');
+    assert.ok(sheet.hidden.includes(id), `${label}: 経理に ${id} を伏せている`);
+    assert.ok(squeeze(views.get(`図/${FLOW_FIGURE}`)).includes(squeeze(needle)), `${label}: 表示/図/ の絵には文が入っている`);
+    const page = views.get(sheet.page), data = pageData(page);
+    assert.deepEqual(data.refs.map(figure => [figure.n, figure.name]), plainData.refs.map(figure => [figure.n, figure.name]), `${label}: 図の枚数と番号は、書き足す前と同じ`);
+    const picture = pageFigure(page, data, FLOW_FIGURE);
+    assert.ok(picture.includes(FIGURE_REDACTED_TEXT), `${label}: セルの文が替わる`);
+    assert.equal(data.refsNote, FIGURE_REDACTED_NOTE, label);
+    const { hiddenRows, ...sent } = renderAnswerPageData(sources, { tier: 3, person: '経理' });
+    assert.ok(sent.figures.includes(FLOW_FIGURE) && sent.svgs[FLOW_FIGURE].includes(FIGURE_REDACTED_TEXT), `${label}: board も替えた絵を返す`);
+    const outputs = [['頁の本文と絵', outsideData(page)], ['頁のデータ', sentData(data)], ['board の応答', JSON.stringify(sent)],
+      ...MODEL.units.flatMap(unit => [[`承認の 1 枚（${unit.name}）`, views.get(`承認の1枚-${unit.name}.html`)], [`承認の 1 枚の md（${unit.name}）`, views.get(`承認の1枚-${unit.name}.md`)]])];
+    for (const [kind, output] of outputs) assert.ok(!squeeze(output).includes(squeeze(needle)), `${label}: ${kind} に伏せた文の一部「${needle}」が出ない`);
+    // 今とこれからの絵（経理の頁・board・承認の 1 枚）には、伏せた文と 8 字以上続けて同じ連なりが残らない。
+    assert.ok(longestSharedRun(picture, full) < 8 && longestSharedRun(sent.svgs[FLOW_FIGURE], full) < 8, `${label}: 絵に 8 字以上の連なりが無い`);
+    for (const unit of MODEL.units) {
+      const md = views.get(`承認の1枚-${unit.name}.md`), html = views.get(`承認の1枚-${unit.name}.html`);
+      assert.match(md, /^まだ承認できません。$/m);
+      // md は、替えた絵のファイル（表示/図/承認前-<まとまり>-<絵の名前>）を指す。その絵は HTML に埋めた絵と同じで、伏せた文の連なりを持たない。
+      assert.ok(md.split('\n').includes(`![絵 1. 今とこれから](図/${APPROVAL_REDACTED_PREFIX}${unit.name}-${FLOW_FIGURE})`), `${label}: ${unit.name} の絵は出る`);
+      assertApprovalFiguresMatch(views, unit.name, `${label}: ${unit.name}`);
+      assert.ok(longestSharedRun(views.get(`図/${APPROVAL_REDACTED_PREFIX}${unit.name}-${FLOW_FIGURE}`), full) < 8, `${label}: ${unit.name} の md が指す絵に 8 字以上の連なりが無い`);
+      assert.equal(figureCount(html), figureCount(plain.get(`承認の1枚-${unit.name}.html`)), `${label}: ${unit.name} の絵の枚数は減らない`);
+      assert.ok(html.includes(FIGURE_REDACTED_TEXT) && md.includes(FIGURE_REDACTED_NOTE), `${label}: ${unit.name}`);
+    }
+  }
+});
+
+// 独立レビュー 2・3 回目の形: 伏せた行の文が、伏せていない行の名前（画面の名前）を含む。
+test('図で全体を見る・承認の 1 枚: 伏せていない画面の名前を含む伏せた文を、丸ごと・長いセルの中に・前半だけ（名前を含む 10 字の連なり）写したセルは替わり、その文は頁・データ・board の応答・承認の 1 枚のどこにも入らない。名前だけのセルは替わらない', () => {
+  const id = 'BR-07', screen = '月次の売上';
+  assert.ok(Object.values(MODEL.definitions).some(definition => definition.name === screen && definition.id !== id), `材料に「${screen}」という名前の行がある`);
+  const squeeze = text => text.replace(/<[^>]*>/g, '').replace(/\s+/g, '');
+  const forms = [
+    ['丸ごと', '月次の売上は管理者だけ', '月次の売上は管理者だけ', '月次の売上は管理者だけ'],
+    ['丸ごとを長いセルの中に', '月次の売上は管理者だけ', '月の締めの後に確かめる。月次の売上は管理者だけ（ほかの人は見られない）', '月次の売上は管理者だけ'],
+    // 独立レビュー 3 回目の高: 名前を含む 10 字の連なり（名前を除いた残りは 5 字）を、長いセルの中に写す。
+    ['前半だけを長いセルの中に', '月次の売上は経理だけに見せる', '注意。月次の売上は経理だけが使う想定で、ほかの人には出さない方向で進める', '月次の売上は経理だけ'],
+  ];
+  for (const [label, rule, cell, needle] of forms) {
+    const renamed = replaced(unlinkedFlow(), '10-月次の売上一覧.md', MODEL.definitions[id].name, rule);
+    // 対照: 決まりの名前を変えただけでは何も替わらず、文は経理の頁のどこにも無い。
+    const plain = renderRequirementViews(renamed, { tier: 3 });
+    assert.ok(!squeeze(outsideData(plain.get('回答-経理.html'))).includes(squeeze(needle)), label);
+    const sources = replaced(renamed, '20-業務フロー.md', '管理者が Excel の商品表を直す（仮定）', cell);
+    const model = parseRequirementSet(sources);
+    assert.equal(model.definitions[id].name, rule);
+    const views = renderRequirementViews(sources, { tier: 3 });
+    const sheet = JSON.parse(views.get('作った記録.json')).answerSheets.find(entry => entry.answerer === '経理');
+    assert.ok(sheet.hidden.includes(id), `${label}: 経理に ${id} を伏せている`);
+    assert.ok(Object.values(model.definitions).some(definition => definition.name === screen && !sheet.hidden.includes(definition.id)), `${label}: 「${screen}」は経理に伏せていない行の名前`);
+    assert.ok(squeeze(views.get(`図/${FLOW_FIGURE}`)).includes(squeeze(needle)), `${label}: 表示/図/ の絵には文が入っている`);
+    const page = views.get(sheet.page), data = pageData(page);
+    assert.ok(pageFigure(page, data, FLOW_FIGURE).includes(FIGURE_REDACTED_TEXT), label);
+    const { hiddenRows, ...sent } = renderAnswerPageData(sources, { tier: 3, person: '経理' });
+    const outputs = [['頁の本文と絵', outsideData(page)], ['頁のデータ', sentData(data)], ['board の応答', JSON.stringify(sent)],
+      ...model.units.flatMap(unit => [[`承認の 1 枚（${unit.name}）`, views.get(`承認の1枚-${unit.name}.html`)], [`承認の 1 枚の md（${unit.name}）`, views.get(`承認の1枚-${unit.name}.md`)]])];
+    for (const [kind, output] of outputs) assert.ok(!squeeze(output).includes(squeeze(needle)), `${label}: ${kind} に伏せた文「${needle}」が出ない`);
+    for (const unit of model.units) {
+      assert.ok(views.get(`承認の1枚-${unit.name}.md`).split('\n').includes(`![絵 1. 今とこれから](図/${APPROVAL_REDACTED_PREFIX}${unit.name}-${FLOW_FIGURE})`), `${label}: ${unit.name}`);
+      assertApprovalFiguresMatch(views, unit.name, `${label}: ${unit.name}`);
+    }
+    // 見えている画面の名前そのものは、どの絵でも替えない。
+    const report = figureRedactionReport(sources, { tier: 3 });
+    for (const entry of [...report.pages, ...report.approvals]) assert.ok(!entry.redactions.some(item => item.cell === screen), `${label}: 名前「${screen}」のセルは替えない`);
+  }
+});
+
+// 独立レビュー 3 回目の中: まとまりに結ぶ絵（画面の移り変わり）にも、まだ承認できない間は同じ替え方を当てる。
+test('承認の 1 枚: まだ承認できない間は、まとまりに結ぶ絵（画面の移り変わりの条件のセル）も、伏せた行の文の 8 字以上の連なりを写したセルが替わる。「絵で確かめる」の絵（その人が主に読むまとまりの絵）は替えない', () => {
+  const needle = '取消の注文は入れない';
+  const row = '| メニューで選ぶ | （はじめ） | UI-06 | 管理者だけ | — |';
+  const sources = replaced(SOURCES, '21-機能と画面.md', row, '| メニューで選ぶ | （はじめ） | UI-06 | 管理者だけ。売上には取消の注文は入れない | — |');
+  const views = renderRequirementViews(sources, { tier: 3 });
+  const squeeze = text => text.replace(/<[^>]*>/g, '').replace(/\s+/g, '');
+  const sheet = JSON.parse(views.get('作った記録.json')).answerSheets.find(entry => entry.answerer === '経理');
+  assert.ok(sheet.hidden.includes('BR-07'));
+  assert.ok(squeeze(views.get('図/画面の移り変わり.svg')).includes(needle));
+  const before = renderRequirementViews(SOURCES, { tier: 3 });
+  let withFlow = 0;
+  for (const unit of MODEL.units) {
+    const md = views.get(`承認の1枚-${unit.name}.md`), html = views.get(`承認の1枚-${unit.name}.html`);
+    assert.match(md, /^まだ承認できません。$/m, unit.name);
+    assert.ok(!squeeze(html).includes(needle) && !squeeze(md).includes(needle), `${unit.name}: 承認の 1 枚に伏せた文の連なりが出ない`);
+    assert.equal((html.match(/<figure>/g) ?? []).length, (before.get(`承認の1枚-${unit.name}.html`).match(/<figure>/g) ?? []).length, `${unit.name}: 絵の枚数は同じ`);
+    if (/画面の移り変わり\.svg/.test(md)) { withFlow += 1; assert.ok(html.includes(FIGURE_REDACTED_TEXT) && md.includes(FIGURE_REDACTED_NOTE), unit.name); }
+  }
+  assert.ok(withFlow >= 1, '画面の移り変わりを載せる 1 枚がある');
+  // 「絵で確かめる」の絵は前の版のまま（残り）: その人の figs の絵は、表示/図/ と同じ。
+  for (const answerer of MODEL.answerers) {
+    const page = views.get(`回答-${answerer.name}.html`), data = pageData(page);
+    for (const figure of data.figs) {
+      const template = new RegExp(`<template id="fig-${figure.n}">([\\s\\S]*?)</template>`).exec(page);
+      assert.equal(template[1].trim(), views.get(`図/${figure.name}`).replace(/^<\?xml[^>]*\?>\s*/, '').trim(), `${answerer.name} の絵 ${figure.name}`);
+    }
+  }
+});
+
+// 独立レビュー 4 回目の中: 画面の絵で道具が「・」で切って写す部品（ボタン）のセルが、伏せた文と丸ごと同じ。
+test('画面の絵の「・」で切る部品（ボタン・表）: 正本の 1 つのセルが伏せた文と同じなら、切った 1 つずつが 8 字に満たなくても、部品を「（答えの後に出ます）」1 つにする。頁・board の絵・まだ承認できない承認の 1 枚の md が指す絵と HTML のどれにも、切った文は出ない', () => {
+  const rule = '取消の注文・返品の注文・試しの分は除く';
+  const parts = ['返品の注文', '試しの分は除く'];
+  const squeeze = text => text.replace(/<[^>]*>/g, '').replace(/\s+/g, '');
+  const renamed = replaced(SOURCES, '10-月次の売上一覧.md', MODEL.definitions['BR-07'].name, rule);
+  for (const [part, row] of [['ボタン', '行を足す・行を消す・保存・やめる'], ['表', '商品コード・名前・単価（今）・引き当てできる数・数量・金額']]) {
+    const sources = replaced(renamed, '21-機能と画面.md', row, rule);
+    const views = renderRequirementViews(sources, { tier: 3 });
+    const sheet = JSON.parse(views.get('作った記録.json')).answerSheets.find(entry => entry.answerer === '経理');
+    assert.ok(sheet.hidden.includes('BR-07'), `${part}: 経理に BR-07 を伏せている`);
+    const file = views.get('図/画面-UI-04.svg');
+    for (const text of parts) assert.ok(squeeze(file).includes(text), `${part}: 表示/図/ の絵には、切った文「${text}」が入っている`);
+    const page = views.get(sheet.page), data = pageData(page);
+    const picture = pageFigure(page, data, '画面-UI-04.svg');
+    const board = renderAnswerPageData(sources, { tier: 3, person: '経理' });
+    const approvalMd = views.get('承認の1枚-注文の受付.md'), approvalHtml = views.get('承認の1枚-注文の受付.html');
+    assert.match(approvalMd, /^まだ承認できません。$/m);
+    const approvalFile = views.get(`図/${APPROVAL_REDACTED_PREFIX}注文の受付-画面-UI-04.svg`);
+    assert.equal(typeof approvalFile, 'string', `${part}: 承認の 1 枚の md が指す替えた絵がある`);
+    assertApprovalFiguresMatch(views, '注文の受付', part);
+    for (const [kind, output] of [['頁の絵', picture], ['board の絵', board.svgs['画面-UI-04.svg']], ['承認の 1 枚の md が指す絵', approvalFile], ['承認の 1 枚の HTML', approvalHtml], ['頁の本文と絵', outsideData(page)]]) {
+      for (const text of parts) assert.ok(!squeeze(output).includes(text), `${part}: ${kind} に、切った文「${text}」が出ない`);
+    }
+    assert.ok(picture.includes(FIGURE_REDACTED_TEXT) && board.svgs['画面-UI-04.svg'].includes(FIGURE_REDACTED_TEXT), `${part}: 替えた印がある`);
+    assert.equal(data.refsNote, FIGURE_REDACTED_NOTE, part);
+    const mine = figureRedactionReport(sources, { tier: 3 }).pages.find(entry => entry.person === '経理').redactions;
+    assert.ok(mine.some(entry => entry.figure === '画面-UI-04.svg' && entry.cell === rule && entry.hidden === rule), `${part}: 替えたセル（切る前の全体）が測りに出る`);
+    // 伏せていない人（IT）の絵は、切った 1 つずつがそのまま出る（表示/図/ と同じ）。
+    assert.equal(renderAnswerPageData(sources, { tier: 3, person: 'IT' }).svgs['画面-UI-04.svg'], file, `${part}: IT の絵は替えない`);
+  }
+});
+
+// 窓口が見本で読んだ直し: 切る前のセル全体には「同じ文」の決まりだけを当てる（8 字の連なりは、切った 1 つずつにだけ当てる）。
+test('画面の絵の「・」で切る部品: 切る前のセル全体は、伏せた文と同じ（か 6 字以上の伏せた文を丸ごと含む）時だけ部品ごと替える。項目をまたいで 8 字が続くだけのボタンの並び・表の見出しは替えず、切った 1 つが 8 字以上の連なりを持てば、その 1 つだけを替える', () => {
+  const squeeze = text => text.replace(/<[^>]*>/g, '').replace(/\s+/g, '');
+  // (a) 材料のままの 2 つの形: 記号を除くと「変更削除取扱終了」「計上日注文の番号」の 8 字が項目をまたいで伏せた文と続けて同じ。
+  const shapes = [
+    ['商品の管理', '画面-UI-01.svg', '変更・削除・取扱終了・取扱中に戻す（行ごと。管理者だけ）', '取扱中に戻す'],
+    ['月次の売上一覧', '画面-UI-06.svg', '計上日・注文の番号・取引先の名前・商品コード・商品の名前・数量・単価・金額', '取引先の名前'],
+  ];
+  const views = renderRequirementViews(SOURCES, { tier: 3 });
+  const report = figureRedactionReport(SOURCES, { tier: 3 });
+  const figures = renderRequirementFigures(MODEL);
+  for (const [unit, name, cell, item] of shapes) {
+    assert.ok(figures.find(figure => figure.name === name).wholeTexts.includes(cell), `材料: ${name} に、切る前のセル「${cell}」がある`);
+    const md = views.get(`承認の1枚-${unit}.md`), html = views.get(`承認の1枚-${unit}.html`);
+    assert.match(md, /^まだ承認できません。$/m, unit);
+    assert.deepEqual(report.approvals.find(entry => entry.unit === unit).redactions.filter(entry => entry.figure === name), [], `${unit}: ${name} のセルは替えない`);
+    assert.ok(md.split('\n').some(line => line.endsWith(`](図/${name})`)), `${unit}: md は替える前の絵を指す`);
+    assert.ok(squeeze(html).includes(item), `${unit}: 承認の 1 枚の HTML に、切った 1 つ「${item}」が出る`);
+  }
+  // 決まりの表（純粋な関数）: whole は切る前のセル全体に当てる決まり、何も付けない方は切った 1 つずつ（とほかのセル）に当てる決まり。
+  const logs = '記録する操作は、商品の登録・変更・削除・取扱終了とその戻し、注文の受付・変更・取消';
+  const csv = 'CSV の 1 行目は見出し、2 行目からは注文明細 1 つが 1 行。並びは計上日・注文の番号の順';
+  const same = '取消の注文・返品の注文・試しの分は除く';
+  const table = [
+    // [セル全体, 伏せた文, 見えている名前, 全体の決まりで替えるか, 切らないセルの決まりで替えるか, 何の形か]
+    [shapes[0][2], [logs], [], false, true, '項目をまたぐ 8 字の連なり（ボタンの並び）'],
+    [shapes[1][2], [csv], [], false, true, '項目をまたぐ 8 字の連なり（表の見出し）'],
+    [same, [same], [], true, true, '伏せた文と同じ文'],
+    ['取消の注文、返品の注文、試しの分は除く', [same], [], true, true, '記号だけが違う同じ文'],
+    ['行を足す・返品を受け付け・保存', ['返品を受け付け'], [], true, false, '6 字以上の伏せた文を丸ごと含む（切らないセルでは 8 字に満たず替えない）'],
+    ['行を足す・返品を受け・保存', ['返品を受け'], [], false, false, '5 字の伏せた文を含むだけ'],
+    ['権限あり・保存', ['あり'], [], false, false, '短い伏せた文を含むだけ'],
+    [same, [same], [same], false, false, '見えている名前と同じ文は替えない'],
+    [same, [], [], false, false, '伏せた文が空'],
+  ];
+  for (const [cell, texts, names, whole, single, label] of table) {
+    const match = figureTextMatcher(texts, names);
+    assert.equal(typeof match.whole, 'function', '切る前のセル全体に当てる決まり（whole）がある');
+    assert.equal(match.whole(cell) !== null, whole, `全体の決まり: ${label}「${cell}」`);
+    assert.equal(match(cell) !== null, single, `切らないセルの決まり: ${label}「${cell}」`);
+  }
+  assert.equal(figureTextMatcher(['返品を受け付け']).whole('行を足す・返品を受け付け・保存'), '返品を受け付け', '当たった伏せた文（元の文字）を返す');
+  // (c) 切った 1 つが伏せた文の 8 字以上の連なりを持つ: その 1 つだけが替わり、ほかのボタンは残る。
+  const needle = '取消の注文は入れない';
+  assert.ok(MODEL.definitions['BR-07'].name.includes(needle));
+  const piece = `${needle}で保存`, row = `行を足す・行を消す・${piece}・やめる`;
+  const sources = replaced(SOURCES, '21-機能と画面.md', '行を足す・行を消す・保存・やめる', row);
+  const page = renderRequirementViews(sources, { tier: 3 }).get('回答-経理.html');
+  const picture = pageFigure(page, pageData(page), '画面-UI-04.svg');
+  const mine = figureRedactionReport(sources, { tier: 3 }).pages.find(entry => entry.person === '経理').redactions.filter(entry => entry.figure === '画面-UI-04.svg');
+  assert.ok(mine.some(entry => entry.cell === piece && entry.hidden === MODEL.definitions['BR-07'].name), '切った 1 つが替わる');
+  assert.ok(!mine.some(entry => entry.cell === row), '切る前のセル全体は替えない');
+  assert.ok(!squeeze(picture).includes(needle) && picture.includes(FIGURE_REDACTED_TEXT));
+  for (const item of ['行を足す', '行を消す', 'やめる']) assert.ok(squeeze(picture).includes(item), `ほかのボタン「${item}」は残る`);
+});
+
+test('図の文を替えすぎない: 凡例にだけ出る未決の題（その人への問い）、伏せた非機能の行の名前（雛形の観点の名前）、「未確認」のような短い値、見えている画面の名前、7 字までの一致では替えない。非機能の長い値を写したセルは替える。替える決まりの表（純粋な関数）', () => {
+  const base = unlinkedFlow();
+  const sheetOf = views => JSON.parse(views.get('作った記録.json')).answerSheets.find(entry => entry.answerer === '依頼者');
+  const hidden = sheetOf(renderRequirementViews(base, { tier: 3 })).hidden;
+  for (const id of ['NF-04', 'NF-18']) assert.ok(hidden.includes(id), `依頼者に ${id} を伏せている`);
+  assert.equal(MODEL.definitions['NF-18'].columns['値'], '未確認');
+  const nfName = MODEL.definitions['NF-04'].name, nfValue = MODEL.definitions['NF-04'].columns['値'];
+  assert.ok([...nfName].length >= 8 && [...nfValue].length >= 8);
+  // 今とこれからの図の凡例に出る未決の題の 1 つを、伏せた非機能の行の名前を含む題に変え（実物の組 claude3 で起きた形）、セルの 1 つを短い値「未確認」にする。
+  const legendTitle = renderRequirementFigures(parseRequirementSet(base)).find(figure => figure.name === FLOW_FIGURE).legendTexts[0];
+  assert.ok(legendTitle, '今とこれからの図に凡例がある');
+  const newTitle = `非機能の観点「バックアップ」: ${nfName}（非機能の観点）`;
+  const sources = replaced(replaced(base, '30-未決.md', `| ${legendTitle} |`, `| ${newTitle} |`), '20-業務フロー.md', '管理者が Excel の商品表を直す（仮定）', '未確認');
+  const figure = renderRequirementFigures(parseRequirementSet(sources)).find(entry => entry.name === FLOW_FIGURE);
+  assert.ok(figure.legendTexts.includes(newTitle) && figure.sourceTexts.includes('未確認'), '材料: 凡例の題と短いセルが図にある');
+  const views = renderRequirementViews(sources, { tier: 3 });
+  for (const id of ['NF-04', 'NF-18']) assert.ok(sheetOf(views).hidden.includes(id));
+  const page = views.get('回答-依頼者.html');
+  const picture = pageFigure(page, pageData(page), FLOW_FIGURE);
+  assert.equal(picture.trim(), views.get(`図/${FLOW_FIGURE}`).replace(/^<\?xml[^>]*\?>\s*/, '').trim(), '問いの題と短い値では、どのセルも替えない（表示/図/ と同じ絵）');
+  // 非機能の長い値（AI の案）を写したセルは替える（絵は出る）。
+  const leakedSources = replaced(base, '20-業務フロー.md', '管理者が Excel の商品表を直す（仮定）', nfValue);
+  const leaked = renderRequirementViews(leakedSources, { tier: 3 });
+  const leakedPage = leaked.get('回答-依頼者.html');
+  const leakedPicture = pageFigure(leakedPage, pageData(leakedPage), FLOW_FIGURE);
+  assert.ok(leakedPicture.includes(FIGURE_REDACTED_TEXT) && !figureLetters(leakedPicture).includes(figureLetters(nfValue)));
+  // 凡例の未決の題には redact を当てない（全部のセルを替える関数を渡しても、題はそのまま絵に残る）。
+  const allRedacted = renderRequirementFigures(parseRequirementSet(sources), { redact: () => FIGURE_REDACTED_TEXT }).find(entry => entry.name === FLOW_FIGURE);
+  assert.ok(figureLetters(allRedacted.svg).includes(figureLetters(newTitle)), '凡例の題は替えない');
+  assert.ok(allRedacted.redactedTexts.includes('未確認') && !allRedacted.redactedTexts.includes(newTitle));
+
+  // 替える決まりの表（純粋な関数）。hit は、当たった伏せた文か null。
+  const rule = '注文に使われたことがある商品は削除できず、取扱終了にする';
+  const hit = (cell, { names = [], texts = [rule] } = {}) => figureTextMatcher(texts, names)(cell);
+  const sales = '売上の金額 = 数量 × 注文の時の単価。取消の注文は入れない';
+  const half = '月次の売上は経理だけに見せる';
+  const table = [
+    // [セル, 伏せた文, 見えている名前, 替えるか, 何の形か]
+    [rule, [rule], [], true, '伏せた文と同じ文'],
+    ['あり', ['あり'], [], true, '2 字の伏せた文と同じ文'],
+    ['月次の売上 は、管理者だけ。', ['月次の売上は管理者だけ'], ['月次の売上'], true, '空白と記号だけが違う同じ文（名前を含む）'],
+    ['管理者だけ。商品は削除できず、ほかは見るだけ', [rule], [], true, '8 字の連なりを長いセルに写した形'],
+    ['月次の売上の一覧では、集計の対象から取消の注文は入れない事にして、経理が月末に確かめて渡す', [sales], [], true, '要の句（10 字）を長いセルの中ほどに'],
+    ['注文に使われたことがある商品は、今は表から消している', [rule], [], true, '伏せた文の前半だけ'],
+    ['注意。月次の売上は経理だけが使う想定で、ほかの人には出さない方向で進める', [half], ['月次の売上'], true, '名前を含む 10 字の連なり（名前を除いた残りは 5 字。独立レビュー 3 回目の高）'],
+    ['後の月次の売上一覧は別の物', ['締めの後の月次の売上一覧は経理が見る'], ['月次の売上一覧'], true, '名前と前後 3 字の一致'],
+    ['の月次の売上一覧は別の物', ['締めの後の月次の売上一覧は経理が見る'], ['月次の売上一覧'], false, '名前と前後 2 字までの一致は替えない'],
+    ['月次の売上一覧は経理に渡す', ['締めの後の月次の売上一覧は経理が見る'], ['月次の売上一覧'], true, '名前と後ろ 3 字の一致（連なり 10 字、名前 7 字を除いた残り 3 字）'],
+    ['月次の売上一覧は別の物', ['締めの後の月次の売上一覧は経理が見る'], ['月次の売上一覧'], false, '名前と後ろ 1 字の一致（連なり 8 字、残り 1 字）'],
+    ['注文に使われたことがある商品', [rule], ['注文に使われたことがある商品'], false, '見えている名前と同じ文は替えない'],
+    ['月次の売上', ['月次の売上'], ['月次の売上'], false, '見えている名前と同じ文は、伏せた文と同じでも替えない'],
+    ['月次の売上を見る', ['月次の売上は管理者だけ'], ['月次の売上'], false, '名前だけが重なるセル'],
+    ['管理者だけ。商品は削除でき、ほかは見るだけ', [rule], [], false, '7 字の一致は替えない'],
+    ['注文に使われた商品は、削除できない', [rule], [], false, '言い換え（7 字の連なりが 2 つ）は替えない（限界）'],
+    ['返品を受け付ける時', ['返品を受け付け'], [], false, '8 字に満たない伏せた文を含むセルは替えない（限界。同じ文の時だけ替える）'],
+    ['権限あり', ['あり'], [], false, '短い伏せた文を含むだけ'],
+    ['管理者が月を選んで画面で見て、CSV を出して受け取る人へ渡す。売上には取消の注文も入れる', [sales], [], false, '長いセルの中の 5 字の重なりだけ'],
+    [rule, [], [], false, '伏せた文が空の時は何も替えない'],
+    [rule, ['', ' ', '。'], [], false, '伏せた文が空白と記号だけの時も替えない'],
+  ];
+  for (const [cell, texts, names, expected, label] of table) assert.equal(hit(cell, { texts, names }) !== null, expected, `${label}: 「${cell}」`);
+  assert.equal(hit('管理者だけ。商品は削除できず、ほかは見るだけ'), rule, '当たった伏せた文（元の文字）を返す');
+  // 複数のセルに分けた文は拾えない（限界）: 7 字ずつの 2 つのセル。
+  for (const cell of ['注文に使われた', 'ことがある商品']) assert.equal(hit(cell), null, `分けたセル「${cell}」`);
+});
+
+test('承認の 1 枚: まとまりに結ばない絵（関連の列の無い今とこれから）を、どのまとまりの 1 枚にも出し、絵は AI の案で承認ではないと書く。まとまりに結ぶ絵の並びと枚数は前と同じ', () => {
+  // 材料（関連の列がある）: 絵の並びと枚数は、絵のまとまりにこのまとまりが入る物のまま（直す前の枚数: 5・7・4・3・3）。
+  const figures = renderRequirementFigures(MODEL);
+  const before = renderRequirementViews(SOURCES, { tier: 3 });
+  const titlesOf = md => [...md.matchAll(/^!\[絵 \d+\. ([^\]]*)\]\(図\/([^)]*)\)$/gm)].map(match => match[2]);
+  const counts = {};
+  for (const unit of MODEL.units) {
+    const md = before.get(`承認の1枚-${unit.name}.md`);
+    // セルの文を替えた絵は 承認前-<まとまり>-<絵の名前> を指すので、頭を外して絵の名前で比べる。
+    assert.deepEqual(titlesOf(md).map(name => name.replace(`${APPROVAL_REDACTED_PREFIX}${unit.name}-`, '')), figures.filter(figure => figure.units.includes(unit.name)).map(figure => figure.name), unit.name);
+    assertApprovalFiguresMatch(before, unit.name, unit.name);
+    counts[unit.name] = titlesOf(md).length;
+    assert.ok(md.includes(APPROVAL_FIGURE_NOTE), `${unit.name}: 絵の説明の段落`);
+    assert.match(md, /回答の画面の答えが揃った後に読む 1 枚です。[^\n]*答える前でも、下の「絵」は見て構いません。/);
+  }
+  assert.deepEqual(counts, { 商品の管理: 5, 注文の受付: 7, 発送の登録: 4, 月次の売上一覧: 3, 安全と運用: 3 });
+  // 関連の列を外すと、今とこれからの絵はどのまとまりにも結ばないが、全部のまとまりの 1 枚の先頭に出る。
+  const views = renderRequirementViews(unlinkedFlow(), { tier: 3 });
+  for (const unit of MODEL.units) {
+    const md = views.get(`承認の1枚-${unit.name}.md`), html = views.get(`承認の1枚-${unit.name}.html`);
+    assert.match(md, /^!\[絵 1\. 今とこれから\]\(図\/業務-今とこれから\.svg\)$/m, unit.name);
+    assert.ok(html.includes('<svg') && html.includes('絵 1. 今とこれから'), unit.name);
+    assert.ok(md.includes(APPROVAL_FIGURE_NOTE) && html.includes(APPROVAL_FIGURE_NOTE));
+  }
+  // まだ承認できない間も、絵は出す（図ごと隠さない）。回答用紙で伏せた行の文を写したセルの文だけが替わり、絵の節の冒頭に 1 文が出る。
+  const { name, sources } = flowWithHiddenText();
+  const hiddenViews = renderRequirementViews(sources, { tier: 3 });
+  for (const unit of MODEL.units) {
+    const md = hiddenViews.get(`承認の1枚-${unit.name}.md`), html = hiddenViews.get(`承認の1枚-${unit.name}.html`);
+    assert.match(md, /^まだ承認できません。$/m);
+    assert.ok(md.split('\n').includes(`![絵 1. 今とこれから](図/${APPROVAL_REDACTED_PREFIX}${unit.name}-${FLOW_FIGURE})`), unit.name);
+    assertApprovalFiguresMatch(hiddenViews, unit.name, unit.name);
+    assert.ok(!hiddenViews.get(`図/${APPROVAL_REDACTED_PREFIX}${unit.name}-${FLOW_FIGURE}`).includes(name) && hiddenViews.get(`図/${FLOW_FIGURE}`).includes('<svg'), `${unit.name}: md が指す絵に伏せた文が無い`);
+    assert.equal((html.match(/<figure>/g) ?? []).length, (views.get(`承認の1枚-${unit.name}.html`).match(/<figure>/g) ?? []).length, `${unit.name}: 絵の枚数は減らない`);
+    assert.ok(md.includes(FIGURE_REDACTED_NOTE) && html.includes(FIGURE_REDACTED_NOTE) && html.includes(FIGURE_REDACTED_TEXT), `${unit.name}: 替えた所の 1 文と、替えた文`);
+    assert.ok(!md.includes(name) && !html.includes(name), `${unit.name} の承認の 1 枚に伏せた文が出ない`);
+  }
+  // 替えた所の無い 1 枚には、その 1 文を出さない（替えた所のある 1 枚にだけ出す）。
+  const report = figureRedactionReport(unlinkedFlow(), { tier: 3 });
+  for (const unit of MODEL.units) assert.equal(views.get(`承認の1枚-${unit.name}.md`).includes(FIGURE_REDACTED_NOTE), report.approvals.find(entry => entry.unit === unit.name).redactions.length > 0, unit.name);
+  assert.ok(report.approvals.some(entry => entry.redactions.length === 0), '替えた所の無い 1 枚がある');
+});
+
+test('図の場所の案内（requirements views --write の tell・next）: 図があり止めが無ければ、回答の画面の「図で全体を見る」を絶対パスで指す。準備中・図 0 枚では出さず、聞く事が残っていなければ承認の 1 枚を指す', async t => {
+  const absolute = path => `/案件/docs/product/requirements/表示/${path}`;
+  const guide = {
+    figures: [{ kind: 'business-flow' }, { kind: 'screen-flow' }, { kind: 'screen' }, { kind: 'screen' }],
+    answerPages: [{ answerer: '依頼した人', page: '回答-依頼した人.html', asks: true, preparing: false }],
+    approvals: [{ unit: '売上', html: '承認の1枚-売上.html' }], held: [], screens: 2, tier: 2,
+  };
+  const told = figureGuideMessages(guide, absolute);
+  assert.deepEqual(told.tell.split('\n'), [
+    '図を 4 枚作りました（今とこれから・画面の移り変わり・画面の絵 2 枚）。回答の画面の「図で全体を見る」で見られます: /案件/docs/product/requirements/表示/回答-依頼した人.html',
+    '図は、AI の案を道具が絵にした物です。理解のための物で、見ても承認にはなりません（答えなくて構いません）。',
+    '違う所や、足りない画面・操作は、回答の画面の補足の欄か、この会話で伝えてください。',
+  ]);
+  assert.equal(told.next, '回答の画面を人に渡す時に、tell の文を添える（文を変えない。図の中身を会話に写さない）。');
+  // 回答の画面を渡す文の後ろに続ける時（screenTold）は、同じファイルの場所と「tell の文を添える」を繰り返さない。画面の無い製品では「足りない画面・操作」と言わない。
+  const opened = { ...guide, answerPages: [{ ...guide.answerPages[0], open: true }] };
+  const after = figureGuideMessages(opened, absolute, { screenTold: true });
+  assert.deepEqual(after.tell.split('\n'), ['図を 4 枚作りました（今とこれから・画面の移り変わり・画面の絵 2 枚）。同じ画面の「図で全体を見る」で見られます。', ...told.tell.split('\n').slice(1)]);
+  assert.equal(after.next, '図の中身を会話に写さない。');
+  // 答える人が 2 人で、片方だけ答え終えて絵だけの頁になった時: 渡す文は答える物が残る頁の場所だけを言うので、図の案内が全員の場所を並べる（終えた人の図の場所を落とさない）。
+  const oneDone = figureGuideMessages({ ...guide, answerPages: [...opened.answerPages, { answerer: '経理', page: '回答-経理.html', asks: true, open: false, preparing: false }] }, absolute, { screenTold: true });
+  assert.ok(oneDone.tell.includes(`- 経理: ${absolute('回答-経理.html')}`) && !oneDone.tell.includes('同じ画面の'), oneDone.tell);
+  assert.equal(oneDone.next, '図の中身を会話に写さない。');
+  assert.equal(figureGuideMessages({ ...guide, answerPages: [{ ...guide.answerPages[0], asks: false }] }, absolute, { screenTold: true }).tell, figureGuideMessages({ ...guide, answerPages: [{ ...guide.answerPages[0], asks: false }] }, absolute).tell, '指す先が承認の 1 枚の時は、場所を言う');
+  assert.match(figureGuideMessages({ ...guide, figures: [{ kind: 'business-flow' }], screens: 0 }, absolute).tell, /\n違う所や、足りない所は、回答の画面の補足の欄か、この会話で伝えてください。$/);
+  // 図は全員に必ず絵として出るので、「まだ出さない図」の行は無い（見られない図が無いので、「見られます」は全部の図に当たる）。
+  assert.ok(!told.tell.includes('まだ出しません') && !told.tell.includes('後の回答の画面で見られます'));
+  // 元か先の片方が空欄の印の行だけの組（図はあるが、移り変わりの行は 0）は、next の先頭に表を書く手を出す。
+  assert.match(figureGuideMessages({ ...guide, transitions: 0 }, absolute).next, /^画面の行が 2 件あるのに、画面の移り変わりの表に、元の画面と行き先の画面の両方が決まった行がありません。回答の画面を渡す前に、/);
+  assert.equal(figureGuideMessages({ ...guide, transitions: 3 }, absolute).next, told.next);
+  // 答える人が 2 人以上なら、人ごとの頁を並べる。
+  const two = figureGuideMessages({ ...guide, answerPages: [...guide.answerPages, { answerer: '経理', page: '回答-経理.html', asks: true, preparing: false }] }, absolute).tell.split('\n');
+  assert.deepEqual(two.slice(1, 3), ['- 依頼した人: /案件/docs/product/requirements/表示/回答-依頼した人.html', '- 経理: /案件/docs/product/requirements/表示/回答-経理.html']);
+  // 準備中（回答の画面の止めがある）と、図が 0 枚の時は tell を出さない。
+  assert.equal(figureGuideMessages({ ...guide, held: [{ answerer: '依頼した人' }] }, absolute).tell, undefined);
+  assert.deepEqual(figureGuideMessages({ ...guide, figures: [], screens: 0 }, absolute), {});
+  // 聞く事が残っている回答の画面が無い時は、承認の 1 枚（絵の節）を指す。
+  const approval = figureGuideMessages({ ...guide, answerPages: [{ ...guide.answerPages[0], asks: false }] }, absolute).tell;
+  assert.match(approval, /^図を 4 枚作りました（[^）]*）。次のファイルをブラウザーで開くと、「絵」の所で見られます: \/案件\/docs\/product\/requirements\/表示\/承認の1枚-売上\.html\n/);
+  // 画面の行があるのに画面の移り変わりの図が無い時: tell を作らず（図の無い画面の場所を人に伝えない）、next は表を書く手だけ（段を入れた文）。
+  const missing = figureGuideMessages({ ...guide, figures: [{ kind: 'business-flow' }] }, absolute);
+  assert.equal(missing.tell, undefined);
+  assert.equal(figureGuideMessages({ ...guide, transitions: 0 }, absolute).tell, undefined, '元か先の片方が空欄の行だけの時も');
+  assert.ok(missing.next.startsWith(`画面の行が 2 件あるのに、画面の移り変わりの図がありません。回答の画面を渡す前に、${SCREEN_TRANSITIONS_STEP.replaceAll('2|3', '2')}。`), missing.next);
+  assert.ok(!missing.next.includes('tell の文を添える'), missing.next);
+  // フォルダーに書く関数は、案内の材料（図の種類・回答の画面・承認の 1 枚・画面の行の数）を返す。
+  const dir = await copiedSet(t);
+  const result = await writeRequirementViews(dir, { tier: 3 });
+  assert.equal(result.guide.figures.length, 13);
+  assert.deepEqual(result.guide.answerPages.map(page => [page.answerer, page.page, page.asks, page.preparing]), MODEL.answerers.map(answerer => [answerer.name, `回答-${answerer.name}.html`, true, false]));
+  assert.deepEqual(result.guide.approvals.map(sheet => sheet.html), MODEL.units.map(unit => `承認の1枚-${unit.name}.html`));
+  assert.deepEqual([result.guide.screens, result.guide.tier, result.guide.held], [10, 3, []]);
+  const written = figureGuideMessages(result.guide, path => join(dir, '表示', path));
+  for (const answerer of MODEL.answerers) assert.ok(written.tell.includes(join(dir, '表示', `回答-${answerer.name}.html`)), answerer.name);
+  // まだ承認できない承認の 1 枚の md が指す替えた絵（表示/図/承認前-…）も書かれ、表示/図/ の絵（13 枚）は替えない。
+  // 作った記録の figures には入れない。古くなった 承認前- の絵は、作り直しで消える。
+  const redrawnFiles = result.written.filter(path => path.startsWith(`図/${APPROVAL_REDACTED_PREFIX}`));
+  assert.ok(redrawnFiles.includes(`図/${APPROVAL_REDACTED_PREFIX}注文の受付-画面-UI-04.svg`), redrawnFiles.join('、'));
+  for (const path of redrawnFiles) assert.ok((await readFile(join(dir, '表示', path), 'utf8')).includes(FIGURE_REDACTED_TEXT), path);
+  const record = JSON.parse(await readFile(join(dir, '表示', '作った記録.json'), 'utf8'));
+  assert.equal(record.figures.length, 13);
+  for (const name of record.figures) assert.ok(!name.startsWith(APPROVAL_REDACTED_PREFIX) && !(await readFile(join(dir, '表示', '図', name), 'utf8')).includes(FIGURE_REDACTED_TEXT), name);
+  assert.deepEqual(await compareRequirementViews(dir, { tier: 3 }), { missing: [], stale: [], extra: [] });
+  await writeFile(join(dir, '表示', '図', `${APPROVAL_REDACTED_PREFIX}無いまとまり-画面-UI-01.svg`), '<svg/>');
+  assert.deepEqual((await writeRequirementViews(dir, { tier: 3 })).removed, [`図/${APPROVAL_REDACTED_PREFIX}無いまとまり-画面-UI-01.svg`]);
 });

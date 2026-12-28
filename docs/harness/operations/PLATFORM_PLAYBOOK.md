@@ -51,7 +51,7 @@ node tools/harness.mjs intake create --title "受注API" --summary "合意前の
 | data-pipeline | Delta更新・Lakeflow | data-update semantic contract / job draft | Delta replay・遅延・schema・Job/Pipeline |
 | ingestion | Lakeflow Connect / Zerobus / CDC | 要件・設計・公式技能経路 | 接続元権限・offset・再開・schema変更 |
 | lakebase | PostgreSQL/OLTP | 要件・設計・公式技能経路、ローカル実データ経路の雛形（`scaffold --kind local-db`） | transaction、pool、token rotation、migration |
-| genie | Genie Space / 会話 | space/benchmark draft | 会話API・期待SQL/答え・権限・非決定性 |
+| genie | Genie Agent（旧 Genie space）/ 会話 | Genie Agent/benchmark draft | 会話API・期待SQL/答え・権限・非決定性 |
 | dashboard | 明示的なmanaged AI/BI | 要件・設計・公式技能経路 | 公開identity・閲覧権限・表示・指標整合 |
 | metric-view | 共通業務指標 | YAML・SQL・contract draft | MEASURE結果・SHOW CREATE差分・境界値 |
 | ml | 学習・評価・MLflow registry | 要件・設計・公式技能経路 | 時系列split・リーク・baseline・追跡・登録 |

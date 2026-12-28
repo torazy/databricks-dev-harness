@@ -450,6 +450,10 @@ const deniedCommands = [
   ["bundle run without a target", "databricks bundle run sales_job --profile DEV"],
   ["bundle run on prod", "databricks bundle run sales_job -t prod --profile PROD"],
   ["pipeline full refresh even on dev", "databricks bundle run etl -t dev --profile DEV --full-refresh-all"],
+  // 配備の確認を飛ばす旗は、dev でも止める。
+  ["bundle deploy with auto-approve even on dev", "databricks bundle deploy -t dev --profile DEV --auto-approve"],
+  ["bundle deploy with force even on dev", "databricks bundle deploy -t dev --profile DEV --force"],
+  ["apps deploy with auto-approve", "databricks apps deploy -t dev --profile DEV --auto-approve"],
   ["destructive bundle prefix", "databricks --profile DEV bundle destroy -t dev"],
   ["production npm wrapper", "npm --prefix apps/report run deploy:prod"],
   ["production PowerShell script wrapper", "pwsh -File scripts/deploy-prod.ps1"],
@@ -533,6 +537,8 @@ const allowedVariants = [
   "databricks bundle deploy -t dev --profile product-dev", "rm apps/sales/tmp.txt --verbose",
   // 検索やコミットの文言の中の文字列は止めない。
   "grep -rn \"DROP TABLE\" migrations", "git commit -m \"docs: databricks tables delete の手順\"", "npm run deploy:dev", "python -c \"spark.sql('SELECT 1')\"",
+  // 配備の確認を飛ばす旗を、検索とコミットの文言に書いただけの形は止めない。
+  "grep -rn \"bundle deploy --auto-approve\" vendor", "git commit -m \"hook: databricks bundle deploy --auto-approve と --force を止める\"",
   // dry-run・文言・読み取りは止めない。
   "git push -n origin f", "git push --dry-run", "git merge -n f", "git commit -m \"--no-verify を止める\"", "git commit -mn", "git config --get core.hooksPath",
   "git log --grep=--no-verify", "databricks clusters list --profile DEV", "databricks clusters get 0123-abc --profile DEV", "databricks api get /api/2.0/clusters/get?cluster_id=x",

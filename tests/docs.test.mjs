@@ -10,6 +10,7 @@ import { runInNewContext } from "node:vm";
 import { createDocsServer } from "../tools/docs-server.mjs";
 import { validateSchema } from "../tools/lib/schema.mjs";
 import { isHarnessSource } from "../tools/lib/project-presence.mjs";
+import { FIRST_RESPONSE_CORE } from "../tools/lib/first-response.mjs";
 import { judgeMeasurements, CHECKS } from "../harness/templates/ui-measure/measure.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -60,8 +61,8 @@ test("reader guides do not prescribe repository visibility or a mandatory editor
 });
 
 test("README の冒頭に、取得・案件の作成・更新の 3 段と置き換える値の名前がある", async (t) => {
-  // README.md は案件の持ち物（案件には固定文の README が置かれる）。開発元のときだけ確かめる。
-  if (!await isHarnessSource(root)) return t.skip("README は案件の持ち物なので、開発元だけで確かめる");
+  // README.md は案件の持ち物（案件には固定文の README が置かれる）。案件では確かめず、開発元と配布用の木で確かめる。
+  if (!await isHarnessSource(root)) return t.skip("README は案件の持ち物なので、案件では確かめない（開発元と配布用の木で確かめる）");
   const readme = await readFile(join(root, "README.md"), "utf8");
   // 「まず使う」の節の中（次の「## 」の見出しの手前まで）にあること。
   const start = readme.split(/^## まず使う$/m)[1]?.split(/^## /m)[0] ?? "";
@@ -990,6 +991,44 @@ test("release-work 手順 7: 配備の結果の記録の置き場と項目を決
   assert.match(environments, /^> [^\n]*配備の状態・確認日[^\n]*release-work[^\n]*手順 7[^\n]*work\/evidence\/deployments\/<時刻>-<配備先>-outcome\.md/m, "環境設計の雛形: 結果の記録を参照する注記");
 });
 
+test("release-work 手順 6: 配備の確認を飛ばす旗を付けず、配備の前に bundle plan を見て人に見せる段があり、上書きの規則と PLATFORM_RULES が旗を挙げる", async () => {
+  const read = (path) => readFile(join(root, path), "utf8");
+  const stepOf = (text) => {
+    const start = text.search(/^6\. /m);
+    if (start < 0) return "";
+    const rest = text.slice(start + 3);
+    const end = rest.search(/^(?:\d+\. |#)/m);
+    return end < 0 ? rest : rest.slice(0, end);
+  };
+  const canonical = stepOf(await read("harness/skills/release-work/SKILL.md"));
+  assert.ok(canonical, "release-work: 手順 6 がある");
+  const line = canonical.split("\n").find((text) => text.includes("--auto-approve")) ?? "";
+  assert.match(line, /`bundle deploy`・`apps deploy`・`pipelines deploy`[^\n]*`--auto-approve`・`--force`・`--force-lock` を付けない/, "手順 6: 旗を付けない");
+  assert.match(line, /配備の前に `databricks bundle plan -t dev --profile 開発用` を実行し/, "手順 6: 配備の前に plan");
+  assert.match(line, /削除・作り直しや `grants` の変更があれば、配備せずに利用者に見せて判断を待つ/, "手順 6: 人に見せて判断を待つ");
+  assert.match(line, /利用者が対話できる端末[^\n]*旗の無い同じ 1 行を打ち、CLI の確認に答える/, "手順 6: 進める時は人が旗の無い行を打つ");
+  assert.match(line, /`bundle plan` が無い古い CLI[^\n]*`bundle validate` の後に旗の無い配備を実行し、止まったら同じ扱い/, "手順 6: bundle plan が無い古い CLI の扱い");
+  assert.match(line, /DATABRICKS_DECISION_ADAPTER\.md/, "手順 6: 公式 skill と食い違う時の規則を指す");
+  // --force・--force-lock は問いが出ず、旗の無い行は誤りで終わる。その時の次の動きがある。
+  assert.match(line, /`--force`・`--force-lock` が飛ばすのは問いではなく検査[^\n]*今の枝を合わせ[^\n]*書き換えられた物を利用者に見せ[^\n]*進行中の配備が終わるのを待[^\n]*誰の配備かを利用者に確かめ/, "手順 6: --force・--force-lock で止まった時の次の動き");
+  assert.match(line, /旗を付けて進めるかは利用者が決めて自分で行う/, "手順 6: 旗つきは人が決めて人が行う");
+  assert.match(canonical, /Bundleを作ったり経路を変えたりして通すこともしない/, "手順 6: 経路を変えて通さない");
+  // 止められたコマンドを人に代わりに打ってもらわない、の文は残る。
+  assert.match(canonical, /hookに止められたコマンドを、利用者に代わりに実行してもらって回避しない/, "手順 6: 代わりに実行してもらわない");
+  for (const path of [".claude/skills/release-work/SKILL.md", ".github/skills/release-work/SKILL.md"]) {
+    assert.equal(stepOf(await read(path)), canonical, `${path}: 手順 6 が正本と同じ`);
+  }
+  // 公式 skill の例（旗つきの配備）より、ハーネスの決まりが勝つ。
+  const adapter = await read("docs/harness/operations/DATABRICKS_DECISION_ADAPTER.md");
+  const start = adapter.indexOf("### 配備の確認を飛ばす旗を AI が付けない");
+  assert.ok(start > adapter.indexOf("## 公式skillの誤りへの上書き（規則）"), "DATABRICKS_DECISION_ADAPTER: 上書きの規則の節に小節がある");
+  const section = adapter.slice(start, adapter.indexOf("\n## ", start));
+  for (const phrase of ["`--auto-approve`・`--force`・`--force-lock`", "旗の無い dev への配備だけに当てる", "databricks bundle plan", "この規則が勝つ", "確かめた日", "問いではなく検査", "進行中の配備が終わるのを待つ"]) assert.ok(section.includes(phrase), `DATABRICKS_DECISION_ADAPTER: ${phrase}`);
+  const platform = await read("docs/harness/operations/PLATFORM_RULES.md");
+  const kept = platform.split("\n").find((text) => text.includes("これまでの拒否は決め事で解除しません")) ?? "";
+  assert.match(kept, /`--full-refresh`[^\n]*配備の確認を飛ばす旗（`--auto-approve`・`--force`・`--force-lock`）/, "PLATFORM_RULES: 決め事で解除しない拒否に旗がある");
+});
+
 test("task の手引きから task 単位の確認の「候補」が消え、作成時の受入 ID の検査と task coverage の説明がある", async () => {
   const tasks = await readFile(join(root, "docs/harness/operations/TASK_VISIBILITY.md"), "utf8");
   // task 単位の確認は正式なもの。「候補」の表記を残さない。
@@ -1260,7 +1299,16 @@ test("define-work・orchestrate-work・AGENTS.md・Copilot の入口・hook の�
   // 常に読まれる入口: 1 行の依頼でよく、最初の応答は言い直しと 3〜5 問で止まり、想像で埋めず、要件の文書はまだ書かない。合意の後に道具が文書を作る。
   for (const path of ["AGENTS.md", ".github/copilot-instructions.md"]) {
     const text = await read(path);
-    for (const phrase of ["依頼は 1 行でよい。", "最初の応答は依頼の言い直しと 3〜5 問を会話に出してそのターンを終える。", "人しか知らないこと（目的・使う人・範囲）を想像で埋めず、要件の文書はまだ書かない。", "人の答えを骨子の台帳に記録し、骨子の 1 枚で人が合意してから、道具が要件の文書を作る。"]) assert.ok(text.includes(phrase), `${path}: ${phrase}`);
+    for (const phrase of ["依頼は 1 行でよい。", "最初の応答は依頼の言い直しと 3〜5 問を会話に出してそのターンを終える。", "人しか知らないこと（目的・使う人・範囲）を想像で埋めず、要件の文書はまだ書かない。", "人の答えを骨子の台帳に記録し、骨子の 1 枚で人が合意してから、道具が要件の文書を作る。",
+      // hook の文が届かない時の控え: 失敗の型の 2 点（1 問目が選択肢つき・使う人を聞かない）を入口の 1 行で防ぎ、型がある時は型が先と言う。
+      "1 問目は選択肢の無い開いた問いにし、使う人と範囲は必ず聞く。", "先の工程まで頼まれていても同じ。", "新しく作る依頼で、依頼の時の案内に「最初の応答の型」がある時は型が先で、この読みと確かめは人の答えの後。"]) assert.ok(text.includes(phrase), `${path}: ${phrase}`);
+  }
+  // 手順書を増やさない: define-work は直す前の大きさ（63,338 バイト）以下。AGENTS.md は 140 行以内。生成物は正本と同じ。
+  const defineSource = await readFile(join(root, "harness/skills/define-work/SKILL.md"));
+  assert.ok(defineSource.length <= 63_338, `define-work/SKILL.md: ${defineSource.length} バイト`);
+  assert.ok((await read("AGENTS.md")).split("\n").length <= 140);
+  for (const skill of ["define-work", "orchestrate-work"]) {
+    for (const provider of [".claude", ".github"]) assert.equal(await read(`${provider}/skills/${skill}/SKILL.md`), await read(`harness/skills/${skill}/SKILL.md`), `${provider}: ${skill}`);
   }
   // orchestrate-work: 入口の 1 項に、最初の応答と、要件のとおりのコマンドの名前。
   const entry = (await read("harness/skills/orchestrate-work/SKILL.md")).split("\n").find(line => line.startsWith("- 新しい製品・機能のざっくりした依頼:")) ?? "";
@@ -1281,10 +1329,10 @@ test("define-work・orchestrate-work・AGENTS.md・Copilot の入口・hook の�
     // 入口と止め
     "依頼は 1 行でよい。", "想像で埋めず、まず聞く。", "骨子の合意の前は、要件の正本の組・設計の文書・実行計画を書かない", "段 1 の依頼と形 2 の案件は骨子の段を通らない。",
     // 最初の応答の 3 つ
-    "次の 3 つだけを会話に書いてそのターンを終える。道具を打つ前に書いてよい", "  - 言い直し: 依頼から分かったこと（人の言葉と資料から）と、分からないこと。", "  - 最初の問い: 3〜5 問。答えで作る物が変わり、資料に答えが無いことだけを聞く。",
-    "  - 答え方: 番号で短く答えてよいこと、「分からない」「ほかの人に聞く」も答えになること、「ここまでで進めて」と言えること。",
-    // 問いの形
-    "1 問目は目的と判断の開いた問いにし、選択肢・おすすめ・例文を付けない", "使う人と場面、依頼の語の意味", "データの場所と持ち主、今回やらないことを聞く。", "AI の案を「例」として付けてよい。案には「どれでもない」「分からない」を必ず添え、おすすめの印と既定の選択を付けない。",
+    // 言い直し・問い・答え方の文は、hook が渡す「最初の応答の型」の正本（tools/lib/first-response.mjs の FIRST_RESPONSE_CORE）を 2 字下げた文と同じ。
+    "- 最初の応答: 次の 3 つだけを会話に書いてそのターンを終える。依頼の記録（`intake create`。`--summary` は最初の依頼の文のまま）は、人の答えの後に作る。\n" + FIRST_RESPONSE_CORE.split("\n").map(line => "  " + line).join("\n") + "\n- 2 往復目からは、",
+    // 問いの形（正本の文の要）
+    "1 問目は目的と判断の開いた問いにし、選択肢・おすすめ・例文を付けない", "2 問目は使う人と場面（誰が、何人、何をきっかけに、どの頻度で）。", "今回やらないことを必ず入れ、今のやり方、成功の姿、曖昧な語の意味、データの場所と持ち主から、まだ分からない物を選ぶ。", "AI の案を「例」として付けてよい。案には「どれでもない」「分からない」を必ず添え、おすすめの印と既定の選択を付けない。",
     "2 往復目からは、前の答えに積む問いを 1〜3 問にする。問いの往復は 3 回までにし、残った物は未決として骨子に載せる。",
     // 答えの記録（人の言葉は根拠。主の例は答えのファイルの形で、人の答えの文をコマンドの行に載せない。quote だけの行が主で、
     // 答えの文を引用と別に持つ形は「分からない」と案への了承の時だけ。旗の形は「1 件だけの時」の控え）
@@ -1424,6 +1472,67 @@ test("define-work・orchestrate-work・AGENTS.md・Copilot の入口・hook の�
   }
 });
 
+// 新しい製品の依頼の例は、案内の文書（README・配布用の README・USAGE・HTML ガイド）で同じ 1 行にそろえる。
+// 同じ 1 行を tests/workloads.test.mjs が振り分けの材料にする（そちらは docs/USAGE.md から読む）。
+const NEW_PRODUCT_REQUEST = "売上訂正を登録でき、部門別の推移を分析できるアプリを作って。";
+// 入口の README。README.md は案件の持ち物なので案件では見ない。配布用の正本は開発元にだけある（配布用の木では README.md がその写し）。
+async function entryReadmes() {
+  return [...(await isHarnessSource(root) ? ["README.md"] : []), ...(await isDevelopmentSource() ? ["development/distribution/README.md"] : [])];
+}
+test("新しい製品の依頼の例は、README・配布用の README・USAGE・HTML ガイドで同じ 1 行で、要件や実装まで頼む形を足さない", async () => {
+  const read = async path => (await readFile(join(root, path), "utf8")).replaceAll("\r\n", "\n");
+  for (const path of [...await entryReadmes(), "docs/USAGE.md", "docs/site/index.html"]) {
+    const text = await read(path);
+    // 引用（Markdown の「> 」の行、HTML の blockquote）を依頼の例として読む。
+    const quotes = path.endsWith(".html") ? [...text.matchAll(/<blockquote>([\s\S]*?)<\/blockquote>/g)].map(match => match[1]) : text.split("\n").filter(line => line.startsWith("> ")).map(line => line.slice(2));
+    assert.ok(quotes.includes(NEW_PRODUCT_REQUEST), `${path}: 依頼の例の 1 行「${NEW_PRODUCT_REQUEST}」が引用にある`);
+    // アプリを作る依頼の例は、どれも同じ 1 行だけにする。前後に別の文（確認の依頼・接続先・承認待ち・工程の指定）を付けた合成の文は、
+    // 振り分けが新しい製品の入口から外れる（作る系や配備の語に当たる）ので、引用の外の地の文に書く。
+    for (const quote of quotes.filter(quote => /アプリを作/.test(quote))) assert.equal(quote, NEW_PRODUCT_REQUEST, `${path}: アプリを作る依頼の例は同じ 1 行だけにする`);
+    // 引用の外（かっこの中の例）にも、別の文のアプリの依頼の例を置かない。
+    for (const inline of [...text.matchAll(/例: 「([^」]*アプリを作[^」]*)」/g)].map(match => match[1])) assert.ok(NEW_PRODUCT_REQUEST.startsWith(inline), `${path}: かっこの中の例も同じ 1 行: ${inline}`);
+  }
+});
+
+// README の入口: 何をする物かの 1 文、作れる範囲の 3 段の表と注記、待ち時間の目安の表と測った条件。
+// 表の区分が harness/workloads.json の 16 区分と合うことは tests/workloads.test.mjs が見る。
+test("README と配布用の README に、作れる範囲の 3 段の表・確かめた範囲・既製で足りる場合・対象外・待ち時間の目安がある", async (t) => {
+  const readmes = await entryReadmes();
+  if (!readmes.length) return t.skip("README は案件の持ち物なので、案件では確かめない（開発元と配布用の木で確かめる）");
+  const read = async path => (await readFile(join(root, path), "utf8")).replaceAll("\r\n", "\n");
+  const blocks = {};
+  for (const path of readmes) {
+    const text = await read(path), intro = text.split(/^## まず使う$/m)[0];
+    // 1 行目の説明は「何をする物か」の 1 文で、作れる種類を同列に並べない。範囲は、その下の 3 段の表に書く。
+    assert.doesNotMatch(intro, /ML\/Serving、RAG\/MCP/, `${path}: 冒頭で作れる種類を同列に並べない`);
+    const scope = intro.match(/^\| 段 \| 作る物 \| ハーネスがそろえる物 \|\n\|---\|---\|---\|\n((?:\|[^\n]*\|\n){3})(?!\|)/m);
+    assert.ok(scope, `${path}: 「まず使う」より前に、作れる範囲の 3 段の表がある`);
+    for (const [pattern, label] of [
+      [/実際の Databricks の環境で確かめたのは[^\n]*読み取りだけ[^\n]*1 件/, "実際の環境で確かめた範囲"],
+      [/画面が要らず数字を聞くだけなら[^\n]*Genie[^\n]*ダッシュボードで足ります/, "既製の Genie・ダッシュボードで足りる場合"],
+      [/他の基盤[^\n]*からの移行は対象外です/, "移行は対象外"],
+    ]) assert.match(intro, pattern, `${path}: ${label}`);
+    // 待ち時間の目安は、依頼の例と 4 点の案内の後に、3 段を Claude Code と GitHub Copilot に分けて書く。
+    const after = text.split(`> ${NEW_PRODUCT_REQUEST}\n`)[1] ?? "";
+    const wait = after.match(/^\| 待ち時間の目安[^|\n]*\| Claude Code \| GitHub Copilot \|\n\|---\|---\|---\|\n((?:\|[^\n]*\|\n){3})(?!\|)/m);
+    assert.ok(wait, `${path}: 依頼の例の後に、待ち時間の目安の表（3 段・道具ごと）がある`);
+    const stages = wait[1].trimEnd().split("\n").map(row => row.split("|")[1].trim());
+    for (const [index, pattern] of [/最初の質問/, /骨子の 1 枚/, /合意[^\n]*回答の画面/].entries()) assert.match(stages[index], pattern, `${path}: 待ち時間の ${index + 1} 段目`);
+    for (const row of wait[1].trimEnd().split("\n")) for (const cell of row.split("|").slice(2, 4)) assert.match(cell, /約 ?\d/, `${path}: 道具ごとの値がある: ${row}`);
+    // 測った日・道具・モデル・回数と、今の既定のモデルで測り直していないこと、考える量で変わることを添える。
+    for (const [pattern, label] of [
+      [/2026-12-10[^\n]*12-15/, "測った日"], [/Sonnet 5\.5/, "Claude Code のモデル"], [/GitHub Copilot[^\n]*自動/, "Copilot のモデル"], [/\d 回/, "回数"],
+      [/今の既定のモデルでは測り直していません/, "測り直していない"], [/考える量[^\n]*2 倍から数倍/, "考える量で変わる"],
+      // 測った版と、その後の版で直した遅さの原因を添える（値は測り直すまで古い版のもの）。
+      [/0\.24\.0 を作っている途中の版で[^\n]*測った/, "測った版"], [/GitHub Copilot が遅かった原因の一部[^\n]*0\.24\.0 で直しました/, "測った後に直した原因"],
+    ]) assert.match(after.split(/^### /m)[0], pattern, `${path}: 待ち時間の条件: ${label}`);
+    assert.doesNotMatch(text, /HM-\d{4}|ADR-\d{4}/, `${path}: 配る案内に保守の項目の番号を書かない`);
+    blocks[path] = { scope: scope[0], wait: wait[0] };
+  }
+  // 開発元では、README と配布用の正本の表が同じ文（片方だけ直して食い違わせない）。
+  if (readmes.length === 2) assert.deepEqual(blocks[readmes[0]], blocks[readmes[1]], "README と配布用の README の表は同じ文");
+});
+
 // 人向けの案内: 1 行の依頼でよい／AI はまず言い直しと 3〜5 問を返す／資料を docs/product/intake/ に置くと問いが減る／骨子の 1 枚で合意してから文書ができる。
 // 運用の文書も同じ順。採否の表の行と、前の要件に改めた旨は開発元だけにある（案件には配らない）ので、開発元だけの試験で確かめる。
 test("案内の文書（USAGE・site・README）に 1 行の依頼・言い直しと 3〜5 問・資料で問いが減る・骨子の 1 枚で合意してから文書の 4 点があり、運用の文書が同じ順を書く", async () => {
@@ -1435,12 +1544,12 @@ test("案内の文書（USAGE・site・README）に 1 行の依頼・言い直�
     [/資料を ?(?:<code>|`)docs\/product\/intake\/(?:<\/code>|`) ?に置くと、資料で分かることは聞かれないので、?問いが減ります/, "資料を置くと問いが減る"],
     [/骨子の 1 枚[^\n]*合意してから、要件の文書ができます/, "骨子の 1 枚で合意してから文書ができる"],
   ];
-  // README.md は案件の持ち物なので、案件では確かめない。配布用の木の README.md は配布用の正本から作る別の文なので、
-  // 4 点は開発元の時だけ求め、番号を書かないことは配布用の木でも確かめる。
+  // README.md は案件の持ち物なので、案件では確かめない。配布用の木の README.md は配布用の正本（development/distribution/README.md）から
+  // 作るので、開発元では正本を、配布用の木ではその木の README.md を確かめる。
   const developmentSource = await isDevelopmentSource();
-  for (const path of ["docs/USAGE.md", "docs/site/index.html", ...(source ? ["README.md"] : [])]) {
+  for (const path of ["docs/USAGE.md", "docs/site/index.html", ...(source ? ["README.md"] : []), ...(developmentSource ? ["development/distribution/README.md"] : [])]) {
     const text = await read(path);
-    if (path !== "README.md" || developmentSource) for (const [pattern, label] of four) assert.match(text, pattern, `${path}: ${label}`);
+    for (const [pattern, label] of four) assert.match(text, pattern, `${path}: ${label}`);
     assert.doesNotMatch(text, /HM-\d{4}|ADR-\d{4}/, `${path}: 配る案内に保守の項目の番号と内部の経緯を書かない`);
   }
   // 案内の例は 1 行の依頼で、「分からない」も答えになると書く。
@@ -1448,7 +1557,7 @@ test("案内の文書（USAGE・site・README）に 1 行の依頼・言い直�
   assert.ok(usage.includes("「分からない」「ほかの人に聞く」も答えになります。要件の文書は、この時点ではまだ書きません。"), "USAGE: 答え方");
   assert.ok(usage.includes("新しい製品の依頼では、まず言い直しと問いを会話に出してそのターンを終え、骨子の合意の後に要件の文書を作り、残りの問いを回答の画面で出してそのターンを終えます。"), "USAGE: 順");
   const site = await read("docs/site/index.html");
-  assert.ok(site.includes("<blockquote>営業責任者が地域別の売上異常を見つけるアプリを作って。</blockquote>"), "site: 1 行の依頼の例");
+  assert.ok(site.includes(`<blockquote>${NEW_PRODUCT_REQUEST}</blockquote>`), "site: 1 行の依頼の例");
   // 開発者向けの頁と運用の文書も同じ順。
   assert.ok((await read("docs/site/developer.html")).includes("AIがまず言い直しと 3〜5 問を会話で返して止まり、答えを記録し、骨子の 1 枚で人が合意してから要件の文書を作ります。"), "developer.html");
   assert.match(await read("docs/site/developer.html"), /<th scope="row">要件<\/th><td>1 行の依頼・資料 → 言い直しと問い（会話）→ 人の答え → 骨子の 1 枚[^\n]*<td>骨子は人が画面で合意する。合意の前に要件の文書を書かない。/);

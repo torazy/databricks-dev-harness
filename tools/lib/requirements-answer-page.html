@@ -19,6 +19,7 @@
 </header>
 <main>
   <section id="s-intro"></section>
+  <section id="s-refs"></section>
   <section id="s-figs"></section>
   <section id="s-walk"></section>
   <section id="s-qs"></section>
@@ -45,7 +46,8 @@ window.RequirementsAnswerAdapter = (function () {
       a.setAttribute('href', URL.createObjectURL(blob));
       a.setAttribute('download', name);
       document.body.appendChild(a); a.click(); a.remove();
-      report('　保存しました: ' + name + '（ブラウザーのダウンロードの場所に保存しました）。AI に「回答の file を取り込んで」と伝えてください（file の場所も）。');
+      // 頁からは、ファイルが届いたかを確かめられない。届いたとは言わず、確かめる場所と、無い時の手を出す
+      report('　書き出しました。ダウンロードの場所に ' + name + ' があるか確かめてください。あれば、AI に「回答の file を取り込んで」と伝えてください（file の場所も）。無い時は、「文字を写す」を押して AI との会話に貼ってください。');
     }
   };
 })();

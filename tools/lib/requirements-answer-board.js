@@ -159,7 +159,7 @@ var adapter = {
     var box = node('div', null, 'fig-svg');
     if (Object.prototype.hasOwnProperty.call(svgs, name)) { placeSvg(box, svgs[name]); return box; }
     box.textContent = '絵を読み込んでいます。';
-    api('/api/requirements/figure?name=' + encodeURIComponent(name)).then(function (reply) {
+    api('/api/requirements/figure?person=' + encodeURIComponent(person) + '&name=' + encodeURIComponent(name)).then(function (reply) {
       box.textContent = '';
       if (reply.status !== 200 || typeof reply.data !== 'string') { box.textContent = reason(reply, '絵を読めません'); return; }
       svgs[name] = reply.data;

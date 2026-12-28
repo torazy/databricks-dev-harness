@@ -60,7 +60,7 @@ hookは進行中の作業記録の一覧を渡すが、発言の生テキスト�
 node tools/harness.mjs knowledge add --scope product --title "..." --body "..." --source パスまたはURL --applies-to "範囲" --confidence high|medium|low [--verified-at YYYY-MM-DD] [--review-after YYYY-MM-DD]
 ```
 
-ファイル名は題から付けた `<題>.md`（例: `営業日境界.md`）で、日時を付けない。同じ名前があれば `-2`、`-3` … を付ける。知見には、出典・確からしさ・適用範囲と例外・見直し日を付ける。`recorded_at` は登録した時刻、`verified_at` は出典を実際に確かめた日（確かめていなければ `unverified`）。古くなり得る知見を使う前に、見直し日と出典を確かめる。矛盾する2つの現行の知見を残さず、`--supersedes` で置き換える。
+ファイル名は題から付けた `<題>.md`（例: `営業日境界.md`）で、日時を付けない。同じ名前があれば `-2`、`-3` … を付ける。知見には、出典・確からしさ・適用範囲と例外・見直し日を付ける。`recorded_at` は登録した時刻、`verified_at` は出典を実際に確かめた日（確かめていなければ `unverified`）。古くなり得る知見を使う前に、見直し日と出典を確かめる。`review_after` を過ぎた現行の知見は、`node tools/harness.mjs freshness` と `harness:doctor` が知らせるので、使う前に確かめ直す。矛盾する2つの現行の知見を残さず、`--supersedes` で置き換える。
 
 ## 秘密と機密
 

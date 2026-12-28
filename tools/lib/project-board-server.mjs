@@ -204,7 +204,7 @@ export async function startProjectBoard(root, { port = DEFAULT_BOARD_PORT, host 
     try {
       if (url.pathname === '/api/requirements') return sendJson(response, 200, await requirements.summary());
       if (url.pathname === '/api/requirements/sheet') return sendJson(response, 200, await requirements.sheet(url.searchParams.get('person')));
-      if (url.pathname === '/api/requirements/figure') return send(response, 200, await requirements.figure(url.searchParams.get('name')), 'image/svg+xml; charset=utf-8');
+      if (url.pathname === '/api/requirements/figure') return send(response, 200, await requirements.figure(url.searchParams.get('name'), url.searchParams.get('person')), 'image/svg+xml; charset=utf-8');
       // 試作の画面へのリンク（手元の loopback の URL だけ。規則に外れる記録の行は返さず数を返す）。
       if (url.pathname === '/api/requirements/prototypes') return sendJson(response, 200, await requirements.prototypes());
       const body = await readJsonBody(request, response);
@@ -364,6 +364,7 @@ const ANSWER_HTML = `<!doctype html>
 </header>
 <main>
   <section id="s-intro"></section>
+  <section id="s-refs"></section>
   <section id="s-figs"></section>
   <section id="s-walk"></section>
   <section id="s-qs"></section>

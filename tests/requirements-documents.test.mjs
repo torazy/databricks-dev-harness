@@ -303,3 +303,62 @@ test('属するまとまりの無い・空・一覧に無い名前の要求の�
   const other = movedWith('まとまり: 発送の登録\n', 'まとまり: 注文の受付\n').map(source => (source.path === REQ_PATH ? { ...source, text: source.text.replace('目標: G-02\n', '目標: 未確定\n') } : source));
   assert.deepEqual(blockedUnits(other), ['注文の受付']);
 });
+
+// ---- 雛形（21 の画面の移り変わりの表・00 の題と冒頭）と、決まりの置き場と、手順書の大きさ ----
+
+const readRepository = path => readFile(join(repository, path), 'utf8').then(text => text.replaceAll('\r\n', '\n'));
+
+test('雛形 functions-screens: 「画面の移り変わり」の表を「未確定」の行つきで持ち、その行は雛形の残り（template-row-left）に数えるが、図にはしない', async () => {
+  const template = await readRepository('harness/templates/requirements-v3/functions-screens.md');
+  assert.match(template, /\n## 画面の移り変わり\n\n[^\n]*画面が 1 つでも[^\n]*\n\n\| 操作 \| 元の画面 \| 行き先の画面 \| 条件 \| 未決 \|\n\|---\|---\|---\|---\|---\|\n\| 未確定 \| 未確定 \| 未確定 \| 未確定 \| 未確定 \|\n$/);
+  for (const word of ['（はじめ）', '該当なし（理由）', '道具がこの表から図を作ります']) assert.ok(template.includes(word), word);
+  const text = template.replace('{{created}}', '2026-12-25').replace('{{updated}}', '2026-12-25');
+  const model = parseRequirementSet([{ path: '21-機能と画面.md', text }]);
+  assert.deepEqual(model.screenTransitions, [], '雛形の行は移り変わりに入れない（「未確定 → 未確定」の図を作らない）');
+  assert.ok(!model.warnings.some(warning => warning.code === 'screen-transitions-missing'), '表はあるので、表が無い知らせは出ない');
+  const rows = templateGaps(model).templateRows.filter(row => row.document === '21-機能と画面.md');
+  assert.equal(rows.length, 3, '機能・画面・画面の移り変わりの雛形の行');
+  assert.ok(rows.some(row => /画面の移り変わり の表/.test(row.detail)), JSON.stringify(rows.map(row => row.detail)));
+});
+
+test('雛形 product: 題は「— 目的と範囲」、冒頭は何の文書かと図・一覧の場所で、AI 向けの書き方の決まり（手順書と逆の 2 行を含む）を持たない。展開が頼る 3 つの節の形は残る', async () => {
+  const template = await readRepository('harness/templates/requirements-v3/product.md');
+  assert.match(template, /^# \{\{product\}\} — 目的と範囲$/m);
+  assert.doesNotMatch(template, /^# .* — 製品$/m);
+  for (const gone of ['書き方の決まり:', '機能の行に要求', 'まとまりの文書（10-<機能名>.md）の「## 受入条件」', '表の外の行の行頭に ID を置きません']) assert.ok(!template.includes(gone), `「${gone}」が無い`);
+  for (const word of ['最初に読む文書です', '図で全体を見る', '表示/承認の1枚-<まとまり>.html', '表示/要求一覧.html', 'DOCUMENTATION_STANDARD.md', '形 3 の要件の正本の書き方']) assert.ok(template.includes(word), word);
+  // 題と最初の節の間は、説明の 2 段落だけ（箇条書きを置かない）。
+  const intro = template.slice(template.indexOf('# {{product}}'), template.indexOf('## 背景と目的'));
+  assert.doesNotMatch(intro, /^- /m);
+  // 展開（intake expand）が骨子の文を入れる 3 つの節の形。
+  assert.ok(template.includes('## 背景と目的\n\n未確定\n'));
+  assert.ok(template.includes('## 利用者と関係者\n\n| 呼び名 | 役割 | 人数 | 使う場面 |\n|---|---|---|---|\n| 未確定 | 未確定 | 未確定 | 未確定 |'));
+  assert.ok(template.includes('## 範囲\n\n| 範囲 | 作る・作らない | 理由 |\n|---|---|---|\n| 未確定 | 未確定 | 未確定 |'));
+  assert.match(template, /^part: 製品$/m);
+});
+
+test('形 3 の要件の正本の書き方は、配る文書 DOCUMENTATION_STANDARD の 1 か所にあり、手順書（define-work）と同じ向きに書く', async () => {
+  const standard = await readRepository('docs/harness/operations/DOCUMENTATION_STANDARD.md');
+  assert.equal(standard.split('### 形 3 の要件の正本の書き方').length - 1, 1, '節は 1 か所');
+  const section = standard.slice(standard.indexOf('### 形 3 の要件の正本の書き方'), standard.indexOf('\n## 書かないもの'));
+  for (const word of [
+    'ID は 2 列目に置く', '21 の機能の行に要求の列を持たない', '要求の文書（`要求/REQ-NN-<題>.md`）の「## 受入条件」の節に「- AC-NN: 本文」の行で書く',
+    'requirements id --kind 種類', '近い行の「未決」の列にその ID を書く', '画面が 1 つでも書く', '入口の行の元の画面は「（はじめ）」', '道具が `表示/` に作る',
+  ]) assert.ok(section.includes(word), word);
+  // 手順書と逆の 2 行（前の雛形の文）を持たない。
+  for (const gone of ['機能の行に要求、', 'まとまりの文書（10-<機能名>.md）の「## 受入条件」']) assert.ok(!section.includes(gone), gone);
+  // 手順書は同じ向き（受入条件は要求の文書に。21 の機能の行に要求の列を持たない）。
+  const skill = await readRepository('harness/skills/define-work/SKILL.md');
+  assert.match(skill, /21 の機能の行に要求の列を持たない|機能の行には要求を書かない|機能の行に要求の列を持たない/);
+});
+
+test('手順書 define-work: 画面の移り変わりの表を書く 1 行と、図の場所（tell）を伝える 1 行があり、大きさは 63,338 バイト以下', async () => {
+  const bytes = await readFile(join(repository, 'harness/skills/define-work/SKILL.md'));
+  assert.ok(bytes.length <= 63338, `define-work の SKILL.md は ${bytes.length} バイト（上限 63,338）`);
+  const skill = bytes.toString('utf8');
+  assert.ok(skill.includes('  - 画面が 1 つでも、21 の「画面の移り変わり」の表を書く（画面は ID、入口の行の元の画面は「（はじめ）」）。表は消さない（道具が図にする）。'));
+  assert.ok(skill.includes('- 図の場所: 回答の画面を渡す時は、`requirements views --write` の出力の `tell`（図のある頁）も伝える。'));
+  // 引いた 3 文と同じ意味の文は、手順書の別の所に残っている。
+  for (const kept of ['未決が 3 件以上、重い問いが 1 件でも、または流れ・画面を見比べる物がある時は、回答の画面', '展開の後の重い問いは会話で答えさせない']) assert.ok(skill.includes(kept), kept);
+  assert.match(skill, /一覧・追跡表・絵・HTML を AI が書かず/);
+});

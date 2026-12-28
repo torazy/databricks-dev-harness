@@ -10,6 +10,7 @@ import { validateUiContract, validateUiApproval } from "./ui-contract.mjs";
 import { validateVerdictContract } from "./verdict.mjs";
 import { readGitState } from "./git-state.mjs";
 import { BRIEF_GATE, briefReceiptPath, intakeForSession } from "./intake-brief.mjs";
+import { BRIEF_AGREED_TELL, BRIEF_AGREED_TELL_STEP, briefAgreedLines } from "./requirements-next-steps.mjs";
 import { BRIEF_REPLY_HEAD, BRIEF_REPLY_VERSION_LENGTH, briefReplyVersions, judgeBriefReply, looksLikeBriefReply, parseBriefReply } from "./intake-brief-reply.mjs";
 
 // 判断の頁（decision-page.mjs）を作れる関門のうち、固定する組を approvalTargets で決め、approval create が <gate>.json に記録する 6 つ
@@ -775,7 +776,9 @@ export async function createBriefApproval(root, options) {
         confirmedAssumptions: sheet.assumptions.map((entry) => ({ id: entry.id, text: entry.text })),
         // 気になった点の補足（note）は、選んだ答えと一緒に残す。○ の項目の直しの文・足された文のある答えは、ここへ来ない（合意にしない）。
         chosen: sheet.concerns.map((entry) => ({ id: entry.id, question: entry.question, answer: entry.label, ...(entry.note ? { note: entry.note } : {}) })),
-        next: `intake expand --id ${manifest.id} で要件の正本の組を作る。` };
+        // tell は、待つ前に人にそのまま伝える 1 文（これから何を作り、どれくらい待つか）。
+        tell: BRIEF_AGREED_TELL,
+        next: `${BRIEF_AGREED_TELL_STEP}intake expand --id ${manifest.id} で要件の正本の組を作る。` };
     }
   });
   if (result) {
@@ -783,5 +786,8 @@ export async function createBriefApproval(root, options) {
     return receipt ?? result;
   }
   console.log(output);
+  // 会話に文で答えた道（--via chat --quote）: stdout は受領証のパスのまま、待つ前に人に伝える 1 文と次の手を stderr に出す。
+  // board の道は board のボタンが打つので出さない（AI が読む出力ではない）。
+  if (receipt && input.via === "chat") for (const line of briefAgreedLines(receipt.intakeId)) console.error(line);
   return receipt;
 }

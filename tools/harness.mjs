@@ -21,8 +21,8 @@ import { createIntake, answerIntake, approveIntake, showIntake, addIntakeQuestio
 import { allocateRequirementIds, createRequirementDocument } from "./lib/product-documents.mjs";
 import { documentFormat } from "./lib/document-format.mjs";
 import { REQUIREMENTS_SET_DIRECTORY, importAnswerExport } from "./lib/requirements-import.mjs";
-import { answerHoldNotice, checkRequirementSet, compareRequirementViews, writeRequirementViews } from "./lib/requirements-views.mjs";
-import { BEFORE_BRIEF_ONLY_NOTE, requirementsNextSteps, SET_WITHOUT_INTAKE_CODE, setWithoutIntakeLine, setWithoutIntakeStep, unownedPending } from "./lib/requirements-next-steps.mjs";
+import { answerHoldNotice, checkRequirementSet, compareRequirementViews, figureGuideMessages, screenFlowMissing, writeRequirementViews } from "./lib/requirements-views.mjs";
+import { answerScreenMessages, BEFORE_BRIEF_ONLY_NOTE, requirementsNextSteps, SET_WITHOUT_INTAKE_CODE, setWithoutIntakeLine, setWithoutIntakeStep, unownedPending } from "./lib/requirements-next-steps.mjs";
 import { approvalScopeErrors } from "./lib/requirements-approval.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
@@ -47,6 +47,7 @@ import { platformInit, platformUpdate, platformImport, platformShow, platformChe
 import { stageVendorLegal, verifyVendorLegal } from "./lib/vendor-legal.mjs";
 import { vendorPatches } from './lib/vendor-patches.mjs';
 import { ledgerProblems, officialSkillsCommand } from './lib/official-skills.mjs';
+import { freshnessCommand } from './lib/freshness.mjs';
 import { syncSkillsSafely } from './lib/skill-sync.mjs';
 import { loadWorkloads, resolveWorkloads, resolveRoute } from "./lib/workloads.mjs";
 import { deploymentCommand } from "./lib/deployment-simulation.mjs";
@@ -628,7 +629,9 @@ Commands:
         (公式 skill の台帳 harness/databricks-official-skills.json を上流の manifest と CLI の cli-compat から作る。--write が無ければ標準出力。手で持つ notes は残す)
   official-skills ledger --check   (台帳の報告。古さ・同梱にあって上流に無い skill は警告だけ。読めない・workloads が experimental を引くと終了 1)
   official-skills recheck [--skills-dir DIR] [--json]   (公式の誤りへの上書きごとに、公式の skill に目印が残るかを示す。既定は ~/.databricks/aitools/skills。読むだけで終了 0)
+  freshness [--json] [--today YYYY-MM-DD]   (確かめた日を持つ文書・台帳・知見のうち、見直しの期日を過ぎた物を示す。読むだけで終了 0)
   intake create --title TITLE --summary TEXT [--source repo/path] [--name 機能名（日本語の業務名・48文字以内。英字のスラッグにしない）] [--workload ID (repeat)] [--tier 2|3|1（段 2・3 は骨子の段から始め、依頼の記録と作業記録だけを作る。要件の形 3 の正本の組は、骨子の合意の後に intake expand が作る。1 は形 2（小さな修正）。省くと、形 2・旧形式の要件定義が無い案件は段 2、ある案件は形 2 と形 3 へ移す提案）]
+  requirements id --kinds G=1,BR=2,FN=3   # 複数の種類の番号を 1 回で採る（出力は 1 行の JSON: { ids: { 種類: [番号…] }, record }）
   requirements id --kind G|REQ|BR|NF|FN|UI|RP|BT|IF|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
   requirements new --unit まとまり --title "要求の文"   # 要求の番号と受入条件の番号を採り（requirements id と同じ番号の記録）、雛形から要求の文書 docs/product/requirements/要求/REQ-NN-<題>.md を作る
   design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title "題" [--session S]   # 21 にある ID の設計の文書（docs/product/functions|ui|interfaces/<ID>-<題>.md）を雛形から作る。採番しない。承認済みで要確認でない作るものの決定の取り出しにある ID だけ（形 3 の正本の組がある案件だけ）。--session で作業記録の設計の文書の組（designs:）に足す（その作業記録の決定の取り出しにある ID だけ。既にある文書は作らずに足す）
@@ -809,6 +812,15 @@ try {
     if (result.stdout) console.log(result.stdout);
     process.exitCode = result.exitCode;
   }
+  // 確かめた日を持つ文書・台帳・知見の見直しの期日。知らせるだけで、過ぎた物があっても終了 0。
+  else if (command === "freshness") {
+    const freshnessOptions = parseOptions(process.argv.slice(3));
+    if (freshnessOptions._.length || Object.keys(freshnessOptions).some((key) => !["_", "json", "today"].includes(key))) throw new Error("freshness で指定できるのは --json と --today YYYY-MM-DD だけです。");
+    if (freshnessOptions.today !== undefined && typeof freshnessOptions.today !== "string") throw new Error("freshness の --today は YYYY-MM-DD で指定する。");
+    const result = await freshnessCommand(root, freshnessOptions);
+    console.log(result.stdout);
+    process.exitCode = result.exitCode;
+  }
   else if (command === "session" && subcommand === "start") {
     const started = await memory.startSession(root, options);
     // 触る範囲の重なり（ほかの会話が持つ作業記録の task の touches と）があれば、パスの行の後に出す。止めない。
@@ -885,8 +897,13 @@ try {
     console.log(JSON.stringify(await createDesignDocument(root, { id: options.id, title: options.title, ...(options.session !== undefined ? { session: options.session } : {}) }), null, 2));
   }
   else if (command === "requirements" && subcommand === "id") {
-    if (options._.length || Object.keys(options).some((key) => !["_", "kind", "count"].includes(key))) throw new Error("requirements id で指定できるのは --kind と --count だけです。");
-    console.log(JSON.stringify(await allocateRequirementIds(root, { kind: options.kind, count: options.count ?? 1 }), null, 2));
+    if (options._.length || Object.keys(options).some((key) => !["_", "kind", "count", "kinds"].includes(key))) throw new Error("requirements id で指定できるのは --kind と --count、または --kinds だけです。");
+    // --kinds は複数の種類を 1 回で採る（出力は 1 行）。--kind・--count は今までどおり。
+    if (options.kinds !== undefined) {
+      if (options.kind !== undefined || options.count !== undefined) throw new Error("requirements id の --kinds は --kind・--count と一緒に指定できません。");
+      console.log(JSON.stringify(await allocateRequirementIds(root, { kinds: options.kinds })));
+    }
+    else console.log(JSON.stringify(await allocateRequirementIds(root, { kind: options.kind, count: options.count ?? 1 }), null, 2));
   }
   // 試作の画面へのリンクの記録（.harness/runtime/prototype-links.json。Git の外）。正本と表示は変えない。
   else if (command === "requirements" && subcommand === "prototype") {
@@ -927,7 +944,14 @@ try {
     if (beforeSet) { /* 済み */ }
     else if (subcommand === "views" && options.write) {
       const result = await writeRequirementViews(dir, { tier });
-      console.log(JSON.stringify({ written: result.written.length, removed: result.removed }, null, 2));
+      // tell は人にそのまま伝える文（図のある頁の絶対パス。回答の画面の「図で全体を見る」を指す）、next は AI への決まり（文は表示の道具が持つ）。
+      // 回答の画面を渡す文（ファイルで開く形。AI は board を起動しない）を tell・next の先頭に置き、図の案内を後ろに続ける（同じファイルの場所は 1 度だけ言う）。
+      // 画面があるのに画面の移り変わりの行が無い間は出さない（図の無い画面を人に渡さない。next の先頭に、表を書く手が出る）。
+      const screenGuide = screenFlowMissing(result.guide) ? {} : answerScreenMessages({ ...result.guide, tier }, (path) => resolve(dir, "表示", path));
+      const figureGuide = figureGuideMessages(result.guide, (path) => resolve(dir, "表示", path), { screenTold: Boolean(screenGuide.tell) });
+      const joined = (key, separator) => [screenGuide[key], figureGuide[key]].filter(Boolean).join(separator);
+      const guide = { ...(joined("tell", "\n") ? { tell: joined("tell", "\n") } : {}), ...(joined("next", " ") ? { next: joined("next", " ") } : {}) };
+      console.log(JSON.stringify({ written: result.written.length, removed: result.removed, ...guide }, null, 2));
       // 出どころの分からない文書が残る間（骨子の合意と展開の前）: stderr の先頭にその次の手を出し、下の止めの知らせから
       // 雛形を埋める手と「回答の画面はまだ渡さない」を外す（表示を作ること自体と終了コードは変えない。読めない時は今までの文のまま）。
       let unowned = null;
@@ -965,7 +989,7 @@ try {
         const codes = [...new Set(result.errors.map((entry) => entry.code))];
         console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${codes.join("、")}）。`);
         // code のまとまりごとの次の手（骨子の合意の前の依頼がある時は「骨子の問いを人に出して止まる」を先に。AI が埋める物が残る時は「回答の画面はまだ渡さない」も）。
-        for (const line of requirementsNextSteps(codes, tier, { brief: brief.intakes, unowned })) console.error(line);
+        for (const line of requirementsNextSteps(codes, tier, { brief: brief.intakes, unowned, errors: result.errors })) console.error(line);
         if (briefOnly) console.error(BEFORE_BRIEF_ONLY_NOTE);
         process.exitCode = 1;
       } else {

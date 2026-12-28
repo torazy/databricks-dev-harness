@@ -535,7 +535,9 @@ test('AC-17: 人がまとめた文を会話に 1 回貼ると、道具（--from-
   const output = lastLog();
   assert.equal(output.agreed, true);
   assert.equal(output.receipt, `work/approvals/${created.sessionId}/brief.json`);
-  assert.equal(output.next, `intake expand --id ${created.id} で要件の正本の組を作る。`);
+  // 合意を記録した時の出力に、待つ前に人に伝える 1 文（tell）が付き、next は「tell を先に伝えてから展開」になった（展開の手そのものは同じ）。
+  assert.equal(output.tell, '骨子の合意を記録しました。これから要件の文書と回答の画面を作ります。数分かかります。できたら、開くファイルをお伝えします。');
+  assert.equal(output.next, `tell の文を先に人に伝えてから（文を変えない）、intake expand --id ${created.id} で要件の正本の組を作る。`);
   assert.equal(receipt.decision, 'approved');
   assert.equal(receipt.briefVersion, written.page.version);
   // 受領証の quote は、貼られた 1 行の文を、項目ごとに行を分けた形（読んだ行を改行でつないだ物。証拠の控えも 1 項目 1 行で読める）。

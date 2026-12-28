@@ -88,6 +88,8 @@ test('AC-01: CLI の intake create（--tier 2 と --tier を省いた段 2）は
     assert.deepEqual(output.created, []);
     assert.equal(output.stage, 'brief');
     assert.ok(output.next.includes('依頼の言い直しと最初の問いを会話に出して止まる'), output.next);
+    // 依頼の記録は人の答えの後に作る（最初の応答の型）ので、もう答えをもらった時に問いを繰り返さない事も言う。
+    assert.ok(output.next.includes('この会話でもう出して人が答えた後なら、問いを繰り返さず、答えの記録へ進む → 要件の文書はまだ書かない'), output.next);
     assert.ok(output.next.includes('要件の文書はまだ書かない'), output.next);
     assert.deepEqual(output.briefItems.map(item => item.id), BRIEF_ITEMS.map(item => item.id), '出力の項目の一覧は道具の定数と同じ');
     const manifest = JSON.parse(await readFile(join(root, output.intake), 'utf8'));

@@ -226,7 +226,9 @@ test('AC-12: requirements check の結果に、まとまりごとの承認を止
   assert.deepEqual(stock.laterUnconfirmed, ['ISS-02']);
   assert.deepEqual(stock.lightStopping, ['ISS-01']);
   assert.equal(stock.canApprove, false);
-  assert.deepEqual(Object.keys(stock), ['unit', 'canApprove', 'stopping', 'unreadable', 'heavyWithoutScreen', 'unmarkedHeavy', 'laterUnconfirmed', 'importIntegrity', 'lightUnconfirmed', 'lightStopping']);
+  assert.deepEqual(Object.keys(stock), ['unit', 'canApprove', 'stopping', 'unreadable', 'heavyWithoutScreen', 'unmarkedHeavy', 'laterUnconfirmed', 'importIntegrity', 'lightUnconfirmed', 'lightStopping', 'screenTransitionsMissing']);
+  // screenTransitionsMissing: 画面があるのに画面の移り変わりの行が 0 の時の画面の ID。この材料に画面は無いので空。
+  assert.deepEqual(stock.screenTransitionsMissing, []);
   assert.ok(!JSON.stringify(result.approval).match(/[0-9a-f]{64}/), '指紋を出さない');
   assert.ok(result.approval.some(entry => entry.unit === '出荷'));
   assert.ok(!(await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME)).catch(() => null)), '取り込みの記録は作らない');

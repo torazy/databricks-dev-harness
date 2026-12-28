@@ -19,6 +19,7 @@ import { lstat, mkdir, readdir, readFile, rm, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  screenFlowState,
   ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_NAME, CHECK_ERROR_CODES, CHECK_NOTICE_CODES, IMPORT_INTEGRITY_CODES, acceptancePending, answerImportSections, answerScreenHolds, approvalBlockers,
   approvalUnreadable, checkAnswerImports, checkRequirements, CONVERGENCE_NOTICE_CODES, convergenceNotices, decidedBeforeBuild, deferralConfirmed, deferralRowText,
   isDeferredHeavyIssue, markRowText, markedIssuesOf, parseAnswerImportRecord, screenAnswerLookup, screenAnswerRows, screenMarkState,
@@ -26,7 +27,7 @@ import {
 import { assertSafeSvg, escapeXml, renderRequirementFigures, safeFileBase } from './requirements-figures.mjs';
 import { atomicWrite } from './shared.mjs';
 import { DESIGN_SET_ERROR_CODES, designIndex, designSetErrors, readDesignSources, testRefsFromSpecs } from './design-documents.mjs';
-import { PREPARING_REQUEST, requirementsNextSteps } from './requirements-next-steps.mjs';
+import { PREPARING_REQUEST, SCREEN_TRANSITIONS_REQUEST, SCREEN_TRANSITIONS_STEP, requirementsNextSteps } from './requirements-next-steps.mjs';
 import { VIEW_DIRECTORY_NAME, compareCodePoints, compareIds, parseRelationCell, parseRequirementSet, parseRespondent, readRequirementSources } from './requirements-model.mjs';
 import { MIGRATION_SOURCE_PREFIX, isAiAdded, isMigrationSource, isOpenIssue, issueUnits, issueWeight, rowWeight, unitsOf } from './requirements-weight.mjs';
 
@@ -54,6 +55,124 @@ const KANA = Object.freeze([
   'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ',
 ]);
 const HIDDEN_TEXT = '答えの後に書きます';
+// 回答の画面の「図で全体を見る」の節（その人の「絵で確かめる」に出ていない図。答えなくてよい）と、伏せた行の文を含む図の代わりに出す文。
+export const REFERENCE_FIGURES_TITLE = '図で全体を見る（答えなくてよい）';
+// 承認の 1 枚の絵の節の説明（絵は AI の案で、見ても承認にならない）。
+export const APPROVAL_FIGURE_NOTE = '絵は、正本の表から道具が描いた AI の案です。理解のための物で、絵を見ても承認にはなりません。違う所や、足りない画面・操作は、回答の画面の補足の欄か会話で伝えてください。';
+// 図の中の文の替え。参考の図（図で全体を見る）と、まだ承認できない間の承認の 1 枚の絵は、図ごと隠さずに必ず絵として出し、
+// その人にまだ伏せている行の文を写したセルの文だけを FIGURE_REDACTED_TEXT に替える。
+// 伏せは、答える前に AI の案を読んで答えが引きずられる事を減らす工夫で、秘密を守る仕組みではない。
+// （正本と 表示/図/ のファイルには元の文がある。図が見えない人を出さない事を先にする。）
+// 替える決まり（figureTextMatcher。比べる前に、セルも伏せた文も名前も、空白と記号を除く）:
+//   1. 見えている（伏せていない）行の名前と同じ文は、替えない。
+//   2. 伏せた文（2 字以上）と同じ文は、替える。
+//   3. 伏せた文と同じ文字の連なりが FIGURE_MATCH_MIN 字以上あり、その連なりから、見えている行の名前（VISIBLE_NAME_MIN 字以上）の字を
+//      除いた残りが FIGURE_REST_MIN 字以上ある時は、替える。
+//   4. これ以外は替えない。
+// 限界（拾えない物として受け入れる形）: 言い換えた文、8 字に満たない写し（同じ文でない物）、伏せた文を 8 字に満たない切れ端にして
+// 複数のセルに分けた文、見えている行の名前とその前後の合わせて 2 字までの一致。凡例の未決の題（その人に聞く問いそのもの）には当てない。
+// 画面の絵で道具が「・」で切って写す部品（絞り込み・ボタン・入力・表）は、切る前の正本のセル全体を先に当て、当たれば部品を
+// FIGURE_REDACTED_TEXT 1 つにする（当たらなければ、切った 1 つずつを上の 1〜4 で当てる）。
+// 切る前のセル全体に当てる決まり（返す関数の whole）は「同じ文」だけ: 1 と 2 に加えて、FIGURE_SHORT_MIN 字以上の伏せた文を丸ごと含む時に
+// 替える。3（8 字の連なり）は当てない（ボタンの並びや表の見出しは、記号を除くと項目をまたいで 8 字が伏せた文と続くだけで当たり、
+// 部品が丸ごと読めなくなるため。連なりは、切った 1 つずつにだけ当てる）。
+// まだ承認できない承認の 1 枚の md は、替えた絵を 表示/図/承認前-<まとまり>-<絵の名前> に書いて指す（表示/図/<絵の名前> は替えない）。
+export const FIGURE_REDACTED_TEXT = '（答えの後に出ます）';
+export const FIGURE_REDACTED_NOTE = '「（答えの後に出ます）」の所は、「答えてほしいこと」に答えて AI が取り込んだ後の画面で見られます';
+// まだ承認できない承認の 1 枚の、セルの文を替えた絵のファイルの名前の頭（表示/図/ の下。後ろに <まとまり>-<絵の名前>）。
+export const APPROVAL_REDACTED_PREFIX = '承認前-';
+const FIGURE_MATCH_MIN = 8;
+const FIGURE_REST_MIN = 3;
+const FIGURE_SHORT_MIN = 6;
+const VISIBLE_NAME_MIN = 4;
+const squeezeText = text => String(text ?? '').replace(/[\s\p{P}\p{S}]+/gu, '');
+/**
+ * 図に写す文が、伏せた文に当たるかを見る関数を作る（純粋な関数）。返す関数は、当たった伏せた文（元の文字）か null を返す。
+ * 返す関数の whole は、「・」で切って写す部品の、切る前のセル全体に当てる決まり（同じ文か、6 字以上の伏せた文を丸ごと含む時だけ当たる）。
+ * @param {string[]} hiddenTexts  その人に伏せている文
+ * @param {string[]} [visibleNames]  その人に伏せていない行の名前
+ * @returns {((cell: string) => string|null) & { whole: (cell: string) => string|null }}
+ */
+export function figureTextMatcher(hiddenTexts, visibleNames = []) {
+  const hidden = [];
+  for (const raw of hiddenTexts ?? []) {
+    const text = squeezeText(raw);
+    if ([...text].length >= 2 && !hidden.some(entry => entry.text === text)) hidden.push({ raw: String(raw), text, long: [...text].length >= FIGURE_MATCH_MIN, short: [...text].length >= FIGURE_SHORT_MIN });
+  }
+  if (!hidden.length) return Object.assign(() => null, { whole: () => null });
+  const names = new Set((visibleNames ?? []).map(squeezeText).filter(Boolean));
+  const longNames = [...names].filter(name => [...name].length >= VISIBLE_NAME_MIN).sort((a, b) => b.length - a.length || (a < b ? -1 : 1));
+  const long = hidden.filter(entry => entry.long);
+  const cache = new Map();
+  const find = cellText => {
+    const cell = squeezeText(cellText);
+    if (!cell || names.has(cell)) return null;
+    const same = hidden.find(entry => entry.text === cell);
+    if (same) return same.raw;
+    const letters = [...cell];
+    for (const entry of long) {
+      for (let index = 0; index + FIGURE_MATCH_MIN <= letters.length; index += 1) {
+        if (!entry.text.includes(letters.slice(index, index + FIGURE_MATCH_MIN).join(''))) continue;
+        let length = FIGURE_MATCH_MIN;
+        while (index + length < letters.length && entry.text.includes(letters.slice(index, index + length + 1).join(''))) length += 1;
+        let rest = letters.slice(index, index + length).join('');
+        for (const name of longNames) rest = rest.split(name).join('');
+        if ([...rest].length >= FIGURE_REST_MIN) return entry.raw;
+      }
+    }
+    return null;
+  };
+  // 切る前のセル全体: 同じ文か、FIGURE_SHORT_MIN 字以上の伏せた文を丸ごと含む時だけ（8 字の連なりは見ない）。
+  const findWhole = cellText => {
+    const cell = squeezeText(cellText);
+    if (!cell || names.has(cell)) return null;
+    return (hidden.find(entry => entry.text === cell) ?? hidden.find(entry => entry.short && cell.includes(entry.text)))?.raw ?? null;
+  };
+  const match = cellText => {
+    const key = String(cellText ?? '');
+    if (!cache.has(key)) cache.set(key, find(key));
+    return cache.get(key);
+  };
+  return Object.assign(match, { whole: findWhole });
+}
+// 図の一覧（list）を、match に当たるセルの文だけを替えた絵にする。当たるセルが 1 つも無ければ描き直さない（同じ絵を返す）。
+// redraw は、redact（と、切る前のセル全体に当てる redactWhole）を渡して全部の絵を描き直す関数。replaced は替えたセルの元の文と、
+// 当たった伏せた文（頁・データには入れない）。
+function redactFigures(list, match, redraw) {
+  // 「・」で切って写す部品は、切る前のセル全体（wholeTexts）も見る（道具が切った 1 つずつは短くて当たらない事がある）。
+  // 全体には match.whole（同じ文の決まりだけ）を当て、8 字の連なりは切った 1 つずつ（sourceTexts）にだけ当てる。
+  const hit = figure => {
+    const legend = new Set(figure.legendTexts ?? []);
+    return (figure.sourceTexts ?? []).some(text => !legend.has(text) && match(text) !== null) || (figure.wholeTexts ?? []).some(text => !legend.has(text) && match.whole(text) !== null);
+  };
+  if (typeof redraw !== 'function' || !list.some(hit)) return list.map(figure => ({ figure, replaced: [] }));
+  const replace = find => text => (find(text) === null ? text : FIGURE_REDACTED_TEXT);
+  const drawn = new Map(redraw(replace(match), replace(match.whole)).map(figure => [figure.name, figure]));
+  return list.map(figure => {
+    const again = drawn.get(figure.name);
+    return again && again.redactedTexts?.length ? { figure: again, replaced: again.redactedTexts.map(cell => ({ cell, hidden: match(cell) ?? match.whole(cell) })) } : { figure, replaced: [] };
+  });
+}
+// その人に伏せていない行の名前（図の箱や一覧に出る画面・機能などの名前）。
+const visibleNamesOf = (model, hiddenIds) => { const hidden = new Set(hiddenIds); return Object.values(model.definitions).filter(definition => !hidden.has(definition.id) && textOf(definition.name) !== null).map(definition => definition.name); };
+// 伏せた行（定義の ID）の文: 名前と、非機能の値。非機能の行の名前は雛形が持つ観点の名前（AI の案ではない）なので入れず、
+// 値だけを見る。「あり」のような 6 字に満たない値は、それだけでは伏せた中身と見分けられないので入れない。
+// 要求の文書の本文は入れない（本文は文書 1 件の全部で、その人に伏せていない行の文も含むので、重なりで比べると関係の無い図まで伏せる。
+// 本文の中の伏せた行は、その行の名前として比べる）。
+function hiddenRowTexts(model, ids) {
+  const texts = [];
+  for (const id of ids) {
+    const definition = model.definitions[id];
+    if (!definition) continue;
+    if (definition.kind === 'NF') {
+      const value = definition.columns?.['値'];
+      if (!blank(value) && [...squeezeText(value)].length >= FIGURE_SHORT_MIN) texts.push(value);
+      continue;
+    }
+    texts.push(definition.name);
+  }
+  return texts.filter(text => textOf(text) !== null);
+}
 // 回答の画面の「AI が足したこと」の先頭に出す、その人の画面の答えから AI が書いた行（文が答えと一致せず、○ と数えない物）の見出し。
 export const OWN_ROWS_LABEL = 'あなたの答えから書いた行';
 // 回答の画面の「AI が足したこと」に出す、後で決める重い問いの印の行の見出し。
@@ -114,7 +233,8 @@ function blocksToMarkdown(blocks) {
     else if (block.copied !== undefined) parts.push(block.copied);
     else if (block.ul) parts.push(block.ul.length ? block.ul.map(item => `- ${item}`).join('\n') : '- 無し');
     else if (block.table) parts.push(block.table.rows.length ? mdTable(block.table.header, block.table.rows.map(row => row.map(value => (isLink(value) ? mdLink(value) : value)))) : '- 無し');
-    else if (block.figure) parts.push(`![絵 ${block.n}. ${block.figure.title}](図/${block.figure.name})`);
+    // file は、セルの文を替えた絵の置き場（まだ承認できない承認の 1 枚だけ）。無ければ 表示/図/ の絵。
+    else if (block.figure) parts.push(`![絵 ${block.n}. ${block.figure.title}](図/${block.file ?? block.figure.name})`);
   }
   return finish(parts.join('\n\n'));
 }
@@ -354,10 +474,10 @@ function preparingSheet(answerer, holds, heldItems) {
   lines.push(...head.map(item => `- ${item}`), '');
   const text = finish(lines.join('\n'));
   const held = { questions: heldItems.length, ids: heldItems.map(item => item.id), preparing: true, total: holds.total, reasons: { ...holds.counts }, units: reasons.map(entry => entry.unit) };
-  return { text, chars: characters(text), minutes: 0, asked: [], deferred: [], data: { qs: [], ai: [], notes: [], gloss: [] }, head, nextText: '', figures: [], held, preparing: true };
+  return { text, chars: characters(text), minutes: 0, asked: [], deferred: [], data: { qs: [], ai: [], notes: [], gloss: [] }, head, nextText: '', figures: [], references: [], held, preparing: true };
 }
 
-function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies = new Map(), holds = NO_HOLDS) {
+function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies = new Map(), holds = NO_HOLDS, redraw = null) {
   // 回答の画面の止め: AI が埋める物が残るまとまりの問い・行・絵は出さない（雛形を埋めてから回答の画面を渡す）。
   const itemUnits = item => (item.kind === 'ISS' ? issueUnits(model, item.id) : unitsOf(model, item.id));
   const everyItem = questionUnits(model, answerer, verified);
@@ -367,6 +487,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
     state.relabels = {};
     state.hidden = [];
     state.nextStopping = [];
+    state.hiddenTexts = [];
     return preparingSheet(answerer, holds, heldItems);
   }
   const heldUnitNames = [...new Set(heldItems.flatMap(item => itemUnits(item).filter(unit => holds.held.has(unit))))]
@@ -407,7 +528,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
   const markState = screenMarkState(model, { verified, accept: answer => insideVerified(answer, verified) });
   const deferredIssues = model.issues.filter(issue => issue.answerer.name === answerer.name && isDeferredHeavyIssue(model, issue) && !deferralConfirmed(markState, issue)
     && !heldBy(holds, issueUnits(model, issue.id)));
-  const relabels = {}, hidden = [];
+  const relabels = {}, hidden = [], hiddenWords = [];
   const render = count => {
     const asked = now.slice(0, count);
     const pending = [...now.slice(count), ...later];
@@ -616,6 +737,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
       const issues = word.cells.flatMap(value => parseRelationCell(value, ['ISS']).map(reference => reference.id));
       const hide = issues.some(issueId => heavyAsked.has(issueId));
       const meaning = hide ? `（${HIDDEN_TEXT}）` : word.meaning ?? '—';
+      if (hide && word.meaning) hiddenWords.push(word.meaning);
       lines.push(`- ${word.term}: ${meaning}`);
       data.gloss.push({ term: word.term, text: meaning });
     }
@@ -637,15 +759,23 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
   for (;;) {
     for (const key of Object.keys(relabels)) delete relabels[key];
     hidden.length = 0;
+    hiddenWords.length = 0;
     sheet = render(count);
     if (sheet.minutes <= ANSWER_SHEET_LIMITS.minutes || count <= 1) break;
     count -= 1;
   }
   state.relabels = { ...relabels };
   state.hidden = [...hidden].sort(compareIds);
+  // その人にまだ伏せている文（伏せた行の名前・非機能の値と、伏せた言葉の意味）。参考の図のセルがこの文に当たれば、そのセルの文だけを替える。
+  state.hiddenTexts = [...hiddenRowTexts(model, state.hidden), ...hiddenWords];
+  const visibleNames = visibleNamesOf(model, state.hidden);
   // 今聞く（作る前）のに承認を止める問いが、1 枚に入りきらず次の回に回った物（点検の知らせに出す）。
   state.nextStopping = sheet.deferred.filter(item => item.now && item.stops).map(item => item.id);
-  return { ...sheet, figures: myFigures, held: heldInfo, preparing: false };
+  // 参考の図（「図で全体を見る」）: その人の絵（myFigures）に出ていない図の全部（まとまりに結ばない図を含む）。準備中のまとまりの図は出さない。
+  // 回答用紙の md・問いの数・目安の分には入れない（答えなくてよい。版も変わらない）。図は全員に必ず絵として出し、伏せた文に当たるセルの
+  // 文だけを替える（「絵で確かめる」の絵 myFigures は替えない。前の版のまま）。
+  const references = redactFigures(figures.filter(figure => !myFigures.includes(figure) && !heldBy(holds, figure.units)), figureTextMatcher(state.hiddenTexts, visibleNames), redraw);
+  return { ...sheet, figures: myFigures, references, held: heldInfo, preparing: false };
 }
 
 // 回答の画面のデータ（file の控えの画面に埋める物。見立て ai・rec を含む）と、絵（SVG つき）。純粋な関数。
@@ -661,6 +791,12 @@ function sheetVersion(sheet) {
 
 function answerPageParts(answerer, sheet, version, model) {
   const figures = sheet.figures.map((figure, index) => ({ n: index + 1, name: figure.name, title: `絵 ${index + 1}. ${figure.title}`, ui: figure.kind === 'screen' ? figure.screens[0] ?? null : null, svg: inlineSvg(figure, `絵 ${figure.name}`) }));
+  // 参考の図（refs）: 番号は絵（figs）の続き。全部を絵として出す。セルの文を替えた絵（replaced がある物）は、替えた後の SVG を raw に持つ
+  // （board はこの SVG を返す。表示/図/ のファイルは替える前の絵）。替えた元の文と伏せた文は、頁・データに入れない。
+  const references = (sheet.references ?? []).map(({ figure, replaced }, index) => ({
+    n: figures.length + index + 1, name: figure.name, title: figure.title, svg: inlineSvg(figure, `絵 ${figure.name}`), ...(replaced.length ? { raw: finish(figure.svg) } : {}),
+  }));
+  const redactions = (sheet.references ?? []).flatMap(({ figure, replaced }) => replaced.map(entry => ({ figure: figure.name, ...entry })));
   const screens = Object.fromEntries(figures.filter(figure => figure.ui).map(figure => [figure.ui, figure.n]));
   const firstUi = value => (/[A-Z]+-\d+/.exec(String(value)) ?? [null])[0];
   const edges = model.screenTransitions
@@ -669,12 +805,15 @@ function answerPageParts(answerer, sheet, version, model) {
   const data = {
     person: answerer.name, version, sheet: `回答用紙-${safeFileBase(answerer.name)}.md`, title: `回答 — ${answerer.name}`, head: sheet.head,
     figs: figures.map(({ svg, ...rest }) => rest), notes: sheet.data.notes, screens, edges, reqs: [], qs: sheet.data.qs, ai: sheet.data.ai,
+    // 図で全体を見る（答えなくてよい）。figs に出ていない図の全部。セルの文を 1 つでも替えた時だけ、節の冒頭に出す 1 文（refsNote）を持つ。
+    refs: references.map(({ svg, raw, ...rest }) => rest), refsTitle: REFERENCE_FIGURES_TITLE, ...(redactions.length ? { refsNote: FIGURE_REDACTED_NOTE } : {}),
     aiNotes: ['◆ の行は重い前提です。印が付くまで、その行に関わるまとまりを作り始めません。', '◆ の無い行は、印が無ければ「確かめていない」と数えます。'],
     next: sheet.nextText || '無し', nextTitle: `次に聞くこと（${sheet.deferred.length} 件。今は答えなくてよい）`, proto: '', protoTitle: '', gloss: sheet.data.gloss,
   };
   // 準備中の画面（board の回答の頁も、問い・書き出しの口を出さずにこの文だけを出す。requirements-answer-page.js）。
   if (sheet.preparing) data.preparing = { total: sheet.held.total, questions: sheet.held.questions, request: PREPARING_REQUEST, lines: sheet.head.slice(1) };
-  return { data, figures };
+  // figures は頁に埋める絵（figs の後ろに参考の図。n の順）。redactions は替えたセル（測る時と試験が読む。頁・データ・作った記録には入れない）。
+  return { data, figures: [...figures, ...references], redactions };
 }
 
 function answerPage({ data, figures }) {
@@ -728,8 +867,11 @@ function screenAnswerCounts(model, files, recordText, verified) {
 
 // 承認の 1 枚の「承認できるか」と数は、承認のコマンド（requirements-approval.mjs の requirementApprovalStatus）と同じ関数で数える:
 // 止める物は approvalBlockers（照合の通った画面の取り込み verified を渡す）、取り込みの照合の失敗は IMPORT_INTEGRITY_CODES。
-function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0, file: 0 }, { verified = [], importErrors = [], hiddenIds = new Set() } = {}) {
-  const unitFigures = figures.filter(figure => figure.units.includes(unit.name));
+function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0, file: 0 }, { verified = [], importErrors = [], hiddenIds = new Set(), hiddenTexts = [], redraw = null, base = null } = {}) {
+  // まとまりに結ばない絵（units が空。雛形の「今とこれから」の表は関連の列を持たない）は、製品全体の絵として、どのまとまりの 1 枚にも出す。
+  // 並びは絵の作る順（今とこれから → 状態 → 画面の移り変わり → 画面）のまま。
+  const unitFigures = figures.filter(figure => figure.units.length === 0 || figure.units.includes(unit.name));
+  const figureRedactions = [], redrawn = [];
   const blockers = approvalBlockers({ model, verified, unit: unit.name });
   const integrity = importErrors.filter(error => IMPORT_INTEGRITY_CODES.includes(error.code));
   const stopping = blockers.stopping.map(entry => issueOf(model, entry.id)).filter(Boolean);
@@ -772,7 +914,7 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
   const after = afterApprovalSection(files, model);
   const blocks = [
     { h: 1, text: `承認の 1 枚 — ${unit.name}` },
-    { p: `承認する人が、回答の画面の答えが揃った後に読む 1 枚です。詳しくは正本の ${unit.path ?? '—'} にあります。` },
+    { p: `承認する人が、回答の画面の答えが揃った後に読む 1 枚です。詳しくは正本の ${unit.path ?? '—'} にあります。${unitFigures.length ? '答える前でも、下の「絵」は見て構いません。' : ''}` },
     { h: 2, text: '承認できるか' },
     { p: canApprove ? '承認できます。' : 'まだ承認できません。' },
     { ul: [
@@ -781,6 +923,8 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
       ...(blockers.uncoveredAspects.length ? [`覆っていない非機能の観点: ${blockers.uncoveredAspects.length} 件${ids(blockers.uncoveredAspects)}（値・「該当なし（理由）」・未決のどれかが入るまで、承認できません）`] : []),
       ...(blockers.heavyAspectProvisional.length ? [`AI の仮の答えを置いた重い非機能の観点: ${blockers.heavyAspectProvisional.length} 件${ids(blockers.heavyAspectProvisional)}（未決にして答える人に聞くまで、承認できません）`] : []),
       ...(blockers.answererMissing.length ? [`答える人が決まっていない未決: ${blockers.answererMissing.length} 件${ids(blockers.answererMissing)}`] : []),
+      // 画面があるのに画面の移り変わりの行が無い（ある時だけ行を出す。AI が表を書くまで承認できない）。
+      ...(blockers.screenTransitionsMissing.length ? [`画面の移り変わりの表に行が無い: 画面 ${blockers.screenTransitionsMissing.length} 件${ids(blockers.screenTransitionsMissing)}（AI が 21-機能と画面 に書くまで、承認できません。次の手: AI に「${SCREEN_TRANSITIONS_REQUEST}」と伝える）`] : []),
       `答えの無い「作り始めるのを止める」未決: ${stopping.length} 件${ids(stopping)}`,
       `承認の列が読めない未決: ${unreadable.length} 件${unreadable.length ? `（${unreadable.map(issue => `${issue.id}「${issue.approval.text || '空'}」`).join('、')}。「止める（まとまり名）」「止める（全部）」「止めない」のどれかに直すまで、承認できません）` : ''}`,
       `画面からの答えが無い重い問い: ${heavyIssues.length} 件${ids(heavyIssues)}${heavyIssues.length ? '（会話で聞いた答えは数えません。回答の画面で本人に確かめます）' : ''}`,
@@ -800,8 +944,18 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
     { table: { header: ['業務の決まり', 'ID', '状態'], rows: rules.map(definition => [rowText(definition.id, definition.name), definition.id, statusText(definition)]) } },
   ];
   if (unitFigures.length) {
-    blocks.push({ h: 2, text: `絵（${unitFigures.length} 枚）` });
-    unitFigures.forEach((figure, index) => blocks.push({ figure, n: index + 1 }));
+    // まだ承認できない間は、まとまりに結ぶ絵も結ばない絵も、回答用紙で伏せた行の文に当たるセルの文だけを替えた絵を出す（回答の画面の
+    // 「図で全体を見る」と同じ替え方。伏せた文は、答える人の全員の分の和）。承認できる時は、そのままの絵。
+    const shown = canApprove ? unitFigures.map(figure => ({ figure, replaced: [] })) : redactFigures(unitFigures, figureTextMatcher(hiddenTexts, visibleNamesOf(model, hiddenIds)), redraw);
+    blocks.push({ h: 2, text: `絵（${unitFigures.length} 枚）` }, { p: APPROVAL_FIGURE_NOTE });
+    if (shown.some(entry => entry.replaced.length)) blocks.push({ p: `${FIGURE_REDACTED_NOTE}。` });
+    // 替えた絵は、md が指せるように別の名前のファイルにも書く（HTML は同じ絵を埋める。md と HTML で絵が同じになる）。
+    shown.forEach(({ figure, replaced }, index) => {
+      const file = replaced.length ? `${APPROVAL_REDACTED_PREFIX}${base ?? safeFileBase(unit.name)}-${figure.name}` : null;
+      if (file) redrawn.push({ file, svg: figure.svg });
+      blocks.push({ figure, n: index + 1, ...(file ? { file } : {}) });
+    });
+    figureRedactions.push(...shown.flatMap(({ figure, replaced }) => replaced.map(entry => ({ figure: figure.name, ...entry }))));
   }
   blocks.push({ h: 2, text: `AI が足したことのうち、確かめていないこと（${unconfirmed.length} 件。確かめた物は出しません）` },
     { p: '承認すると、これも「決まったこと」になります。◆ は重い前提です。◆ の行は、画面で印か答えをもらうまで承認できません（会話で聞いた重い例の答えも、ここに入ります）。' },
@@ -811,7 +965,7 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
     { h: 2, text: '承認の後に変える時' });
   if (after) blocks.push({ p: `${after.document} の「${after.heading}」から写しました。` }, { copied: after.body });
   else blocks.push({ p: '製品の文書に「承認した後の変更の扱い」の節がありません。' });
-  return { blocks, canApprove };
+  return { blocks, canApprove, figureRedactions, redrawn };
 }
 
 // ---- 一覧の表示 ----
@@ -1013,6 +1167,10 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
   const usedNames = new Set();
   const nameFor = base => { let name = safeFileBase(base); for (let index = 2; usedNames.has(name.toLowerCase()); index += 1) name = `${safeFileBase(base)}-${index}`; usedNames.add(name.toLowerCase()); return name; };
   const sheets = [];
+  // 答える人のだれかにまだ伏せている文（まだ承認できない間の、承認の 1 枚の絵のセルの替えに使う）。
+  // redraw は、図に写す文を替える関数（redact）を渡して絵を描き直す口（表示/図/ に書く絵 figures には redact を渡さない）。
+  const redraw = (redact, redactWhole) => renderRequirementFigures(model, { ...(transform ? { transform } : {}), redact, redactWhole });
+  const hiddenTexts = [];
   // 答える人ごとの回答の画面のデータ（board の回答の頁と取り込みの照合が使う。作った記録には入れない）。
   const pages = [];
   const bodies = requirementDocumentBodies(model, sources);
@@ -1021,7 +1179,8 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
   for (const answerer of model.answerers) {
     const name = nameFor(answerer.name);
     const state = {};
-    const sheet = buildAnswerSheet(model, answerer, figures, state, imports.verified, bodies, holds);
+    const sheet = buildAnswerSheet(model, answerer, figures, state, imports.verified, bodies, holds, redraw);
+    hiddenTexts.push(...(state.hiddenTexts ?? []));
     const version = sheetVersion(sheet);
     const sheetPath = `回答用紙-${name}.md`, pagePath = `回答-${name}.html`;
     const parts = answerPageParts(answerer, sheet, version, model);
@@ -1037,13 +1196,15 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
       ...(sheet.held ? { held: { ...sheet.held, ids: [...sheet.held.ids], reasons: { ...sheet.held.reasons }, units: [...sheet.held.units] } } : {}),
     };
     sheets.push(entry);
-    pages.push({ entry, data: parts.data, figures: parts.figures });
+    pages.push({ entry, data: parts.data, figures: parts.figures, redactions: parts.redactions });
   }
   const approvals = [], extracts = [], approvalIndex = [];
   // 承認の 1 枚で伏せるのは、回答用紙で伏せた行（答える人ごとの用紙の hidden の和）だけ（承認の 1 枚の伏せ）。
   const hiddenIds = new Set(sheets.flatMap(sheet => sheet.hidden));
   // まとまりごとの承認を止める物の ID（requirements check --json に出す。内部の値は出さない）。
   const approvalSummary = [];
+  // 承認の 1 枚の絵で替えたセル（測る時と試験が読む。表示・作った記録には入れない）。
+  const approvalRedactions = [];
   // 収束の知らせ（答える人の食い違い・止めるにした軽い未決）。点検の結果と requirements check に出す。
   result.notices.push(...convergenceNotices(model, imports.verified));
   const unitNames = new Set();
@@ -1052,7 +1213,9 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
     for (let index = 2; unitNames.has(base.toLowerCase()); index += 1) base = `${safeFileBase(unit.name)}-${index}`;
     unitNames.add(base.toLowerCase());
     const counted = screenAnswers.get(unit.name) ?? { board: 0, file: 0 };
-    const { blocks, canApprove } = approvalBlocks(model, unit, figures, sources, counted, { verified: imports.verified, importErrors, hiddenIds });
+    const { blocks, canApprove, figureRedactions, redrawn } = approvalBlocks(model, unit, figures, sources, counted, { verified: imports.verified, importErrors, hiddenIds, hiddenTexts, redraw, base });
+    // まだ承認できない間の、セルの文を替えた絵（md が指す。承認できるようになるか、替える所が無くなれば、作り直しで消える）。
+    for (const entry of redrawn) views.set(`図/${entry.file}`, finish(entry.svg));
     const blockers = approvalBlockers({ model, verified: imports.verified, unit: unit.name });
     const idsOf = list => list.map(row => row.id);
     approvalSummary.push({
@@ -1060,7 +1223,9 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
       unmarkedHeavy: idsOf(blockers.unmarkedHeavy), laterUnconfirmed: idsOf(blockers.laterUnconfirmed),
       importIntegrity: [...new Set(importErrors.filter(error => IMPORT_INTEGRITY_CODES.includes(error.code)).map(error => error.code))],
       lightUnconfirmed: [...blockers.lightUnconfirmed], lightStopping: [...blockers.lightStopping],
+      screenTransitionsMissing: idsOf(blockers.screenTransitionsMissing),
     });
+    approvalRedactions.push({ unit: unit.name, canApprove, redactions: figureRedactions });
     views.set(`承認の1枚-${base}.md`, blocksToMarkdown(blocks));
     views.set(`承認の1枚-${base}.html`, blocksToHtml(`承認の 1 枚 — ${unit.name}`, blocks));
     views.set(`取り出し-${base}.md`, scopeExtract(model, unit, sources));
@@ -1085,7 +1250,7 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
     figures: figures.map(figure => figure.name),
   };
   views.set(VIEW_RECORD_NAME, finish(JSON.stringify(record, null, 2)));
-  return { views: sortViews(views), model, result, sheets, importErrors, pages, approvalIndex, approvalSummary, holds };
+  return { views: sortViews(views), model, result, sheets, importErrors, pages, approvalIndex, approvalSummary, holds, figures, approvalRedactions };
 }
 
 /**
@@ -1104,6 +1269,59 @@ export function answerHoldNotice(sheets, tier, { unowned = null } = {}) {
     ...requirementsNextSteps(codes, tier, { unowned }),
   ];
 }
+
+// ---- 図の場所の案内（requirements views --write の出力の tell と next） ----
+
+const FIGURE_KIND_LABELS = Object.freeze({ 'business-flow': '今とこれから', state: '状態の移り変わり', 'screen-flow': '画面の移り変わり', screen: '画面の絵' });
+/**
+ * 画面の行があるのに、画面の移り変わりの行が無いか（元か先の片方が空欄の印の行は数えない。数が渡らない時は、図の有無で見る）。
+ * この間は、回答の画面を人に渡す文を出さない（先に表を書かせる）。
+ * @param {{ figures: { kind: string }[], screens: number, transitions?: number }} guide
+ */
+export const screenFlowMissing = guide => guide.screens > 0 && (typeof guide.transitions === 'number' ? guide.transitions === 0 : !guide.figures.some(figure => figure.kind === 'screen-flow'));
+/**
+ * 人に伝える図の場所の文（tell）と AI への決まり（next）を作る（純粋な関数。文はここ 1 か所で、手順の文書には持たない）。
+ * tell は、図が 1 枚以上あり、回答の画面の止め（準備中のまとまり）が無い時だけ作る。指す先は、聞く事が残っている回答の画面
+ * （「図で全体を見る」の節）。聞く事が残っている回答の画面が無い時は、承認の 1 枚（「絵」の節）。
+ * 画面の行があるのに画面の移り変わりの行が無い間は、tell を作らず、next に表を書く手だけを出す（先に表を書かせる。図の無い画面の場所を人に伝えない）。
+ * @param {{ figures: { kind: string }[], answerPages: { answerer: string, page: string, asks: boolean, open?: boolean, preparing: boolean }[],
+ *   approvals: { unit: string, html: string }[], held: object[], screens: number, transitions?: number, tier?: 2|3|null }} guide  writeRequirementViews の返り値の guide
+ * @param {(path: string) => string} absolute  表示/ からの相対パスを、人がそのまま開ける絶対パスにする関数
+ * @param {{ screenTold?: boolean }} [options]  screenTold: 回答の画面を渡す文（answerScreenMessages の tell）をこの前に出す時は true。
+ *   前の文が場所を言うのは答える物が残る頁（open）だけなので、図の案内が指す頁の全部が open の時だけ場所を省く。「tell の文を添える」の決まりは 2 度言わない。
+ * @returns {{ tell?: string, next?: string }}
+ */
+export function figureGuideMessages(guide, absolute, { screenTold = false } = {}) {
+  const out = {};
+  const next = [];
+  const flowMissing = screenFlowMissing(guide);
+  // 片方が空欄の行だけの組は、図（箱の無い 1 枚）はあるので、「図がありません」でなく「行がありません」と言う。
+  const hasFlowFigure = guide.figures.some(figure => figure.kind === 'screen-flow');
+  if (flowMissing) next.push(`画面の行が ${guide.screens} 件あるのに、${hasFlowFigure ? '画面の移り変わりの表に、元の画面と行き先の画面の両方が決まった行がありません' : '画面の移り変わりの図がありません'}。回答の画面を渡す前に、${withTierText(SCREEN_TRANSITIONS_STEP, guide.tier)}。`);
+  if (guide.figures.length && !guide.held.length && !flowMissing) {
+    const kinds = Object.entries(FIGURE_KIND_LABELS).map(([kind, label]) => [label, guide.figures.filter(figure => figure.kind === kind).length]).filter(([, count]) => count > 0)
+      .map(([label, count]) => (count > 1 ? `${label} ${count} 枚` : label));
+    const pages = guide.answerPages.filter(page => page.asks && !page.preparing);
+    const places = pages.length
+      ? pages.map(page => (pages.length > 1 ? `${page.answerer}: ` : '') + absolute(page.page))
+      : guide.approvals.map(sheet => (guide.approvals.length > 1 ? `${sheet.unit}: ` : '') + absolute(sheet.html));
+    if (places.length) {
+      const told = screenTold && pages.length > 0 && pages.every(page => page.open === true);
+      const where = pages.length ? '回答の画面の「図で全体を見る」で見られます' : '次のファイルをブラウザーで開くと、「絵」の所で見られます';
+      const made = `図を ${guide.figures.length} 枚作りました（${kinds.join('・')}）。`;
+      out.tell = [
+        told ? `${made}同じ画面の「図で全体を見る」で見られます。` : `${made}${where}: ${places.length === 1 ? places[0] : ''}`.replace(/ $/, ''),
+        ...(places.length > 1 && !told ? places.map(place => `- ${place}`) : []),
+        '図は、AI の案を道具が絵にした物です。理解のための物で、見ても承認にはなりません（答えなくて構いません）。',
+        `違う所や、足りない${guide.screens > 0 ? '画面・操作' : '所'}は、回答の画面の補足の欄か、この会話で伝えてください。`,
+      ].join('\n');
+      next.push(screenTold ? '図の中身を会話に写さない。' : '回答の画面を人に渡す時に、tell の文を添える（文を変えない。図の中身を会話に写さない）。');
+    }
+  }
+  if (next.length) out.next = next.join(' ');
+  return out;
+}
+const withTierText = (text, tier) => (tier === 2 || tier === 3 ? text.replaceAll('2|3', String(tier)) : text);
 
 // ---- board の回答の頁と一覧の口（board のサーバーが使う。どれも純粋な関数で、files と options は renderRequirementViews と同じ） ----
 
@@ -1127,7 +1345,8 @@ export function answerPageData(files, { person, ...options } = {}) {
  * reveals は board が最初の答えを受けた後に返す見立て（{ ai: { label, text }|null, rec: string|null }）。頁に埋めない。
  * data.ai の伏せた行は文（rowText）を除き、after（どの問いの答えの後に出すか）だけを残す。hiddenRows は伏せた行の
  * { id, after, text }（文は after の問いの最初の答えをすべて受けた後に board が返す。頁に埋めない）。
- * figures は絵のファイルの名前（表示/図/ の名前。data.figs の name と同じ順）、svgs は名前 → SVG の文字（表示/図/ と同じバイト）。
+ * figures は絵のファイルの名前（表示/図/ の名前。data.figs、data.refs の順）、svgs は名前 → SVG の文字（表示/図/ と同じバイト。
+ * セルの文を替えた参考の図だけは、替えた後の SVG）。
  * @param {{ path: string, text: string }[]} files
  * @param {{ tier?: 2|3, person: string, transform?: Function, answerImportRecord?: string|null }} options
  * @returns {{ person: string, version: string, sheet: string, page: string, data: object, reveals: Record<string, { ai: object|null, rec: string|null }>, hiddenRows: { id: string, after: string[], text: string }[], figures: string[], svgs: Record<string, string> }|null}
@@ -1141,10 +1360,26 @@ export function renderAnswerPageData(files, { person, ...options } = {}) {
   // 伏せた行の文（rowText）も頁に埋めない。board が after の問いの最初の答えをすべて受けた後に、見立てと一緒に返す。
   const ai = page.data.ai.map(({ rowText, ...rest }) => rest);
   const hiddenRows = page.data.ai.filter(row => row.hidden && Array.isArray(row.after) && typeof row.rowText === 'string').map(row => ({ id: row.id, after: [...row.after], text: row.rowText }));
+  // 絵の名前の一覧は、絵（figs）の後ろに参考の図（refs）。セルの文を替えた参考の図は、替えた後の SVG を返す（表示/図/ のファイルは替える前）。
   const figures = page.figures.map(figure => figure.name);
+  const redrawn = new Map(page.figures.filter(figure => typeof figure.raw === 'string').map(figure => [figure.name, figure.raw]));
   return {
     person: page.entry.answerer, version: page.entry.version, sheet: page.data.sheet, page: page.entry.page,
-    data: { ...page.data, qs, ai }, reveals, hiddenRows, figures, svgs: Object.fromEntries(figures.map(name => [name, built.views.get(`図/${name}`)])),
+    data: { ...page.data, qs, ai }, reveals, hiddenRows, figures, svgs: Object.fromEntries(figures.map(name => [name, redrawn.get(name) ?? built.views.get(`図/${name}`)])),
+  };
+}
+
+/**
+ * 図の中で「（答えの後に出ます）」に替えたセルの一覧（替えすぎを人が読むための口。表示には書かない）。
+ * pages は答える人ごとの「図で全体を見る」の図、approvals はまとまりごとの承認の 1 枚の絵。cell は替えた元の文、hidden は当たった伏せた文。
+ * @returns {{ pages: { person: string, figures: number, references: number, redactions: { figure: string, cell: string, hidden: string }[] }[],
+ *   approvals: { unit: string, canApprove: boolean, redactions: { figure: string, cell: string, hidden: string }[] }[] }}
+ */
+export function figureRedactionReport(files, options = {}) {
+  const built = buildViews(files, options);
+  return {
+    pages: built.pages.map(({ entry, data, redactions }) => ({ person: entry.answerer, figures: data.figs.length, references: data.refs.length, redactions })),
+    approvals: built.approvalRedactions,
   };
 }
 
@@ -1211,7 +1446,8 @@ async function assertViewDirectory(viewDir) {
  * （表示/ の下のリンクは、リンクだけを外してから書く。リンクの先には書かない。ハードリンクも、一時ファイルからの置き換えで切る）。
  * @param {string} dir  正本の組のフォルダー（例: <案件>/docs/product/requirements）。
  * held は回答の画面の止めで問いを止めた答える人の作った記録の answerSheets（止めが無ければ空）。
- * @returns {Promise<{ written: string[], removed: string[], held: object[] }>}
+ * guide は図の場所の案内の材料（figureGuideMessages に渡す。図の種類・回答の画面・承認の 1 枚・画面の行の数）。
+ * @returns {Promise<{ written: string[], removed: string[], held: object[], guide: object }>}
  */
 export async function writeRequirementViews(dir, options = {}) {
   const built = buildViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir) });
@@ -1238,7 +1474,17 @@ export async function writeRequirementViews(dir, options = {}) {
     await atomicWrite(target, text);
     written.push(path);
   }
-  return { written, removed, held };
+  const guide = {
+    figures: built.figures.map(figure => ({ name: figure.name, kind: figure.kind, title: figure.title })),
+    // asks: 聞く事が残っている回答の画面か（問い・印を付ける行・絵のどれかがある）。
+    // open: 人が答える物が残っているか（問いか、印を付けられる行。絵だけの頁は入らない。回答の画面を渡す文を出すかを決める）。
+    answerPages: built.pages.map(({ entry, data }) => ({ answerer: entry.answerer, page: entry.page, preparing: entry.held?.preparing === true,
+      asks: data.qs.length > 0 || data.ai.length > 0 || data.figs.length > 0,
+      open: data.qs.length > 0 || data.ai.some(row => row.markable) })),
+    approvals: built.approvalIndex.map(entry => ({ unit: entry.unit, html: entry.html })),
+    held, screens: screenFlowState(built.model).screens.length, transitions: screenFlowState(built.model).transitions, tier: options.tier ?? null,
+  };
+  return { written, removed, held, guide };
 }
 
 // 表示/ の下の、書く先までのフォルダーとファイルのうちリンク（シンボリックリンク・ジャンクション）を外す。

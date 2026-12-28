@@ -137,12 +137,13 @@ node tools/harness.mjs testspec draft --id REQ-01
 ```
 
 - `requirements id --kind G|REQ|BR|NF|FN|UI|RP|BT|IF|DATA|EX|ISS|Q|AC [--count N]`: 正本に行を足す時の採番。配った番号を `docs/product/requirements/番号の記録.json` に残し、消した番号を採り直さない。正本の組がある案件だけ。
+- `requirements id --kinds G=1,BR=2,FN=3`: 複数の種類の番号を 1 回で採る（種類=数をカンマで区切る。数は 1〜50、同じ種類は 1 回）。出力は 1 行の JSON（`ids` が種類ごとの番号の配列）。`--kind`・`--count` と一緒には指定できない。
 - `requirements new --unit <まとまり> --title "<要求の文>"`: 要求の番号を採り（`requirements id` と同じ番号の記録）、雛形から要求の文書 `docs/product/requirements/要求/REQ-NN-<題>.md` を作る。要求の定義と受入条件（`## 受入条件` の「- AC-NN: 本文」の行）はこの文書だけに書く。ファイル名の ID と front matter の `id` が違えば `requirements check` が失敗する。
 - `requirements views --tier 2|3 [--write]`: 正本から表示（`docs/product/requirements/表示/` の回答用紙・回答の画面・承認の 1 枚・要求一覧・追跡表・前提の台帳・点検の結果・取り出し・絵）を作る。`--write` が無ければ違いだけを出し、違えば終了コード 1。
 - `requirements check --tier 2|3`: 正本の組の点検（表示との一致、回答の記録の取り込みの照合、承認した取り出しが承認の後に変わった要確認 `approval-scope-changed` と、骨子の合意の前に書かれた文書 `written-before-brief` を含む）。失敗が 1 件でもあれば終了コード 1。要確認の詳細は、まとまりの文書の行の差なら `intake approve` を、共有の正本の行だけの差なら `approval page --gate requirement-scope` を案内する。完了・止まった作業記録の取り消された決定も比べる。骨子の段の依頼を作った時に、組を作った依頼の記録も作るものの決定の承認も無い形 3 の文書が既にあった時は、その依頼の骨子の合意と展開の前の間、知らせ `set-without-intake`（失敗ではない）を `notices` に出し、stderr の先頭に次の手（人に聞く前に書いた物なら消すか置き場の外へ移す、前からある正本ならそのままにして人に確かめる）を出して、雛形を埋める次の手を出さない。
 - `requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]`: 回答の画面の書き出しを回答の記録に足す。版が違えば断り、同じ書き出しは 2 回足さない。board の回答の頁は `--board-receipt` 付きでこれを呼ぶ（[PROJECT_BOARD](PROJECT_BOARD.md) の「要件の回答の頁」）。
 - `requirements prototype set --screen UI-NN --url URL | clear | show`: 手元で動かしている試作の画面の URL を、画面ごとに `.harness/runtime/prototype-links.json`（Git の外）に記録する。board の回答の頁の「試作の画面を開く」に出る。許すのは http か https で、host が `localhost`・`127.0.0.1`・`[::1]` の URL だけ（利用者名とパスワード・`?`・`#`・2,048 字を超える物は断る）。host は書いた文字のまま `localhost`・`127.0.0.1`・`[::1]`（大文字と小文字は問わない）。`127.1` などの別の書き方、空白・制御文字・`\` は断る。画面 ID は正本の「機能と画面」にある物だけ。正本と表示は変えない。形 3 の正本の組がある案件だけ。
-- 骨子の段（段 2・3 の `intake create`）: CLI の `intake create --tier 2|3`（`--tier` を省いて段 2 になる時を含む）は、依頼の記録と作業記録だけを作り、依頼の記録に骨子の台帳（空）を持たせます。`docs/product/requirements/` と設計の文書・実行計画は作りません。出力の `next` が「依頼の言い直しと最初の問いを会話に出して止まる」「要件の文書はまだ書かない」を示します。`--tier 1` と形 2 の案件は今までどおりです。骨子の台帳の無い前の依頼には、下の決まりは当たりません。
+- 骨子の段（段 2・3 の `intake create`）: CLI の `intake create --tier 2|3`（`--tier` を省いて段 2 になる時を含む）は、依頼の記録と作業記録だけを作り、依頼の記録に骨子の台帳（空）を持たせます。`docs/product/requirements/` と設計の文書・実行計画は作りません。出力の `next` が「依頼の言い直しと最初の問いを会話に出して止まる」「要件の文書はまだ書かない」を示します（もう問いを出して人が答えた後なら、問いを繰り返さずに答えの記録へ進む、とも示します）。`--tier 1` と形 2 の案件は今までどおりです。骨子の台帳の無い前の依頼には、下の決まりは当たりません。
 - `intake brief set --id ID --file docs/product/intake/ID/answers.json`: 骨子の台帳に、根拠（人が会話で言った言葉・資料）を、答えのファイルから何件でも 1 回で書きます。人の答えの文をコマンドの行に載せないための形です。ファイルの形は `{ "rows": [ { "item": "B-01", "quote": "受注担当が取消の漏れに気づけるようにする" }, { "item": "B-04", "quote": "データの場所は分からない", "answer": "分からない", "ask": "情報システムの担当" }, { "item": "B-06", "key": "取消", "via": "agent", "answer": "出荷の前の取り下げ", "source": "docs/product/intake/受注の資料.md" } ] }`。行の欄は `item`（必須）・`quote`・`answer`・`key`・`ask`・`via`・`source`・`actor` で、1 行が旗の形の 1 回の呼び出しに当たります（決まりも同じ）。`quote` のある行は `chat`（`via` を省けます）、`quote` の無い行は `"via": "agent"` が要ります。値は文字列だけ、行は 1〜40 件、同じ行き先（同じ `item` と `key`）は 1 行にします。置き場は依頼の記録のフォルダーの直下の `.json`（`intake.json` と、整理した骨子として記録済みのファイルは不可。64KB まで）で、編集の道具で書きます（Bash のヒアドキュメントで書くと承認の問いになります）。人の言葉の中の `\` と `"` は、JSON の決まりで `\\`・`\"` と書きます。全部の行の照合が通った時だけ台帳を 1 回で書き、1 行でも断られたら台帳は変えず、断られた行の番号・行き先・理由を全部出します。記録できたら道具が答えのファイルを消します（出力の `file`。読んだ後に中身が変わっていた時・消せなかった時は消さず、理由を出します）。出力は 1 つの JSON で、`recorded`（行ごとの行き先・出どころ・引用の種類 `quoteKind`: `full` 全文・`line` 1 行・`sentence` 文 1 つ・`sentences` 続いた文）、`notQuoted`（今回の行が指した人の発言のうち、台帳のどの行の引用にも入っていない文。発言ごとに `rows`・`count`・`sentences`。10 文・1 文 200 字まで）、`notQuotedNote`（その知らせの文）、骨子の今の状態を持ちます。`notQuoted` は断りではなく、落とした答えが無いかを確かめるための知らせで、保存しません（作業記録やほかのファイルに写しません）。`quoteKind` は `intake brief show` の行にも出ます（前の版で記録した行は `null`）。
 - `intake brief set --id ID --item 項目 [--answer TEXT] --via chat --quote "人の言葉そのまま" [--key 語・題] [--ask 聞く相手]`: 1 件だけの時の旗の形です（出力に `quoteKind`・`notQuoted` が同じく出ます）。骨子の台帳の項目に、人が会話で言った言葉を、整理の根拠として書きます。`--answer` を省くと、引用の文がそのまま答えになります。答えの文を引用と別に持つ時（「分からない」と、AI が見せた案への了承）は `--answer` を付けます（ファイルでは行の `answer`）。AI が整理した文はここに書かず、下の `intake brief outline` で入れます。引用は `intake answer --via chat` と同じ照合で今の会話の記録の人の発言と照らし、無ければ断ります。項目は 7 つ（`B-01` 目的・`B-02` 使う人と場面・`B-03` 範囲・`B-04` データ・`B-05` 成功の姿・`B-06` 言葉の意味・`B-07` 仮定と未決）で、ID か名前で指定します。AI の案を見せて了承をもらう時は、案の行に項目の ID を書きます（例「B-04 の案: 売上は sales の表にある」）。
 - `intake brief set … --via agent --source <資料のパス>`: 資料から読んだ物（出どころは資料）。`--via agent` だけなら「AI の補い」。どちらも人の言葉として数えません。
@@ -439,6 +440,23 @@ node tools/harness.mjs official-skills recheck [--skills-dir DIR] [--json]
 ```
 
 `ledger` は上流のタグの `manifest.json` と CLI の `internal/build/cli-compat.json` から、公式 skill の名前と状態の台帳 `harness/databricks-official-skills.json` を作る（`--write` が無ければ標準出力。手で持つ `notes` は作り直しても残る）。`ledger --check` は台帳を確かめ、workloads が experimental の skill を引いている時と台帳が読めない時だけ終了 1。古さ（確認日から 45 日）と、同梱にあって上流に無い skill は警告だけ。`harness check` も同じ誤りだけを失敗にする。`recheck` は公式の誤りへの上書き（`harness/vendor-patches.json`）の目印が、公式の skill のフォルダー（既定は `~/.databricks/aitools/skills`）にまだあるかを示す（まだ要る・直っている（外す候補）・ファイルが無い）。結果にかかわらず終了 0。上書きの規則は [公式スキルの確認事項の翻訳](DATABRICKS_DECISION_ADAPTER.md)、更新の手順は [provider の互換性](PROVIDER_COMPATIBILITY.md)。global の公式 skill と案件の同梱の重なりは `harness:doctor` の `databricks-official-skills-global` が示す。この検査は警告（warn）なので、`harness:doctor --strict` では、global に案件と同名の公式 skill がある時（と global のフォルダーが読めない時）に終了 1 になる。
+
+## 見直しの期日（freshness）
+
+```text
+node tools/harness.mjs freshness [--json] [--today YYYY-MM-DD]
+```
+
+確かめた日を持つ文書・台帳・知見のうち、見直しの期日を過ぎた物を 1 行ずつ示す（パス・確認の日・期日・過ぎた日数）。読むだけで何も書かず、過ぎた物があっても終了 0（引数の誤りだけ終了 1）。過ぎた物は、公式の文書で確かめ直してから使う。`docs/harness/`・`harness/`・`vendor/` の物はハーネスが配る物で、ハーネスの更新で置き換わる（最新の版でも期日を過ぎている物は、公式の文書で確かめ直してから使う）。`docs/product/` の物（標準の文書・案件の知見）は案件の持ち物で、ハーネスの更新では置き換わらない。公式の文書で確かめ直し、ハーネスの新しい版の標準の文書と見比べて直す。出力の末尾の案内は、過ぎた物の中にある方だけを出す。
+
+| 見る物 | 確認の日 | 期日 |
+|---|---|---|
+| `docs/product/standards/`・`docs/harness/operations/`・`docs/harness/design/` の文書（先頭 12 行） | `最終確認:` か `確認日:` の日付 | `次の見直し:` の日付。無ければ確認の日から 90 日 |
+| `harness/toolchain.lock.json`・`harness/workloads.json`（`verifiedAt`）、`vendor/databricks-skills.lock.json`（`retrievedAt`） | その欄の日付 | 確認の日から 90 日 |
+| `harness/databricks-official-skills.json`（`checkedAt`） | その欄の日付 | 確認の日から 45 日（`official-skills ledger --check` の古さと同じ） |
+| `docs/harness/knowledge/`・`docs/product/knowledge/` の知見（`status: current` の物） | `verified_at` | `review_after` |
+
+日付の行が無い文書は対象外。日付が `YYYY-MM-DD` の形に合わない物・読めない台帳は「日付を読めない」として知らせる。`--today` は、その日の時点で見る時に付ける（既定は今日）。`harness:doctor` も、過ぎた物がある時に知らせ（`NOTE standards-freshness`）を出す。`docs/product/` の物が含まれる時は、その件数も示す。知らせは検査の数に入らず、`--strict` でも終了コードを変えない。
 
 ## 追加要望・task単位証拠
 

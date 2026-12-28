@@ -9,7 +9,7 @@ description: 自然言語の依頼を、このリポジトリのDatabricks開発
 
 ## 1. 現状を知る
 
-1. `AGENTS.md` を読み、`node tools/harness.mjs context` で進行中の作業記録（session）を見る。依頼に合う記録を選ぶ。最新というだけで選ばない。
+1. `node tools/harness.mjs context` で進行中の作業記録（session）を見る（`AGENTS.md` は文脈に無い時だけ先に読む）。依頼に合う記録を選ぶ。最新というだけで選ばない。
 2. 依頼の種類を推定する: `node tools/harness.mjs route --prompt "依頼の要約"`。対象の種類: `node tools/harness.mjs workload resolve --prompt "依頼の要約"`。推定は手がかりであり、明示された意図とリポジトリの事実を優先する。誤っていれば `--workload` / `--without` で直す。
 3. 相談・調査・状況確認だけなら、読んで答える。作業記録・task・承認は不要。ただし会話で決まったこと（判断・人の答え・訂正・やらないこと）は判断の台帳に残す（5 節）。拒否された複合シェルは調査の禁止ではない（読み取り専用ツールを使う）。
 4. 開始時の文に台帳の判断や未整理の候補が出ていたら、それを前提に進め、候補は先に片付ける（`decision pending` で見て、`decision add` か `decision skip`）。
@@ -41,7 +41,7 @@ description: 自然言語の依頼を、このリポジトリのDatabricks開発
 
 ## 4. 依頼の種類ごとの進め方
 
-- 新しい製品・機能のざっくりした依頼: `define-work` で要件の問いを出して答えを待つ（依頼は 1 行でよい）。順は、言い直しと問いで止まる → 答えを記録 → 骨子の合意 → 展開 → 残りを埋めて回答の画面。最初の応答は、依頼の言い直しと 3〜5 問を会話に出してそのターンを終える（要件の文書はまだ書かない）。依頼の記録は `node tools/harness.mjs intake create --title "..." --summary "..."` で作り、人の言葉を根拠として `intake brief set` で記録し（項目は `B-01`〜`B-07`。台帳は `intake brief show --id <依頼>` で読む）、AI が整理した骨子を `intake brief outline` で入れ、骨子の 1 枚（`approval page --gate brief`）を作って、出力の `tell` の文を伝えて止まる。人が頁の中で選んで会話に貼った答えを `approval create --gate brief --via chat --from-reply` で取り込み、合意してから `intake expand` で要件の文書を作る（会話に ○ × を書いてもらわない）。展開の前は `intake answer`・`intake question add` を使わない。骨子の問いは会話で聞いてよく、骨子の合意と、展開の後の問いは画面で行う。問いを出したらそのターンを終え、答えの前に機能設計・画面設計・テスト仕様・審判の中身を書かない（機能設計・画面設計・テスト仕様の雛形はそのまま。要件の正本の組の雛形の行は、骨子の合意と展開の後、回答の画面を渡す前に AI の案で埋め、`requirements check` の AI が埋める物を 0 件にする）。確認した対象の種類は `--workload` で渡し、APIだけなら `--without rich-app`。添付資料は `--source` で登録し、中身は自分で読む。
+- 新しい製品・機能のざっくりした依頼: `define-work` で要件の問いを出して答えを待つ（依頼は 1 行でよい）。順は、言い直しと問いで止まる → 答えを記録 → 骨子の合意 → 展開 → 残りを埋めて回答の画面。最初の応答は、依頼の言い直しと 3〜5 問を会話に出してそのターンを終える（要件の文書はまだ書かない）。人の答えの後に、依頼の記録は `node tools/harness.mjs intake create --title "..." --summary "..."` で作り、人の言葉を根拠として `intake brief set` で記録し（項目は `B-01`〜`B-07`。台帳は `intake brief show --id <依頼>` で読む）、AI が整理した骨子を `intake brief outline` で入れ、骨子の 1 枚（`approval page --gate brief`）を作って、出力の `tell` の文を伝えて止まる。人が頁の中で選んで会話に貼った答えを `approval create --gate brief --via chat --from-reply` で取り込み、合意してから `intake expand` で要件の文書を作る（会話に ○ × を書いてもらわない）。展開の前は `intake answer`・`intake question add` を使わない。骨子の問いは会話で聞いてよく、骨子の合意と、展開の後の問いは画面で行う。問いを出したらそのターンを終え、答えの前に機能設計・画面設計・テスト仕様・審判の中身を書かない（機能設計・画面設計・テスト仕様の雛形はそのまま。要件の正本の組の雛形の行は、骨子の合意と展開の後、回答の画面を渡す前に AI の案で埋め、`requirements check` の AI が埋める物を 0 件にする）。確認した対象の種類は `--workload` で渡し、APIだけなら `--without rich-app`。添付資料は `--source` で登録し、中身は自分で読む。
 - 画面: `mock-ui`。Databricks Apps と実際の部品で作る。見た目だけ似せたHTMLで承認を取らない。
 - 実装: `build-work`。調査・障害: `investigate-work`。レビュー: `review-work`。配備: `release-work`（本番は人が実行する）。
 - 案件の工程（要件定義・設計・実装・試験・リリース）は開始時の文と `node tools/harness.mjs phase` で見る。工程は承認の受領証・task・審判・配備の記録から自動で進むので、手で書かない。要件の承認（`product-intent` の受領証）がまだのまとまりがある間に `docs/`・`work/` の外の製品のファイルを編集すると確認が出る。通すかは人が決める（要件の承認を求めるか、小さな修正として通してもらう）。画面の試作の承認待ちの間は確認が出ないので、試作は製品のコードに書いてよい（本番のデータにはつながない）。取りやめると人が決めた依頼は `node tools/harness.mjs session close --id <作業記録> --outcome superseded --summary "取りやめ"` で閉じると確認から外れる（AI が自分で取りやめと決めない）。

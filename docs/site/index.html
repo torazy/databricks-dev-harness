@@ -82,15 +82,16 @@ npm run harness:doctor -- --profile harness-dev --json</code></pre>
 npm run setup -- --project-name sales-operations --skip-agent-skills</code></pre></details>
   <details><summary>生成やsetupが途中で止まったら？</summary><p>preparing markerがある出力はsetupしません。出力を削除せず原因確認後、別の未作成先へ生成します。生成完了後にsetupだけが失敗した場合は、その案件内でsetupを再実行します。詳細は<a href="../harness/operations/NEW_PROJECT.md">新規生成と回復</a>へ。権限不足をtoken貼付で回避しません。</p></details>
   <h3>最後に、同じ案件フォルダーでエージェントへ</h3>
-  <blockquote>この案件のAGENTS.mdとactive sessionを確認して。profileはharness-dev、開発はdevのUsers配下。営業データの分析アプリを作りたい。要件と設計から始め、架空データのモックを見せて。本データ接続・権限変更・deployは承認を待って。</blockquote>
-  <p>新しい製品の依頼は 1 行でかまいません。AIはまず、依頼の言い直しと 3〜5 問を会話で返して止まります。</p>
+  <p>作りたい物を、普段の言葉で 1 行で頼みます。</p>
+  <blockquote>売上訂正を登録でき、部門別の推移を分析できるアプリを作って。</blockquote>
+  <p>新しい製品の依頼は 1 行でかまいません。AIはまず、依頼の言い直しと 3〜5 問を会話で返して止まります。本データへの接続・権限の変更・本番への反映は、頼まなくても人の承認を待つ決まりです。</p>
   <p>CLIのprofileは本人が決めた名前に合わせます。Claude CodeとCopilotは同じ案件repoを開いて利用し、切替時は先の作業をcheckpointしてから記録を引き継ぎます。</p>
   <a class="text-link" href="../harness/operations/SETUP_WALKTHROUGH.md">取得元・設定先・失敗時の再開を含む実践ガイド全文 →</a>
 </section>
 <section id="workflow">
   <div class="section-heading"><span>03 / DAILY WORK</span><h2>特別な呪文は、いりません。</h2></div>
   <p>新しい製品の依頼は 1 行でかまいません。エージェントが既存記録と資料を読み、適切な手順と必要なSkillsを読み込みます。</p>
-  <blockquote>営業責任者が地域別の売上異常を見つけるアプリを作って。</blockquote>
+  <blockquote>売上訂正を登録でき、部門別の推移を分析できるアプリを作って。</blockquote>
   <ul>
     <li>AIはまず、依頼の言い直しと 3〜5 問を会話で返して止まります。番号で短く答えます。「分からない」も答えになります。</li>
     <li>資料を<code>docs/product/intake/</code>に置くと、資料で分かることは聞かれないので問いが減ります。</li>
