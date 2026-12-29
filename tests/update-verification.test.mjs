@@ -424,12 +424,14 @@ test("作り直しの手順書と skill・更新の文書の要点", async () =>
   assert.match(cli, /DOCUMENT_REFORMAT\.md/);
 });
 
-test("update-harness の skill: 案件の中の旧版の CLI が新しい管理対象で計画で止まったら、取得した新版の実行器を絶対 path と --target で使う", async () => {
+test("update-harness の skill: 計画も適用も、取得した新版の実行器を絶対 path と --target で使う（案件の中の CLI は新しい管理対象で計画で止まる）", async () => {
   const skill = await readFile(join(repo, "harness/skills/update-harness/SKILL.md"), "utf8");
-  // 止まる条件と、旧版へ戻さず新版の実行器を --target で使う指示が、計画の手順（4）にある。
+  // 初めから新版の実行器を --target で使う指示と、案件の中の CLI を使わない理由（止まる条件）が、計画の手順（4）にある。
   const step = skill.split("\n4. ")[1]?.split("\n5. ")[0] ?? "";
-  assert.match(step, /案件の中のCLIが計画の段階で止まり、新版で増えた管理対象[^\n]*を理解できない/);
-  assert.match(step, /旧版へ戻さず、取得した新版の `tools\/update-harness\.mjs` を絶対pathで起動し、`--target` に案件を指定して計画・適用する/);
+  assert.match(step, /案件の中のCLI（`tools\/update-harness\.mjs`）は計画と適用に使わない。新しい版で増えた管理対象[^\n]*を理解できず、計画の段階で止まる/);
+  // 案件の中の実行器で計画・適用するコマンドの例は、skill のどこにも無い（先に打たせて止まらせない）。
+  assert.doesNotMatch(skill, /`node tools\/update-harness\.mjs (?:plan|apply)/);
+  assert.match(step, /計画も適用も、取得した新版の `tools\/update-harness\.mjs` を絶対pathで起動し、`--target` に案件を指定して行う/);
   assert.match(step, /案件の会話からこの経路を使ってよい/);
   // コマンドの例（plan と apply の両方に --target）。配布物の形の実行器の場所。
   assert.match(step, /`node 更新元の絶対path\/tools\/update-harness\.mjs plan --source 更新元の絶対path --target 案件の絶対path`/);

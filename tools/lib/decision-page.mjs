@@ -55,7 +55,7 @@ function assertInput(options) {
 }
 
 // ファイルの中身を、秘密を伏せて上限まで出す。バイナリと上限を超えた物は text を null にし、理由を書く。
-async function shownFiles(root, artifactHashes) {
+export async function shownFiles(root, artifactHashes) {
   const files = [];
   let total = 0;
   for (const path of Object.keys(artifactHashes).sort()) {
@@ -320,9 +320,9 @@ export async function buildDecisionPage(root, options, deps = {}) {
 
 // ---- 控えの頁（script を持たない静的な HTML） ----
 
-const STATIC_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'";
-const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
-const ANSWER_GUIDE = "答えは会話で伝えてください。項目ごとに ○（確かめた）・×（違う）・？（分からない）を、選ぶ項目は選択肢から 1 つを、項目の ID と一緒に書いてください（例:「rollback は ○」「deploy-version は head」）。"
+export const STATIC_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'";
+export const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
+export const ANSWER_GUIDE = "答えは会話で伝えてください。項目ごとに ○（確かめた）・×（違う）・？（分からない）を、選ぶ項目は選択肢から 1 つを、項目の ID と一緒に書いてください（例:「rollback は ○」「deploy-version は head」）。"
   + "全部の項目が ○ か選んだ値の時だけ、AI がその答えを項目 ID ごとに「ID=ok」か「ID=選んだ値」の形で承認に書き残します（× か ？ があれば承認しません）。この頁を作った後の言葉だけを使います。";
 /** 判断の頁を、読むだけの静的な HTML にする。script・外のリソース・答えの欄を持たない（骨子の合意の頁だけは、選んで答える骨子の 1 枚）。 */
 export function renderDecisionPageHtml(page) {

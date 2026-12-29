@@ -1,6 +1,6 @@
 # 利用手順 — Databricks development harness
 
-既に開発中の案件は作り直さず、[安全なローカル更新手順](harness/operations/SAFE_LOCAL_UPDATE.md)に従います（ハーネスを置くフォルダーで `git pull` してから、各案件のフォルダーで `update-harness.mjs` の `plan` と `apply`）。保持の追加指示は不要。clone/ZIP展開先から更新できます。配布版のstampを確認し、旧版案件は移行診断を行います。テンプレート元へのpushだけでは自動更新されません。
+既に開発中の案件は作り直さず、[安全なローカル更新手順](harness/operations/SAFE_LOCAL_UPDATE.md)に従います（ハーネスを置くフォルダーで `git pull` してから、取得したハーネスの `tools/update-harness.mjs` を `--target` で各案件に向けて `plan` と `apply`）。保持の追加指示は不要。clone/ZIP展開先から更新できます。配布版のstampを確認し、旧版案件は移行診断を行います。テンプレート元へのpushだけでは自動更新されません。
 
 人が確認する新規文書は日本語を標準にします。[何をどこで定義するか・UI確認の段階](harness/operations/DOCUMENTATION_STANDARD.md)と[品質契約の診断手順](harness/operations/DELIVERY_ASSURANCE.md)を参照してください。利用者は案件のチャットで要件と資料を渡し、agentが文書・試験案を作成します。初期のひな型は未承認の案です。
 

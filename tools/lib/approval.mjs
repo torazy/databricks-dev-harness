@@ -249,6 +249,8 @@ export function routeInput(options) {
 
 // 頁を作り直す次の手（見せる物の指定は approval create と同じ引数）。
 function pageCommand(options) {
+  // 承認した範囲の確かめを、まとめて行う道（--all。作業記録を指定しない）。
+  if (options.all === true) return `node tools/harness.mjs approval page --gate ${options.gate} --all --write`;
   return [`node tools/harness.mjs approval page --session ${options.session} --gate ${options.gate}`,
     ...optionList(options.artifact).map((path) => `--artifact ${path}`),
     ...(options.ui_contract ? [`--ui-contract ${options.ui_contract}`] : []), "--write"].join(" ");
@@ -384,6 +386,12 @@ export async function createApproval(root, options) {
   // 会話に貼られた答えを道具が読む旗（--from-reply）は、骨子の合意だけにある。
   if (options?.from_reply !== undefined && options?.gate !== BRIEF_GATE) throw new Error(`approval create の --from-reply は、骨子の合意（--gate ${BRIEF_GATE}）だけで使います。ほかの関門は --via chat --quote "人の承認の言葉そのまま" --check 項目ID=答え で記録します。`);
   // 承認した範囲の確かめは専用の枝（humanGates・進行中だけ・判断待ちの別の関門・<gate>.json・作業記録の front matter を通らない）。
+  // まとめて確かめる旗（--all）は、承認した範囲の確かめだけにある。
+  if (options?.all !== undefined && options?.gate !== REQUIREMENT_SCOPE_GATE) throw new Error(`approval create の --all は、承認した範囲の確かめ（--gate ${REQUIREMENT_SCOPE_GATE}）だけで使います。ほかの関門は --session で作業記録を 1 つ指定します。`);
+  if (options?.gate === REQUIREMENT_SCOPE_GATE && options.all !== undefined) {
+    const { createRequirementScopeTogetherApproval } = await import("./requirement-scope-together.mjs");
+    return createRequirementScopeTogetherApproval(root, options);
+  }
   if (options?.gate === REQUIREMENT_SCOPE_GATE) {
     const { createRequirementScopeApproval } = await import("./requirement-scope.mjs");
     return createRequirementScopeApproval(root, options);
@@ -486,6 +494,8 @@ export async function createApproval(root, options) {
     await writeJson(output, receipt);
     await atomicWrite(sessionPath, session);
   });
+  // 形 3 の組: 固定した行の中身の控えを書く（承認した範囲の確かめの頁が「前の中身」を見せる）。受領証を書けた後に書き、書けなくても失敗にしない。
+  if (receipt.requirementScopes) await (await import("./requirement-scope-rows.mjs")).saveScopeRows(root, receipt.sessionId, receipt.gate, receipt.requirementScopes);
   console.log(output);
   return receipt;
 }

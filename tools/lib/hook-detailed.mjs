@@ -110,12 +110,12 @@ function unattendedDenyList(root, env) {
 }
 
 // 細かい判定。request: { command, shells, tool, args（sql の問合せを含むツールの引数）, cwd, input（hook の入力。productShellDenial の作業の場所）,
-// env（HARNESS_LOOP_ID・HARNESS_DRIVE_ID だけ） }。
+// env（HARNESS_LOOP_ID・HARNESS_DRIVE_ID だけ）, gateSilent（関門が入力の全体に何も言わない時だけ true） }。
 // 返す値: { violation（commandViolation・自律ループ・配備の照合の deny の理由）, shellDenial（productShellDenial の deny の理由。violation がある時は調べない）,
 // shellLinked（シェルの書込み先のうち、別の名前から同じ中身を指すファイル（hardlink）の最初の物。無ければ null。hook-policy.mjs が対話は ask・無人は deny にする）,
 // deployment（照合した配備。記録は書かない）, warnings（ハーネス本体で判定できなかった時の警告） }。
 // 判定できない時: 開発中プロジェクトでは止め（理由の文）、ハーネス本体では警告して続ける（今までの hook と同じ）。
-export async function detailedJudgment(root, { command = "", shells, tool = "", args = {}, cwd, input = {}, env = {} }) {
+export async function detailedJudgment(root, { command = "", shells, tool = "", args = {}, cwd, input = {}, env = {}, gateSilent = false }) {
   const result = { violation: null, shellDenial: null, shellLinked: null, deployment: [], warnings: [] };
   // コマンドを「どのプログラムに何を渡すか」に分けてから、プログラムごとの規則で判定する（tools/lib/command-policy.mjs）。
   // 行の継続・引用符・コメント・グループ・パイプ・入れ子のシェル・環境変数の代入を扱い、検索やコミットの文言の中の文字列では止めない。
@@ -127,7 +127,7 @@ export async function detailedJudgment(root, { command = "", shells, tool = "", 
     const isDirectory = directoryChecker();
     // workspace の旗（npm -w・pnpm --filter・yarn workspace など）の行き先を、workspaces の宣言から引くための読み手。
     const readPnpmWorkspace = pnpmWorkspaceReader(), listDirectories = directoryLister();
-    const options = { cwd: place, root, readScripts, isDirectory, readPnpmWorkspace, listDirectories };
+    const options = { cwd: place, root, readScripts, isDirectory, readPnpmWorkspace, listDirectories, gateSilent };
     // 基盤の決め事（platform.config.json）。databricks を含むコマンドか、分解したコマンド（d\atabricks なども）か、展開したスクリプトの中身に databricks がある時に読み、配備・実行・クラスターの起動の判定に使う。
     const platform = command && (DATABRICKS_WORD.test(command) || shells.some((shell) => commandsMentionDatabricks(command, { shell }) || scriptsMentionDatabricks(command, { shell, ...options }))) ? await platformContext(root) : null;
     const unattendedDeny = unattendedDenyList(root, env);

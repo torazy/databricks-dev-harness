@@ -697,6 +697,7 @@ Commands:
   approval page --session ID --gate brief --write   # 骨子の 1 枚（骨子の合意。intake create の段 2・3 の依頼だけ）。AI の整理（intake brief outline の整理した骨子）と根拠（骨子の台帳の人の言葉・資料）を分けて、道具が作る。人は頁の中で選び、「答えをまとめる」でできた文（改行の無い 1 行。項目の区切りは「 ｜ 」）を会話に貼る。○ の項目の直しの欄に書いた時は合意にならず、AI が反映して見せ直す。出力の path が頁の場所（相対パス）、tell が人にそのまま伝える文（頁の場所は絶対パス）、next がその後の手。目的・使う人と場面・範囲に人の言葉も資料の出どころも無い時と、整理した骨子が無い・足りない時は作らずに断る。記録は approval create --gate brief --via chat --from-reply か、board の「確かめて答える: 骨子の合意」。work/approvals/ID/brief.json を書く（作業記録の関門の欄は変えない）
   approval create --session ID --gate brief --via chat --from-reply   (人が骨子の 1 枚の答えを会話に貼った後に打つ。道具が今の会話の記録の人の発言から「骨子の確認の答え（」で始まる一番新しい文を読む（1 行の文も、項目ごとに行を分けた前の形も読む）。AI は ○× を書き写さない。版が違えば断る。全部 ○ で合意の行があれば合意を記録し、× か ？ か未回答・○ の項目の直しの文・人が足した文があれば合意にせず、項目と直しの文と次の手を出す。合意の後に同じ頁へ合意でない答えが貼られた時は、前の合意を取り消す（board の同じ頁で差し戻した時も取り消す。合意と同じ答えに文を足して貼り直しただけの時は取り消さない）)
   approval create --session ID --gate brief --via chat --quote "人の合意の言葉そのまま" --check S-01=ok --check B-02=ok ... --check A-01=ok --check C-01=2   (会話に文で答えた時。--check は頁の項目ごとに 1 つ: 確かめる項目（S・B・A）は ok、気になった点（C）は選んだ選択肢の番号（1 から。最後の番号が「分からない・ほかの人に聞く」）。項目の ID は intake brief outline --show の pageItems。人が頁の答えの文を会話に貼っている時は断るので、--from-reply を使う。今の頁へ貼られた一番新しい答えが合意でない間は、後の言葉でも断る)
+  approval page --gate requirement-scope --all --write   # 承認した範囲の確かめを、要確認の依頼の全部についてまとめて行う 1 枚の頁（2 件以上の時。1 件なら --session の道）。記録は approval create --gate requirement-scope --all --via chat --quote "…" --check 項目ID=ok
   approval page --session ID --gate requirement-scope --write   # 承認した範囲の確かめ（共有の正本の行か、製品全体の決まりの行だけの差で要確認の作るものの決定。完了した作業記録でも作る）。項目は差の行ごと。記録は approval create --gate requirement-scope --via chat --quote ... --check row-...=ok だけ（board のボタンは無い）。product-intent.json と作業記録は書き換えず work/approvals/ID/requirement-scope-時刻.json を書く
   approval-scope record --id ID --session ID --request PATH --actor PERSON --evidence PATH --expires-at UTC
   approval-scope check --id ID --session ID --request PATH (read-only; not execution permission)
@@ -1057,7 +1058,9 @@ try {
       const result = briefOnly ? { errors: [], notices: [] } : await checkRequirementSet(dir, { tier });
       // 承認の要確認（承認した取り出しが承認の後に変わった）。work/approvals を読むので、表示/ と 点検の結果.md には入れず、ここで足す。
       // 承認の後に製品全体の決まりの行が足されただけの時は、失敗にせず知らせ（notices）に出す。
-      if (!briefOnly) { const scope = await approvalScopeFindings(root); result.errors.push(...scope.errors); result.notices.push(...scope.notices); }
+      // 要確認の依頼が 2 件以上ある時は、同じ差を依頼の数だけ並べずに、まとめて確かめる道を stderr に 1 行で案内する（JSON の形は変えない）。
+      let together = null;
+      if (!briefOnly) { const scope = await approvalScopeFindings(root); result.errors.push(...scope.errors); result.notices.push(...scope.notices); together = scope.together; }
       result.errors.unshift(...brief.errors);
       // 出どころの分からない組（依頼の記録も承認も無い形 3 の文書が、骨子の段の依頼を作った時に既にあった）がある間: 知らせ（失敗ではない）を
       // notices の先頭に足し、stderr の先頭にその次の手を出す。雛形を埋める次の手は出さない（失敗の一覧と終了コードは今までどおり）。
@@ -1072,6 +1075,7 @@ try {
         console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${codes.join("、")}）。`);
         // code のまとまりごとの次の手（骨子の合意の前の依頼がある時は「骨子の問いを人に出して止まる」を先に。AI が埋める物が残る時は「回答の画面はまだ渡さない」も）。
         for (const line of requirementsNextSteps(codes, tier, { brief: brief.intakes, unowned, errors: result.errors })) console.error(line);
+        if (together) { console.error(`要確認のまとめ: ${together.summary}。`); console.error(together.line); }
         if (briefOnly) console.error(BEFORE_BRIEF_ONLY_NOTE);
         process.exitCode = 1;
       } else {
@@ -1161,6 +1165,36 @@ try {
     if (subcommand === "simulate" && record.status !== "simulated-success") process.exitCode = 1;
   }
   else if (command === "approval" && subcommand === "create") await createApproval(root, options);
+  // 承認した範囲の確かめを、要確認の依頼の全部についてまとめて行う頁（--all。作業記録を指定しない）。--write が無ければ要約の JSON だけ。
+  else if (command === "approval" && subcommand === "page" && options.all !== undefined) {
+    const unknown = [...options._, ...Object.keys(options).filter((key) => !["_", "session", "gate", "artifact", "ui_contract", "write", "all"].includes(key)).map((key) => `--${key.replaceAll("_", "-")}`)];
+    if (unknown.length) throw new Error(`approval page --all で指定できるのは --gate requirement-scope・--all・--write だけです（知らない引数: ${unknown.join("、")}）。`);
+    if (options.all !== true) throw new Error("approval page の --all は値を取りません。");
+    if (options.gate !== "requirement-scope") throw new Error("approval page の --all は、承認した範囲の確かめ（--gate requirement-scope）だけで使います。ほかの関門は --session で作業記録を 1 つ指定します。");
+    if (options.session !== undefined || options.artifact !== undefined || options.ui_contract !== undefined) throw new Error("approval page の --all（要確認の依頼をまとめて確かめる）は、--session・--artifact・--ui-contract と一緒に指定できません。");
+    if (options.write !== undefined && options.write !== true) throw new Error("approval page の --write は値を取りません。");
+    const { buildScopeTogetherPage, scopeTogetherPagePath, writeScopeTogetherPage } = await import("./lib/requirement-scope-together.mjs");
+    const { SCOPE_TOGETHER_CREATE_COMMAND } = await import("./lib/requirements-approval.mjs");
+    const togetherSummary = (page, path) => ({ gate: page.gate, label: page.label, version: page.version, requests: page.members.map((member) => member.session),
+      excluded: page.excluded.map((entry) => ({ session: entry.session, reason: entry.detail, next: entry.next })), files: page.files.length,
+      omitted: page.files.filter((file) => file.text === null).length, items: page.items.length, path });
+    if (options.write) {
+      const written = await writeScopeTogetherPage(root);
+      const page = written.page;
+      // tell は人にそのまま伝える文（頁の場所・答え方・1 回の答えで何件ぶんになるか）。next は AI への決まり。
+      console.log(JSON.stringify({ ...togetherSummary(page, written.path), spec: written.specPath, written: true,
+        tell: [
+          `同じ変更が、承認済みの依頼 ${page.members.length} 件に関わっています。1 枚にまとめたので、次のファイルをブラウザーで開いて確かめてください: ${resolve(root, written.path)}`,
+          `項目ごとに ○・×・？ を、項目の ID と一緒に会話で答えてください。1 回の答えで、${page.members.length} 件ぶんをまとめて確かめたことになります。`,
+          ...(page.excluded.length ? [`ほかに ${page.excluded.length} 件の依頼は、この頁では確かめられないので、別に確かめます（理由は頁の「この頁でまとめて確かめない依頼」にあります）。`] : []),
+        ].join("\n"),
+        next: `tell の文を人に伝えて止まる。人が頁を見た後の言葉で、全部の項目が ○ の時だけ ${SCOPE_TOGETHER_CREATE_COMMAND}（項目は ${page.items.length} 件。× か ？ があれば記録しない）。`
+          + (page.excluded.length ? `まとめて確かめない依頼は、excluded の next のとおりに別に進める。` : "") }, null, 2));
+    } else {
+      const page = await buildScopeTogetherPage(root);
+      console.log(JSON.stringify({ ...togetherSummary(page, scopeTogetherPagePath(page.version)), written: false }, null, 2));
+    }
+  }
   // 関門の判断の頁。--write が無ければ要約の JSON だけ（何も書かない）。--write で控えの頁（静的な HTML）と見せる物の指定を書く。
   else if (command === "approval" && subcommand === "page") {
     const allowed = ["session", "gate", "artifact", "ui_contract", "write"];

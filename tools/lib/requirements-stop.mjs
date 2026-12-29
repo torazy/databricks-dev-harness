@@ -1,7 +1,7 @@
 // 会話の終わり（hook の stop）に、形 3 の要件の正本の組を 1 回だけ点検し、失敗を知らせる。
 // hook（tools/agent-hook.mjs）は、この応答で組が変わった時（edit-records.mjs の requirementsChanged）だけ、このモジュールを読む。
 // 書くたびには走らせない。続きの停止（stop_hook_active）では hook が呼ばない。
-// 点検は requirements check のコマンドと同じ（checkRequirementSet と approvalScopeErrors）。表示を全部作り直して比べる同期の計算なので、
+// 点検は requirements check のコマンドと同じ（checkRequirementSet と approvalScopeFindings）。表示を全部作り直して比べる同期の計算なので、
 // worker_threads で走らせ、締め切りを過ぎたら worker を止めて null（止めない）にし、stderr に確かめ方を 1 行出す。例外・段が決まらない時は黙って null。
 // 締め切りは、形 3 の組があるかを読む時間（hasFormat3Set）と worker の合計に効く。
 // 上の 2 つの重いモジュールは worker の中だけで読む（hook の stop の普段の時間を延ばさない）。
@@ -103,21 +103,29 @@ export function requirementsCheckWithin(root, tier, deadline = REQUIREMENTS_STOP
 // 「失敗が 0 件になったことを確かめて」の締めの文を書かない（人に聞く前に書いた文書を埋めて点検を通す向きへ進ませない）。
 // 前からある正本への編集かもしれないので、組の点検の直し方（表示の作り直し・正本の行の直し）は但し書きつきで出し、締めの文も条件つきにする。
 // 本数が 0 本の時（前からある組と分かった）は、先頭に弱い知らせを 1 行足すだけで、ほかは印の無い時と同じ。
-export function requirementsStopMessage(errors, tier, { brief = [], unowned = null } = {}) {
+// together（requirements-approval.mjs の scopeTogetherNotice）がある時は、まとめて確かめられる依頼の要確認（同じ差が依頼の数だけ並ぶ）を
+// 1 行にまとめ、まとめて確かめる次の手を足す（件数と code の一覧は今までどおり）。
+export function requirementsStopMessage(errors, tier, { brief = [], unowned = null, together = null } = {}) {
   const pending = unownedPending(unowned);
   const codes = [...new Set(errors.map(entry => entry.code))];
+  const bundled = new Set(Array.isArray(together?.sessions) ? together.sessions : []);
+  const inBundle = entry => entry.code === 'approval-scope-changed' && typeof entry.session === 'string' && bundled.has(entry.session);
+  const firstBundled = errors.findIndex(inBundle);
+  // 並べる失敗: まとめた物は、最初に出た所に 1 件だけ置く。
+  const listed = firstBundled < 0 ? errors : errors.flatMap((entry, index) => (!inBundle(entry) ? [entry] : index === firstBundled ? [{ code: entry.code, detail: together.summary, together: true }] : []));
   const viewsOnly = codes.length === 1 && codes[0] === 'views-differ';
   const beforeBrief = codes.includes(BEFORE_BRIEF_CODE);
   const beforeBriefOnly = beforeBrief && codes.length === 1;
-  const shown = errors.slice(0, SHOWN_ERRORS).map(entry => {
+  const shown = listed.slice(0, SHOWN_ERRORS).map(entry => {
     const place = [entry.document ?? entry.path, entry.line ? `${entry.line} 行` : null].filter(Boolean).join(' ');
-    return `- ${entry.code}${place ? `（${place}）` : ''}: ${cleanInline(String(entry.detail ?? '')).slice(0, 160)}`;
+    return `- ${entry.code}${place ? `（${place}）` : ''}: ${cleanInline(String(entry.detail ?? '')).slice(0, entry.together ? 400 : 160)}`;
   });
   return [
     ...(unowned ? [setWithoutIntakeLine(unowned)] : []),
     `要件の正本の組（${REQUIREMENTS_SET}）がこの応答で変わり、点検に失敗が ${errors.length} 件あります（${codes.join('、')}）。`,
     ...shown,
-    ...(errors.length > SHOWN_ERRORS ? [`- ほか ${errors.length - SHOWN_ERRORS} 件`] : []),
+    ...(listed.length > SHOWN_ERRORS ? [`- ほか ${listed.length - SHOWN_ERRORS} 件`] : []),
+    ...(firstBundled >= 0 && typeof together.line === 'string' ? [together.line] : []),
     // 骨子の合意の前に書かれた文書がある時は、requirements check の stderr と同じ次の手（骨子の問いを人に出して止まる）。
     ...(beforeBrief ? requirementsNextSteps([BEFORE_BRIEF_CODE], tier, { brief }) : []),
     // AI が埋める物が残る時は、requirements check の stderr と同じ次の手（雛形を埋める・回答の画面はまだ渡さない）。
@@ -180,17 +188,19 @@ export async function requirementsStopReason(root, { deadline = REQUIREMENTS_STO
     const result = await requirementsCheckWithin(root, tier, left);
     if (result?.timedOut) return timedOut();
     if (!Array.isArray(result?.errors) || !result.errors.length) return written;
-    return requirementsStopMessage([...brief.errors, ...result.errors], tier, { brief: brief.intakes, unowned });
+    return requirementsStopMessage([...brief.errors, ...result.errors], tier, { brief: brief.intakes, unowned, together: result.together ?? null });
   } catch { return null; }
 }
 
 // worker の入口（requirementsCheckWithin が起こした時だけ走る）。
 if (!isMainThread && workerData?.requirementsStop) {
   try {
-    const [{ checkRequirementSet }, { approvalScopeErrors }] = await Promise.all([import('./requirements-views.mjs'), import('./requirements-approval.mjs')]);
+    const [{ checkRequirementSet }, { approvalScopeFindings }] = await Promise.all([import('./requirements-views.mjs'), import('./requirements-approval.mjs')]);
     const { root, tier } = workerData;
     const result = await checkRequirementSet(pathInside(root, REQUIREMENTS_SET), { tier });
-    const errors = [...result.errors, ...await approvalScopeErrors(root)];
-    parentPort.postMessage({ errors: errors.map(entry => ({ code: String(entry?.code ?? 'unknown'), document: entry?.document ?? null, line: entry?.line ?? null, detail: String(entry?.detail ?? '') })) });
+    const scope = await approvalScopeFindings(root);
+    const errors = [...result.errors, ...scope.errors];
+    parentPort.postMessage({ errors: errors.map(entry => ({ code: String(entry?.code ?? 'unknown'), document: entry?.document ?? null, line: entry?.line ?? null, detail: String(entry?.detail ?? ''), ...(typeof entry?.session === 'string' ? { session: entry.session } : {}) })),
+      together: scope.together ? { sessions: scope.together.sessions, summary: scope.together.summary, line: scope.together.line } : null });
   } catch (error) { parentPort.postMessage({ error: error?.message ?? String(error) }); }
 }

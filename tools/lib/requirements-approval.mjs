@@ -38,7 +38,7 @@ import { PRODUCT_DOCUMENT_PATHS, REQUIREMENTS_SET_FILES } from './product-docume
 import { DATA_MATRIX_HEADING, compareCodePoints, compareIds, downstreamOf, parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
 import { APPROVAL_SCOPE_ERROR_CODE, compareApprovalSheet, extractRequirementScope, writeRequirementViews } from './requirements-views.mjs';
 import { VIEW_DIRECTORY_NAME } from './requirements-model.mjs';
-import { exists, parseFrontmatter, pathInside } from './shared.mjs';
+import { cleanInline, exists, parseFrontmatter, pathInside } from './shared.mjs';
 import { AI_FILL_STEP, SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
 import { HEAVY_NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
 
@@ -348,6 +348,8 @@ function productGroupOf(key) {
 }
 // 鍵が、番号の表の、番号の形でない行の鍵か。
 const isUnnumberedKey = key => !ID_KEY.test(String(key)) && PRODUCT_ID_ROWS.some(rule => rule.h2 === productGroupOf(key));
+// 製品全体の行 1 つの指紋（指紋に入れる列の名前と、その列のセル。無い列は null）。
+const productRowFingerprint = (header, cells) => sha256(JSON.stringify({ header, cells }));
 const isFingerprintMap = value => isPlain(value) && Object.values(value).every(print => typeof print === 'string' && HEX64.test(print));
 
 // 今の正本の製品全体の行。eligible は今から固定するならこの鍵になる行（鍵の順）、byId は番号を持つ行の全部
@@ -357,7 +359,7 @@ function productRowEntries(model, unit) {
   const overall = new Set(model.documents.filter(document => document.part === OVERALL_PART).map(document => document.path));
   const inScope = new Set(Object.keys(keyedRows(sharedScopeRows(model, unit))));
   const eligible = new Map(), byId = new Map();
-  const entry = (document, h2, header, cells) => ({ document, h2, h3: null, header: [...header], cells, fingerprint: sha256(JSON.stringify({ header, cells })) });
+  const entry = (document, h2, header, cells) => ({ document, h2, h3: null, header: [...header], cells, fingerprint: productRowFingerprint(header, cells) });
   const put = (base, value, kind) => {
     let key = base;
     for (let count = 2; eligible.has(key); count += 1) key = `${base}#${count}`;
@@ -474,7 +476,51 @@ export function requirementProductRows(model, unitPath, keys = []) {
   const shape = value => ({ document: value.document, h2: value.h2, h3: null, header: value.header, cells: value.cells.map(cell => cell ?? '（列がありません）') });
   const rows = Object.fromEntries([...eligible].map(([key, value]) => [key, shape(value)]));
   for (const key of keys) { const now = find(key); if (now && !Object.hasOwn(rows, key)) rows[key] = shape(now); }
-  return { rows, prose: [...eligible.values()].filter(value => value.kind === 'prose').map(value => value.cells[0]) };
+  // raw は、指紋を作った元の形（無い列は null のまま）。確かめの頁が、前の中身と列ごとに比べるのに使う。
+  const raw = Object.fromEntries(Object.keys(rows).map(key => { const now = eligible.get(key) ?? find(key); return [key, { header: [...now.header], cells: [...now.cells] }]; }));
+  return { rows, raw, prose: [...eligible.values()].filter(value => value.kind === 'prose').map(value => value.cells[0]) };
+}
+
+// ---- 固定した行の中身（指紋を作った元の形）。確かめの頁が「前の中身」を見せるための控えに使う ----
+// 欄の名前は受領証の requirementScopes と同じ（rows = 共有の正本の行、productRows = 製品全体の行）。
+
+/**
+ * 固定した行の中身 1 つから、受領証に書く指紋を作り直す（純粋な関数。指紋の作り方は承認の時と同じ関数）。
+ * rows の形は { document, h2, h3, header, cells }、productRows の形は { header, cells }。ほかの欄は null。
+ * @returns {string|null}
+ */
+export function fixedRowFingerprint(field, form) {
+  if (field === 'rows') return rowFingerprint({ document: form.document, h2: form.h2, h3: form.h3, header: form.header, cells: form.cells });
+  if (field === 'productRows') return productRowFingerprint(form.header, form.cells);
+  return null;
+}
+
+/**
+ * 範囲（受領証の requirementScopes の 1 つ）が固定した共有の正本の行と製品全体の行の、今の正本での中身（純粋な関数）。
+ * 今の中身から作り直した指紋が、範囲の指紋と同じ行だけを返す（違う行・今は無い行は返さない）。共有の行は、空欄の列を落とした形で
+ * 固定した行（確かめの元から見た形）なら、その形で返す。まとまりの文書の行（unitRows）は返さない。
+ * @returns {{ field: 'rows'|'productRows', key: string, document?: string, h2?: string|null, h3?: string|null, header: string[], cells: (string|null)[] }[]}
+ */
+export function requirementFixedRows(model, scope) {
+  const unit = unitOf(model, scope.unit);
+  const found = [];
+  if (isPlain(scope.rows)) {
+    for (const [key, normalized] of Object.entries(keyedRows(sharedScopeRows(model, unit)))) {
+      if (!Object.hasOwn(scope.rows, key)) continue;
+      const form = [normalized, ...blankColumnsDropped(normalized)].find(candidate => rowFingerprint(candidate) === scope.rows[key]);
+      if (form) found.push({ field: 'rows', key, document: form.document, h2: form.h2, h3: form.h3, header: [...form.header], cells: [...form.cells] });
+    }
+  }
+  if (isFingerprintMap(scope.productRows)) {
+    const { eligible, find } = productRowEntries(model, unit);
+    for (const [key, print] of Object.entries(scope.productRows)) {
+      // 番号の形でない鍵で固定した行は、後から番号が付くと別の鍵になる（productRowsDiff と同じ見方で、同じ表の同じ指紋の行を引く）。
+      const candidates = [find(key), ...(isUnnumberedKey(key) ? [...eligible.values()].filter(value => value.h2 === productGroupOf(key)) : [])];
+      const now = candidates.find(value => value && value.fingerprint === print);
+      if (now) found.push({ field: 'productRows', key, header: [...now.header], cells: [...now.cells] });
+    }
+  }
+  return found;
 }
 
 /** 行の鍵が、製品全体の行のうち背景と目的の文の鍵か。 */
@@ -840,16 +886,19 @@ export async function approvalScopeErrors(root) {
 /**
  * 案件の承認の要確認（errors。approvalScopeErrors と同じ）と、承認の後に製品全体の行が足されただけの知らせ（notices。失敗ではない）。
  * 知らせは、要確認でないまとまりにも出す（足した行は承認の時に人が見ていないので、点検のたびに言う）。
- * @returns {Promise<{ errors: object[], notices: { code: string, document: string|null, line: null, id: null, detail: string, session: string, unit: string, added: string[] }[] }>}
+ * together は、まとめて確かめられそうな依頼が 2 件以上ある時の案内（scopeTogetherNotice。無ければ null）。点検の JSON には入れず、
+ * 点検の stderr と会話の終わりの点検の知らせが、同じ差を依頼の数だけ並べずに 1 つにまとめるのに使う。
+ * @returns {Promise<{ errors: object[], notices: { code: string, document: string|null, line: null, id: null, detail: string, session: string, unit: string, added: string[] }[],
+ *   together: null | { sessions: string[], ids: string[], summary: string, line: string } }>}
  */
 export async function approvalScopeFindings(root) {
   const approvals = pathInside(root, 'work/approvals');
   let sessions;
   try { sessions = (await readdir(approvals, { withFileTypes: true })).filter(entry => entry.isDirectory() && SESSION_NAME.test(entry.name)).map(entry => entry.name).sort(compareCodePoints); }
-  catch (error) { if (error.code === 'ENOENT') return { errors: [], notices: [] }; throw error; }
+  catch (error) { if (error.code === 'ENOENT') return { errors: [], notices: [], together: null }; throw error; }
   let model = null;
   try { ({ model } = await readSet(root)); } catch { model = null; }
-  const errors = [], notices = [];
+  const errors = [], notices = [], confirmable = [];
   const list = values => (values.length ? values.join('、') : '無し');
   for (const session of sessions) {
     const status = await approvalScopeStatus(root, session);
@@ -870,6 +919,12 @@ export async function approvalScopeFindings(root) {
         detail: `作業記録 ${session} の要件の承認を確かめられない（${status.error ?? '理由が分からない'}）。承認を取り直すまで、設計・審判へ進まない` });
       continue;
     }
+    // まとめて確かめる頁に入れられそうな依頼（読めないまとまりも、まとまりの文書の行の差も、変更の記録の無い差も無い）。
+    // 元の承認の人が同じ依頼が 2 件以上あれば、まとめて確かめる道を案内する（人の分け方は頁と同じ splitByApprover）。
+    // 止める未決の有無は、ここでは見ない（まとまりごとの点検が要り、会話の終わりの点検を延ばすため。頁が理由つきで外す）。
+    if (units.every(unit => !scopeNeedsRetake(unit)) && !(status.unrecorded ?? []).length) {
+      confirmable.push({ session, approver: await scopeApproverOf(root, session), ids: units.flatMap(unit => [...(unit.changed ?? []), ...(unit.added ?? []), ...(unit.removed ?? [])]) });
+    }
     for (const unit of units) {
       const changedIds = [...(unit.changed ?? []), ...(unit.added ?? []), ...(unit.removed ?? [])];
       const review = model ? scopeChangeReview(model, changedIds) : { needsReview: [], unrecorded: [] };
@@ -883,5 +938,60 @@ export async function approvalScopeFindings(root) {
       });
     }
   }
-  return { errors, notices };
+  return { errors, notices, together: scopeTogetherNotice(confirmable) };
+}
+
+// 要確認のまとまりが、範囲の確かめでは済まず、作るものの決定の取り直しになるか（scopeNextStep の振り分けと同じ条件）。
+function scopeNeedsRetake(unit) {
+  const document = unit?.document;
+  return Boolean(unit?.error) || Boolean(document && (document.changed.length || document.added.length || document.removed.length));
+}
+
+// まとめて確かめる道の命令（頁と記録）。案内の文と、頁・断りの次の手が同じ字面を使う。
+export const SCOPE_TOGETHER_PAGE_COMMAND = `node tools/harness.mjs approval page --gate ${REQUIREMENT_SCOPE_GATE} --all --write`;
+export const SCOPE_TOGETHER_CREATE_COMMAND = `node tools/harness.mjs approval create --gate ${REQUIREMENT_SCOPE_GATE} --all --via chat --quote "人の承認の言葉そのまま" --check 項目ID=ok（頁の項目ごとに繰り返す）`;
+const TOGETHER_SHOWN = 5;
+
+/** 元の承認の受領証に残る、承認した人の表示の名（本人確認ではない。受領証の provenance のとおり）。 */
+export const scopeApproverName = receipt => cleanInline(String(receipt?.actor ?? '')) || '（名前の記録なし）';
+
+// 作業記録の元の承認（作るものの決定）の受領証から、承認した人の表示の名を読む（読めなければ名前の記録なし）。
+async function scopeApproverOf(root, session) {
+  try { return scopeApproverName(JSON.parse(await readFile(pathInside(root, `work/approvals/${session}/product-intent.json`), 'utf8'))); }
+  catch { return scopeApproverName(null); }
+}
+
+/**
+ * 元の承認の人ごとに分け、まとめて確かめる組（人数の一番多い組。同じ数なら作業記録の名前が先の組）と、入れない物に分ける（純粋な関数）。
+ * まとめて確かめる頁と、点検の知らせのまとめが、同じ組を選ぶのに使う。candidates は作業記録の名前の順。
+ */
+export function splitByApprover(candidates) {
+  const groups = new Map();
+  for (const candidate of candidates) groups.set(candidate.approver, [...(groups.get(candidate.approver) ?? []), candidate]);
+  let chosen = null;
+  for (const group of groups.values()) if (!chosen || group.length > chosen.length) chosen = group;
+  const members = chosen ?? [];
+  const approver = members[0]?.approver ?? null;
+  const others = candidates.filter(candidate => candidate.approver !== approver);
+  return { members, approver, others };
+}
+
+/**
+ * まとめて確かめる頁に入れられそうな要確認の依頼が 2 件以上ある時の、まとめて確かめる道の案内（純粋な関数）。
+ * 元の承認の人が分かれる時は、頁が選ぶ組（splitByApprover）だけを数える。その組が 1 件以下なら null（今の 1 件の道の案内だけにする）。
+ * 組に入らない依頼は、まとめずに今までどおり依頼ごとの行で出る。summary は同じ差を 1 つにまとめた 1 行、line は次の手の文。
+ * @param {{ session: string, ids: string[], approver?: string }[]} confirmable
+ */
+export function scopeTogetherNotice(confirmable) {
+  if (!Array.isArray(confirmable)) return null;
+  const { members } = splitByApprover(confirmable);
+  if (members.length < 2) return null;
+  const sessions = members.map(entry => entry.session);
+  const ids = [...new Set(members.flatMap(entry => entry.ids))].sort(compareCodePoints);
+  const named = `${sessions.slice(0, TOGETHER_SHOWN).join('、')}${sessions.length > TOGETHER_SHOWN ? ` ほか ${sessions.length - TOGETHER_SHOWN} 件` : ''}`;
+  const changed = `${ids.slice(0, TOGETHER_SHOWN).join('、')}${ids.length > TOGETHER_SHOWN ? ` ほか ${ids.length - TOGETHER_SHOWN} 件` : ''}`;
+  const summary = `承認済みの依頼 ${sessions.length} 件（${named}）が、承認の後の変更で要確認（変わった行: ${changed}）。1 枚の頁でまとめて確かめられる見込みなので、1 つにまとめて出す（決まっていない事が残る依頼などは、頁を作る時に外れ、別に確かめる）`;
+  const line = `次の手（まとめて確かめる）: 要確認の依頼が ${sessions.length} 件あるので、依頼ごとに頁を作らず、${SCOPE_TOGETHER_PAGE_COMMAND} で 1 枚の頁を作って人に見せ、`
+    + `人の 1 回の承認の言葉で ${SCOPE_TOGETHER_CREATE_COMMAND} と記録する（まとめて確かめられない依頼は、頁に理由と別に確かめる手が出る）。`;
+  return { sessions, ids, summary, line };
 }

@@ -19,6 +19,7 @@ import {
 import { compareCodePoints, downstreamOf, parseRequirementSet, readRequirementSources } from "./requirements-model.mjs";
 import { assertNoSecrets, atomicWrite, cleanInline, compactTimestamp, exists, pathInside, redact, SESSION_ID, timestamp, withFileLock, writeJson } from "./shared.mjs";
 import { fileHash } from "./evidence.mjs";
+import { readScopeRows, saveScopeRows } from "./requirement-scope-rows.mjs";
 
 export { REQUIREMENT_SCOPE_GATE };
 // 頁の項目（差の行）の上限。超える時は頁を作らず、作るものの決定の取り直しへ案内する。
@@ -30,7 +31,23 @@ const DEFAULT_HUMAN_LABEL = "user";
 const INTAKE_APPROVE = "node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で打ち、作るものの決定を取り直してください";
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
-const short = (value) => { const text = redact(String(value ?? "")).replace(/\s+/g, " ").trim(); return text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}…` : text; };
+// 頁に出す値: 秘密らしい文字列を伏せ、空白を 1 つにまとめ（clean）、長さの上限で切る（cut）。
+const clean = (value) => redact(String(value ?? "")).replace(/\s+/g, " ").trim();
+const cut = (text) => (text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}…` : text);
+const short = (value) => cut(clean(value));
+// 前と今の値を並べる時に、違う所の手前に残す字数（長い値の後ろだけが違う時に、違う所が上限で切れて見えなくならないようにする）。
+const DIFF_CONTEXT = 40;
+const MISSING_CELL = "（列がありません）";
+const BLANK_CELL = "（空欄）";
+// 前と今が同じ字に見える時（違うのが空白・見えない字だけ）と、違う所が上限で切れた後ろにも続く時に、値の後ろへ添える文。
+const BLANK_ONLY_NOTE = "（空白か、見えない字だけが違います）";
+// 頁では同じ字に見えるが、違うのが空白・見えない字ではない時（秘密らしい値を伏せた後に同じ字になった時）の文。「空白だけ」と言うと軽く見せる。
+const MASKED_NOTE = "（違う所は、秘密らしい値として伏せています。文書を直接見て確かめる）";
+const MORE_BEHIND_NOTE = "（この後ろにも違いがあります。全部は git の差分で見る）";
+const bare = (text) => text.replace(/[\s\u00AD\u200B-\u200F\u2060\uFEFF]/gu, "");
+// 題に出す行の名前の長さの上限。
+const NAME_LIMIT = 40;
+const ID_CELL = /^[A-Z]+-\d+$/;
 const refuse = (reason, next) => new Error(`承認した範囲の確かめを受けません: ${reason}。\n次の手: ${next}`);
 
 /** 差の行の項目 ID（行の鍵の sha256 の先頭 16 桁）。 */
@@ -55,18 +72,97 @@ function approvalState(text) {
   return data.length ? data.at(-1).join("・") : (section.trim() ? section.trim() : "表がありません");
 }
 
+// 行の中身（列の名前と値の組）を 1 つの文にする（上限で切る前の形）。場所（文書・見出し）を持たない形は、列だけにする。
+const rowLine = (row) => clean(rawRowLine(row));
+function rawRowLine(row) {
+  const place = [row.document, row.h2, row.h3].filter(Boolean).join(" / ");
+  const cells = row.cells.map((cell, index) => (row.header[index] ? `${row.header[index]}=${cell ?? MISSING_CELL}` : cell ?? MISSING_CELL)).join("、");
+  return place ? `${place}: ${cells}` : cells;
+}
+
 // 行の今の中身（列の名前と値の組）。
 function rowText(row) {
   if (!row) return "ありません（消えた行）";
-  const place = [row.document, row.h2, row.h3].filter(Boolean).join(" / ");
-  const cells = row.cells.map((cell, index) => (row.header[index] ? `${row.header[index]}=${cell}` : cell)).join("、");
-  return short(`${place}: ${cells}`);
+  return cut(rowLine(row));
+}
+
+// 前と今の値の組（呼ぶ側が、違うと分かっている組）を、頁に出す形にする。違う所が上限の中に見えるなら、どちらも先頭から上限で切る。
+// 違う所が上限より後ろにある時は、どちらも同じ所から（違う所の少し手前から）出し、手前の同じ部分は「…」に縮める。
+// 渡すのは伏せ字を通す前の値（空白・見えない字だけの違いかは、伏せる前の字で決める）。
+// 4 つ目は、値の後ろに添える文: 空白・見えない字を除くと同じ字になる時と、伏せ字で同じ字になる時と、出した所より後ろにも違う所が残る時（後ろの同じ部分が
+// 切れただけの時は添えない）。
+function shownPair(before, now) {
+  const a = clean(before), b = clean(now);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  const far = same + DIFF_CONTEXT > TEXT_LIMIT;
+  const start = far ? same - DIFF_CONTEXT : 0;
+  // 後ろから見て同じ字の数（前から見て同じ所とは重ねない）。違う所は、前も今も [same, 長さ - tail) の中にある。
+  let tail = 0;
+  const room = Math.min(a.length, b.length) - same;
+  while (tail < room && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
+  const end = start + TEXT_LIMIT;
+  const note = bare(String(before ?? "")) === bare(String(now ?? "")) ? BLANK_ONLY_NOTE : bare(a) === bare(b) ? MASKED_NOTE : (a.length - tail > end || b.length - tail > end) ? MORE_BEHIND_NOTE : "";
+  const mark = (text) => (text === "" ? BLANK_CELL : text);
+  if (!far) return [mark(cut(a)), mark(cut(b)), false, note];
+  return [`…${cut(a.slice(start))}`, `…${cut(b.slice(start))}`, true, note];
+}
+
+// 題に出す行の名前: その行の表で人が読む名前の列（番号の列でなく、番号の形でも鍵そのものでもない、最初の列）。
+// その列が空・無い時は null（後ろの列の値を名前と読み違えさせない）。
+function rowName(row, key) {
+  if (!row) return null;
+  const at = row.cells.findIndex((cell, index) => {
+    const header = String(row.header[index] ?? "");
+    const text = String(cell ?? "").trim();
+    return header !== "ID" && !header.endsWith("ID") && text !== key && !ID_CELL.test(text);
+  });
+  const name = at < 0 ? "" : clean(row.cells[at]);
+  if (!name || name === MISSING_CELL) return null;
+  return name.length > NAME_LIMIT ? `${name.slice(0, NAME_LIMIT)}…` : name;
+}
+
+// 前の行と今の行の、違う列だけの「列: 前 → 今」の並び。列の名前で比べられない時（見出しが取れない・名前の無い列がある・
+// 同じ名前の列が 2 つある）と、違う列が 1 つも出ない時は null（呼ぶ側が、前の行の全体を出す）。無い列のセルは null。
+function columnChanges(before, now) {
+  const usable = (row) => row.header.length > 0 && row.header.length === row.cells.length && row.header.every((name) => String(name).trim()) && new Set(row.header).size === row.header.length;
+  if (!usable(before) || !usable(now)) return null;
+  const was = new Map(before.header.map((name, index) => [name, before.cells[index]]));
+  const is = new Map(now.header.map((name, index) => [name, now.cells[index]]));
+  const changes = [];
+  const beforePlace = [before.document, before.h2, before.h3].filter(Boolean).join(" / "), nowPlace = [now.document, now.h2, now.h3].filter(Boolean).join(" / ");
+  if (beforePlace && nowPlace && beforePlace !== nowPlace) { const [a, b, , note] = shownPair(beforePlace, nowPlace); changes.push(`行の場所: ${a} → ${b}${note}`); }
+  for (const name of [...now.header, ...before.header.filter((header) => !is.has(header))]) {
+    const a = was.get(name) ?? null, b = is.get(name) ?? null;
+    if (a === b) continue;
+    const [shownA, shownB, , note] = shownPair(a ?? "", b ?? "");
+    changes.push(`${short(name)}: ${a === null ? "（前は無い列）" : `${shownA} `}→${b === null ? "（今は無い列）" : ` ${shownB}`}${a === null || b === null ? "" : note}`);
+  }
+  return changes.length ? changes : null;
+}
+
+// 差の行の「前の中身」の事実。before は控えから引いた前の行（指紋が合った物だけ。無ければ null）、now は今の行（消えた行は null）。
+// absent は、共有の正本の行で、差の元が行の指紋を持っていて、この行が足された行だと言える時（行の固定を持たない前の版の受領証では言えない。
+// 製品全体の決まりの足された行は、「どの行か」の事実が承認の時には無かったと言うので、ここでは足さない）。
+// confirmed は、差の元が前の確かめの受領証の時（控えは、承認した時でなく前に確かめた時の中身）。
+function beforeFacts(entry, before, now, prose, absent, confirmed) {
+  if (entry.change === "added") return absent ? ["前の行: ありません（前は無かった行）"] : [];
+  if (!before) return [];
+  if (prose) return [`前の「背景と目的」の文（${confirmed ? "前に確かめた時" : "承認した時"}の段落）: ${short(before.cells[0])}`];
+  if (!now) return [`前の行: ${cut(rowLine(before))}`];
+  const changes = columnChanges(before, now);
+  if (changes) return changes.map((change) => `前 → 今（違う列）: ${change}`);
+  // 列ごとに比べられない行: 前の行の全体を出す。違う所が上限より後ろなら、違う所の前後も出す。
+  const beforeLine = rowLine(before);
+  const [a, b, far, note] = shownPair(rawRowLine(before), rawRowLine(now));
+  return far ? [`前の行: ${cut(beforeLine)}`, `前の行と今の行の違う所（前 → 今）: ${a} → ${b}${note}`] : [`前の行: ${cut(beforeLine)}${note}`];
 }
 
 /**
  * 頁と承認が同じ物を見る計画。受けない時は理由と次の手の文で投げる。
  * @returns {Promise<{ session: string, receipt: object, basedOn: string, base: null|{ path: string, sha256: string }, scopes: object[],
- *   diff: { id: string, key: string, change: string, units: string[] }[], items: object[], version: string, shown: Record<string, string> }>}
+ *   diff: { id: string, key: string, change: string, units: string[] }[], items: object[],
+ *   itemsWithoutSaved: { id: string, label: string, facts: string[], saved: boolean }[], version: string, shown: Record<string, string> }>}
  */
 export async function requirementScopePlan(root, session) {
   if (typeof session !== "string" || !SESSION_ID.test(session)) throw new Error("承認した範囲の確かめには --session に作業記録の ID を 1 つ指定してください。");
@@ -158,33 +254,74 @@ export async function requirementScopePlan(root, session) {
     productProse = product.prose;
     for (const [key, row] of Object.entries(product.rows)) if (productKeys.has(key) && !currentRows.has(key)) currentRows.set(key, row);
   }
-  const items = diff.map((entry) => {
+  // 前の中身: 承認の時に残した控えから、差の元（baseline）の指紋と同じ指紋になる行だけを引く。差の元が 1 つの指紋に決まらない鍵と、
+  // 控えに無い・合わない行は、前の中身を出さない（頁の版には入れない。記録する物は、控えの有無で変わらない）。
+  const savedRow = await readScopeRows(root, session);
+  const productNow = new Map();
+  for (const scope of baseline) {
+    if (!productKeys.size) break;
+    for (const [key, row] of Object.entries(requirementProductRows(model, scope.unit, [...productKeys]).raw)) if (!productNow.has(key)) productNow.set(key, row);
+  }
+  const beforeOf = (key) => {
+    const fixed = new Map();
+    for (const scope of baseline) for (const field of ["rows", "productRows"]) { const print = scope?.[field]?.[key]; if (typeof print === "string") fixed.set(JSON.stringify([field, print]), { field, print }); }
+    if (fixed.size !== 1) return null;
+    const [{ field, print }] = fixed.values();
+    const row = savedRow(field, key, print);
+    return row ? { field, row } : null;
+  };
+  const rowsFixed = baseline.every((scope) => scope?.rows !== null && typeof scope?.rows === "object" && !Array.isArray(scope.rows));
+  // 項目 1 つの題と事実。saved は控えから引いた前の行（{ field, row }。無ければ null）。
+  // 事実の順は、人が最初に見る物から: 前の中身（前 → 今）、今の行、その後に変わり方・どの行か・行の鍵・まとまり・下流・変更の記録。
+  const itemText = (entry, saved) => {
+    const before = saved?.row ?? null;
+    const isProduct = productKeys.has(entry.key);
+    const prose = isProduct && isProductProseKey(entry.key);
+    // 今の行は、前の行と同じ形（共有の行は文書・見出し・列・セル。製品全体の行は、指紋に入れる列とセル）で比べる。
+    const now = !saved ? null : saved.field === "productRows" ? productNow.get(entry.key) ?? null : currentRows.get(entry.key) ?? null;
     const id = /^[A-Z]+-\d+$/.test(entry.key) ? entry.key : null;
     const downstream = id ? downstreamOf(model, [id]) : [];
     const records = id ? changeSources.filter((source) => (model.changes ?? []).some((change) => change.path === source.path && change.touches.some((touch) => touch.id === id))) : [];
     const facts = [
-      `行の鍵: ${short(entry.key)}`,
-      `まとまり: ${entry.units.join("、")}`,
+      ...beforeFacts(entry, before, now, prose, !isProduct && rowsFixed, Boolean(base)),
+      `今の行: ${rowText(currentRows.get(entry.key))}`,
+      ...(prose && !currentRows.has(entry.key) ? [`今の「背景と目的」の文: ${productProse.length ? short(productProse.join(" ／ ")) : "ありません"}`] : []),
       `変わり方: ${changeLabel(entry)}`,
-      ...(!productKeys.has(entry.key) ? []
+      ...(!isProduct ? []
         : heavyAdded.has(entry.key) ? [`どの行か: 製品全体の決まりの非機能の表に、承認の後に足された重い観点の行（承認の時には無かった）。同じ観点の承認済みの行: ${heavyAdded.get(entry.key).length ? heavyAdded.get(entry.key).join("、") : "ありません（消したか、承認の時から無い）"}。承認済みの値を打ち消していないかを見る。確かめると、この行を今の中身で固定する`]
           : entry.change === "added" ? [`どの行か: 製品全体の決まりの「${tableOf(entry.key)}」の表に、承認の後に足された行（承認の時には無かった）。同じ表の行が変わったか消えたので、代わりに入った行でないかを見る。確かめると、この行を今の中身で固定する`]
-            : ["どの行か: 製品全体の決まり（承認の時に固定した行。承認の頁には出ていない）。前の中身は受領証に残らないので、git の差分で見る"]),
-      `今の行: ${rowText(currentRows.get(entry.key))}`,
-      ...(productKeys.has(entry.key) && isProductProseKey(entry.key) && !currentRows.has(entry.key) ? [`今の「背景と目的」の文: ${productProse.length ? short(productProse.join(" ／ ")) : "ありません"}`] : []),
+            : [before ? `どの行か: 製品全体の決まり（承認の時に固定した行。承認の頁には出ていない）。前の中身は、${base ? "前に確かめた時" : "承認した時"}に残した控えから出している`
+              : "どの行か: 製品全体の決まり（承認の時に固定した行。承認の頁には出ていない）。前の中身は受領証に残らないので、git の差分で見る"]),
+      `行の鍵: ${short(entry.key)}`,
+      `まとまり: ${entry.units.join("、")}`,
       `下流の要確認: ${downstream.length ? downstream.join("、") : "無し"}`,
       ...(records.length ? records.map((source) => {
         const change = model.changes.find((candidate) => candidate.path === source.path);
         return `変更の記録 ${source.path}: 題 ${short(change?.title ?? "無し")}。何を変えるか: ${short(sectionText(source.text, "何を変えるか") ?? "節がありません")}。承認の表: ${short(approvalState(source.text))}`;
       }) : ["変更の記録: この行に触れた記録はありません"]),
     ];
-    return { id: entry.id, kind: "check", label: `${productKeys.has(entry.key) ? "製品全体の決まりの行" : "共有の正本の行"} ${short(entry.key)}（${changeLabel(entry)}）を確かめた`, facts };
-  });
+    // 題: 行の名前（今の行から。消えた行は前の行から。名前が変わった行は前と今の両方。背景と目的は節の名前）と番号と変わり方。名前が引けない時は鍵だけ。
+    // 名前は「」で囲む（名前の中に題と同じ形の文があっても、どこまでが名前かが分かるようにする）。
+    // 番号の形でない鍵（「文書#見出し#名前」）は長く、名前と重なるので、名前がある時は題に出さない（事実の「行の鍵」にある）。
+    const quoted = (row) => { const text = rowName(row, entry.key); return text === null ? null : `「${text}」`; };
+    const nameNow = quoted(currentRows.get(entry.key)), nameBefore = quoted(before);
+    const name = prose ? "背景と目的の文" : nameNow && nameBefore && nameNow !== nameBefore ? `${nameBefore}→${nameNow}` : nameNow ?? (currentRows.has(entry.key) ? null : nameBefore);
+    const how = changeLabel(entry);
+    const plainChange = Object.values(CHANGE_LABEL).includes(how);
+    const subject = name ? `${name}${id ? `（${id}）` : ""}` : `${isProduct ? "製品全体の決まりの行" : "共有の正本の行"} ${short(entry.key)} `;
+    return { label: `${subject}${plainChange ? `が${how}` : `は、${how}`}。中身を確かめた`, facts };
+  };
+  const saved = diff.map((entry) => beforeOf(entry.key));
+  const items = diff.map((entry, index) => ({ id: entry.id, kind: "check", ...itemText(entry, saved[index]) }));
+  // 同じ項目を、控えを使わずに作った形（題と事実）と、控えを使ったかの印。控えは受領証の外にあり、頁を見せた後に無くなる事があるので、
+  // 控えの有無で変わってはならない比べ（まとめて確かめる道の、同じ差の束ね方）は、こちらを使う。items と同じ並び。
+  const itemsWithoutSaved = diff.map((entry, index) => ({ id: entry.id, ...itemText(entry, null), saved: saved[index] !== null }));
   const shown = { [receiptPath]: basedOn, ...(base ? { [base.path]: base.sha256 } : {}) };
   // 確かめた鍵の累積（前の確かめの累積と今回の差の鍵の和）と、前の確かめ（鎖）。照合は requirements-approval.mjs の validScopeConfirmation。
   const confirmedKeys = cumulativeConfirmedKeys(base?.receipt?.confirmedKeys, diff);
   const previousConfirmation = base ? { path: base.path, sha256: base.sha256 } : null;
-  return { session, receipt, basedOn, base: previousConfirmation, previousConfirmation, confirmedKeys, scopes, diff, items, version, shown };
+  // baseline は差の元（前の確かめがあればその範囲、無ければ作るものの決定の範囲）。まとめて確かめる道が、行ごとの元の指紋を比べるのに使う。
+  return { session, receipt, basedOn, base: previousConfirmation, previousConfirmation, confirmedKeys, scopes, diff, items, itemsWithoutSaved, version, shown, baseline };
 }
 
 // 同じ人の発言を、どの作業記録の確かめの受領証でも使っていないか（1 つの発言で記録できるのは 1 つの作業記録の 1 回だけ）。
@@ -251,6 +388,8 @@ export async function createRequirementScopeApproval(root, options) {
       await unlink(pathInside(root, evidencePath)).catch(() => {});
       throw error;
     }
+    // 固定した行の中身の控え（次の確かめの頁が「前の中身」を見せる）。受領証を書けた後に書くので、受領証の無い控えは残らない。書けなくても失敗にしない。
+    await saveScopeRows(root, session, REQUIREMENT_SCOPE_GATE, current.scopes);
     receipt.path = `work/approvals/${session}/${name}`;
   });
   console.log(pathInside(root, receipt.path));

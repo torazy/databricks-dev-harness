@@ -417,6 +417,34 @@ const MANIFEST = /(?:^|[\\/])(?:package\.json|pnpm-workspace\.yaml)$/i;
 
 const CURLY_QUOTES = new Set([0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E].map(code => String.fromCharCode(code)));
 const hasCurly = text => { for (const ch of text) if (CURLY_QUOTES.has(ch)) return true; return false; };
+// ---- 名前の字（日本語の名前だけを理由に「文字の揺れ」の印にしない字） ----
+// 範囲で書く（Unicode の性質では書かない。性質の中身は Unicode の版で増える）: ひらがな・繰り返しの記号（ゝゞ）・カタカナ・長音と繰り返しの記号（ーヽヾ）・
+// 々〆・漢字（CJK 統合漢字と拡張 A）。合わせて 27,767 字。どの字も、NFKC で変わらず、大文字と小文字を持たず、ASCII の字を含まない（試験が全部の字で確かめる）。
+// 入れない字: 全角の英数と記号、全角の空白、半角カタカナ、結合の濁点、互換漢字、康熙部首、異体字セレクター、〇（別のコードページで tab や O に化ける）、
+// ・（制御文字に化ける）、ほかの言語の字、サロゲート（BMP の外の字）。1 字でもあれば、今までどおり印にする。
+export const NAME_RANGES = Object.freeze([[0x3041, 0x3096], [0x309D, 0x309E], [0x30A1, 0x30FA], [0x30FC, 0x30FE], [0x3005, 0x3006], [0x3400, 0x4DBF], [0x4E00, 0x9FFF]].map(range => Object.freeze(range)));
+// 空白の無い引用の中だけで、名前の字と同じに扱う記号（、。「」『』）。引用の外では今までどおり印。
+export const NAME_QUOTED_MARKS = Object.freeze([0x3001, 0x3002, 0x300C, 0x300D, 0x300E, 0x300F]);
+const nameCode = code => {
+  if (code < 0x3005 || code > 0x9FFF) return false;
+  for (const [from, to] of NAME_RANGES) if (code >= from && code <= to) return true;
+  return false;
+};
+// 引用の中身の、ASCII の外の字と制御文字が、名前の字と上の記号だけか。
+const quotedNames = text => {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if ((code > 0x7e || code < 0x20) && !nameCode(code) && !NAME_QUOTED_MARKS.includes(code)) return false;
+  }
+  return true;
+};
+const hex4 = code => `\\u${code.toString(16).padStart(4, '0')}`;
+const NAME_CLASS = NAME_RANGES.map(([from, to]) => `${hex4(from)}-${hex4(to)}`).join('');
+// 名前の字のある語の閉じた形: 名前の字・ASCII の英数字と _ . / \ + - , だけ。先頭にだけドライブ（英字 1 字・: ・区切り）を置ける。
+// ~ ・$ ・= ・* ・? ・{ ・[ ・@ ・% ・! ・^ ・` ・# と、ドライブの後ろ以外の : は無い。
+const NAME_WORD = new RegExp(`^(?:[A-Za-z]:(?=[\\\\/]))?[${NAME_CLASS}A-Za-z0-9_.\\\\/+,-]+$`);
+// 段のプログラムの語として読み切れる形（ASCII の名前かパス）。
+const NAME_PROGRAM = /^[A-Za-z0-9_.\\/][A-Za-z0-9_.\\/:+-]*$/;
 const nonAscii = text => { for (let index = 0; index < text.length; index += 1) { const code = text.charCodeAt(index); if (code > 0x7e || (code < 0x20 && code !== 9 && code !== 10 && code !== 13)) return true; } return false; };
 
 // ---- 大きさの検査 ----
@@ -560,6 +588,8 @@ function lex(s, shell, { detailed = false } = {}) {
     if (!word) return;
     word.end = at;
     word.raw = s.slice(word.start, at);
+    // 名前の字のある語が、リダイレクトの先・ヒアドキュメントの区切りの位置にある時は、今までどおり印。
+    if (expect && word.named) marks.add(MARKS.drift);
     // shell-parse.mjs が読むヒアドキュメントの区切りの形（<<EOF・<<'EOF'・<<"EOF"）。<<\EOF・<<E"OF" などは細かい判定では本文を読み飛ばさない。
     const plainDelimiter = expect?.kind === 'heredoc' && /^(['"]?)[A-Za-z_][\w.-]*\1$/.test(word.raw);
     if (expect?.kind === 'heredoc' && !plainDelimiter) sawDetailed = true;
@@ -574,13 +604,15 @@ function lex(s, shell, { detailed = false } = {}) {
     word = null;
   };
   const separate = (at, sep, next) => { finishWord(at); expect = null; segment.end = at; segment.sep = sep; open(next, sep === '|', sep); };
-  const addPart = (start, end, inner) => {
+  // plain: 閉じた引用で、中に印になる書き方（展開・逃がし・置換）が無い。この時だけ、名前の字と引用の中の記号を印にせず、語に覚える
+  // （word.named。scanCommand が語の位置と形で決める）。
+  const addPart = (start, end, inner, plain = false) => {
     const current = word;
     current.value += inner;
     current.quoted = true;
     const spaced = /\s/.test(inner);
     current.parts.push({ start, end, inner, spaced });
-    if (!spaced && nonAscii(inner)) marks.add(MARKS.drift);
+    if (!spaced && nonAscii(inner)) { if (plain && quotedNames(inner)) current.named = true; else marks.add(MARKS.drift); }
   };
   // git commit -m "$(cat <<'EOF' … EOF)" の形: $( ) の中が cat とヒアドキュメントだけで、本文の後に ) だけが続く時に限り、置換・展開に数えない。
   // 本文は区切りと同じ文字だけの最初の行で終わる（試作は 2 つ目の区切りまで延びていた）。
@@ -639,7 +671,7 @@ function lex(s, shell, { detailed = false } = {}) {
     while (shell === 'powershell' && end >= 0 && s[end + 1] === "'") end = s.indexOf("'", end + 2);
     if (end < 0) { marks.add(MARKS.quote); quotesClean = false; addPart(at + 1, s.length, s.slice(at + 1)); return s.length; }
     const inner = s.slice(at + 1, end);
-    addPart(at + 1, end, shell === 'powershell' ? inner.replace(/''/g, "'") : inner);
+    addPart(at + 1, end, shell === 'powershell' ? inner.replace(/''/g, "'") : inner, true);
     return end;
   };
   // shell-parse.mjs の読み方の二重引用（2 つ目の読み方）。同じ類の引用符で閉じ、cmd も改行では閉じない。エスケープ（bash の \、PowerShell の `）は次の 1 文字を飛ばす。
@@ -672,7 +704,7 @@ function lex(s, shell, { detailed = false } = {}) {
   const doubleQuote = at => {
     if (detailed) return detailedDoubleQuote(at);
     startWord(at);
-    let index = at + 1, inner = '', closed = false;
+    let index = at + 1, inner = '', closed = false, plain = true;
     while (index < s.length) {
       const ch = s[index];
       if (ch === '"') {
@@ -684,21 +716,21 @@ function lex(s, shell, { detailed = false } = {}) {
       if (shell === 'bash' && ch === '\\') {
         const next = s[index + 1] ?? '';
         if (next === '\n') { index += 2; continue; }
-        if ('"$`\\'.includes(next) && next) { marks.add(MARKS.escape); quotesClean = false; inner += next; index += 2; continue; }
+        if ('"$`\\'.includes(next) && next) { marks.add(MARKS.escape); quotesClean = false; plain = false; inner += next; index += 2; continue; }
       }
-      if (shell === 'powershell' && ch === '`') { marks.add(MARKS.escape); quotesClean = false; inner += s[index + 1] ?? ''; index += 2; continue; }
+      if (shell === 'powershell' && ch === '`') { marks.add(MARKS.escape); quotesClean = false; plain = false; inner += s[index + 1] ?? ''; index += 2; continue; }
       if (shell !== 'cmd' && ch === '$') {
         const sub = shell === 'bash' && s[index + 1] === '(' ? catSubstitution(index) : null;
-        if (sub) { inner += s.slice(sub.bodyStart, sub.bodyEnd); word.catSubstitution = true; index = sub.close + 1; continue; }
+        if (sub) { inner += s.slice(sub.bodyStart, sub.bodyEnd); word.catSubstitution = true; plain = false; index = sub.close + 1; continue; }
         const automatic = shell === 'powershell' && psAutomaticAt(s, index);
-        if (!automatic && (/[A-Za-z_{(0-9?!@#*$-]/.test(s[index + 1] ?? '') || (shell === 'powershell' && psNameAt(s, index + 1)))) { marks.add(MARKS.expansion); quotesClean = false; }
+        if (!automatic && (/[A-Za-z_{(0-9?!@#*$-]/.test(s[index + 1] ?? '') || (shell === 'powershell' && psNameAt(s, index + 1)))) { marks.add(MARKS.expansion); quotesClean = false; plain = false; }
       }
-      if (shell === 'bash' && ch === '`') { marks.add(MARKS.expansion); quotesClean = false; }
+      if (shell === 'bash' && ch === '`') { marks.add(MARKS.expansion); quotesClean = false; plain = false; }
       inner += ch;
       index += 1;
     }
     if (!closed) { marks.add(MARKS.quote); quotesClean = false; }
-    addPart(at + 1, Math.min(index, s.length), inner);
+    addPart(at + 1, Math.min(index, s.length), inner, closed && plain);
     // cmd の閉じていない引用は行の終わりで終わる（改行は区切りとして読む）。
     return closed ? index : index - 1;
   };
@@ -816,7 +848,8 @@ function lex(s, shell, { detailed = false } = {}) {
       if (!tick && detailedQuoteOf(ch, shell) === '"') { index = doubleQuote(index); continue; }
       if (tick && (ch === "'" || ch === '"' || ch === '#')) { startWord(index).value += ch; continue; }
     }
-    if (code < 0x20 || code === 0x7f || code > 0x7e) { marks.add(MARKS.drift); startWord(index).value += ch; continue; }
+    // ASCII の外の字と制御文字は「文字の揺れ」の印。名前の字だけは印にせず、語に覚える（word.named。scanCommand が語の位置と形で決める）。
+    if (code < 0x20 || code === 0x7f || code > 0x7e) { const current = startWord(index); if (nameCode(code)) current.named = true; else marks.add(MARKS.drift); current.value += ch; continue; }
     if (ch === "'" && shell !== 'cmd') { index = singleQuote(index); continue; }
     if (ch === '"') { index = doubleQuote(index); continue; }
     if ((shell === 'bash' && ch === '\\') || (shell === 'powershell' && ch === '`') || (shell === 'cmd' && ch === '^')) {
@@ -1085,6 +1118,58 @@ function unplacedWrite(segment) {
   });
 }
 
+// ---- 名前の字のある語（日本語の名前のファイル・枝・文言）を「文字の揺れ」の印にするか ----
+// 字句の走査は、名前の字（NAME_RANGES）だけが理由の語を印にせず、語に覚える（word.named）。ここで、次の全部を満たす語だけを印にしない。
+// 1 つでも外れる語があれば、今までどおり印。印そのもの・ほかの印・危険な語の組の数え方は変えない。
+// 1. 位置: 段のプログラムの語より後ろの語。段は、代入の前置きが無く、プログラムの語が引用も逃がしも無い ASCII の名前かパスで、前置き・別のシェルへの受け渡し
+//    （sudo・env・xargs・sh・command など。WRAPPERS）・制御の語（for・function・if など）・宣言の語（export・set など）・alias でない。
+//    プログラムの語・代入の語は印。リダイレクトの先・ヒアドキュメントの区切りは、字句の走査が印にする。
+// 2. 形: 次のどれか。どれも、逃がし文字（bash の \ ・PowerShell の ` ・cmd の ^）が無く、値が - で始まらず、bash の読み方でなければ / でも始まらない（旗の位置）。
+//    - 引用の無い語で、閉じた形（NAME_WORD）。
+//    - 語の全体が引用 1 つ（'…'・"…"）で、中に $ と `（cmd の読み方では % ・! ・^ も）が無い。ほかの ASCII の字は、英字の名前の時と同じ扱い（引用の中の展開・逃がしは、字句の走査が印にする）。
+//    - 引用と引用の外の字がつながった語（docs/"設計".md）は、bash の読み方で、引用符を除いた字の並びが値と同じで、値が閉じた形の時だけ
+//      （-"設計"・"設計"$X・--file="設計" は印。PowerShell は '設計'-r を名前と旗の 2 つに読むので、PowerShell・cmd の読み方では印）。
+// 3. 語の前が空白・タブ・改行で、後ろが空白・タブ・改行・; ・& ・| か入力の終わり（括弧・波括弧・リダイレクトの記号に直に付いた語は印）。
+// 4. 入力にコメント（# ・<# #> ・rem ・::）が無い。コメントのある入力は、今までどおり印。
+// 残る弱さ: 名前の字の中には、cp932 の 2 バイト目が \ や | になる字（ソ・表・ポ など）がある。文字を ANSI として読む古いプログラムが受けると読み違える
+// （印で承認に回していた時も、防げていなかった）。
+const nameProgramRead = segment => {
+  const head = segment.words[0];
+  if (segment.head !== 0 || !segment.program || !bareWord(head) || !NAME_PROGRAM.test(head.raw)) return false;
+  return !WRAPPERS.has(segment.program) && !KEYWORDS.has(head.value.toLowerCase()) && !KEYWORDS.has(segment.program) && !DECLARE.has(segment.program) && segment.program !== 'alias';
+};
+const nameValueClosed = (value, shell) => NAME_WORD.test(value) && !value.startsWith('-') && (shell === 'bash' || !value.startsWith('/'));
+function nameWordClosed(source, word, shell) {
+  if (word.escaped || word.catSubstitution) return false;
+  if (!word.quoted) return word.raw === word.value && nameValueClosed(word.value, shell);
+  if (word.parts.length === 1) {
+    const [part] = word.parts;
+    const open = source[part.start - 1];
+    if ((open === "'" || open === '"') && part.start - 1 === word.start && source[part.end] === open && part.end + 1 === word.end) {
+      // 引用の中の $ と ` は、後ろが名前の字だと字句の走査が展開と読まない（bash の変数の名前は ASCII だけ）。英字の名前なら展開の印になる形なので、印のまま。
+      // cmd の読み方では、引用の中でも効く展開の字（% ・!）と ^ も同じ。
+      return !/[$`]/.test(word.value) && !(shell === 'cmd' && /[%!^]/.test(word.value)) && !word.value.startsWith('-') && (shell === 'bash' || !word.value.startsWith('/'));
+    }
+  }
+  return shell === 'bash' && word.raw.replace(/['"]/g, '') === word.value && nameValueClosed(word.value, shell);
+}
+const NAME_BEFORE = /[ \t\r\n]/, NAME_AFTER = /[ \t\r\n;&|]/;
+const nameWordApart = (source, word) => NAME_BEFORE.test(source[word.start - 1] ?? '') && (word.end >= source.length || NAME_AFTER.test(source[word.end]));
+function namedWordsUnread(source, segments, marks, shell) {
+  const commented = marks.has(MARKS.comment);
+  for (const segment of segments) {
+    let read = null;
+    for (let index = 0; index < segment.words.length; index += 1) {
+      const word = segment.words[index];
+      if (!word.named) continue;
+      if (commented || index === 0) return true;
+      read ??= nameProgramRead(segment);
+      if (!read || !nameWordApart(source, word) || !nameWordClosed(source, word, shell)) return true;
+    }
+  }
+  return false;
+}
+
 // 文字列を走査して、段・印・出力の流れ・データの範囲を返す（危険な語の組は見ない）。
 // lexed: 大きさの検査で走査した結果（gateOf が渡す。同じ文字列を 2 回走査しない）。
 export function scanCommand(text, { shell = 'bash' } = {}, lexed = null) {
@@ -1130,6 +1215,8 @@ export function scanCommand(text, { shell = 'bash' } = {}, lexed = null) {
   if (movesProcessDirectory(s) && namesRelativeProvider(s)) marks.add(MARKS.place);
   // cmd のコメント（rem と ::）。bash・PowerShell の # と同じく印にし、引用の境目を信じない。
   if (shell === 'cmd' && segments.some(segment => segment.program === 'rem' || segment.words[segment.head]?.value.startsWith('::'))) { marks.add(MARKS.comment); quotesClean = false; }
+  // 名前の字のある語のうち、位置か形が決まりの外の語があれば、文字の揺れの印（コメントの印が決まった後に見る）。
+  if (!marks.has(MARKS.drift) && namedWordsUnread(s, segments, marks, shell)) marks.add(MARKS.drift);
   // 同じ入力で package.json（または pnpm-workspace.yaml）を書き換えた後にランナーが走る形は、スクリプトの中身が確定しないのでランナーの実行の印。
   const writesManifest = segments.findIndex(segment => segment.redirects.some(target => MANIFEST.test(target.value))
     || ((WRITE_PROGRAMS.has(segment.program) || segment.program === 'git') && segment.args.some(arg => MANIFEST.test(arg.value))));

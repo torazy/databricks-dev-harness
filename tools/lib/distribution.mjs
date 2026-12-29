@@ -56,7 +56,7 @@ export const OWNED_FILES = new Set([
   "tests/requirements-form3.test.mjs", "tests/requirements-model.test.mjs",
   "tests/requirements-figures.test.mjs", "tests/requirements-checks.test.mjs", "tests/requirements-views.test.mjs",
   "tests/requirements-answer-page.test.mjs", "tests/requirements-answer-board.test.mjs", "tests/requirements-import.test.mjs", "tests/helpers/fake-dom.mjs",
-  "tests/requirements-approval.test.mjs", "tests/requirements-convergence.test.mjs", "tests/helpers/mark-prints.mjs",
+  "tests/requirements-approval.test.mjs", "tests/requirement-scope-together.test.mjs", "tests/helpers/scope-together.mjs", "tests/requirements-convergence.test.mjs", "tests/helpers/mark-prints.mjs",
   "tests/requirements-documents.test.mjs", "tests/intake-screen-issues.test.mjs", "tests/intake-brief.test.mjs", "tests/intake-brief-guard.test.mjs", "tests/intake-brief-sheet.test.mjs", "tests/intake-wait.test.mjs", "tests/requirements-fill.test.mjs", "tests/requirements-renumber.test.mjs", "tests/requirements-renumber-shared.test.mjs", "tests/requirements-renumber-records.test.mjs", "tests/requirements-renumber-move.test.mjs", "tests/helpers/renumber-repo.mjs", "tests/requirements-duplicates.test.mjs", "tests/fixtures/requirements-fill/sales-correction.json", "tests/fixtures/intake-wait/回答用紙の版-直す前.json", "tests/helpers/intake-brief-sample.mjs", "tests/requirement-acceptance-readers.test.mjs", "tests/design-documents.test.mjs",
   "tests/requirements-prototype.test.mjs", "tests/helpers/prototype-urls.mjs", "tests/design-sets.test.mjs", "tests/design-flow.test.mjs",
   "tests/fixtures/requirements-v3/00-目的と範囲.md", "tests/fixtures/requirements-v3/01-回答の記録.md", "tests/fixtures/requirements-v3/02-全体に関わること.md",

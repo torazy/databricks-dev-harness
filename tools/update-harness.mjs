@@ -41,11 +41,11 @@ async function verifyAndReport(target, plan, result) {
 try {
   const { command, options } = parse(process.argv.slice(2));
   if (command === "help") {
-    console.log(`対象案件のルートで実行（Node.js 22以上）:
-node tools/update-harness.mjs plan --source LOCAL_FOLDER
-node tools/update-harness.mjs apply --plan .harness/updates/PLAN.json --yes
+    console.log(`取得したハーネスの実行器を案件に向けて使う（Node.js 22以上。LOCAL_FOLDER は取得したハーネスのフォルダー）:
+node LOCAL_FOLDER/tools/update-harness.mjs plan --source LOCAL_FOLDER --target PROJECT_FOLDER
+node LOCAL_FOLDER/tools/update-harness.mjs apply --plan .harness/updates/PLAN.json --yes --target PROJECT_FOLDER
 node tools/update-harness.mjs verify --plan .harness/updates/PLAN.json   # apply 済みの計画から更新後検査とレポートを作り直す
-旧版案件では信頼済み新版CLIの絶対パスと --target PROJECT_FOLDER を使用できます。
+案件の中の実行器では計画・適用をしない（新しい版で増えた管理対象を知らず、計画で止まる）。verify は案件のルートで、更新後の案件の中の実行器でよい。--target を省くと今のフォルダーが対象。
 既定は計画のみ。案件固有ファイルは常に保持し、競合は停止します。
 apply前に他の書込みを止め、計画・削除・手動移行を確認してください。
 apply の成功後に更新後検査（hook・skill の生成物・記録・構造検査・進行中の工程・試験の実行可否）を行い、

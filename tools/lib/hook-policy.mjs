@@ -359,7 +359,7 @@ async function judgment(root, input, { env, deadline, cmdEntry }) {
   // 2. 細かい判定。上限の内側は同じ process で、上限の外は締め切り付きの worker で、同じ関数を通す。上限の外で関門が deny なら省く。
   let detailed = { violation: null, shellDenial: null, shellLinked: null, deployment: [], warnings: [] };
   if (!violation && !(oversize && gate.action === "deny")) {
-    const request = { command, shells, tool, args, cwd: typeof input.cwd === "string" ? input.cwd : root, input, env: { HARNESS_LOOP_ID: env.HARNESS_LOOP_ID ?? "", HARNESS_DRIVE_ID: env.HARNESS_DRIVE_ID ?? "" } };
+    const request = { command, shells, tool, args, cwd: typeof input.cwd === "string" ? input.cwd : root, input, env: { HARNESS_LOOP_ID: env.HARNESS_LOOP_ID ?? "", HARNESS_DRIVE_ID: env.HARNESS_DRIVE_ID ?? "" }, gateSilent: gate?.action === "none" };
     detailed = oversize && deadline ? await detailedWithin(root, request, deadline) : await detailedJudgment(root, request);
     if (detailed.timedOut) return result("deny", deadlineReason(deadline), { timedOut: true });
     if (detailed.error) {

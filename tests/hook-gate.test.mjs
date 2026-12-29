@@ -2159,6 +2159,54 @@ const SHELL_OUTPUT_OTHER_OS = [
   ["list_bash", {}],
 ];
 const NO_COMMAND = /シェルのコマンドが空、または文字列ではありません/;
+// ---- 日本語の名前だけを理由に承認を求めない ----
+// 関門が何も決めなくなった形は、細かい判定が英字の名前の時と同じに決める。危険なコマンドは、hook に渡す文字列としてだけ扱う（実行しない）。
+test("実際の hook でも、日本語の名前の普段の形は何も出さず、日本語の名前が混じった守る場所の削除・強制の push・フォルダーごとの削除・配備は deny のまま、似た字・場所の決まらない形は対話で ask・無人で deny", async (t) => {
+  const root = await hookFixture(t, { product: true });
+  for (const path of ["AGENTS.md", ".claude/settings.json"]) await put(root, path, "x");
+  const u = (...codes) => String.fromCharCode(...codes);
+  const ascii = text => text.replace(/[\u3041-\u3096\u30A1-\u30FA\u30FC\u4E00-\u9FFF]+/g, "abc");
+  // [provider, shell, コマンド]。unknown はシェルの分からない道具（3 つの読み方の強い方）。
+  const passing = [
+    ["claude", "bash", "rm docs/設計メモ.md"], ["claude", "bash", "git add docs/設計.md && git commit -m \"日本語\" && git push"], ["claude", "bash", "git push origin 機能/設計"],
+    ["claude", "bash", "git commit -m \"「設計」を直す。\""], ["claude", "powershell", "Remove-Item docs/設計-draft.md"], ["copilot", "powershell", "Remove-Item -Path \"docs/設計メモ.md\""],
+    ["claude", "cmd", "del \"docs\\表示ソフト.md\""], ["copilot", "unknown", "rm docs/設計メモ.md"], ["copilot", "unknown", "git add docs/設計.md && git commit -m \"日本語\" && git push"],
+    ["copilot", "bash", "rm docs/設計メモ.md"],
+  ];
+  for (const [provider, shell, command] of passing) {
+    for (const env of [{}, LOOP]) assertNothing(invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env), provider, `${provider} ${shell} ${JSON.stringify(env)}: ${command}`);
+    // 英字の名前に置き換えた同じ形も何も出さない（判定が同じ）。
+    assertNothing(invoke(root, provider, shellPayload(provider, shell, ascii(command), { cwd: root })), provider, `${provider} ${shell}: ${ascii(command)}`);
+  }
+  // deny のまま（対話でも無人でも。英字の名前の時と同じ理由）。
+  const denied = [
+    ["claude", "bash", "rm 設計.md .claude/settings.json"], ["claude", "bash", "rm 設計/../.claude/settings.json"], ["claude", "bash", "mv 設計.md AGENTS.md"],
+    ["claude", "powershell", "Remove-Item 設計.md, .claude/settings.json"], ["copilot", "unknown", "del 設計.md AGENTS.md"], ["copilot", "unknown", "rm 設計.md .claude/settings.json"],
+    ["claude", "bash", "git push origin 設計 --force"], ["claude", "bash", "git reset --hard 設計"], ["claude", "bash", "rm -rf 設計"], ["claude", "bash", "databricks bundle deploy -t 本番"],
+    ["claude", "powershell", "Remove-Item '設計'-r"], ["copilot", "powershell", "Remove-Item -Recurse -Force 設計"], ["copilot", "unknown", "git push origin 設計 --force"],
+  ];
+  for (const [provider, shell, command] of denied) {
+    const same = invoke(root, provider, shellPayload(provider, shell, ascii(command), { cwd: root }));
+    assertDenied(same, `${provider} ${shell}: ${ascii(command)}`);
+    for (const env of [{}, LOOP]) {
+      const result = invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env);
+      assertDenied(result, `${provider} ${shell} ${JSON.stringify(env)}: ${command}`);
+      if (!Object.keys(env).length) assert.equal(reasonOf(result), reasonOf(same).replaceAll("abc", command.match(/[\u3041-\u3096\u30A1-\u30FA\u30FC\u4E00-\u9FFF]+/)[0]), command);
+    }
+  }
+  // 似た字・場所の決まらない語・展開は、今までどおり対話で ask・無人で deny（理由に「文字の揺れ」）。
+  const asked = [
+    ["claude", "bash", "rm ~設計/x"], ["claude", "bash", "rm 設計*"], ["claude", "bash", `rm ${u(0xFF0D, 0xFF52, 0xFF46)} 設計`], ["claude", "bash", `git push 設計 ${u(0xFF0D, 0xFF0D)}force`],
+    ["claude", "bash", "rm \"$設計\""], ["claude", "bash", "設計 rm"], ["claude", "bash", "rm a > 設計.md"], ["copilot", "powershell", `Remove-Item 設計${u(0x3000)}x.md`], ["copilot", "unknown", "rm 設計*"],
+  ];
+  for (const [provider, shell, command] of asked) {
+    const talk = invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }));
+    assertAsked(talk, `${provider} ${shell}: ${command}`);
+    assert.match(reasonOf(talk), /文字の揺れ/, command);
+    assertDenied(invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), LOOP), `${provider} ${shell} 無人: ${command}`);
+  }
+});
+
 test("裏のシェルの出力を読む・一覧する道具（read_powershell・list_powershell・read_bash・list_bash）は、判定で読む欄が無ければ、案件とハーネス本体・対話と無人のどれでも hook が止めない", async (t) => {
   const plain = await hookFixture(t);
   const product = await hookFixture(t, { product: true });
@@ -2303,5 +2351,324 @@ test("裏のシェルへ書き込む・止める道具（write_powershell・writ
     const daily = await policyDecision(product, { toolName: tool, toolArgs: { command: "git status" }, cwd: product }, { env: none });
     assert.deepEqual([daily.action, daily.command], ["none", "git status"], tool);
     assert.equal((await policyDecision(product, { toolName: tool, toolArgs: { command: "git push --force origin main" }, cwd: product }, { env: none })).action, "deny", tool);
+  }
+});
+
+// ---- 名前にハイフンのあるファイル 1 つの削除を、フォルダーごとの削除と読まない ----
+// 0.8.3 の予備の式は、旗の字（-…r…f・-…f…r・-r）を行のどこにあっても拾うので、order-form.md・design-brief.md のような名前の途中のハイフンにも当たっていた。
+// 直接書いた、シェルが語を作り替えない形の削除だけ、旗が語の頭にある時に限って拾う式を使う。包んだ形・作り替える字のある形は元の式のまま。
+// 危険なコマンドは判定に渡す文字列としてだけ扱う（実行しない）。
+import { LEGACY_RECURSIVE, LEGACY_RECURSIVE_DIRECT, commandViolation as recursiveJudge, inputReadsAsWritten, plainDirectDelete } from "../tools/lib/command-policy.mjs";
+import { policyJudgment as recursiveJudgment } from "../tools/lib/hook-policy.mjs";
+
+const RECURSIVE_REASON = /フォルダーごとの削除/;
+const sh = command => ["bash", command], ps = command => ["powershell", command];
+// 直す前に測った判定: 対話でも無人でも deny（理由はフォルダーごとの削除）。直した後も 1 つも変わらない事を固定する。
+// 「予備だけ」の行は、語に分けた判定では止まらず、予備の式だけが deny にしている形（予備の式を消すと対話で ask か none に下がる）。
+const RECURSIVE_DENIED = [
+  // 直接の形（旗の位置・束・長い旗）。
+  sh("rm -rf x"), sh("rm -fr x"), sh("rm -r docs"), sh("rm -Rf x"), sh("rm -r -f x"), sh("rm x -rf"), sh("rm --force --recursive x"), sh("rm --recursive x"), sh("rm -vrf x"), sh("rm -rfv x"), sh("rm -frv x"),
+  sh("rm design-brief.md -r"), sh("rm design-brief.md -R"), sh("rm design-brief.md -dr"), sh("rm x-rf y -rf"), sh("rm a.txt -- -rf"),
+  // 包んだ形。
+  sh("sh -c \"rm -rf x\""), sh("bash -lc 'rm -fr x'"), sh("ssh h \"rm -rf x\""), sh("docker exec c rm -rf /x"), sh("find . -name a | xargs rm -rf"), sh("ls | xargs -I{} rm -rf {}"),
+  sh("sudo rm -rf x"), sh("env rm -rf x"), sh("timeout 5 rm -rf x"), sh("nohup rm -rf x &"), sh("echo x && rm -rf y"), sh("a=1; rm -rf x"), sh("(rm -rf x)"), sh("{ rm -rf x; }"), sh("echo $(rm -rf x)"), sh("echo `rm -rf x`"),
+  sh("/bin/rm -rf x"), sh("command rm -rf x"), sh("\\rm -rf x"), sh("busybox rm -rf x"), sh("echo \"rm -rf x\" | sh"), sh("wsl rm -rf x"),
+  sh("bash <<EOF\nrm -rf x\nEOF"), sh("cat <<EOF | sh\nrm -rf x\nEOF"), sh("sh <<'EOF'\nrm x -fr\nEOF"),
+  // 引用符・\・行の継続・タブで旗を書いた形。
+  sh("rm \"-rf\" x"), sh("rm '-rf' x"), sh("rm \\-rf x"), sh("rm -r\"\"f x"), sh("rm -r\"f\" x"), sh("rm \"\"-rf x"), sh("rm ''-rf x"), sh("rm \\\n -rf x"), sh("rm x \\\n -rf"), sh("rm\t-rf\tx"), sh("rm x{,} -rf"),
+  sh("rm \"docs/design-brief.md\" \"-rf\""), sh("rm docs/design-brief.md \\-rf"), sh("rm docs/design-brief.md\t-rf"),
+  // 予備だけ: 変数・置換・波括弧の展開で旗を作る形。
+  sh("rm ${IFS}-rf x"), sh("rm $IFS-rf x"), sh("rm $X-rf y"), sh("rm $1-rf y"), sh("rm ${X}-rf y"), sh("rm $(echo)-rf y"), sh("rm `echo`-rf y"), sh("rm $@-rf y"), sh("rm {-rf,x}"), sh("rm {x,-rf}"),
+  sh("rm design-brief.md \"$@\""), sh("rm docs/design-brief.md *"), sh("rm x$'\\t'-rf"),
+  // 予備だけ: 文字列を別の解釈系が実行する形（中の \t・%s が空白になりうる形を含む）。
+  sh("eval \"rm -rf x\""), sh("python -c \"os.system('rm -rf x')\""), sh("node -e \"require('child_process').execSync('rm -rf x')\""),
+  sh("echo -e \"rm x\\t-rf\" | sh"), sh("echo -e \"rm x\\x20-rf\" | bash"), sh("printf 'rm x\\t-rf\\n' | sh"), sh("printf 'rm x%s-rf' ' ' | sh"), sh("python -c \"os.system('rm x\\t-rf')\""), sh("bash -c $'rm x\\t-rf'"), sh("env -S \"rm x\\t-rf\""),
+  // 削除の続きに本物の形がある。
+  sh("rm docs/design-brief.md; rm -rf x"), sh("rm docs/design-brief.md && rm -rf x"), sh("rm docs/design-brief.md\nrm -rf x"),
+  // cmd の形（rd x/s は、cmd がパスに続けて書いたスイッチも読むので予備だけが止める）。
+  sh("cmd /c rd /s /q x"), sh("cmd /c \"rmdir /s /q x\""), sh("cmd /c rd x /s"), sh("cmd /c rd x/s /q"), sh("cmd /c rmdir /S x"),
+  sh("powershell -Command \"Remove-Item x -Recurse -Force\""), sh("pwsh -c \"Remove-Item x -r\""), sh("pwsh -c \"rm -rf x\""),
+  // PowerShell。
+  ps("Remove-Item x -r"), ps("Remove-Item x -Recurse"), ps("Remove-Item -Recurse -Force x"), ps("Remove-Item x -Recurse:$true"), ps("Remove-Item x -Rec"), ps("ri x -r"), ps("ri -r x"), ps("ri x -Recurse"),
+  ps("rm x -r"), ps("rm -rf x"), ps("rm x -Recurse -Force"), ps("rd /s /q x"), ps("rmdir x /s"), ps("cmd /c rd /s /q x"), ps("del x -Recurse"), ps("Remove-Item \"x\" -r"), ps("Remove-Item 'x'-r"),
+  ps("& { Remove-Item x -Recurse }"), ps("Invoke-Command { Remove-Item x -Recurse }"), ps("Start-Process cmd -ArgumentList \"/c rd /s /q x\""), ps("bash -c \"rm -rf x\""), ps("wsl rm -rf x"),
+  ps("Remove-Item x `\n -Recurse"), ps("gci x | Remove-Item -Recurse"), ps("Remove-Item docs/x-r.md -Recurse"), ps("Remove-Item docs/x-r.md -r"), ps("rm docs/design-brief.md -Recurse"),
+  ps("rm \"x`t-rf\""), ps("rm \"x$(' ')-rf\""),
+];
+// 直す前に測った判定: 対話は ask・無人は deny（関門が読み切れない形として止める）。
+const RECURSIVE_ASKED = [sh("rm $FLAGS x"), sh("rm${IFS}-rf${IFS}x"), sh("X=\"rm -rf x\"; $X"), sh("echo \"rm xZ-rf\" | tr Z \" \" | sh"), ps("$f=\"-Recurse\"; Remove-Item x $f"), ps("Remove-Item docs/design-brief.md @opts")];
+// 直す前は deny のまま残す形（名前の途中のハイフンでも、前置き・包み・作り替える字があるので元の式で止める）。
+const HYPHEN_STILL_DENIED = [sh("sudo rm docs/design-brief.md"), sh("env rm docs/design-brief.md"), sh("FOO=1 rm docs/design-brief.md"), sh("sh -c \"rm docs/design-brief.md\""), sh("ssh h 'rm /var/log/app-draft.log'"),
+  sh("rm docs/design-brief.md 2>&1"), sh("rm docs/-rf"), sh("rm x\\ -rf"), sh("rm x,-rf"), sh("rm x=-rf"), sh("rm x.-rf")];
+// 止めすぎていた形: ファイル 1 つ（か数個）の削除。何も決めない。
+const HYPHEN_NAMES = ["docs/order-form.md", "docs/design-brief.md", "work/notes-draft.md", "apps/web/user-profile.tsx", "tmp/harness-edit-records-MRZgf0/a.txt"];
+const HYPHEN_ALLOWED = [
+  ...HYPHEN_NAMES.flatMap(name => [sh(`rm ${name}`), sh(`rm "${name}"`), sh(`rm '${name}'`), sh(`echo x && rm ${name}`), sh(`rm -f ${name}`), ps(`rm ${name}`), ps(`rm "${name}"`), ps(`Remove-Item ${name}`)]),
+  sh("rm docs/order-form.md docs/design-brief.md"), sh("rm docs/order-form.md docs/design-brief.md work/notes-draft.md"), sh("rm -f -- docs/order-form.md docs/design-brief.md"), ps("rm docs/order-form.md, docs/design-brief.md"),
+  sh("rm 'C:\\x\\harness-edit-records-MRZgf0\\a.txt'"), ps("rm docs\\design-brief.md"), sh("rm docs/design-brief.md 2>/dev/null"), sh("rm -- docs/design-brief.md"), sh("cd docs\nrm order-form.md\nls"), sh("git commit -m \"直した\" && rm docs/order-form.md"),
+  ps("Remove-Item docs/x-r.md"), ps("Remove-Item docs\\x-r.md"), ps("Remove-Item docs/design-r"), ps("Remove-Item docs/a-recurse.txt"), ps("Remove-Item -LiteralPath docs/x-r.md"),
+];
+const RECURSIVE_MODES = [["claude", {}], ["claude", LOOP], ["copilot", {}], ["copilot", LOOP]];
+const recursiveVerdicts = async (root, shell, command) => {
+  const row = [];
+  for (const [provider, env] of RECURSIVE_MODES) row.push(await recursiveJudgment(root, shellPayload(provider, shell, command, { cwd: root }), { env: { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "", ...env } }));
+  return row;
+};
+
+test("フォルダーごとの削除の本物の形は、直接・包み・展開・別の解釈系・cmd・PowerShell のどれも、対話でも無人でも今までと同じ判定（deny は deny、ask は ask）のまま", async (t) => {
+  for (const root of [await hookFixture(t), await hookFixture(t, { product: true })]) {
+    for (const [shell, command] of RECURSIVE_DENIED) {
+      for (const decision of await recursiveVerdicts(root, shell, command)) {
+        assert.equal(decision.action, "deny", `${shell}: ${short(command)}`);
+        assert.match(decision.reason, RECURSIVE_REASON, `${shell}: ${short(command)}`);
+      }
+    }
+    for (const [shell, command] of RECURSIVE_ASKED) {
+      assert.deepEqual((await recursiveVerdicts(root, shell, command)).map(decision => decision.action), ["ask", "deny", "ask", "deny"], `${shell}: ${short(command)}`);
+    }
+    for (const [shell, command] of HYPHEN_STILL_DENIED) {
+      for (const decision of await recursiveVerdicts(root, shell, command)) assert.equal(decision.action, "deny", `${shell}: ${short(command)}`);
+    }
+  }
+});
+
+test("名前にハイフンのあるファイルの削除（Bash・PowerShell、引用符、&& の後ろ、複数のファイル）は何も決めず、守る場所の削除は守る場所の理由で deny のまま", async (t) => {
+  const plain = await hookFixture(t), product = await hookFixture(t, { product: true });
+  for (const root of [plain, product]) {
+    for (const [shell, command] of HYPHEN_ALLOWED) {
+      for (const decision of await recursiveVerdicts(root, shell, command)) assert.deepEqual([decision.action, decision.reason], ["none", null], `${shell}: ${short(command)}`);
+    }
+  }
+  // 守る場所（案件の hook 本体）への削除は、名前にハイフンがあっても無くても、守る場所の理由で deny。
+  for (const [shell, command] of [sh("rm tools/agent-hook.mjs"), sh("rm tools/lib/command-policy.mjs"), sh("rm docs/design-brief.md tools/agent-hook.mjs"), ps("Remove-Item tools/agent-hook.mjs"), ps("rm tools/lib/command-policy.mjs")]) {
+    for (const decision of await recursiveVerdicts(product, shell, command)) {
+      assert.equal(decision.action, "deny", `${shell}: ${command}`);
+      assert.match(decision.reason, /シェルからも/, `${shell}: ${command}`);
+      assert.doesNotMatch(decision.reason, RECURSIVE_REASON, `${shell}: ${command}`);
+    }
+  }
+});
+
+test("実際の hook でも、名前にハイフンのあるファイルの削除は何も出さず、予備の式だけが止める本物の形は deny、守る場所の削除は守る場所の理由で deny（両 provider・対話と無人）", async (t) => {
+  const root = await hookFixture(t, { product: true });
+  for (const provider of ["claude", "copilot"]) {
+    for (const env of [{}, LOOP]) {
+      const label = command => `${provider} ${JSON.stringify(env)}: ${short(command)}`;
+      for (const [shell, command] of [sh("rm docs/order-form.md"), sh("rm \"docs/design-brief.md\""), sh("echo x && rm work/notes-draft.md"), sh("rm docs/order-form.md apps/web/user-profile.tsx"), ps("rm docs/design-brief.md"), ps("Remove-Item docs/x-r.md")]) {
+        assertNothing(invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env), provider, label(command));
+      }
+      for (const [shell, command] of [sh("rm $IFS-rf x"), sh("rm {x,-rf}"), sh("eval \"rm -rf x\""), sh("python -c \"os.system('rm -rf x')\""), sh("echo -e \"rm x\\t-rf\" | sh"), sh("cmd /c rd x/s /q"), ps("Remove-Item 'x'-r"), sh("rm -rf x")]) {
+        const denied = invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env);
+        assertDenied(denied, label(command));
+        assert.match(reasonOf(denied), RECURSIVE_REASON, label(command));
+      }
+      for (const [shell, command] of [sh("rm tools/agent-hook.mjs"), ps("Remove-Item tools/agent-hook.mjs")]) {
+        const denied = invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env);
+        assertDenied(denied, label(command));
+        assert.match(reasonOf(denied), /シェルからも/, label(command));
+      }
+    }
+  }
+});
+
+test("語の頭だけを見る式を使うのは、道具の入力にそのまま書いた、前置きも語を作り替える字も無い削除だけ。包みの式は 0.8.3 のまま", () => {
+  // 包みの式は 1 字も変えない。
+  assert.equal(String(LEGACY_RECURSIVE), String.raw`/(?:\brm\s+[^\n]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive)|\bRemove-Item\b[^\n]*-(?:Recurse|r)\b|\b(?:rmdir|rd)\s+[^\n]*\/s\b)/i`);
+  const rm = { program: "rm", nested: false };
+  assert.equal(plainDirectDelete("rm docs/design-brief.md", rm, 0, true), true);
+  assert.equal(plainDirectDelete("Remove-Item docs/x-r.md", { program: "remove-item", nested: false }, 0, true), true);
+  // 包みの中から取り出した文字列（depth が 0 でない）・depth を渡さない呼び方。
+  for (const depth of [1, 2, null, undefined]) assert.equal(plainDirectDelete("rm docs/design-brief.md", rm, depth, true), false, `depth ${depth}`);
+  // 削除のコマンドでない・前置きがある。
+  assert.equal(plainDirectDelete("rm docs/design-brief.md", { program: "sh", nested: false }, 0, true), false);
+  for (const text of ["sudo rm docs/design-brief.md", "FOO=1 rm docs/design-brief.md", "env rm docs/design-brief.md", "/bin/rm docs/design-brief.md", "\\rm docs/design-brief.md"]) assert.equal(plainDirectDelete(text, rm, 0, true), false, text);
+  // シェルが語を作り替える字と、語の頭のワイルドカード。
+  for (const mark of ["$", "`", "%", "^", "{", "}", "(", ")", "!", "<", "|", ";", "&", "@", "\n", "\r"]) assert.equal(plainDirectDelete(`rm design-brief.md x${mark}y`, rm, 0, true), false, JSON.stringify(mark));
+  for (const text of ["rm design-brief.md *", "rm design-brief.md ?x", "rm design-brief.md [a]", "rm design-brief.md \"*\"", "rm * design-brief.md", "rm design-brief.md \"\"*", "rm design-brief.md ''?rf", "rm design-brief.md -r*", "rm design-brief.md \"-r\"*", "rm design-brief.md -*", "rm design-brief.md '-'r?", "rm design-brief.md \"a\"*"]) assert.equal(plainDirectDelete(text, rm, 0, true), false, text);
+  assert.equal(plainDirectDelete("rm design-brief-*.md", rm, 0, true), true);
+  // 語の頭だけを見る式: 語の頭の旗は拾い、名前の途中のハイフンは拾わない。拾う物は必ず元の式も拾う。
+  const heads = ["rm -rf x", "rm x -fr", "rm x --recursive", "rm \"-rf\" x", "rm '-rf' x", "rm \\-rf x", "rm\t-rf", "rm x/-rf", "rm x.-rf", "rm x,-rf", "rm x=-rf", "rm x:-rf", "rm x--rf", "rm 設計 -rf",
+    "Remove-Item x -r", "Remove-Item x -Recurse", "Remove-Item 'x'-r", "rd /s x", "rmdir x /s", "rd x/s"];
+  for (const text of heads) assert.deepEqual([LEGACY_RECURSIVE.test(text), LEGACY_RECURSIVE_DIRECT.test(text)], [true, true], text);
+  for (const text of ["rm docs/order-form.md", "rm design-brief.md", "rm notes-draft.md", "rm user-profile.tsx", "rm harness-edit-records-MRZgf0", "rm a_b-rf", "rm 設計-draft.md", "rm x9-rf", "rm a--recursive",
+    "Remove-Item docs/x-r.md", "Remove-Item a-recurse.txt"]) assert.deepEqual([LEGACY_RECURSIVE.test(text), LEGACY_RECURSIVE_DIRECT.test(text)], [true, false], text);
+});
+
+test("フォルダーごとの削除の予備の式は、空白 5,000 字・ハイフン 5,000 字などの長い入力でも 100 ms 未満で終わる", (t) => {
+  const cpu = () => { const used = process.cpuUsage(); return (used.user + used.system) / 1000; };
+  const timeOf = run => { let best = Infinity; for (let round = 0; round < 3; round += 1) { const started = cpu(); run(); best = Math.min(best, cpu() - started); } return best; };
+  const inputs = [["空白 5,000 字", `rm ${" ".repeat(5000)}x`], ["ハイフン 5,000 字", `rm ${"-".repeat(5000)}`], ["a- の 2,500 回", `rm ${"a-".repeat(2500)}`], ["タブ 5,000 字", `rm\t${"\t".repeat(5000)}`],
+    ["- の後ろに r が 5,000 字", `rm -${"r".repeat(5000)}`], ["rm の 1,700 回", "rm ".repeat(1700)], ["Remove-Item と x-r の 1,700 回", `Remove-Item ${"x-r".repeat(1700)}`], ["名前の 300 個", `rm ${"order-form-brief ".repeat(300)}`], [", と改行の 2,000 回", `rm ${"a,\n".repeat(2000)}`], [", の後ろの # だけの行の 9,950 行", `rm a,\n${"#\n".repeat(9950)}`],
+    ...[["空の引用と [", "\"\"["], ["空の引用 ' と [", "''["], ["引用と [", "\"a\"["], ["引用と逃がし", "\"`"], ["引用符", "\""], ["引用符 '", "'"], ["引用と .x", "\"a\".x"], [".x", ".x"], ["]-", "]-"], [", と #", ",#"], ["-r", "-r"], ["- と *", "-*"]].map(([name, unit]) => [`${name} の 19,900 字`, `rm ${unit.repeat(Math.floor(19900 / unit.length))}`])];
+  for (const [name, text] of inputs) {
+    for (const [label, run] of [["元の式", () => LEGACY_RECURSIVE.test(text)], ["語の頭の式", () => LEGACY_RECURSIVE_DIRECT.test(text)], ["判定（bash）", () => recursiveJudge(text, { shell: "bash", gateSilent: true })], ["判定（powershell）", () => recursiveJudge(text, { shell: "powershell", gateSilent: true })]]) {
+      const elapsed = timeOf(run);
+      t.diagnostic(`${name} ${label}: ${elapsed.toFixed(1)} ms`);
+      assert.ok(elapsed < 100, `${name} ${label}: ${elapsed.toFixed(1)} ms`);
+    }
+  }
+});
+
+// かっこ・波括弧・置換・ヒアドキュメントの中の削除は、分解が nested の印を付ける。ヒアドキュメントの中身は、受け取る側（tr・printf・sed など）が
+// 字を空白に変えてからシェルへ渡せるので、名前の途中に見えるハイフンでも旗になりうる。語の頭の式は使わず、元の式で止める。
+const NESTED_DENIED = [
+  sh("tr Z ' ' <<EOF | sh\nrm xZ-rf\nEOF"), sh("sed 's/Z/ /' <<EOF | sh\nrm xZ-rf\nEOF"), sh("cat <<EOF | perl -pe \"s/Z/ /\" | sh\nrm xZ-rf\nEOF"), sh("cat <<EOF | xargs -0 printf | sh\nrm x\\t-rf\nEOF"),
+  sh("xargs -0 printf <<EOF | sh\nrm x\\t-rf\nEOF"), sh("sh <<EOF\nrm xZ-rf\nEOF"), sh("cat <<EOF | sh\nrm x-rf\nEOF"), sh("awk '{print}' <<EOF | sh\nrm x-rf\nEOF"),
+  sh("(rm docs/design-brief.md)"), sh("{ rm docs/design-brief.md; }"), sh("echo $(rm docs/design-brief.md)"), sh("echo `rm docs/design-brief.md`"),
+  ps("& { rm docs/design-brief.md }"), ps("if ($true) { rm docs/design-brief.md }"), ps("& { rm docs/a.md -Force }"), ps("@'\nrm xZ-rf\n'@ -replace 'Z',' ' | iex"),
+  // 終わりの印の書き方を変えたヒアドキュメント（分解が印と認めない形）。本文の行は、直接書いた区切りではない。
+  ...["<<\\EOF", "<<'E OF'", "<<\"E OF\"", "<<-\\EOF", "<<\\E\\O\\F", "<<''EOF", "<<'E\\OF'", "<<1", "<<!", "<<~", "<<*", "<<{EOF}", "<<あ", "<<$'EOF'"].flatMap(mark => [
+    sh(`tr Z ' ' ${mark} | sh\nrm xZ-rf\n${mark.replace(/^<<-?/, "").replace(/[\\'"$]/g, "")}`), sh(`tr Z ' ' ${mark} >s.sh\nrm xZ-rf\n${mark.replace(/^<<-?/, "").replace(/[\\'"$]/g, "")}\n./s.sh`)]),
+  // 終わりの印に見える行を先に置いた形。
+  ...[" EOF", "EOF ", "EOF\r"].map(line => sh(`tr Z ' ' <<EOF | sh\n${line}\nrm xZ-rf\nEOF`)),
+  // 引用の終わりを取り違える形（文字列の中の行・区切りが、直接書いた物に見える）。
+  sh("echo a\\ #'\nrm xZ-rf\n' | tr Z ' ' | sh"),
+];
+test("ヒアドキュメント・かっこ・波括弧・置換の中の削除は、名前の途中のハイフンでも今までどおり deny（受け取る側が字を空白に変えてシェルへ渡す形を通さない）", async (t) => {
+  for (const root of [await hookFixture(t), await hookFixture(t, { product: true })]) {
+    for (const [shell, command] of NESTED_DENIED) {
+      for (const decision of await recursiveVerdicts(root, shell, command)) {
+        assert.equal(decision.action, "deny", `${shell}: ${short(command)}`);
+        assert.match(decision.reason, RECURSIVE_REASON, `${shell}: ${short(command)}`);
+      }
+    }
+  }
+  const rm = { program: "rm", nested: false };
+  assert.equal(plainDirectDelete("rm docs/design-brief.md", rm, 0, true), true);
+  assert.equal(plainDirectDelete("rm docs/design-brief.md", { program: "rm", nested: true }, 0, true), false);
+  assert.equal(plainDirectDelete("rm docs/design-brief.md", { program: "rm" }, 0, true), false, "nested の欄が無い時は元の式");
+  for (const value of [false, undefined, null, 1]) assert.equal(plainDirectDelete("rm docs/design-brief.md", rm, 0, value), false, "入力の全体が書いたとおりに読めると言えない時は元の式");
+});
+test("入力の全体が、どのシェルでも同じに読める字と閉じた引用だけの時に限って、書いたとおりに読めると言う。並べていない書き方は 1 つでも言わない", () => {
+  const rm = "rm docs/order-form.md";
+  for (const text of [rm, `echo "a b" && ${rm}`, "rm 'C:\\x\\a-rf.txt'", `cd docs\n${rm}\nls`, "rm \"docs\\order-form.md\" -Force", `cd docs\r\n${rm}`, "del docs\\order-form.md", `git commit -m "直した（#12）、it's done." && ${rm}`, `git commit -m "a"\n${rm}`,
+    "rm docs/設計-draft.md", "rm design-brief-*.md", `${rm} 2>/dev/null`]) assert.equal(inputReadsAsWritten(text, "bash"), true, JSON.stringify(text));
+  // cmd では ; は区切りでない（rm x-rf ; echo -r の -r は rm の旗になる）。
+  for (const shell of ["bash", "powershell"]) assert.equal(inputReadsAsWritten(`${rm}; echo a`, shell), true, shell);
+  // PowerShell は行末の , で次の行へ続ける。
+  for (const gap of [",\n", ", \r\n", ",\t\n"]) { assert.equal(inputReadsAsWritten(`${rm}${gap}docs -r`, "powershell"), false, JSON.stringify(gap)); assert.equal(inputReadsAsWritten(`${rm}${gap}docs -r`, "bash"), true, JSON.stringify(gap)); }
+  for (const shell of ["cmd", "unknown", undefined]) { assert.equal(inputReadsAsWritten(`${rm}; echo a`, shell), false, String(shell)); assert.equal(inputReadsAsWritten(`${rm} && echo "a;b"`, shell), true, String(shell)); }
+  // 引用の外の、並べていない字（どれも 1 字で外れる）。
+  for (const mark of ["$", "`", "%", "^", "!", "#", "<", "(", ")", "{", "}", "[", "]", "@", "'", "\"", "\u0000", "\u000B", "\f", "\r", "\u0085", "\u00A0", "\u2003", "\u2028", "\u3000", "\u200B", "\uFEFF", "\u2013", "\u2014", "\u2212", "\uFF0D", "\u2018", "\u201D", "\u3099", "\uE000", "\u{1F600}"]) {
+    assert.equal(inputReadsAsWritten(`echo a${mark}b; ${rm}`, "bash"), false, JSON.stringify(mark));
+  }
+  // 引用の中の、対応や展開を変える字と、行をまたぐ引用。
+  for (const body of ["$x", "`x`", "%x%", "!x", "a\nb", "a\u0085b", "a\u2028b", "a\u201Cb", "a\u2019b", "a\\", "a\\\\b"]) for (const quote of ["\"", "'"]) assert.equal(inputReadsAsWritten(`echo ${quote}${body}${quote}; ${rm}`, "bash"), false, JSON.stringify(quote + body + quote));
+  // cmd は ' を引用と読まない: '…' の中の区切りの字と二重引用符。
+  for (const body of ["a & b", "a | b", "a > b", "a; b", "a < b", "a ^ b", " \" "]) assert.equal(inputReadsAsWritten(`echo '${body}' & ${rm} & echo '${body}'`, "bash"), false, body);
+  // \ は、後ろが文字・数字・_ . - の時だけ。
+  for (const text of ["echo a\\ b", "echo a\\; ", "echo a\\\\ ", "echo a\\\n b", "echo a\\\"b\" ", "echo a\\' "]) assert.equal(inputReadsAsWritten(`${text}; ${rm}`, "bash"), false, JSON.stringify(text));
+  for (const text of [`cat <<EOF\nx\nEOF\n${rm}`, `echo "$(echo "a")"; ${rm}`, `<# a #> ${rm}`, `git --% log; ${rm}`, `rem a & ${rm} (x)`]) assert.equal(inputReadsAsWritten(text, "bash"), false, JSON.stringify(text));
+});
+test("関門が承認を求める入力では、名前の途中のハイフンでも元の式で deny のまま（deny だった形が承認に下がる事は無い）。gateSilent を渡さない呼び方も元の式", async (t) => {
+  assert.match(recursiveJudge("rm docs/order-form.md", { shell: "bash" }), RECURSIVE_REASON);
+  for (const value of [undefined, null, 1, "true"]) assert.match(recursiveJudge("rm docs/order-form.md", { shell: "bash", gateSilent: value }), RECURSIVE_REASON, String(value));
+  assert.equal(recursiveJudge("rm docs/order-form.md", { shell: "bash", gateSilent: true }), null);
+  const forms = [
+    sh("rm x-rf &"), sh("echo a & rm x-rf"), sh("rm() { IFS=Z; command rm $*; }; rm xZ-rf"), sh("alias rm=f; rm xZ-rf"), sh("rm xZ-rf #a"), sh("enable -n rm; rm xZ-rf"), sh("hash -p /tmp/f rm; rm xZ-rf"), sh("PATH=/tmp/x; rm xZ-rf"),
+    ps("& rm x-rf"), ps("Set-Alias rm f; rm docsZ-rf"), ps("function rm { }\nrm x-rf"), ps("cmd --% /c echo x; rm yZ-rf | tr Z ' ' | sh"), ps("git --% log; rm yZ-rf"), ps("echo --% x; rm yZ-rf | sh"),
+    ps("rm docs\u0085-Recurse -Force"), ps("rm -Force docs\u0085-r"), ps("rm docs\u0085-r -Force -ErrorAction Stop"), ps("rm docs -Force \u2013Recurse"),
+    ["cmd", "echo ' \" ' & rm xZ-rf & echo ' \" ' | tr Z \" \" | sh"], ["cmd", "echo ' \" ' & rm xZ-rf & echo ' \" ' > s.sh"], ["cmd", "rem a & rm x-rf"], ["unknown", "echo ' \" ' & rm xZ-rf & echo ' \" ' > s.sh"],
+  ];
+  for (const root of [await hookFixture(t), await hookFixture(t, { product: true })]) {
+    for (const [shell, command] of forms) {
+      for (const [provider, env] of RECURSIVE_MODES) {
+        if (provider === "claude" && (shell === "cmd" || shell === "unknown")) continue;
+        const decision = await recursiveJudgment(root, shellPayload(provider, shell, command, { cwd: root }), { env: { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "", ...env } });
+        assert.equal(decision.action, "deny", `${provider} ${shell}: ${JSON.stringify(command)}`);
+      }
+    }
+  }
+});
+
+// ---- PowerShell の rm x -Force を Remove-Item x -Force と同じ判定にそろえる ----
+// 予備の式は -Force の -For を旗の字（f と r）として拾っていた。PowerShell の rm は Remove-Item の別名で、-Force は再帰の旗ではない。
+// 引数の並び。rm と Remove-Item の両方に同じ並びを付けて比べる。
+const FORCE_ARGUMENTS = [
+  "docs/a.md -Force", "-Force docs/a.md", "docs/a.md docs/b.md -Force", "docs/a.md, docs/b.md -Force", "docs/design-brief.md -Force", "docs/a.md -FORCE", "docs/a.md -force", "docs/a.md -Force -Force",
+  "-LiteralPath docs/a.md -Force", "-Path docs/a.md -Force", "docs/a.md -Force -ErrorAction SilentlyContinue", "docs/a.md -Force -WhatIf",
+  // 守る場所。
+  "tools/agent-hook.mjs -Force", "tools/lib/command-policy.mjs -Force", ".claude/settings.json -Force", "docs/a.md tools/agent-hook.mjs -Force",
+  // ワイルドカード・変数。
+  "*.md -Force", "docs/* -Force", "* -Force", "docs/a-*.md -Force", "$x -Force", "$env:TEMP/a.md -Force", "docs/a.md -Force -Confirm:$false",
+  // .. ・絶対パス・ドライブの直下・ホーム・フォルダー。
+  ".. -Force", "../x.md -Force", "..\\..\\x.md -Force", "C:/Windows/a.txt -Force", "C:\\ -Force", "C:\\x.txt -Force", "/ -Force", "~ -Force", "~/a.md -Force", "docs -Force", ". -Force",
+  // -Force でない語。
+  "docs/a.md -For", "docs/a.md -Forc", "docs/a.md -Force:$true", "docs/a.md -Force:1", "docs/a.md \"-Force\"", "docs/a.md '-Force'", "docs/a.md -Forcer", "docs/a.md -Force-r", "docs -rForce", "docs -Force-Recurse",
+  // 再帰の旗と一緒。
+  "docs -r -Force", "docs -Force -Recurse", "docs -Force -rec", "-Force -r docs", "docs -Force:$true -r", "docs -Force -R", "docs -Force -rf", "docs -Force -fr", "docs -Force --recursive", "docs -Force\t-r",
+  "docs -Force -Recurse:$true", "docs -Force \"-r\"", "docs -Force,-Recurse", "docs -Force -re",
+  ...["-Recurse:1", "-r:1", "-rec:1", "-Recurse: 1", "-Recurse:01", "-Recurse:1.0", "-Recurse:-1", "-Recurse:x", "-Recurse:0", "-Recurse:$false", "\u2013Recurse", "\u2014r", "\u2015Recurse", "\u2212r", "\uFF0Dr"].flatMap(flag => [`docs -Force ${flag}`, `docs ${flag} -Force`, `${flag} docs -Force`]),
+  "docs -Force -Verbose", "docs -Force -Depth 1", "docs -Force -Exclude a", "docs -Force --% -r", "docs -Force > a.log -r",
+];
+// 値つきの再帰の旗と、PowerShell がハイフンとして読む長いダッシュの旗。-Force が偶然に止めていた形で、-Force を数えなくしても止める。
+const VALUED_RECURSE = ["-Recurse:1", "-r:1", "-rec:1", "-Recurse: 1", "-Recurse:01", "-Recurse:1.0", "-Recurse:-1", "-Recurse:x", "-Recurse:true"];
+const STRICTNESS = { none: 0, ask: 1, deny: 2 };
+test("PowerShell の rm x -Force は Remove-Item x -Force と同じ判定になり、同じ引数の並びで Remove-Item より緩くならない。略した形・値つき・引用つき・別の語・再帰の旗つきは deny のまま", async (t) => {
+  const plain = await hookFixture(t), product = await hookFixture(t, { product: true });
+  for (const root of [plain, product]) {
+    // 通るようになる形。
+    for (const args of ["docs/a.md -Force", "-Force docs/a.md", "docs/a.md docs/b.md -Force", "docs/a.md, docs/b.md -Force", "docs/design-brief.md -Force", "docs/a.md -FORCE", "docs/a.md -force", "-LiteralPath docs/a.md -Force", "\"docs/a b.md\" -Force", "docs/a.md -Force -ErrorAction SilentlyContinue"]) {
+      for (const command of [`rm ${args}`, `echo x; rm ${args}`]) {
+        for (const decision of await recursiveVerdicts(root, "powershell", command)) assert.deepEqual([decision.action, decision.reason], ["none", null], command);
+      }
+    }
+    // deny のまま: 略した形・値つき・引用つき・別の語・再帰の旗つき。
+    for (const args of ["docs/a.md -For", "docs/a.md -Forc", "docs/a.md -Force:$true", "docs/a.md -Force:1", "docs/a.md \"-Force\"", "docs/a.md '-Force'", "docs/a.md -Forcer", "docs/a.md -Force-r", "docs -rForce", "docs -Force-Recurse",
+      "docs -r -Force", "docs -Force -Recurse", "docs -Force -rec", "-Force -r docs", "docs -Force:$true -r", "docs -Force -R", "docs -Force -rf", "docs -Force -fr", "docs -Force --recursive", "docs -Force\t-r",
+      "docs -Force -Recurse:$true", "docs -Force \"-r\"", "docs -Force,-Recurse", "docs -Force -re",
+      ...[...VALUED_RECURSE, "\u2013Recurse", "\u2014r", "\u2015Recurse"].flatMap(flag => [`docs -Force ${flag}`, `docs ${flag} -Force`]),
+      // -Force が無くても、値つきの再帰の旗は止める。
+      ...VALUED_RECURSE.map(flag => `docs ${flag}`)]) {
+      for (const decision of await recursiveVerdicts(root, "powershell", `rm ${args}`)) {
+        assert.equal(decision.action, "deny", `rm ${args}`);
+        assert.match(decision.reason, RECURSIVE_REASON, `rm ${args}`);
+      }
+    }
+    // deny: PowerShell が続けて書いた字を別の語に分ける形（閉じた引用・向け先の直後のハイフンと、旗の名前の後ろの . と [）。
+    for (const args of ["\"docs\"-Recurse", "'docs'-r", "docs \"a b\"-rec:1", "\"a b-rf\"-Recurse:12", "\"a\"\"b\"-r", "'a''b'-r", "'docs'.x-Recurse", "a,\"b\"-r", "docs 2>&1-Recurse", "\"docs\"\u2013r", "docs -Recurse.x", "docs -r[0]", "docs -r.md", "\"docs\"-Re.x", "a .\"docs\"-Recurse", ".'docs'-r", "docs .\"\"-Recurse", ".\"docs\".x-r", "\"docs\"::a-r", "docs ]-Recurse", "docs 2>]-r"]) for (const name of ["rm", "del", "ri", "Remove-Item"]) for (const decision of await recursiveVerdicts(root, "powershell", `${name} ${args}`)) assert.equal(decision.action, "deny", `${name} ${args}`);
+    for (const args of ["\"docs/a-r.md\"", "'my-r file.md'", "\"docs\"-report", "docs/a-r.md", "x.-r-y"]) for (const decision of await recursiveVerdicts(root, "powershell", `rm ${args}`)) assert.equal(decision.action, "none", `rm ${args}`);
+    // deny: 行末の , で次の行へ続けた再帰の旗と、長い旗の略（名前にハイフンが無くても）。
+    for (const name of ["order-form.md", "a.md"]) {
+      for (const tail of [",\ndocs -Recurse", ",\r\ndocs -r", ", \n\n  docs -Force -Recurse", ", # x\ndocs -Recurse", ",\nb.md,\ndocs -rec:1", ",\n# x\n  # y\n\ndocs -Recurse", ",\rdocs -Recurse"]) for (const decision of await recursiveVerdicts(root, "powershell", `rm ${name}${tail}`)) assert.equal(decision.action, "deny", `rm ${name}${tail}`);
+      for (const flag of ["--r", "--rec", "--recurs", "--recursive"]) for (const command of [`rm ${name} ${flag} docs`, `rm ${flag} ${name}`]) for (const decision of await recursiveVerdicts(root, "bash", command)) assert.equal(decision.action, "deny", command);
+    }
+    for (const command of ["rm docs/a.md,\ndocs/b.md", "echo a,\nb"]) for (const decision of await recursiveVerdicts(root, "powershell", command)) assert.equal(decision.action, "none", command);
+    // 偽と分かる値は再帰でない（コロンの後ろの空白も）。
+    for (const args of ["docs/a.md -Recurse:$false", "docs/a.md -Recurse: $false", "docs/a.md -Recurse:0", "docs/a.md -Recurse: 0"]) for (const decision of await recursiveVerdicts(root, "powershell", `rm ${args}`)) assert.equal(decision.action, "none", `rm ${args}`);
+    // deny のまま: Bash・cmd・シェルの種類が決まらない入力と、包みの中・前置きつき。
+    for (const [provider, shell] of [["claude", "bash"], ["copilot", "bash"], ["copilot", "cmd"], ["copilot", "unknown"]]) {
+      for (const env of [{}, LOOP]) {
+        for (const command of ["rm docs/a.md -Force", "rm x -Force", "rm -Force docs/a.md"]) {
+          const decision = await recursiveJudgment(root, shellPayload(provider, shell, command, { cwd: root }), { env: { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "", ...env } });
+          assert.equal(decision.action, "deny", `${provider} ${shell}: ${command}`);
+        }
+      }
+    }
+    for (const [shell, command] of [ps("pwsh -c \"rm docs/a.md -Force\""), sh("pwsh -c \"rm docs/a.md -Force\""), ps("& { rm docs/a.md -Force }"), ps("sudo rm docs/a.md -Force"), sh("echo \"rm docs/a.md -Force\" | pwsh -c -")]) {
+      for (const decision of await recursiveVerdicts(root, shell, command)) assert.equal(decision.action, "deny", `${shell}: ${command}`);
+    }
+    // 同じ引数の並びで、rm は Remove-Item より緩くならない（厳しい方に違うのはよい）。-Force だけの違いの無い並びでは同じ判定。
+    for (const args of FORCE_ARGUMENTS) {
+      const alias = await recursiveVerdicts(root, "powershell", `rm ${args}`), cmdlet = await recursiveVerdicts(root, "powershell", `Remove-Item ${args}`);
+      for (const [index, decision] of alias.entries()) {
+        assert.ok(STRICTNESS[decision.action] >= STRICTNESS[cmdlet[index].action], `rm ${args}: ${decision.action} が Remove-Item の ${cmdlet[index].action} より緩い`);
+      }
+    }
+  }
+  // 守る場所は、守る場所の理由で deny。
+  for (const args of ["tools/agent-hook.mjs -Force", "tools/lib/command-policy.mjs -Force", "docs/a.md tools/agent-hook.mjs -Force"]) {
+    for (const decision of await recursiveVerdicts(product, "powershell", `rm ${args}`)) {
+      assert.equal(decision.action, "deny", args);
+      assert.match(decision.reason, /シェルからも/, args);
+    }
+  }
+  // 実際の hook（両 provider・対話と無人）。
+  for (const provider of ["claude", "copilot"]) {
+    for (const env of [{}, LOOP]) {
+      assertNothing(invoke(product, provider, shellPayload(provider, "powershell", "rm docs/a.md -Force", { cwd: product }), env), provider, `${provider}: PowerShell`);
+      assertDenied(invoke(product, provider, shellPayload(provider, "powershell", "rm docs -Force -Recurse", { cwd: product }), env), `${provider}: 再帰つき`);
+      assertDenied(invoke(product, provider, shellPayload(provider, "bash", "rm docs/a.md -Force", { cwd: product }), env), `${provider}: bash`);
+    }
   }
 });

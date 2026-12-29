@@ -2432,7 +2432,8 @@ const replaceIn = async (root, path, from, to) => {
   await writeFile(file, text.replace(from, () => to));
 };
 // 目標（G-01）と、要求に結ばない全体の決まり（BR-09）を持つ組で、まとまり「在庫」を本当に承認し、作業記録を完了にする。
-async function approvedWithProductRows(t) {
+// before を渡すと、承認の前（表示を作り直す前）に正本を直せる。
+async function approvedWithProductRows(t, { before = null } = {}) {
   humanEnvironment(t);
   const { root, stock } = await twoUnits(t);
   await writeFunctions(root);
@@ -2440,6 +2441,7 @@ async function approvedWithProductRows(t) {
   // 雛形を埋める補助が置いた目標の行（G-01）を、この試験の目標の行に替える。
   await replaceIn(root, PRODUCT, '| 目標 | ID | 測り方 | 出どころ | 状態 |\n|---|---|---|---|---|\n| 依頼の業務を画面で行えるようにする | G-01 | 依頼した人が画面で確かめる | 依頼 | 合意 |\n', `| 目標 | ID | 測り方 | 出どころ | 状態 |\n|---|---|---|---|---|\n${GOAL_ROW}\n`);
   await replaceIn(root, OVERALL, '| 決まり | ID | 要求 | 出どころ | 状態 | 未決 |\n|---|---|---|---|---|---|\n', `| 決まり | ID | 要求 | 出どころ | 状態 | 未決 |\n|---|---|---|---|---|---|\n${RULE_ROW}\n`);
+  if (before) await before(root);
   await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
   await approve(root, stock);
   const session = stock.sessionId;
@@ -2619,7 +2621,9 @@ test('製品全体の行（範囲の確かめ）: 要確認の案内は製品全
   await writeScopeChange(root, '0001-権限の扱い', 'NF-07');
   const firstPage = await showScopePage(root, session);
   assert.deepEqual(firstPage.page.items.map(item => item.id), [scopeItemId('NF-07')]);
-  assert.match(firstPage.page.items[0].label, /^製品全体の決まりの行 NF-07（変わった）を確かめた$/);
+  assert.equal(firstPage.page.items[0].label, '「権限」（NF-07）が変わった。中身を確かめた', '題は、行の名前（観点）と番号と変わり方');
+  // 事実の順: 前の中身（前 → 今）、今の行、その後に変わり方・どの行か・行の鍵・まとまり・下流・変更の記録。
+  assert.deepEqual(firstPage.page.items[0].facts.map(fact => fact.split(/[:：（ ]/)[0]), ['前', '今の行', '変わり方', 'どの行か', '行の鍵', 'まとまり', '下流の要確認', '変更の記録']);
   const facts = firstPage.page.items[0].facts.join('\n');
   for (const pattern of [/行の鍵: NF-07/, /変わり方: 変わった/, /今の行: 02-全体に関わること\.md \/ 非機能: 観点=権限、値=全社員が全部の売上を見られる/, /どの行か: 製品全体の決まり/, /変更の記録 変更\/0001-権限の扱い\.md: 題/]) assert.match(facts, pattern);
   await confirmScope(root, session, { page: firstPage.page, quote: '権限の値を確かめました。承認します。' });
@@ -2669,8 +2673,8 @@ test('製品全体の行（範囲の確かめ）: 要確認の案内は製品全
   const secondName = (await confirmations(root, session)).find(name => name !== firstName);
   const secondStored = await readJson(join(root, 'work/approvals', session, secondName));
   assert.deepEqual(validateSchema(schema, secondStored), []);
-  assert.match(byId[scopeItemId(ADDED_SCOPE_KEY)], /変わり方: 「範囲」の表に承認の後に足された行\nどの行か: 製品全体の決まりの「範囲」の表に、承認の後に足された行[^\n]*確かめると、この行を今の中身で固定する\n今の行: 00-目的と範囲\.md \/ 範囲: 範囲=在庫を見る、作る・作らない=作る/);
-  assert.match(byId[scopeItemId(NEW_PURPOSE_KEY)], /変わり方: 「背景と目的」の表に承認の後に足された行\n[^\n]*\n今の行: 00-目的と範囲\.md \/ 背景と目的: 文=在庫の管理を作る。/);
+  assert.match(byId[scopeItemId(ADDED_SCOPE_KEY)], /^今の行: 00-目的と範囲\.md \/ 範囲: 範囲=在庫を見る、作る・作らない=作る\n変わり方: 「範囲」の表に承認の後に足された行\nどの行か: 製品全体の決まりの「範囲」の表に、承認の後に足された行[^\n]*確かめると、この行を今の中身で固定する\n行の鍵: /);
+  assert.match(byId[scopeItemId(NEW_PURPOSE_KEY)], /^今の行: 00-目的と範囲\.md \/ 背景と目的: 文=在庫の管理を作る。\n変わり方: 「背景と目的」の表に承認の後に足された行\nどの行か: [^\n]*\n行の鍵: /);
   assert.deepEqual(secondStored.scopeDiff.map(item => [item.key, item.change]).sort(), [[SCOPE_KEY, 'changed'], [proseKey(PURPOSE), 'removed'], [ADDED_SCOPE_KEY, 'added'], [NEW_PURPOSE_KEY, 'added']].sort());
   assert.deepEqual(secondStored.confirmedKeys, [SCOPE_KEY, proseKey(PURPOSE), ADDED_SCOPE_KEY, NEW_PURPOSE_KEY, 'NF-07'].sort());
   assert.ok(!Object.hasOwn(secondStored.requirementScopes[0].productRows, proseKey(PURPOSE)), '消えた行は固定から外れる');
@@ -2710,8 +2714,8 @@ test('製品全体の行（頁に出した足された行の固定）: 範囲の
   const first = await confirmProductScope(root, session, '範囲の行の入れ替わりを確かめました。承認します。');
   assert.deepEqual(first.page.items.map(item => item.id).sort(), [SCOPE_KEY, RENAMED_KEY].map(scopeItemId).sort(), '頁は、消えた行と、同じ表に足された行（ほかの表に足された行は出さない）');
   const replacement = first.page.items.find(item => item.id === scopeItemId(RENAMED_KEY));
-  assert.match(replacement.label, /^製品全体の決まりの行 00-目的と範囲\.md#範囲#依頼の中身（見直し）（「範囲」の表に承認の後に足された行）を確かめた$/);
-  assert.match(replacement.facts.join('\n'), /どの行か: 製品全体の決まりの「範囲」の表に、承認の後に足された行（承認の時には無かった）。同じ表の行が変わったか消えたので、代わりに入った行でないかを見る。確かめると、この行を今の中身で固定する\n今の行: 00-目的と範囲\.md \/ 範囲: 範囲=依頼の中身（見直し）、作る・作らない=作らない/);
+  assert.equal(replacement.label, '「依頼の中身（見直し）」は、「範囲」の表に承認の後に足された行。中身を確かめた');
+  assert.match(replacement.facts.join('\n'), /^今の行: 00-目的と範囲\.md \/ 範囲: 範囲=依頼の中身（見直し）、作る・作らない=作らない\n変わり方: [^\n]*\nどの行か: 製品全体の決まりの「範囲」の表に、承認の後に足された行（承認の時には無かった）。同じ表の行が変わったか消えたので、代わりに入った行でないかを見る。確かめると、この行を今の中身で固定する\n行の鍵: 00-目的と範囲\.md#範囲#依頼の中身（見直し）\n/);
   assert.deepEqual(validateSchema(schema, first.stored), []);
   assert.deepEqual(first.stored.scopeDiff.map(item => [item.key, item.change]).sort(), [[SCOPE_KEY, 'removed'], [RENAMED_KEY, 'added']].sort());
   const fixedRows = first.stored.requirementScopes[0].productRows;
@@ -2770,7 +2774,7 @@ test('製品全体の行（重い観点の追加）: 権限の非機能の行を
   await writeScopeChange(root, '0001-権限の行を足す', 'NF-77');
   const first = await confirmProductScope(root, session, '足された権限の行を確かめました。承認します。');
   assert.deepEqual(first.page.items.map(item => item.id), [scopeItemId('NF-77')]);
-  assert.match(first.page.items[0].label, /^製品全体の決まりの行 NF-77（承認の後に足された重い観点の行）を確かめた$/);
+  assert.equal(first.page.items[0].label, '「権限」（NF-77）は、承認の後に足された重い観点の行。中身を確かめた');
   const facts = first.page.items[0].facts.join('\n');
   assert.match(facts, /どの行か: 製品全体の決まりの非機能の表に、承認の後に足された重い観点の行（承認の時には無かった）。同じ観点の承認済みの行: NF-07。承認済みの値を打ち消していないかを見る。/);
   assert.match(facts, /今の行: 02-全体に関わること\.md \/ 非機能: 観点=権限、値=全社員が全部の売上を見られる（NF-07 に代える）/);
@@ -2858,8 +2862,8 @@ test('製品全体の行（番号の形でない行）: 非機能の表に ID �
   // 確かめると固定され、current に戻る。
   const first = await confirmProductScope(root, session, '番号の無い権限の行を確かめました。承認します。');
   assert.deepEqual(first.page.items.map(item => item.id), [scopeItemId(HEAVY_KEY)]);
-  assert.match(first.page.items[0].label, /^製品全体の決まりの行 02-全体に関わること\.md#非機能#権限（承認の後に足された重い観点の行）を確かめた$/);
-  assert.match(first.page.items[0].facts.join('\n'), /同じ観点の承認済みの行: NF-07。[^\n]*\n今の行: 02-全体に関わること\.md \/ 非機能: 観点=権限、値=全社員が全部見られる/);
+  assert.equal(first.page.items[0].label, '「権限」は、承認の後に足された重い観点の行。中身を確かめた');
+  assert.match(first.page.items[0].facts.join('\n'), /^今の行: 02-全体に関わること\.md \/ 非機能: 観点=権限、値=全社員が全部見られる\n変わり方: [^\n]*\nどの行か: [^\n]*同じ観点の承認済みの行: NF-07。[^\n]*\n行の鍵: 02-全体に関わること\.md#非機能#権限\n/);
   assert.ok(Object.hasOwn(first.stored.requirementScopes[0].productRows, HEAVY_KEY));
   assert.deepEqual(validateSchema(await readJson(join(repository, 'harness/schemas/approval.schema.json')), first.stored), []);
   assert.equal((await approvalScopeStatus(root, session)).state, 'current');
@@ -3026,4 +3030,210 @@ test('承認の止め（中身が 0 件）: 「—」・TODO の受入条件と�
   // 採用の要求に結ぶ受入条件が 1 件あれば数える（不採用の要求の物が並んでいてもよい）。結ぶ要求を書いていない受入条件は、今までどおり数える。
   assert.deepEqual(gapsOf(editFile(closed, '10-在庫.md', AC, `${AC}\n- AC-03: 在庫の数が合う（要求: REQ-03）`)), []);
   assert.deepEqual(gapsOf(editFile(closed, '10-在庫.md', AC, '- AC-01: 在庫が足りない注文を断る')), []);
+});
+
+// ---- 承認した範囲の確かめの頁の「前の中身」（承認の時に固定した行の中身の控え） ----
+// 受領証は行の指紋しか持たないので、承認のたびに固定した行の中身を work/evidence/approvals/<作業記録>-rows-<時刻>.json に残し、
+// 確かめの頁は、差の元の受領証の指紋と合う行だけを「前」に出す。控えが無い・壊れた・書き換えられた時は、今までの文に戻る。
+const ROWS_DIRECTORY = 'work/evidence/approvals';
+const GIT_NOTE = /前の中身は受領証に残らないので、git の差分で見る/;
+const SAVED_NOTE = /前の中身は、承認した時に残した控えから出している/;
+const NF7_FIRST = '該当なし（合成の試験の材料）';
+const rowFiles = async (root, session) => (await readdir(join(root, ROWS_DIRECTORY)).catch(() => [])).filter(name => name.startsWith(`${session}-rows-`)).sort();
+const setPermission = (root, from, to) => replaceIn(root, OVERALL, `| 権限 | ${from} |`, `| 権限 | ${to} |`);
+const scopeFacts = (plan, key) => plan.items.find(item => item.id === scopeItemId(key))?.facts ?? null;
+
+test('前の中身（依頼の承認の後・確かめの後）: 依頼の承認で固定した行の中身が受領証の外の控えに残り、決まりを変えると頁に「前 → 今」が出る。確かめの後にもう一度変えると、確かめた時の中身が前になる。控えを書き換える・壊す・形を変える・大きくする・消すと、偽の前は出ずに今までの文に戻り、頁の版と承認の判定は変わらない', async t => {
+  const { root, session, receiptPath, receipt } = await approvedWithProductRows(t);
+  // 依頼の承認（intake approve）が、控えを 1 つ書く。受領証には足さない（欄も artifactHashes も今までどおり）。
+  const [firstFile, ...extra] = await rowFiles(root, session);
+  assert.match(firstFile ?? '', /-rows-\d{8}-\d{6}-\d{3}\.json$/);
+  assert.deepEqual(extra, []);
+  const saved = await readJson(join(root, ROWS_DIRECTORY, firstFile));
+  assert.deepEqual([saved.schemaVersion, saved.kind, saved.sessionId, saved.gate], [1, 'requirement-scope-rows', session, 'product-intent']);
+  const [scope] = JSON.parse(receipt).requirementScopes;
+  for (const field of ['rows', 'productRows']) assert.deepEqual(saved.rows.filter(row => row.field === field).map(row => row.key).sort(), Object.keys(scope[field]).sort(), `固定した行（${field}）の全部を残す`);
+  assert.ok(saved.rows.every(row => ['rows', 'productRows'].includes(row.field)), 'まとまりの文書の行は残さない');
+  assert.ok(!receipt.includes('-rows-'), '受領証は控えを指さない（artifactHashes にも入れない）');
+  // 権限の値を変える: 頁の事実に、違う列だけの「前 → 今」が出る。「今の行」は残る。
+  const second = '全社員が全部の売上を見られる', third = '部長と担当者だけが見られる';
+  await setPermission(root, NF7_FIRST, second);
+  await writeScopeChange(root, '0001-権限の扱い', 'NF-07');
+  const firstFacts = scopeFacts(await requirementScopePlan(root, session), 'NF-07');
+  assert.ok(firstFacts.includes(`前 → 今（違う列）: 値: ${NF7_FIRST} → ${second}`), JSON.stringify(firstFacts));
+  assert.ok(firstFacts.includes(`今の行: 02-全体に関わること.md / 非機能: 観点=権限、値=${second}`));
+  assert.match(firstFacts.join('\n'), SAVED_NOTE);
+  assert.doesNotMatch(firstFacts.join('\n'), GIT_NOTE);
+  assert.equal(firstFacts.filter(fact => fact.startsWith('前 → 今')).length, 1, '違う列だけを出す（観点は同じなので出さない）');
+  // 確かめる: 確かめの道も控えを 1 つ足す（前の控えは書き換えない）。
+  const firstBytes = await readFile(join(root, ROWS_DIRECTORY, firstFile), 'utf8');
+  await confirmProductScope(root, session, '権限の値を確かめました。承認します。');
+  const afterConfirm = await rowFiles(root, session);
+  assert.equal(afterConfirm.length, 2);
+  assert.equal(await readFile(join(root, ROWS_DIRECTORY, firstFile), 'utf8'), firstBytes, '前の控えは書き換えない');
+  assert.equal((await readJson(join(root, ROWS_DIRECTORY, afterConfirm.find(name => name !== firstFile)))).gate, 'requirement-scope');
+  // 確かめの後にもう一度変える: 前は、確かめた時の中身（最初の承認の中身ではない）。
+  await setPermission(root, second, third);
+  await writeScopeChange(root, '0002-権限の扱い', 'NF-07');
+  const plan = await requirementScopePlan(root, session);
+  const secondFacts = scopeFacts(plan, 'NF-07');
+  assert.ok(secondFacts.includes(`前 → 今（違う列）: 値: ${second} → ${third}`), JSON.stringify(secondFacts));
+  assert.ok(!secondFacts.join('\n').includes(NF7_FIRST), '最初の承認の中身は出さない');
+  // 差の元が確かめの受領証の時は、「承認した時」でなく「前に確かめた時」と言う。
+  assert.match(secondFacts.join('\n'), /前の中身は、前に確かめた時に残した控えから出している/);
+  assert.doesNotMatch(secondFacts.join('\n'), SAVED_NOTE);
+  assert.equal(secondFacts[0], `前 → 今（違う列）: 値: ${second} → ${third}`, '前 → 今 が一番上');
+  // 控えを書き換える・壊す・形を変える・上限より大きくする・消す: 偽の前は出ず、今までの文。頁の版と要確認の判定は同じ。
+  const status = await approvalScopeStatus(root, session);
+  const originals = Object.fromEntries(await Promise.all(afterConfirm.map(async name => [name, await readFile(join(root, ROWS_DIRECTORY, name), 'utf8')])));
+  const FORGED = '管理者だけが見られる';
+  const scenarios = {
+    '値を書き換えた': text => text.replaceAll(second, FORGED).replaceAll(NF7_FIRST, FORGED),
+    '壊れた': () => '{ 壊れた控え',
+    '形が違う': text => JSON.stringify({ ...JSON.parse(text), rows: JSON.parse(text).rows.map(row => ({ ...row, cells: String(row.cells) })) }),
+    '行の一覧が無い': text => JSON.stringify({ ...JSON.parse(text), rows: 'なし' }),
+    '種類が違う': text => JSON.stringify({ ...JSON.parse(text), kind: 'something-else' }),
+    '大きすぎる': text => JSON.stringify({ ...JSON.parse(text), pad: 'あ'.repeat(800_000) }),
+    '消した': null,
+  };
+  for (const [label, change] of Object.entries(scenarios)) {
+    for (const [name, text] of Object.entries(originals)) {
+      if (change) await writeFile(join(root, ROWS_DIRECTORY, name), change(text));
+      else await rm(join(root, ROWS_DIRECTORY, name));
+    }
+    const changed = await requirementScopePlan(root, session);
+    const facts = scopeFacts(changed, 'NF-07').join('\n');
+    assert.match(facts, GIT_NOTE, `${label}: 今までの文に戻る`);
+    assert.doesNotMatch(facts, /前 → 今|前の行: /, `${label}: 前の中身を出さない`);
+    assert.ok(!facts.includes(FORGED) && !facts.includes(second), `${label}: 控えの値を出さない`);
+    assert.match(facts, new RegExp(`今の行: .*値=${third}`), `${label}: 今の行は残る`);
+    assert.equal(changed.version, plan.version, `${label}: 頁の版は変わらない`);
+    assert.deepEqual(await approvalScopeStatus(root, session), status, `${label}: 要確認の判定は変わらない`);
+  }
+  // 控えが無いまま確かめても通り、確かめが新しい控えを書くので、次の変更では前がまた出る。
+  assert.deepEqual(await rowFiles(root, session), []);
+  await confirmProductScope(root, session, '権限の値をもう一度確かめました。二回目の承認です。');
+  assert.equal((await approvalScopeStatus(root, session)).state, 'current');
+  assert.equal((await rowFiles(root, session)).length, 1);
+  await setPermission(root, third, '全員');
+  await writeScopeChange(root, '0003-権限の扱い', 'NF-07');
+  assert.ok(scopeFacts(await requirementScopePlan(root, session), 'NF-07').includes(`前 → 今（違う列）: 値: ${third} → 全員`));
+  // 空白・見えない字だけが違う値: 前と今が同じ字に見えるので、その事を添える。字が違う時（上の「全員」）には添えない。
+  assert.doesNotMatch(scopeFacts(await requirementScopePlan(root, session), 'NF-07').join('\n'), /空白か、見えない字だけが違います/);
+  const spaced = '部長と担当者 だけが見られる', hidden = '部長と\u200B担当者だけが見られる';
+  await setPermission(root, '全員', spaced);
+  assert.equal(scopeFacts(await requirementScopePlan(root, session), 'NF-07')[0], `前 → 今（違う列）: 値: ${third} → ${spaced}（空白か、見えない字だけが違います）`);
+  await setPermission(root, spaced, hidden);
+  assert.equal(scopeFacts(await requirementScopePlan(root, session), 'NF-07')[0], `前 → 今（違う列）: 値: ${third} → ${hidden}（空白か、見えない字だけが違います）`);
+  // 伏せ字で同じ字に見えるだけの違いを「空白だけ」と言わない: 前の値が伏せ字の字そのもの（控えに残る）で、今の値に秘密の形の値が入った時。
+  const masked = '接続は token: [REDACTED] を使う', secretForm = ['接続は token', ': abcdef1234567890', 'XYZ を使う'].join('');
+  await setPermission(root, hidden, masked);
+  await confirmProductScope(root, session, '伏せた値の行も確かめました。三回目の承認です。');
+  await setPermission(root, masked, secretForm);
+  await writeScopeChange(root, '0004-権限の扱い', 'NF-07');
+  const maskedPlan = await requirementScopePlan(root, session);
+  assert.equal(scopeFacts(maskedPlan, 'NF-07')[0], `前 → 今（違う列）: 値: ${masked} → ${masked}（違う所は、秘密らしい値として伏せています。文書を直接見て確かめる）`);
+  assert.ok(!JSON.stringify(maskedPlan.items).includes('abcdef1234567890'), '伏せた値そのものは頁に出さない');
+  // 題の名前: 名前の列が変わった行は前と今の両方を出す。名前の列が空の行は、後ろの列の値を名前にせず、鍵だけにする。
+  await setPermission(root, secretForm, masked);
+  const labelNow = async () => (await requirementScopePlan(root, session)).items.find(item => item.id === scopeItemId('NF-07')).label;
+  await replaceIn(root, OVERALL, `| 権限 | ${masked} |`, `| 費用 | ${masked} |`);
+  assert.equal(await labelNow(), '「権限」→「費用」（NF-07）が変わった。中身を確かめた');
+  await replaceIn(root, OVERALL, `| 費用 | ${masked} |`, `|  | ${masked} |`);
+  assert.equal(await labelNow(), '製品全体の決まりの行 NF-07 が変わった。中身を確かめた');
+  assert.equal(await readFile(receiptPath, 'utf8'), receipt, '作るものの決定の受領証は書き換えない');
+});
+
+test('前の中身（消えた行・足された行・列の増減・同じ名前の列・長い値）: 消えた行は前の行の全体、足された行は「前は無かった」、背景と目的は前の文、列が増えた・減った行は列ごとに、同じ名前の列がある行は前の行の全体を出す。長い値の後ろだけが違う時は、違う所が見えるように手前を縮める', async t => {
+  const { root, session } = await approvedWithProductRows(t);
+  const LONG = '長い決まりの文。'.repeat(70);
+  // 1 回目の変更: 範囲の行を消す、背景と目的の文を直す、画面を足す、対応の表の列を 1 つ消して 1 つ足す、権限の値を長い文にする。
+  await replaceIn(root, PRODUCT, `${SCOPE_ROW}\n`, '');
+  await replaceIn(root, PRODUCT, PURPOSE, '在庫の管理を作る。');
+  await addScreen(root, 'UI-02', '在庫の一覧');
+  await writeMatrix(root, matrixOf(['DATA-01 在庫', 'DATA-03 出荷'], [FIRST, '作 直', '読'], [SECOND, '直', '']));
+  await setPermission(root, NF7_FIRST, `${LONG}見られるのは部長だけ`);
+  await writeScopeChange(root, '0001-画面と権限', 'UI-02');
+  await writeFile(join(root, 'docs/product/requirements/変更/0001-画面と権限.md'), (await readFile(join(root, 'docs/product/requirements/変更/0001-画面と権限.md'), 'utf8')).replace('| 画面を足す | UI-02 | 足す |', '| 画面を足す | UI-02 | 足す |\n| 権限を直す | NF-07 | 直す |'));
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+  const plan = await requirementScopePlan(root, session);
+  // 消えた行: 前の行の全体。
+  const removed = scopeFacts(plan, SCOPE_KEY);
+  assert.ok(removed.includes('前の行: 範囲=依頼の中身、作る・作らない=作る'), JSON.stringify(removed));
+  assert.ok(removed.includes('今の行: ありません（消えた行）'));
+  // 背景と目的: 消えた段落の前の文。
+  const prose = scopeFacts(plan, proseKey(PURPOSE));
+  assert.ok(prose.includes(`前の「背景と目的」の文（承認した時の段落）: ${PURPOSE}`), JSON.stringify(prose));
+  assert.ok(prose.includes('今の「背景と目的」の文: 在庫の管理を作る。'));
+  // 題: 消えた行は、前の行（控え）の名前。控えを使わない形（控えが無い時の題）は、鍵だけ。足された行と背景と目的の文も、名前で言う。
+  const labelOf = (items, key) => items.find(item => item.id === scopeItemId(key)).label;
+  assert.equal(labelOf(plan.items, SCOPE_KEY), '「依頼の中身」が消えた。中身を確かめた');
+  assert.equal(labelOf(plan.itemsWithoutSaved, SCOPE_KEY), `製品全体の決まりの行 ${SCOPE_KEY} が消えた。中身を確かめた`);
+  assert.equal(labelOf(plan.items, 'UI-02'), '「在庫の一覧」（UI-02）が増えた。中身を確かめた');
+  assert.equal(labelOf(plan.items, proseKey(PURPOSE)), '背景と目的の文が消えた。中身を確かめた');
+  assert.deepEqual([removed[0], removed[1], prose[0], prose[1], prose[2]], ['前の行: 範囲=依頼の中身、作る・作らない=作る', '今の行: ありません（消えた行）', `前の「背景と目的」の文（承認した時の段落）: ${PURPOSE}`, '今の行: ありません（消えた行）', '今の「背景と目的」の文: 在庫の管理を作る。'], '前の中身が一番上、次に今の行');
+  // 足された行（共有の正本の行）: 前は無かった。
+  assert.ok(scopeFacts(plan, 'UI-02').includes('前の行: ありません（前は無かった行）'), JSON.stringify(scopeFacts(plan, 'UI-02')));
+  // 列の増減: 減った列は「前 →（今は無い列）」、増えた列は「（前は無い列）→ 今」。同じ列（機能・DATA-01）は出さない。
+  const widened = scopeFacts(plan, MATRIX_KEY).filter(fact => fact.startsWith('前 → 今'));
+  assert.deepEqual(widened, ['前 → 今（違う列）: DATA-03 出荷: （前は無い列）→ 読', '前 → 今（違う列）: DATA-02 注文: 読 →（今は無い列）']);
+  assert.deepEqual(scopeFacts(plan, MATRIX_KEY_SECOND).filter(fact => fact.startsWith('前 → 今')), ['前 → 今（違う列）: DATA-03 出荷: （前は無い列）→ （空欄）', '前 → 今（違う列）: DATA-02 注文: 読 →（今は無い列）']);
+  // 短い値から長い値へ: 違う所が先頭にあるので、今までどおり先頭から上限で切る。
+  const toLong = scopeFacts(plan, 'NF-07').find(fact => fact.startsWith('前 → 今'));
+  assert.ok(toLong.startsWith(`前 → 今（違う列）: 値: ${NF7_FIRST} → 長い決まりの文。`) && toLong.endsWith('長い決まりの文。…（この後ろにも違いがあります。全部は git の差分で見る）'), toLong);
+  assert.equal(labelOf(plan.items, 'NF-07'), '「権限」（NF-07）が変わった。中身を確かめた');
+  await confirmProductScope(root, session, '消えた行と足された行を確かめました。承認します。');
+  // 2 回目の変更: 長い値の後ろだけを変える。先頭から切ると前も今も同じに見えるので、違う所の手前を「…」に縮めて出す。
+  await setPermission(root, `${LONG}見られるのは部長だけ`, `${LONG}見られるのは全社員`);
+  await writeScopeChange(root, '0002-権限の扱い', 'NF-07');
+  // 同じ名前の列: 対応の表の見出しを同じ名前の 2 列にする（列の名前で比べられないので、前の行の全体を出す）。
+  await writeMatrix(root, matrixOf(['DATA-01 在庫', 'DATA-01 在庫'], [FIRST, '作 直', '消'], [SECOND, '直', '']));
+  const next = await requirementScopePlan(root, session);
+  const tail = scopeFacts(next, 'NF-07');
+  const pair = tail.find(fact => fact.startsWith('前 → 今'));
+  assert.match(pair, /^前 → 今（違う列）: 値: …[^→]{20,60}見られるのは部長だけ → …[^→]{20,60}見られるのは全社員$/, pair);
+  const nowLine = tail.find(fact => fact.startsWith('今の行: '));
+  assert.ok(nowLine.endsWith('…') && !nowLine.includes('全社員'), '材料の前提: 今の行は先頭から切られ、違う所が見えない');
+  const sameName = scopeFacts(next, MATRIX_KEY);
+  assert.ok(sameName.includes('前の行: 22-データ.md / 機能とデータの対応: 機能=在庫の引き当て（FN-01）、DATA-01 在庫=作 直、DATA-03 出荷=読'), JSON.stringify(sameName));
+  assert.equal(sameName.filter(fact => fact.startsWith('前 → 今')).length, 0, '同じ名前の列がある行は、列ごとに比べない');
+  assert.ok(sameName.some(fact => fact.startsWith('今の行: 22-データ.md / 機能とデータの対応: ')));
+  // 長い値の先頭と後ろの両方が違う: 先頭から出すと後ろの違いが上限で切れるので、後ろにも違いがある事を添える。
+  await setPermission(root, `${LONG}見られるのは全社員`, `永${LONG.slice(1)}見られるのは全社員`);
+  const both = scopeFacts(await requirementScopePlan(root, session), 'NF-07')[0];
+  assert.ok(both.startsWith('前 → 今（違う列）: 値: 長い決まりの文。') && both.includes('… → 永い決まりの文。') && both.endsWith('…（この後ろにも違いがあります。全部は git の差分で見る）'), both);
+  // 長い値の先頭だけが違う: 上限で切れるが、切れた後ろは同じなので添えない。
+  await setPermission(root, `永${LONG.slice(1)}見られるのは全社員`, `永${LONG.slice(1)}見られるのは部長だけ`);
+  const headOnly = scopeFacts(await requirementScopePlan(root, session), 'NF-07')[0];
+  assert.ok(headOnly.startsWith('前 → 今（違う列）: 値: 長い決まりの文。') && headOnly.includes('… → 永い決まりの文。') && headOnly.endsWith('長い決まりの文。…'), headOnly);
+});
+
+test('前の中身（秘密の形の値・前の版の受領証）: 秘密の形の値がある行は控えに残さず、承認は通る。その行が変わった時の頁は今までの文。控えを持たない前の版の承認でも、頁は今までどおり作れて確かめられる', async t => {
+  const SECRET_VALUE = 'password=hunter2hunter2';
+  const { root, session } = await approvedWithProductRows(t, { before: root => replaceIn(root, PRODUCT, SCOPE_ROW, `${SCOPE_ROW}\n| ${SECRET_VALUE} | 作らない | 合成の値 |`) });
+  const SECRET_KEY = `${P00}#範囲#${SECRET_VALUE}`;
+  const [scope] = (await readJson(join(root, 'work/approvals', session, 'product-intent.json'))).requirementScopes;
+  assert.ok(Object.hasOwn(scope.productRows, SECRET_KEY), '材料の前提: 受領証はその行を指紋で固定している');
+  const [file] = await rowFiles(root, session);
+  const text = await readFile(join(root, ROWS_DIRECTORY, file), 'utf8');
+  assert.ok(!text.includes('hunter2'), '秘密の形の値を控えに書かない');
+  const keys = JSON.parse(text).rows.map(row => row.key);
+  assert.ok(!keys.includes(SECRET_KEY) && keys.includes(SCOPE_KEY) && keys.includes('NF-07'), 'その行だけを残さない');
+  // その行と、ほかの行を変える: 残した行は前が出て、残していない行は今までの文。
+  await replaceIn(root, PRODUCT, `| ${SECRET_VALUE} | 作らない |`, `| ${SECRET_VALUE} | 作る |`);
+  await replaceIn(root, PRODUCT, SCOPE_ROW, SCOPE_ROW.replace('| 作る |', '| 作らない |'));
+  const plan = await requirementScopePlan(root, session);
+  const secret = scopeFacts(plan, SECRET_KEY).join('\n');
+  assert.match(secret, GIT_NOTE);
+  assert.doesNotMatch(secret, /前 → 今|前の行: |hunter2/);
+  assert.ok(scopeFacts(plan, SCOPE_KEY).includes('前 → 今（違う列）: 作る・作らない: 作る → 作らない'), JSON.stringify(scopeFacts(plan, SCOPE_KEY)));
+  // 前の版の承認（控えが無い）: 頁は今までの文で作れ、確かめも通る。
+  for (const name of await rowFiles(root, session)) await rm(join(root, ROWS_DIRECTORY, name));
+  const old = await requirementScopePlan(root, session);
+  assert.equal(old.version, plan.version);
+  for (const key of [SECRET_KEY, SCOPE_KEY]) assert.match(scopeFacts(old, key).join('\n'), GIT_NOTE);
+  await confirmProductScope(root, session, '範囲の行を確かめました。承認します。');
+  assert.equal((await approvalScopeStatus(root, session)).state, 'current');
+  const [confirmedFile] = await rowFiles(root, session);
+  assert.ok(!(await readFile(join(root, ROWS_DIRECTORY, confirmedFile), 'utf8')).includes('hunter2'), '確かめの控えにも書かない');
 });

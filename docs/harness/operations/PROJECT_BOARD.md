@@ -48,7 +48,7 @@ node tools/harness.mjs board --port 4190  # 番号を選ぶ
 
 - 依頼から作った要件の承認（作るものの決定のうち依頼のある物）: 今までどおりボタンで答える。ボタンを押すと入力欄が開き、「判断の文」（何を確かめて了承したか）と名前を書いて「確認へ進む」→「記録する」を押す。board が判断の文・名前・時刻・「board 経由」を証拠のファイル `work/evidence/board/<時刻>-<作業記録>-<関門>.md` に書き、`intake approve --via board` を子のプロセスで呼ぶ。
 - `approval create` の関門 6 つ（作るものの決定のうち依頼の無い要件 product-intent、画面の承認 ui-mock、審判の承認 verdict-contract、機密データ・権限の変更 sensitive-data-or-permission-change、戻せない移行 destructive-migration、本番への反映 production-deploy）: どれも「確かめて答える」を出し、判断の頁（`/decision`）を開く。下の流れで答える。
-- 承認した範囲の確かめ（requirement-scope）: 会話だけの関門で、board にボタンは無い。完了した作業記録も対象にするため、進行中の作業記録だけを扱う board の関門の画面には出さない。`approval page --gate requirement-scope --write` の控えの頁を人に見せ、会話の言葉で記録する（[CLI の案内](CLI_REFERENCE.md)の「関門の承認」）。
+- 承認した範囲の確かめ（requirement-scope）: 会話だけの関門で、board にボタンは無い。完了した作業記録も対象にするため、進行中の作業記録だけを扱う board の関門の画面には出さない。`approval page --gate requirement-scope --write` の控えの頁を人に見せ、会話の言葉で記録する（[CLI の案内](CLI_REFERENCE.md)の「関門の承認」）。要確認の依頼が 2 件以上ある時は、`approval page --gate requirement-scope --all --write` の 1 枚の頁で、まとめて確かめる（これも会話だけで、board にボタンは無い）。
 
 1. 人の判断待ちの欄で「確かめて答える」を押す。判断の頁が開く（合言葉・作業記録・関門は URL の `#` の後ろに置く）。
 2. 頁には、承認が固定する物（受領証の `artifactHashes` に入るファイル。秘密らしい文字列は伏せ、1 ファイル 200 KB・頁全体 2 MB を超えた分は件数と大きさだけ）と、関門ごとの確かめる項目が出る。AI の見立て・おすすめは出さない。

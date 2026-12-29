@@ -827,10 +827,22 @@ function gitViolation(args, env = {}) {
 
 // ---- フォルダーごとの削除 ----
 // 作り直せるフォルダー（node_modules・dist・一時フォルダーなど）も含めて止める（0.8.3と同じ範囲）。依存関係やビルドの出力は、作り直すコマンドで置き換える。
-const recursiveFlag = token => (/^-[a-z]*r[a-z]*$/i.test(token) && token.length <= 5) || /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::\$?true)?$/i.test(token) || /^--recursive$/i.test(token) || /^\/s$/i.test(token);
+// 長い旗は略しても効く（GNU の rm は --r・--rec を --recursive と読む）。
+// PowerShell のスイッチは値つきでも書ける（-Recurse:$true・-r:1・-Recurse: 1）。偽と分かる値（$false・0）のほかは、再帰の旗と読む。
+const recursiveFlag = token => (/^-[a-z]*r[a-z]*$/i.test(token) && token.length <= 5) || /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::(?!\$?false$|0+$).*)?$/i.test(token) || /^--r(?:e(?:c(?:u(?:r(?:s(?:i(?:v(?:e)?)?)?)?)?)?)?)?$/i.test(token) || /^\/s$/i.test(token);
+// PowerShell は、閉じた引用・向け先（2>&1）の直後のハイフンの前と、旗の名前の後ろの . と [ の前で、語を分ける（PowerShell 5.1 の構文解析に、
+// 旗の前後の字を 1 つずつ当てて確かめた）。"docs"-Recurse・'docs'.x-r・-Recurse.x は、続けて書いてあっても本物の再帰の旗。分解は 1 語と読むので、ここで拾う。
+// 閉じていない引用は、終わりまでを引用と読む（構文の誤りなので動かない。長い入力で何度も走査しないため）。
+const POWERSHELL_CLOSED = /"(?:[^"`]|`[\s\S]?|"")*(?:"|$)|'(?:[^']|'')*(?:'|$)|\d?>&\d/g;
+// 引用か頭の ] の後ろに続けて書いた物は、間の字（.x・::x・[0]・/x など）を見分けずに、ハイフンと再帰の旗の名前があれば止める（どの字で語が分かれるかを並べると漏れるため）。
+const POWERSHELL_JOINED_RECURSE = /[-\u2013-\u2015]r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?![\p{L}\p{N}_-])/iu;
+const POWERSHELL_DOTTED_RECURSE = /^\uE000*[-\u2013-\u2015]r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?[.[]/i;
+const joinedRecurse = command => command.shell === 'powershell' && String(command.text ?? '').replace(POWERSHELL_CLOSED, '\uE000').split(/[\s,;|&]+/)
+  .some(word => { const at = word.search(/\uE000|(?:^|>)\]/); return (at >= 0 && POWERSHELL_JOINED_RECURSE.test(word.slice(at))) || POWERSHELL_DOTTED_RECURSE.test(word); });
 function recursiveDeleteViolation(command) {
   const { program, args } = command;
-  if (/^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/.test(program)) return args.some(recursiveFlag) ? REASON.recursive : null;
+  // -Recurse: $false（コロンの後ろに空白）は、値が次の語にある。
+  if (/^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/.test(program)) return joinedRecurse(command) || args.some((token, index) => recursiveFlag(token) && !(token.endsWith(':') && /^(?:\$?false|0+)$/i.test(args[index + 1] ?? ''))) ? REASON.recursive : null;
   // フォルダーごと消す専用の道具（npx rimraf dist など）。
   if (program === 'rimraf') return REASON.recursive;
   // find は探し始めの場所の下をたどる。-delete と、-exec などで削除のコマンドを実行する形を止める。
@@ -2448,25 +2460,68 @@ export function legacyGit(text) {
 }
 // 0.8.3の規則（文字列の一致）。上の規則で判定できない包み方でも、0.8.3が止めていたものは止める最低限の予備として当てる。
 // dev環境だけのAppsの配備（利用者の判断、2026-09-28）は、Appsの規則で判定する。
-// 各項目の 1 つ目は test(text) を持つ物（正規表現か、git の判定のように同じ形の物）。
+// 各項目の 1 つ目は test(text, command, depth, asWritten) を持つ物（正規表現か、git の判定のように同じ形の物）。
+// フォルダーごとの削除の予備は 2 つの式を使い分ける。
+// - LEGACY_RECURSIVE: 0.8.3 の式のまま。旗の字（-…r…f・-r など）を行のどこにあっても拾う。包んだ形（sh -c・ssh・python -c・echo … | sh・ヒアドキュメントなど）は、
+//   中の文字がどう解釈されるかを読み切れないので、この式で止める。
+// - LEGACY_RECURSIVE_DIRECT: 旗が語の頭にある時だけ拾う（直前が文字・数字・_ でない）。order-form.md・design-brief.md のような、名前の途中のハイフンを旗と読まない。
+//   使うのは次の全部が成り立つ時だけ（1 つでも外れたら上の式）。
+//   (0) 関門（command-gate.mjs）が入力の全体に何も言わず（呼ぶ側が gateSilent で渡す）、入力の全体が、読み違えようのない字だけで書いてある
+//       （inputReadsAsWritten）。分解が引用・コメント・ヒアドキュメントの終わりを取り違えると、文字列の中の行が、直接書いた区切りに見える。
+//       関門が承認を求める入力では元の式を使うので、deny だった形が承認に下がる事は無い。
+//   (1) 道具の入力にそのまま書いた区切り（depth 0 で nested でない。包みの中・かっこや波括弧の中・置換の中・ヒアドキュメントの中から取り出した文字列ではない。
+//       ヒアドキュメントの中身は、受け取る側（tr・printf・sed など）が字を空白に変えてからシェルへ渡せる）。
+//   (2) 区切りの文字列が削除のコマンドの名前で始まる（sudo・env などの前置きが無い）。
+//   (3) シェルが語を作り替える字（$ ` % ^ { } ( ) ! < | ; & @ と改行）と、旗になりうるワイルドカード（* ? [ が、語の頭・引用符の直後・- で始まる語の中にある。
+//       同じフォルダーに -rf という名前のファイルがあると、その名前に置き換わる）が 1 つも無い。
+//   この形では、シェルは書かれた語をそのまま渡すので、名前の途中のハイフンの後ろが旗になる事は無い（語を分けた判定 recursiveDeleteViolation が先に引数を見ている）。
+export const LEGACY_RECURSIVE = /(?:\brm\s+[^\n]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive)|\bRemove-Item\b[^\n]*-(?:Recurse|r)\b|\b(?:rmdir|rd)\s+[^\n]*\/s\b)/i;
+export const LEGACY_RECURSIVE_DIRECT = /(?:\brm\s+[^\n]*(?<![\p{L}\p{N}_])(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive)|\bRemove-Item\b[^\n]*(?<![\p{L}\p{N}_])-(?:Recurse|r)\b|\b(?:rmdir|rd)\s+[^\n]*\/s\b)/iu;
+const DELETE_PROGRAM = /^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/;
+const DELETE_AT_HEAD = /^\s*(?:rm|rmdir|rd|del|erase|remove-item|ri)(?=\s)/i;
+const WORD_REWRITING = /[$`%^{}()!<|;&@\n\r]|(?:^|\s)[*?[]|["'][*?[]|(?:^|\s)["']*-\S*[*?[]/;
+// 入力の全体が、そのシェルの読み方と分解の読み方で、同じ区切りと語に分かれる書き方だけか。読み違えうる書き方を並べて除くのでなく、読める物だけを並べる
+// （並べ漏れが、止める側に倒れる）。
+// - 引用の外: 文字・数字・_ - . / \ : , + = ~ * ? と、区切りの ; & | >、空白・タブ・改行（cmd では ; は区切りでないので、無い。PowerShell は行末の , で次の行へ続けるので、, の後ろの改行も無い）。\ は、後ろが文字・数字・_ . - の時だけ（パスの区切り）。
+//   展開・置換・逃がし・コメント・ヒアドキュメント・かっこの字（$ ` % ^ ! # < ( ) { } [ ] @）、ほかの空白（U+0085・NBSP など）、ほかの記号は無い。
+// - 引用: 1 行の中で閉じ、中に、引用符（くせ字も）・展開と逃がしの字・制御の字が無い。cmd は ' を引用と読まないので、'…' の中には区切りの字も無い。
+const CLOSED_QUOTE = /"(?:[^"`$%!\\\p{C}\p{Zl}\p{Zp}\u2018-\u201F]|\\(?![\\"'\s]))*"|'(?:[^'"`$%!^&|<>;\\\p{C}\p{Zl}\p{Zp}\u2018-\u201F]|\\(?![\\"'\s]))*'/gu;
+const QUOTED = '\uE000';
+const NOT_AS_WRITTEN = /[^\p{L}\p{N}_\-./\\:,+=~*?;&|> \t\r\n\uE000]|\\(?![\p{L}\p{N}_.-])|\r(?!\n)/u;
+export const inputReadsAsWritten = (text, shell) => {
+  if (text.includes(QUOTED)) return false;
+  const bare = text.replace(CLOSED_QUOTE, QUOTED);
+  if (shell === 'powershell' && /,[ \t]*[\r\n]/.test(bare)) return false;
+  return !NOT_AS_WRITTEN.test(bare) && !(shell !== 'bash' && shell !== 'powershell' && bare.includes(';'));
+};
+export const plainDirectDelete = (text, command, depth, asWritten) => asWritten === true && depth === 0 && command?.nested === false && DELETE_PROGRAM.test(command?.program ?? '') && DELETE_AT_HEAD.test(text) && !WORD_REWRITING.test(text);
+// PowerShell の rm は Remove-Item の別名で、-Force は再帰の旗ではない（Remove-Item x -Force・del x -Force は下の式に当たらない）。
+// 上の 3 つの条件が成り立つ PowerShell の rm に限り、空白で区切られた、ちょうど -Force の語（大文字・小文字は問わない）を旗の字として数えない。
+// 略した形（-For・-Forc）・値つき（-Force:…）・引用つき（"-Force"）・別の語（-Forcer）・bash・cmd・包みの中は、今までどおり下の式に当てる。
+// 数えないのは、-Force のほかの旗が、再帰でないと分かっている物（下の一覧の、略さず値を付けない形）だけの時に限る。-Force が偶然に止めていた、
+// 語に分けた判定が読めない再帰の旗（長いダッシュの –Recurse など）を通さないため。旗でない語は、ハイフンの仲間で始まらない名前か、全体を囲んだ引用。
+const POWERSHELL_FORCE_DELETE = /^\s*rm(?:[\s,]+(?:-(?:Force|Path|LiteralPath|ErrorAction|Verbose|WhatIf)(?=[\s,]|$)|"(?![-\u2010-\u2015\u2212\uFF0D])[^"]*"(?=[\s,]|$)|'(?![-\u2010-\u2015\u2212\uFF0D])[^']*'(?=[\s,]|$)|[^\s,"'\u2018-\u201F\-\u2010-\u2015\u2212\uFF0D][^\s,"'\u2018-\u201F]*))+\s*$/i;
+const POWERSHELL_FORCE_WORD = /(?<=\s)-Force(?=\s|$)/gi;
+export const withoutPowerShellForce = (text, command) => command?.shell === 'powershell' && command.program === 'rm' && POWERSHELL_FORCE_DELETE.test(text) ? text.replace(POWERSHELL_FORCE_WORD, '') : text;
+const legacyRecursive = (text, command, depth, asWritten) => plainDirectDelete(text, command, depth, asWritten) ? LEGACY_RECURSIVE_DIRECT.test(withoutPowerShellForce(text, command)) : LEGACY_RECURSIVE.test(text);
 const LEGACY_083 = [
   [/\bdatabricks\b[^\n]*\bbundle\s+(?:destroy|unbind)\b/i, REASON.bundleDestroy],
   [/\bdatabricks\b[^\n]*\bbundle\s+deploy\b/i, REASON.bundleDeploy, (text, command) => /(?:^|\s)(?:-t|--target)(?:=|\s+)["']?dev["']?(?:\s|$)/i.test(text) && !/(?:--profile|-p)(?:=|\s+)["']?(?:prod|production)\b/i.test(text) && legacyDeployProfileExplicit(text, command)],
   [/\b(?:npm|pnpm|yarn|make|just|pwsh|powershell|bash|sh|node|python)\b[^\n]*(?:deploy[: _./-]?(?:prod|production)|release[: _./-]?prod|prod[-_.](?:deploy|release))\b/i, REASON.prodScript],
   [{ test: legacyGit }, REASON.git],
-  [/(?:\brm\s+[^\n]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive)|\bRemove-Item\b[^\n]*-(?:Recurse|r)\b|\b(?:rmdir|rd)\s+[^\n]*\/s\b)/i, REASON.recursive],
+  [{ test: legacyRecursive }, REASON.recursive],
   [/\b(?:DROP\s+(?:TABLE|VIEW|CATALOG|SCHEMA|DATABASE)|GRANT\s+ALL|ALTER\s+(?:TABLE|SCHEMA|CATALOG|DATABASE)\b[^;\n]*\bOWNER)\b/i, REASON.sql],
   // ファイルを空にするコマンド（truncate -s 0 app.log）はSQLとして読まない。
   [TRUNCATE_STATEMENT, REASON.sql, (text, command) => command.program === 'truncate' && command.args.some(token => token.startsWith('-'))],
   [/(?:--dangerously-skip-permissions|--allow-all(?:\s|$)|--no-sandbox|\bInvoke-Expression\b|\bIEX\b|\b(?:bash|powershell|pwsh)\b[^\n]*-(?:EncodedCommand|enc)\b)/i, REASON.bypass],
 ];
-function legacyViolation(command, options = {}) {
+function legacyViolation(command, options = {}, depth = null) {
   if (!command.program || NOT_WRAPPERS.has(command.program) || harnessCli(command)) return null;
   const text = command.text ?? '';
   for (const [pattern, reason, except] of LEGACY_083) {
     // 決め事がある案件で直接書いた bundle deploy は、名前ではなく役割で判定済み（上の規則）。包んだ形には予備の規則を当てる。
     if (reason === REASON.bundleDeploy && command.program === 'databricks' && options.platform && options.platform.status !== 'absent') continue;
-    if (pattern.test(text) && !(except && except(text, command))) return reason;
+    if (pattern.test(text, command, depth, options.asWritten) && !(except && except(text, command))) return reason;
   }
   return null;
 }
@@ -2480,7 +2535,7 @@ function violationOf(commands, depth, options = {}) {
     const local = place ? { ...options, cwd: base, outer: outerPlaces(base, place.historyOf(command), options.outer ?? []) } : options;
     if (place) place.move(command);
     // ORM・フレームワークの DB の作り直しは、ほかの規則でも止まる形の理由を変えないよう最後に当てる。
-    const rules = item => ruleFor(item, local) ?? unattendedDenyViolation(item, local.unattendedDeny) ?? startProcessViolation(item, depth, local) ?? embeddedViolation(item, depth, local) ?? legacyViolation(item, local) ?? databaseResetViolation(item);
+    const rules = item => ruleFor(item, local) ?? unattendedDenyViolation(item, local.unattendedDeny) ?? startProcessViolation(item, depth, local) ?? embeddedViolation(item, depth, local) ?? legacyViolation(item, local, depth) ?? databaseResetViolation(item);
     // git の下位コマンドを直接呼ぶ形（git-filter-branch・git-update-ref・git-push など）は git <サブコマンド> と同じ規則に当てる。
     // 読み替えた形で止まらなければ、元の形にも今までの規則（0.8.3 の予備の規則・包んだ形の判定など）を当てる（今までの判定を弱めない）。
     const git = asGit(command);
@@ -2499,12 +2554,24 @@ function violationOf(commands, depth, options = {}) {
 // unattendedDeny: 無人起動の deny の前置きの配列（drive の子の中で hook が渡す）。区切り・入れ子のシェル・置換・前置き・ランナー・スクリプトの中でも止める。
 // hostPlatform: OS の種類（既定は process.platform）。win32 の bash の cd・--prefix の /c/… を C:/… と読む（試験で差し替える。上の platform とは別）。
 // root: 案件の根（hook が渡す）。スクリプト・入れ子のシェルの中の行き先の分からない cd・場所の旗は、呼び出す場所から根までの祖先でも判定する。無ければ今までどおり。
+// gateSilent: 関門が入力の全体に何も言わない（承認も拒否も求めない）と分かっている時だけ true（hook が渡す）。名前の途中のハイフンを旗と読まない式は、この時だけ使う。無ければ使わない。
 // readPnpmWorkspace・listDirectories: workspace の宣言の読み手（上の「package.json のスクリプト」）。無ければ、それが要る workspace の旗は止める。
-export function commandViolation(text, { root = null, shell = 'bash', sql = false, platform = null, cwd = null, readScripts = null, isDirectory = null, unattendedDeny = null, hostPlatform = process.platform, readPnpmWorkspace = null, listDirectories = null } = {}) {
+// PowerShell は、行末の , の次の行（空の行と # だけの行を飛ばす）を同じ命令の続きと読む（rm a.md, の次の行の docs -Recurse は rm の旗）。
+// 分解は改行で区切るので、続けて書いた形にして返す。無ければ null。最後の改行までに限るのは、, と # が続く長い入力で何度も走査しないため。
+function powershellContinued(text) {
+  const lines = text.replace(/\r\n?/g, '\n'), end = lines.lastIndexOf('\n') + 1;
+  const joined = lines.slice(0, end).replace(/,(?:[^\S\n]*(?:#[^\n]*)?\n)+[^\S\n]*/g, ', ') + lines.slice(end);
+  return joined === lines ? null : joined;
+}
+export function commandViolation(text, options = {}) {
+  const continued = !options.sql && options.shell === 'powershell' ? powershellContinued(String(text ?? '')) : null;
+  return (continued === null ? null : violationOfText(continued, options)) ?? violationOfText(text, options);
+}
+function violationOfText(text, { root = null, shell = 'bash', sql = false, platform = null, cwd = null, readScripts = null, isDirectory = null, unattendedDeny = null, hostPlatform = process.platform, readPnpmWorkspace = null, listDirectories = null, gateSilent = false } = {}) {
   if (sql) return sqlViolation([String(text ?? '')]);
   const commands = parseCommands(String(text ?? ''), { shell });
   // scriptCache: この呼び出しの中だけで共有する展開の記憶（コマンドごとに cwd を差し替えた options の写しでも同じものを使う）。
-  const reason = violationOf(commands, 0, { root, platform, cwd, readScripts, isDirectory, hostPlatform, readPnpmWorkspace, listDirectories, unattendedDeny: Array.isArray(unattendedDeny) && unattendedDeny.length ? unattendedDeny : null, scriptCache: scriptCache() });
+  const reason = violationOf(commands, 0, { asWritten: gateSilent === true && inputReadsAsWritten(String(text ?? ''), shell), root, platform, cwd, readScripts, isDirectory, hostPlatform, readPnpmWorkspace, listDirectories, unattendedDeny: Array.isArray(unattendedDeny) && unattendedDeny.length ? unattendedDeny : null, scriptCache: scriptCache() });
   if (reason) return reason;
   // 同じ入力の中でファイルや標準入力へ書いたSQLを実行する形（cat > x.sql <<EOF … EOF の後の psql -f x.sql、prisma db execute --stdin <<< "…"）。
   return commands.some(readsSql) && SQL_TEXT.test(String(text)) ? REASON.sql : null;

@@ -3,15 +3,15 @@
 更新は2段です。案件は作り直しません。
 
 1. ハーネスを置くフォルダー（ハーネスを取得したフォルダー）で `git pull` を打ち、最新にする。ZIPで取得した時は、新しいZIPを別の新しいフォルダーへ展開する。この段だけでは案件は変わらない。
-2. 案件ごとに、取得したハーネスの実行器を `--target` で案件に向けて使う。`node <ハーネスを置くフォルダー>/tools/update-harness.mjs plan --source <ハーネスを置くフォルダー> --target <案件のフォルダー>` で計画を作り、出力の `plan` の欄に出た計画を `node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --plan .harness/updates/<計画のファイル名>.json --yes --target <案件のフォルダー>` で適用する（下の「[エージェントが実行するコマンド](#エージェントが実行するコマンド)」の旧版案件の例）。案件の中の実行器（`node tools/update-harness.mjs …`）は、新しい管理対象を理解できずに計画で止まる事がある（0.26.0以前の案件を0.27.0へ上げる時はこれに当たる）。0.9.0より前の案件は「[旧版案件で最初の一度だけ伝えること](#旧版案件で最初の一度だけ伝えること)」から始める。
+2. 案件ごとに、取得したハーネスの実行器を `--target` で案件に向けて使う。`node <ハーネスを置くフォルダー>/tools/update-harness.mjs plan --source <ハーネスを置くフォルダー> --target <案件のフォルダー>` で計画を作り、出力の `plan` の欄に出た計画を `node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --plan .harness/updates/<計画のファイル名>.json --yes --target <案件のフォルダー>` で適用する（下の「[エージェントが実行するコマンド](#エージェントが実行するコマンド)」）。案件の中の実行器（`node tools/update-harness.mjs …`）は、新しい管理対象を理解できずに計画で止まる事がある（0.27.0以前の案件を0.28.0へ上げる時はこれに当たる）。0.9.0より前の案件は「[旧版案件で最初の一度だけ伝えること](#旧版案件で最初の一度だけ伝えること)」から始める。
 
 `<…>` は置き換えてから使います。普段は、案件の会話で「この案件のハーネスを、<ハーネスを置くフォルダー> から更新して。」と頼めば、エージェントが2段目を行います（下の「普段の使い方」）。
 
-## 現行0.27.0を別PCへ取得して更新する
+## 現行0.28.0を別PCへ取得して更新する
 
-現在の配布案内は[0.27.0](../releases/0.27.0.md)。GitHubのmainをclone/更新、またはZIPを新しい別フォルダーへ展開する。エージェントが `node tools/harness-publication.mjs check` で `stamp-valid` と版を確認する。0.9.0より前の案件は、取得したフォルダーで会話を開いて案件のpathを指定する（次の節）。0.9.0以降の案件は、案件側でそのローカルフォルダーを参照して更新を指示する（「普段の使い方」）。ただし0.26.0以前の案件を0.27.0へ更新する時は、案件の会話からでも、エージェントは案件の中の実行器ではなく取得した0.27.0側の実行器を使う（次の段落）。GitHubからの取得と案件への適用は別操作。開発中の編集を含むフォルダーを版番号だけで公開済みと判断しない。
+現在の配布案内は[0.28.0](../releases/0.28.0.md)。GitHubのmainをclone/更新、またはZIPを新しい別フォルダーへ展開する。エージェントが `node tools/harness-publication.mjs check` で `stamp-valid` と版を確認する。0.9.0より前の案件は、取得したフォルダーで会話を開いて案件のpathを指定する（次の節）。0.9.0以降の案件は、案件側でそのローカルフォルダーを参照して更新を指示する（「普段の使い方」）。ただし0.27.0以前の案件を0.28.0へ更新する時は、案件の会話からでも、エージェントは案件の中の実行器ではなく取得した0.28.0側の実行器を使う（次の段落）。GitHubからの取得と案件への適用は別操作。開発中の編集を含むフォルダーを版番号だけで公開済みと判断しない。
 
-新しい管理対象を旧CLIが認識できない場合は、旧版へ戻すのでなく、**取得した0.27.0側のtools/update-harness.mjsを絶対pathで実行し、--targetを案件に指定**する（コマンドは下の「エージェントが実行するコマンド」の旧版案件の例のとおり）。0.26.0以前の案件から0.27.0への更新はこれに当たる。管理対象に新しい試験のファイルが増えた版へ上げる時に起こり、案件の中の `tools/update-harness.mjs` は計画の段階で止まる（`Release attempts to own an excluded product/local path`、終了コード2。案件には何も書かない）。0.27.0の公開の前に、0.26.0と0.25.0の案件で、案件の中の道具の計画が終了コード2で止まり案件に何も書かないことと、取得した0.27.0の実行器を `--target` で使うと両方の案件を0.27.0へ更新できることを確かめた。
+新しい管理対象を旧CLIが認識できない場合は、旧版へ戻すのでなく、**取得した0.28.0側のtools/update-harness.mjsを絶対pathで実行し、--targetを案件に指定**する（コマンドは下の「エージェントが実行するコマンド」のとおり）。0.27.0以前の案件から0.28.0への更新はこれに当たる。管理対象に新しい試験のファイルが増えた版へ上げる時に起こり、案件の中の `tools/update-harness.mjs` は計画の段階で止まる（`Release attempts to own an excluded product/local path`、終了コード2。案件には何も書かない）。0.28.0の公開の前に、0.27.0・0.26.0・0.25.0の案件で、案件の中の道具の計画が終了コード2で止まり案件に何も書かないことと、取得した0.28.0の実行器を `--target` で使うとどの案件も0.28.0へ更新できることを確かめた。
 
 どの版へ上げる時も同じ事:
 
@@ -36,6 +36,7 @@
 | 0.25.0 | 守る場所を別の書き方で指す書き込みも、普通の書き方と同じ拒否・確認になる。node・npm が cmd.exe を通る入口（Volta など）の PC では、特別な字のある引数の形が拒否か確認になる（引数をファイルで渡す・コマンドを分ける・`git commit -F` で文言を渡す。`harness doctor` の `NOTE  cmd-entry`） | [案内](../releases/0.25.0.md) |
 | 0.26.0 | 画面があるのに「画面の移り変わり」の表に行が無いまとまりは、要件の承認が止まる（表は自動では足されない。AI が `21-機能と画面.md` に表を足し、`requirements views --write` で表示を作り直す。承認済みのまとまりは、変更の予定が無ければ急がなくてよい）。`bundle deploy`・`apps deploy`・`pipelines deploy` に `--auto-approve`・`--force`・`--force-lock` を付けた行は dev でも止まる。`harness doctor` に見直しの期日の知らせが出る。案件の持ち物の `docs/product/standards/DATABRICKS.md` は置き換わらない | [案内](../releases/0.26.0.md) |
 | 0.27.0 | 同じ番号の要件が前から重なっている案件は、点検が失敗になる（`requirements renumber` で直す）。目標・要求・受入条件が 0 件の要件は承認できない。製品全体の決まりを変えた時の確かめ直しは、次に承認した物から効く。`.gitattributes` を案件で書き換えていると競合になる。今ある案件の `00-製品.md` は名前を変えない。試験の材料が 1 件、計画で削除になる | [案内](../releases/0.27.0.md) |
+| 0.28.0 | 必ず要る移行は無い。名前にハイフンのあるファイルの削除と、日本語の名前の普段のコマンドは、止まらなくなる。見落としていたフォルダーごとの削除（`rm --rec docs`、PowerShell の `rm docs -Recurse:1` など）は、新しく止まる。承認済みのまとまりが複数ある製品で製品全体の決まりを変えた時の確かめ直しを、1 枚の頁と 1 回の返事でまとめられる（`approval page`・`approval create` の `--gate requirement-scope --all`）。確かめの頁に変わった行の「前」と「今」が並ぶのは、この版で承認したか確かめた物から（前の版の承認は、次に確かめるまで「今」だけ）。案件の中の更新の道具の案内が、取得したハーネスの道具を使う形に変わる | [案内](../releases/0.28.0.md) |
 
 形 3 の要件の組がある案件は、どの版へ上げた後も表示を作り直す（下の「[形 3 の要件の扱い](#形-3-の要件の扱い)」）。0.8.3から新しい案件データの移行はない（届け出の記録 `work/changes/` は残るが使わない）。
 
@@ -43,14 +44,14 @@
 
 ## 旧版案件で最初の一度だけ伝えること
 
-0.8.xの案件では、更新が終わるまで案件の古いhookが動き、編集前の届け出の無い更新のコマンドを止めます。そのため0.9.0より前の案件は、この一度だけ**取得した0.27.0のハーネスのフォルダーで**Claude Code / Copilotの会話を開き、案件のpathを指定して依頼します（0.7.x以前の案件も同じ方法を使えます）。保持対象の列挙は不要です。
+0.8.xの案件では、更新が終わるまで案件の古いhookが動き、編集前の届け出の無い更新のコマンドを止めます。そのため0.9.0より前の案件は、この一度だけ**取得した0.28.0のハーネスのフォルダーで**Claude Code / Copilotの会話を開き、案件のpathを指定して依頼します（0.7.x以前の案件も同じ方法を使えます）。保持対象の列挙は不要です。
 
 ```text
-このフォルダーの0.27.0で、D:/projects/my-project の案件のハーネスを更新して。
+このフォルダーの0.28.0で、D:/projects/my-project の案件のハーネスを更新して。
 docs/harness/operations/SAFE_LOCAL_UPDATE.md に従い、案件の記録を引き継いで、更新後の確認まで行ってください。
 ```
 
-エージェントは、このフォルダーの `tools/update-harness.mjs` を `--target` で案件に向けて計画・適用し、案件で検査と試験を行います。ハーネスのフォルダー自体は案件として初期化せず、変更もしません。0.8.xから0.27.0への更新には、廃止した届け出の仕組みのファイルの削除とhookの動作の変更が含まれるため、エージェントは計画を説明し、適用の前に利用者の承認を求めます。更新の後は、案件のフォルダーで新しい会話を始めます。0.9.0以降へ更新した後は、次回から案件の会話で依頼できます（下の「普段の使い方」）。
+エージェントは、このフォルダーの `tools/update-harness.mjs` を `--target` で案件に向けて計画・適用し、案件で検査と試験を行います。ハーネスのフォルダー自体は案件として初期化せず、変更もしません。0.8.xから0.28.0への更新には、廃止した届け出の仕組みのファイルの削除とhookの動作の変更が含まれるため、エージェントは計画を説明し、適用の前に利用者の承認を求めます。更新の後は、案件のフォルダーで新しい会話を始めます。0.9.0以降へ更新した後は、次回から案件の会話で依頼できます（下の「普段の使い方」）。
 
 配布物形式なら手順のpathは`LOCAL_RELEASE/files/docs/harness/operations/SAFE_LOCAL_UPDATE.md`。`LOCAL_RELEASE`は自分のPCに展開した配布物のルートへ置き換えます。元ハーネスの開発中ファイルを丸ごとコピーせず、検証済み配布物を使います。
 
@@ -72,29 +73,29 @@ docs/harness/operations/SAFE_LOCAL_UPDATE.md に従い、案件の記録を引�
 - 接続できないPC: 別PCから検証済みの展開フォルダーか配布物を持ち込みます。案件をGitHubへ接続する必要はありません。ZIPファイルそのものではなく展開先を指定します。
 - ソースフォルダーには`harness/base-release.json`が必要です。全管理ファイルのbytesがその固定版と一致する必要があります。CRLF変換等でも不一致は止めます。改変した案件や開発途中のファイルからmanifestを再生成しないでください。
 - 開発中ハーネスを更新元にする場合、同じbase版の検証済み`.harness/releases/<version>`があれば、その固定配布物だけを使います（`stamped-release`と表示）。未採用の編集を取り込みません。別版を自動検索しません。該当配布物がなければ不一致で停止します。
-- 更新元はgit管理である必要はありません（cloneでもZIP展開でもよい）。同一性と版は、展開したフォルダーで `node tools/harness-publication.mjs check` を実行して `stamp-valid`・`version`・`manifestSha256` を見るか、案件側の `node tools/update-harness.mjs plan` の出力の `source.kind`（`source-tree` / `stamped-release` / `release`）と `toVersion` で確かめます（配布物形式は後者で確かめます）。`git log` などのgitコマンドで確かめないでください。ZIP展開では失敗し、gitの有無は同一性の証拠になりません。取得元（URL・版・取得日）は案件の更新の記録に書きます。
+- 更新元はgit管理である必要はありません（cloneでもZIP展開でもよい）。同一性と版は、展開したフォルダーで `node tools/harness-publication.mjs check` を実行して `stamp-valid`・`version`・`manifestSha256` を見るか、`plan` の出力の `source.kind`（`source-tree` / `stamped-release` / `release`）と `toVersion` で確かめます（配布物形式は後者で確かめます）。`git log` などのgitコマンドで確かめないでください。ZIP展開では失敗し、gitの有無は同一性の証拠になりません。取得元（URL・版・取得日）は案件の更新の記録に書きます。
 
 ハッシュ一致は取得元の本人認証ではありません。悪意のあるソースはmanifestも書き換えられるため、実行器と配布元の信頼確認は必要です。上限はmanifest 8 MiB、管理8192ファイル、1ファイル64 MiB、合計256 MiBです。上限超過を自動で緩和しません。
 
 ## エージェントが実行するコマンド
 
-案件を保存し、書込み中agentを止めてから、案件のルートで実行します。Node.js 22以上が必要です。package.jsonの変更やnpm install、setupのやり直しは不要です。
+案件を保存し、書込み中agentを止めてから実行します。使うのは**取得して検証したハーネスの実行器**で、`--target` で案件に向けます。どのフォルダーから打っても同じです。Node.js 22以上が必要です。package.jsonの変更やnpm install、setupのやり直しは不要です。
 
 ```text
-node tools/update-harness.mjs plan --source D:/tools/databricks-dev-harness
-node tools/update-harness.mjs apply --plan .harness/updates/実際の計画名.json --yes
+node D:/tools/databricks-dev-harness/tools/update-harness.mjs plan --source D:/tools/databricks-dev-harness --target D:/projects/my-project
+node D:/tools/databricks-dev-harness/tools/update-harness.mjs apply --plan .harness/updates/実際の計画名.json --yes --target D:/projects/my-project
 ```
 
 1行目は検証済みsourceのlocal snapshotと計画を保存するだけで、管理ファイルを変えません。対象・元版/先版・件数・競合・手動移行を日本語で確認します。2行目はその計画を確認してから実行します。計画後の対象変更は拒否されます。元sourceが後から更新されても、計画は固定snapshotの版を参照します。
 
-新しいCLIがまだない旧版案件（0.26.0以前の案件から0.27.0への更新を含む）では、**取得して検証した更新先0.27.0の実行器**を明示して起動します。古い案件内の実行器ではありません。
+案件の中の実行器（`node tools/update-harness.mjs …`）は計画と適用に使いません。新しい版で増えた管理対象を知らず、計画の段階で止まります（0.27.0以前の案件から0.28.0への更新もこれに当たる）。案件の中の許可の一覧（allowlist）を改変して回避しません。
+
+配布物の形（`files/` と `manifest.json`）で取得した時は、実行器のpathだけが変わります。
 
 ```text
 node D:/tools/harness-release/files/tools/update-harness.mjs plan --source D:/tools/harness-release --target D:/projects/my-project
 node D:/tools/harness-release/files/tools/update-harness.mjs apply --plan .harness/updates/実際の計画名.json --yes --target D:/projects/my-project
 ```
-
-clean sourceなら実行器のpathは`D:/tools/databricks-dev-harness/tools/update-harness.mjs`。対象は`--target`の案件です。次回は案件内へ導入されたCLIを使えます。将来の管理対象/schemaに古いCLIが未対応なら、再び信頼済み新版の実行器を使い、古いallowlistを改変して回避しません。
 
 対象には`product.config.json`と`.harness/installed-release.json`が必要です。元版がなければ[初回登録](UPDATING_EXISTING_PROJECTS.md)へ戻ります。空フォルダー、開発元自身、sourceを案件の中へ置く配置は対象外です。
 

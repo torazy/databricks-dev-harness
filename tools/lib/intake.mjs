@@ -1233,6 +1233,8 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
     ...(requirementScopes ? { requirementScopes } : {}),
   });
   await writeJson(path, manifest);
+  // 形 3 の組: 固定した行の中身の控えを書く（承認した範囲の確かめの頁が「前の中身」を見せる）。受領証を書けた後に書き、書けなくても失敗にしない。
+  if (requirementScopes) await (await import("./requirement-scope-rows.mjs")).saveScopeRows(root, manifest.sessionId, "product-intent", requirementScopes);
   // 承認でまとまりの文書（台帳）を書いたので、表示を作り直す（取り込みと同じ。承認の前の表示の古さ）。
   if (requirementsApproval) await requirementsApproval.refreshRequirementViews(root, { tier: manifest.tier });
   console.log(repoRelative(root, approvalPath));

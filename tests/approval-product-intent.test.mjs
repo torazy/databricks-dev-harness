@@ -6,7 +6,7 @@
 import "./helpers/real-node-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import process from "node:process";
@@ -18,6 +18,7 @@ import { intakeForSession, requirementLocations, sameRequirementLocation, unitRe
 import { AUTONOMOUS_ENV_KEYS } from "../tools/lib/human-route.mjs";
 import { answerGate, decisionPageData, gateActions } from "../tools/lib/project-board-gates.mjs";
 import { approvalScopeStatus, requirementApprovalStatus } from "../tools/lib/requirements-approval.mjs";
+import { requirementScopePlan } from "../tools/lib/requirement-scope.mjs";
 import { NON_FUNCTIONAL_ASPECTS } from "../tools/lib/requirements-weight.mjs";
 import { validateSchema } from "../tools/lib/schema.mjs";
 import { exists, readJson } from "../tools/lib/shared.mjs";
@@ -166,6 +167,21 @@ test("形 3 の組（依頼の記録なし）: 止める物の無い組は board
   await writeFile(shared, after);
   const changed = await approvalScopeStatus(root, SESSION);
   assert.equal(changed.state, "needs-review", JSON.stringify(changed));
+  // この道の承認（approval create --gate product-intent）も、固定した行の中身の控えを受領証の外に書く。
+  // 承認した範囲の確かめの頁は、その控えから、変わった行の「前 → 今」を出す。
+  const rowFiles = (await readdir(join(root, "work/evidence/approvals"))).filter((name) => name.startsWith(`${SESSION}-rows-`));
+  assert.equal(rowFiles.length, 1);
+  assert.equal((await readJson(join(root, "work/evidence/approvals", rowFiles[0]))).gate, "product-intent");
+  assert.ok(!Object.keys(saved.artifactHashes).some((path) => path.includes("-rows-")), "受領証の artifactHashes には入れない");
+  const id = `NF-${81 + index}`;
+  await mkdir(join(root, "docs/product/requirements/変更"), { recursive: true });
+  await writeFile(join(root, "docs/product/requirements/変更/0001-権限の扱い.md"),
+    `${front("変更")}# 変更 0001-権限の扱い\n\n## 依頼の原文\n\n権限を直したい。\n\n## 何を変えるか\n\n${id} を直す。\n\n## 触れる ID\n\n| 中身 | ID | 扱い |\n|---|---|---|\n| 値を直す | ${id} | 直す |\n\n`
+    + "## 承認\n\n| 日付 | 決めたこと | 承認した人 |\n|---|---|---|\n| 2026-12-05 | 採る | 依頼した人 |\n");
+  const plan = await requirementScopePlan(root, SESSION);
+  assert.equal(plan.items.length, 1, JSON.stringify(plan.diff));
+  const [{ facts }] = plan.items;
+  assert.ok(facts.includes(`前 → 今（違う列）: 値: ${ASPECT_VALUE} → 全員が全部の注文を見られる`), JSON.stringify(facts));
 });
 
 test("形 3 の組（依頼の記録なし）: 止める物の無い組は会話の道でも通り、受領証に承認した範囲が付く。頁の後に止める未決が開くと、承認の時に断る", async (t) => {
