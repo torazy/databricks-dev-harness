@@ -864,7 +864,7 @@ export function briefSheet(manifest, status = briefStatus(manifest)) {
   // 項目の名前は、頁の答えの文（1 行。項目の区切りは「 ｜ 」）の行の先頭に入る。台帳の行から作る名前に区切りの字（｜）があれば「|」に置き換える
   // （整理した骨子の仮定の text・気になった点の question の「｜」は、形の検査が断っている）。
   assumptions.forEach((entry, index) => { entry.id = assumptionId(index); entry.name = briefReplySafe(shortName(entry.text)); });
-  const concerns = (outline.concerns ?? []).map((entry, index) => ({ id: concernId(index), name: briefReplySafe(shortName(entry.question)), question: entry.question, note: entry.note ?? null, choices: concernChoices(entry) }));
+  const concerns = (outline.concerns ?? []).map((entry, index) => ({ id: concernId(index), name: briefReplySafe(shortName(entry.question)), question: entry.question, note: entry.note ?? null, aspect: entry.aspect ?? null, choices: concernChoices(entry) }));
 
   // まだ決まっていないこと: 台帳の「分からない」の行・行の無いデータと成功の姿と、outline の open。
   // 道具が出す未決の行（台帳の「分からない」の行と、行の無いデータ・成功の姿）は、outline の open が item（と key）を付けて、人の読める文に言い直す。

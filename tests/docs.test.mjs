@@ -1797,3 +1797,88 @@ test("人の答えの記録の案内は答えのファイルの形が主の例�
     assert.ok(reference.includes(phrase), `CLI_REFERENCE: ${phrase}`);
   }
 });
+
+// 作るアプリの権限: 人には見える範囲を業務の言葉で 1 回だけ聞き、技術の選択は設計の行で決め、役割の違う身元で確かめる。
+// 手順書（正本と生成物）・雛形・標準が同じ線を書く。標準は案件の持ち物なので、案件では新しい案件に置く写しだけを確かめる。
+test("作るアプリの権限: define-work は見える範囲を骨子の気になった点で聞く条件と言い方を書き、build-work・review-work・雛形・標準が設計の行と確かめを書く", async () => {
+  const read = async path => (await readFile(join(root, path), "utf8")).replaceAll("\r\n", "\n");
+  // define-work: 出す条件、印、依頼の語、技術の語を使わない、答えがあれば問いにしない、当たらなければ出さない、受入条件。
+  for (const base of ["harness", ".claude", ".github"]) {
+    const define = await read(`${base}/skills/define-work/SKILL.md`);
+    const line = define.split("\n").find(text => text.startsWith("  - 見える範囲: ")) ?? "";
+    assert.ok(line, `${base}: define-work に見える範囲の項がある`);
+    for (const phrase of [
+      "使う人の役割・部署・担当が 2 つ以上か、依頼に「自分の」「担当の」「部署ごと」など、見える範囲が人で分かれる語があれば",
+      "2 件目からの依頼で変わる時も", "`concerns` の 1 件にして `\"aspect\": \"権限\"` を付ける（値は「権限」だけ）",
+      "問いと選択肢は依頼の語で書き", "技術の語を使わない", "人の言葉に答えがあれば問いにせず、整理した文に入れる",
+      "当たらなければ出さない（展開の後に聞かれる）", "答えが「人によって違う」なら、受入条件に「役割の違う 2 つの身元で、見える行・項目が違う」を 1 件入れる",
+    ]) assert.ok(line.includes(phrase), `${base}: define-work: ${phrase}`);
+    // 条件は 2 つだけ。データの種類（人・金額など）では出さない（業務のデータはほとんど当たり、気になった点の枠を使うため。展開の後の問いで拾う）。
+    assert.doesNotMatch(line, /データに人|取引先|人事の情報|「承認」/, `${base}: define-work の条件にデータの種類と「承認」が無い`);
+    // 人への問いの見本に、技術の語を入れない。
+    assert.doesNotMatch(line, /service principal|OBO|scope|token/i, `${base}: define-work の項に技術の語が無い`);
+    // 選択肢の数（2〜4）は、気になった点の決まりの行が持つ。
+    assert.ok(define.includes("選択肢は 2〜4 で、「分からない・ほかの人に聞く」は道具が足すので書かない。"), `${base}: 選択肢は 2〜4`);
+    const build = await read(`${base}/skills/build-work/SKILL.md`);
+    const buildLine = build.split("\n").find(text => text.startsWith("- 権限に関わる実装（")) ?? "";
+    for (const phrase of [
+      "を始める前に、全体設計の「構成と技術の判断」の行（データを読む権限・業務の操作の記録・外向きの通信）と、データ設計の「関連と整合性」の行（人ごとの出し分け・Lakebase の role と権限）が決まっているかを見る。",
+      "既にある案件の設計に行が無ければ、足して決めてから進む。", "CLI が入れた公式の skill（無ければ同梱の写し）", "「未確定事項」に聞く相手つきで出し、勝手に埋めない。",
+    ]) assert.ok(buildLine.includes(phrase), `${base}: build-work: ${phrase}`);
+    const review = await read(`${base}/skills/review-work/SKILL.md`);
+    const reviewLine = review.split("\n").find(text => text.startsWith("2. 関係する失敗の型を試す:")) ?? "";
+    assert.ok(reviewLine.includes("権限不足、見えてはいけない物が見える（役割の違う 2 つの身元で、見える行・項目を比べる。身元を用意できず確かめられない時は「未確認」）、"), `${base}: review-work の失敗の型`);
+    assert.ok(reviewLine.includes("今回確認しないものは理由を添えて「未確認」にする。"), `${base}: review-work の未確認`);
+  }
+  // 雛形: 全体設計に 3 行と構成図の 1 文、データ設計に 2 行と機密の出どころの 1 文。今ある行は残る。
+  const architecture = await read("harness/templates/product-architecture.md");
+  const judgement = architecture.split("## 構成と技術の判断")[1].split("\n## ")[0].split("\n").filter(text => text.startsWith("| "));
+  assert.deepEqual(judgement.slice(1).map(text => text.split(" | ")[0].slice(2).split("（")[0]), ["実行基盤・保存先", "データを読む権限", "業務の操作の記録", "外向きの通信"]);
+  for (const row of judgement.slice(1)) assert.match(row, / \| 未確定 \| 未確定 \| 未確定 \|$/, row);
+  assert.match(architecture, /^\| データを読む権限（データの置き場ごとに、アプリ自身・利用者本人・両方のどれで読むか。[^|]*対象の環境で使えるかの確かめ） \|/m);
+  assert.match(architecture, /^\| 業務の操作の記録（[^|]*基盤のログで足りる物と、アプリが残す物: 誰が・いつ・何を・結果） \|/m);
+  assert.match(architecture, /^\| 外向きの通信（アプリが呼ぶ外の相手と、許可の決まり。無ければ「外へは出ない」） \|/m);
+  assert.ok(architecture.split("## 構成図")[1].split("\n## ")[0].includes("保存先へ向かう矢印には、誰の権限で読み書きするか（アプリ自身／利用者本人）を書きます。"), "構成図の 1 文");
+  const data = await read("harness/templates/product-data.md");
+  const integrity = data.split("## 関連と整合性")[1].split("\n## ")[0].split("\n").filter(text => text.startsWith("| "));
+  assert.deepEqual(integrity.slice(1).map(text => text.slice(2).split("（")[0].split(" | ")[0]), ["保存先", "重複・再送・同時更新・訂正の履歴", "移行・復旧", "人ごとの出し分け", "Lakebase の role と権限"]);
+  assert.match(data, /^\| 人ごとの出し分け（どのデータに、どこで掛けるか: Unity Catalog の行フィルター・列マスク／アプリの中／出し分けなし。アプリの中で掛ける時は、掛ける場所を 1 か所にする） \| 未確定 \|$/m);
+  assert.match(data, /^\| Lakebase の role と権限（アプリの role に与える表ごとの権限、管理者の role を使わないこと、行の出し分けの方法） \| 未確定 \|$/m);
+  assert.ok(data.split("## データ一覧")[1].split("\n## ")[0].includes("機密の区分は、出どころ（基盤の分類の tag・人の答え・未確認）と一緒に書きます。"), "機密の出どころの 1 文");
+  // 標準: 新しい案件に置く写しと、開発元の正本。
+  const bootstrap = JSON.parse(await read("harness/project-bootstrap.json")).files;
+  const source = await isHarnessSource(root);
+  const standards = name => [[`写しの ${name}`, bootstrap[`docs/product/standards/${name}`] ?? ""], ...(source ? [[name, null]] : [])];
+  for (const [label, copy] of standards("DATABRICKS.md")) {
+    const text = copy ?? await read("docs/product/standards/DATABRICKS.md");
+    const section = text.split("### 誰の権限でデータを読むか")[1]?.split("\n## ")[0] ?? "";
+    assert.ok(section, `${label}: 節がある`);
+    // 事実・頁に無い事・勧めを書き分ける。
+    for (const heading of ["公式の頁にある事（2026-12-29 に読んだ。", "公式の頁に記述が無い事（「できる」とも「できない」とも前提にしない。案件ごとに確かめる）:", "決め方（ハーネスの勧め。"]) assert.ok(section.includes(heading), `${label}: ${heading}`);
+    const rows = section.split("\n").filter(line => line.startsWith("| ")).slice(1).map(line => line.split(" | ")[0].slice(2));
+    assert.deepEqual(rows, ["全員が同じ物を見てよい", "人によって見える行・項目が違う（Unity Catalogの表）", "同じ（利用者の権限が使えない・使わない時）", "分析は人によって違い、訂正などの書き込みもある", "Lakebaseの表", "後から確かめたい記録がある", "外のサービスへ出す・呼ぶ", "既にある表を使う"], `${label}: 決め方の表の行`);
+    assert.match(section, /^\| 分析は人によって違い、訂正などの書き込みもある \| 読む時は利用者の権限、書く時はアプリの権限。誰が変えたかの記録をアプリが残す \|/m, label);
+    assert.match(section, /^- 渡される利用者のtokenは、アプリが動くworkspaceの中だけで有効（別のworkspaceのSQL warehouseには使えない）。$/m, label);
+    assert.match(section, /^- Lakebase: アプリからつなぐ身元は、アプリのservice principalのPostgresのrole。/m, label);
+    // 頁に記述が無い事を「できる」と書かない。
+    const unknown = section.split("公式の頁に記述が無い事")[1].split("決め方（ハーネスの勧め")[0];
+    for (const phrase of ["利用者の権限の提供の状態（正式版かどうか）。対象のworkspaceで使えるかを、基盤の担当に確かめる。", "アプリから、利用者ごとの身元でLakebaseにつなぐ方法。", "Unity Catalogの行フィルター・列マスクが、Lakebaseの表に効くか。"]) assert.ok(unknown.includes(phrase), `${label}: ${phrase}`);
+    assert.match(section, /^\| Lakebaseの表 \|[^\n]*Unity Catalogの出し分けが効くとは書かない。実物のdevで確かめるまで「未確認」 \|$/m, label);
+    assert.ok(section.includes("CLIが入れた公式のskill（無ければ同梱の写し）"), `${label}: 実装の書き方の指し先`);
+    const sources = text.split("\n## 出典")[1] ?? "";
+    assert.ok(sources.includes("「誰の権限でデータを読むか」の節は、2026-12-29 に読んだ。"), `${label}: 読んだ日`);
+    for (const url of ["https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth", "https://docs.databricks.com/aws/en/dev-tools/databricks-apps/lakebase", "https://docs.databricks.com/aws/en/data-governance/unity-catalog/filters-and-masks/", "https://docs.databricks.com/aws/en/oltp/projects/manage-roles-permissions"]) assert.ok(sources.includes(`- ${url}\n`), `${label}: ${url}`);
+    assert.match(text, /^最終確認: \d{4}-\d{2}-\d{2}\n次の見直し: \d{4}-\d{2}-\d{2}$/m, `${label}: 確認の日の 2 行`);
+  }
+  for (const [label, copy] of standards("SECURITY.md")) {
+    const text = copy ?? await read("docs/product/standards/SECURITY.md");
+    const section = text.split("## 作るアプリの認可・記録・外向きの通信")[1]?.split("\n## ")[0] ?? "";
+    assert.ok(section, `${label}: 節がある`);
+    for (const phrase of ["公式の頁にある事（2026-12-29 に読んだ）:", "ハーネスの勧め:", "- 利用者のtokenを、出力・ログ・ファイルに書かない。", "アプリが構造化した監査の記録を残す（利用者の身元・操作の種類・対象・結果）。",
+      "- 外向きの通信は、アプリに要る先だけを許す。", "- 出し分けは、役割の違う2つの身元で見える行・項目を比べて確かめる。確かめられない時は「未確認」と書く。", "[Databricks開発の標準](DATABRICKS.md) の「誰の権限でデータを読むか」"]) assert.ok(section.includes(phrase), `${label}: ${phrase}`);
+    assert.match(text, /^最終確認: 2026-12-29\n次の見直し: 2027-01-29$/m, `${label}: 確認の日の 2 行`);
+    const sources = text.split("\n## 出典")[1] ?? "";
+    assert.ok(sources.includes("「作るアプリの認可・記録・外向きの通信」の節は、2026-12-29 に読んだ。"), `${label}: 読んだ日`);
+    assert.ok(sources.includes("- https://docs.databricks.com/aws/en/dev-tools/databricks-apps/best-practices\n"), `${label}: 出典の URL`);
+  }
+});

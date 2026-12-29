@@ -209,7 +209,7 @@ test('会話の開始時の文: 番号の重なりがある時だけ 1 行足す
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout).additionalContext.replace(/確認時刻 [^）]*）/g, '確認時刻）');
   };
-  const root = await hookFixture(t, { product: true, prefix: 'harness-duplicates-hook-' });
+  const root = await hookFixture(t, { product: true, prefix: 'harness-duplicates-hook-0' });
   const plain = context(root);
   assert.doesNotMatch(plain, /番号が重なっています/);
   await placeSet(root);

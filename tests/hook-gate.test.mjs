@@ -890,7 +890,7 @@ test("全回帰の EBUSY: 判定の子の作業フォルダーは案件の外で
   }
   // 本物の判定の子で、hook の直後に案件のフォルダーを消せる（Windows では子が案件を作業フォルダーにして残ると EBUSY になった）。
   for (let round = 0; round < 5; round += 1) {
-    const temporary = await mkdtemp(join(await realpath(tmpdir()), "harness-hook-ebusy-"));
+    const temporary = await mkdtemp(join(await realpath(tmpdir()), "harness-hook-ebusy-0"));
     await mkdir(join(temporary, "tools"), { recursive: true });
     await cp(join(repository, "tools/agent-hook.mjs"), join(temporary, "tools/agent-hook.mjs"));
     await cp(join(repository, "tools/lib"), join(temporary, "tools/lib"), { recursive: true });
@@ -2031,8 +2031,12 @@ test("hook は対象を読めないパイプの入力を受ける書き込みを
       }
     }
   }
-  // 止めすぎない（案件）: 読める前の段の製品のファイル・保護していないフォルダーの一覧・引数に対象のある受け手。
-  for (const command of ["gci tmp | Remove-Item", "'apps/old.txt' | Remove-Item", "gci dist -Recurse | ri", "Get-Content a.txt | Set-Content b.txt",
+  // 止めすぎない（案件）: 読める前の段の製品のファイル・保護していないフォルダーの再帰の無い一覧・引数に対象のある受け手。
+  // 再帰の一覧を削除へ渡す形は、フォルダーごとの削除として deny（find … -delete と同じ扱い）。
+  for (const provider of ["claude", "copilot"]) {
+    for (const env of [{}, LOOP]) { const result = invoke(product, provider, shellPayload(provider, "powershell", "gci dist -Recurse | ri"), env); assertDenied(result, `${provider}: gci dist -Recurse | ri`); assert.match(reasonOf(result), /フォルダーごとの削除/, provider); }
+  }
+  for (const command of ["gci tmp | Remove-Item", "'apps/old.txt' | Remove-Item", "gci dist | ri", "Get-Content a.txt | Set-Content b.txt",
     "gi apps/a.txt | Move-Item -Destination apps/archive/", "Get-ChildItem apps | Select-Object Name"]) {
     for (const provider of ["claude", "copilot"]) {
       for (const env of [{}, LOOP]) assertNothing(invoke(product, provider, shellPayload(provider, "powershell", command), env), provider, `${provider}: ${command}`);
@@ -2499,9 +2503,14 @@ test("フォルダーごとの削除の予備の式は、空白 5,000 字・ハ�
   const timeOf = run => { let best = Infinity; for (let round = 0; round < 3; round += 1) { const started = cpu(); run(); best = Math.min(best, cpu() - started); } return best; };
   const inputs = [["空白 5,000 字", `rm ${" ".repeat(5000)}x`], ["ハイフン 5,000 字", `rm ${"-".repeat(5000)}`], ["a- の 2,500 回", `rm ${"a-".repeat(2500)}`], ["タブ 5,000 字", `rm\t${"\t".repeat(5000)}`],
     ["- の後ろに r が 5,000 字", `rm -${"r".repeat(5000)}`], ["rm の 1,700 回", "rm ".repeat(1700)], ["Remove-Item と x-r の 1,700 回", `Remove-Item ${"x-r".repeat(1700)}`], ["名前の 300 個", `rm ${"order-form-brief ".repeat(300)}`], [", と改行の 2,000 回", `rm ${"a,\n".repeat(2000)}`], [", の後ろの # だけの行の 9,950 行", `rm a,\n${"#\n".repeat(9950)}`],
-    ...[["空の引用と [", "\"\"["], ["空の引用 ' と [", "''["], ["引用と [", "\"a\"["], ["引用と逃がし", "\"`"], ["引用符", "\""], ["引用符 '", "'"], ["引用と .x", "\"a\".x"], [".x", ".x"], ["]-", "]-"], [", と #", ",#"], ["-r", "-r"], ["- と *", "-*"]].map(([name, unit]) => [`${name} の 19,900 字`, `rm ${unit.repeat(Math.floor(19900 / unit.length))}`])];
+    ...[["空の引用と [", "\"\"["], ["空の引用 ' と [", "''["], ["引用と [", "\"a\"["], ["引用と逃がし", "\"`"], ["引用符", "\""], ["引用符 '", "'"], ["引用と .x", "\"a\".x"], [".x", ".x"], ["]-", "]-"], [", と #", ",#"], ["-r", "-r"], ["- と *", "-*"]].map(([name, unit]) => [`${name} の 19,900 字`, `rm ${unit.repeat(Math.floor(19900 / unit.length))}`]),
+    // 再帰の一覧をパイプで削除へ渡す形・rm の長い束・cmd の続けて書いた切り替え・.NET の削除の式（どれも 19,900 字）。
+    ...[["一覧と削除のパイプ", "gci -r | ri | "], ["削除だけのパイプ", "ri | "], ["パイプの段", "a | "], ["束の v", "-" + "v".repeat(40) + " "], ["cmd の切り替え", "del /q" + "/q".repeat(20) + " "], ["cmd の名前に続けた切り替え", "rd/q/q/q & "],
+      [".Delete(", ".Delete("], ["::Delete(", "::Delete("], ["閉じた ::Delete(a)", "::Delete(a);"], ["入れ子の ::Delete(", "::Delete(a,0,"], [". と空白", ". "], [":: と空白", ":: "], ["引用した名前", ".\"delete\""], ["Delete と (", ".Delete(((("],
+      ["Delete と #", "Delete #"], ["Delete と <#", "Delete <#"], ["Delete と @'", "Delete @'"], ["Delete と逃がし", "Delete`"]].map(([name, unit]) => [`${name} の 19,900 字`, (name === "束の v" ? "rm " : "") + unit.repeat(Math.floor(19900 / unit.length))]),
+    ["- の後ろに v が 19,900 字と r", `rm -${"v".repeat(19900)}r x`], ["閉じない <# の繰り返しと .Delete(", `${"<#".repeat(9940)}.Delete(`], ["閉じない @' と改行の繰り返しと .Delete(", `${"@'\n".repeat(6600)}.Delete(`], [".Delete( の後ろに , が 19,900 字", `$d.Delete(${",".repeat(19900)}`], ["Delete の後ろに空白が 19,900 字", `$d. ${" ".repeat(19900)}Delete(1)`]];
   for (const [name, text] of inputs) {
-    for (const [label, run] of [["元の式", () => LEGACY_RECURSIVE.test(text)], ["語の頭の式", () => LEGACY_RECURSIVE_DIRECT.test(text)], ["判定（bash）", () => recursiveJudge(text, { shell: "bash", gateSilent: true })], ["判定（powershell）", () => recursiveJudge(text, { shell: "powershell", gateSilent: true })]]) {
+    for (const [label, run] of [["元の式", () => LEGACY_RECURSIVE.test(text)], ["語の頭の式", () => LEGACY_RECURSIVE_DIRECT.test(text)], ["判定（bash）", () => recursiveJudge(text, { shell: "bash", gateSilent: true })], ["判定（powershell）", () => recursiveJudge(text, { shell: "powershell", gateSilent: true })], ["判定（cmd）", () => recursiveJudge(text, { shell: "cmd", gateSilent: true })]]) {
       const elapsed = timeOf(run);
       t.diagnostic(`${name} ${label}: ${elapsed.toFixed(1)} ms`);
       assert.ok(elapsed < 100, `${name} ${label}: ${elapsed.toFixed(1)} ms`);
@@ -2669,6 +2678,42 @@ test("PowerShell の rm x -Force は Remove-Item x -Force と同じ判定にな�
       assertNothing(invoke(product, provider, shellPayload(provider, "powershell", "rm docs/a.md -Force", { cwd: product }), env), provider, `${provider}: PowerShell`);
       assertDenied(invoke(product, provider, shellPayload(provider, "powershell", "rm docs -Force -Recurse", { cwd: product }), env), `${provider}: 再帰つき`);
       assertDenied(invoke(product, provider, shellPayload(provider, "bash", "rm docs/a.md -Force", { cwd: product }), env), `${provider}: bash`);
+    }
+  }
+});
+
+test("実際の hook でも、ワイルドカードを含む書き込み先が守る管理ファイルに当たる形は守る場所の理由で deny、守る物に当たらない形は何も出さない（両 provider・対話と無人）", async (t) => {
+  const root = await hookFixture(t, { product: true });
+  for (const provider of ["claude", "copilot"]) {
+    for (const env of [{}, LOOP]) {
+      const label = command => `${provider} ${JSON.stringify(env)}: ${short(command)}`;
+      for (const [shell, command] of [sh("rm *.md"), sh("echo x > AGENT?.md"), sh("cp src/a.txt tool?/agent-hook.mjs"), ps("Remove-Item *.json"), ps("Set-Content -Path *.config.json -Value x")]) {
+        const denied = invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env);
+        assertDenied(denied, label(command));
+        assert.match(reasonOf(denied), /シェルからも.*ワイルドカードが「[^」]+」に当た/, label(command));
+      }
+      for (const [shell, command] of [sh("rm *.log"), sh("rm docs/*.txt"), ps("Remove-Item src/*.ts")]) {
+        assertNothing(invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env), provider, label(command));
+      }
+    }
+  }
+});
+
+test("実際の hook でも、変数の入ったパスのワイルドカードは広げず、今までどおり対話では承認・無人では deny（ワイルドカードの無い変数のパスと同じ判定）。書き込む中身のワイルドカードは何も出さない（両 provider）", async (t) => {
+  const root = await hookFixture(t, { product: true });
+  for (const provider of ["claude", "copilot"]) {
+    const label = command => `${provider}: ${short(command)}`;
+    // 後ろの 1 つは、ワイルドカードの無い変数のパス（直す前から、対話では承認・無人では deny）。
+    for (const [shell, command] of [sh("rm $d/*.md"), sh("rm \"$OUT\"/*.json"), ps("Remove-Item $d/*.mjs"), sh("rm $d/agent-hook.mjs")]) {
+      const asked = invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), {});
+      assert.equal(decisionOf(asked), "ask", label(command));
+      assert.doesNotMatch(reasonOf(asked), /ワイルドカードが「/, label(command));
+      assertDenied(invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), LOOP), label(command));
+    }
+    for (const env of [{}, LOOP]) {
+      for (const [shell, command] of [ps("Add-Content .gitignore '*.json'"), ps("Set-Content .prettierignore '**/*.md'"), ps("Set-Content x.txt '*'")]) {
+        assertNothing(invoke(root, provider, shellPayload(provider, shell, command, { cwd: root }), env), provider, label(command));
+      }
     }
   }
 });

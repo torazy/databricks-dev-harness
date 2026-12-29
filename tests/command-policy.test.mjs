@@ -942,7 +942,7 @@ function withProduction(patch) {
 
 async function fixture(t, { tools = false } = {}) {
   const base = await realpath(tmpdir());
-  const root = await mkdtemp(join(base, 'harness-platform-'));
+  const root = await mkdtemp(join(base, 'harness-platform-0'));
   t.after(async () => { assert.ok(root.startsWith(`${base}${sep}`)); await rm(root, { recursive: true, force: true }); });
   await mkdir(join(root, 'harness'), { recursive: true });
   await cp(join(repository, 'harness/schemas'), join(root, 'harness/schemas'), { recursive: true });
@@ -1562,7 +1562,7 @@ test('agentMayStartCluster は任意の真偽値。本番では true にでき�
 // 一時フォルダーに package.json を置き、hook と同じ形の読み手を渡す。
 async function scriptsProject(t, packages) {
   const base = await realpath(tmpdir());
-  const root = await mkdtemp(join(base, 'harness-scripts-'));
+  const root = await mkdtemp(join(base, 'harness-scripts-0'));
   t.after(async () => { assert.ok(root.startsWith(`${base}${sep}`)); await rm(root, { recursive: true, force: true }); });
   for (const [path, body] of Object.entries(packages)) {
     await mkdir(join(root, dirname(path)), { recursive: true });
@@ -3760,4 +3760,58 @@ test('予備の規則の git の判定は元の正規表現と同じ結果（部
   for (const text of ['git push', 'git push origin -force', 'git push --forced', 'x "git push -f"', 'git reset --soft', 'git clean -n', 'git clean -d\nf', 'git status\npush x -f', 'digit push -f', 'git pushed -f', 'git\npush -f', ''])
     assert.equal(compare(text) || legacyGit(text), false, text);
   assert.deepEqual(differences, [], '代表の形の違い');
+});
+
+// ---- 語の分け方の外にあった、フォルダーごとの削除の形 ----
+const RECURSIVE_REASON = /フォルダーごとの削除/;
+const deniedAsRecursive = (text, shell) => assert.match(commandViolation(text, { shell }) ?? '', RECURSIVE_REASON, `${shell}: ${text}`);
+// 止めない側は、関門が何も言わない入力として読む（名前の途中のハイフンを旗と読まない式を使う。hook が渡す gateSilent と同じ）。
+const notStopped = (text, shell) => assert.equal(commandViolation(text, { shell, gateSilent: true }), null, `${shell}: ${text}`);
+
+test('PowerShell で、再帰の一覧をパイプで削除へ渡す形は deny。別名・略・大文字・絞り込みや並べ替えを挟む形・; や && の後ろ・別のシェルから包んだ形も同じ。再帰の無い一覧と、削除へ渡さない一覧は止めない', () => {
+  for (const text of ['Get-ChildItem docs -Recurse | Remove-Item -Force', 'Get-ChildItem docs -Recurse -Filter *.tmp | Remove-Item', 'gci docs -r | ri', 'ls docs -rec | del', 'dir docs -Recurse | rm', 'dir docs /s | del',
+    'gci docs -s | ri', 'GET-CHILDITEM docs -RECURSE | REMOVE-ITEM', 'Get-ChildItem "docs" -Recurse | Remove-Item', 'Get-ChildItem -Path docs -Recurse:$true | Remove-Item', 'Get-ChildItem docs \u2013Recurse | Remove-Item',
+    'Get-ChildItem docs -Recurse | Where-Object { $_.Length -gt 0 } | Remove-Item', 'Get-ChildItem docs -Recurse | Select-Object -First 3 | Remove-Item', 'Get-ChildItem docs -Recurse | Sort-Object Name | Remove-Item -Force',
+    'Get-ChildItem docs -Recurse -File | Remove-Item -WhatIf', 'cd src; Get-ChildItem docs -Recurse | Remove-Item', 'echo a && Get-ChildItem docs -Recurse | Remove-Item',
+    `gci docs -r | ${'Select-Object * | '.repeat(40)}ri`]) deniedAsRecursive(text, 'powershell');
+  for (const text of ['pwsh -c "Get-ChildItem docs -Recurse | Remove-Item -Force"', 'powershell -Command "gci docs -r | ri"']) deniedAsRecursive(text, 'bash');
+  for (const text of ['Get-ChildItem docs | Remove-Item', 'Get-ChildItem docs -Recurse:$false | Remove-Item', 'Get-ChildItem docs -Recurse: $false | Remove-Item', 'Get-ChildItem docs -Recurse', 'Get-ChildItem docs -Recurse | Select-String foo',
+    'Get-ChildItem -Recurse | Measure-Object', 'Get-ChildItem docs -Recurse; Remove-Item docs/a.md', 'Get-ChildItem docs -Recurse | Out-File list.txt; rm list.txt', 'Get-ChildItem docs -Recurse | Remove-Variable x',
+    'echo "Get-ChildItem -Recurse | Remove-Item"', 'dir /s docs', 'del docs\\a.md', 'rm -f docs/a.md', 'rm docs/order-form.md']) notStopped(text, 'powershell');
+  notStopped('echo "Get-ChildItem -Recurse | Remove-Item"', 'bash');
+});
+
+test('rm の短い旗の長い束（-rvvvv・-Irvvv）に r・R があれば deny。r の無い束・名前の途中のハイフン・-- の後ろの名前・ほかの道具の長い旗は止めない', () => {
+  for (const text of ['rm -rvvvv docs', 'rm -Irvvv docs', 'rm -vvvvvR docs', 'rm docs -dvvvvr', 'echo a; rm -rvvvv docs', "echo a && rm -Irvvv 'docs'", 'bash -c "rm -rvvvv docs"', 'sudo rm -rvvvv docs']) deniedAsRecursive(text, 'bash');
+  for (const text of ['rm -f docs/a.md', 'rm -v docs/a.md', 'rm -vvvvvv docs/a.md', 'rm docs/order-form.md', 'rm -v docs/my-rvvvv-file.md', 'rm -v -- -rvvvvv', 'git commit -m "rm -rvvvv docs"',
+    'aws s3 rm s3://bucket/key -region us-east-1', 'aws s3 ls --region us-east-1']) notStopped(text, 'bash');
+  // PowerShell の rm（Remove-Item の別名）の長い旗は、rm の短い旗の束ではない。
+  for (const text of ['rm docs/a.md -ErrorAction SilentlyContinue', 'rm docs/a.md -Verbose']) notStopped(text, 'powershell');
+});
+
+test('cmd で /s を命令の名前や別の切り替えに続けて書いた削除（rd/s・rmdir/s/q・del/s・del /q/s・erase/s）は deny。/s の無い形・一覧・文字列の中の言及は止めない', () => {
+  for (const text of ['rd/s docs', 'rmdir/s/q docs', 'del/s docs', 'del /q/s docs', 'erase/s docs', 'erase /f/s/q docs', 'RD/S/Q docs', 'rd /q/s "docs"', 'del docs /q/s', 'rd/q docs /s', 'echo a & rd/s docs', 'echo a && del/s docs',
+    'cmd /c "rd/s/q docs"', 'if exist docs rd/s/q docs', 'if not exist x del/s docs', 'if exist docs del /q/s docs', 'if "%A%"=="b" rd/s docs', 'if %A% equ 1 rd/s/q docs', 'if %A% NEQ 1 del /q/s docs', 'if not 1 lss 2 rd/s docs', 'if a == b rd/s docs', 'if exist a (echo b) else rd/s/q docs', 'for /d %i in (*) do rd/s/q %i', 'for %i in (a b) do @rd/s/q %i',
+    'start /b rd/s/q docs']) deniedAsRecursive(text, 'cmd');
+  for (const text of ['cmd /c "if exist dist rmdir/s/q dist"', 'cmd //c "rd/s/q docs"', 'cmd //c "cd src && del /q/s docs"']) deniedAsRecursive(text, 'bash');
+  deniedAsRecursive('cmd /c "rmdir/s/q docs"', 'bash');
+  deniedAsRecursive('cmd /c "rd/s docs"', 'powershell');
+  for (const text of ['del docs\\a.md', 'del /q docs\\a.md', 'del/q docs\\a.md', 'del /f/q docs\\a.md', 'rd docs', 'dir /s docs', 'dir/s docs', 'git commit -m "rd/s docs"', 'echo rd/s docs', 'if exist docs\\a.md del docs\\a.md', 'if exist docs dir /s docs', 'for %i in (a b) do del/q %i', 'git add rd/s']) notStopped(text, 'cmd');
+  for (const text of ['cmd //c "dir /s docs"', 'cmd //c "dir/s docs"']) assert.doesNotMatch(commandViolation(text, { shell: 'bash', gateSilent: true }) ?? '', RECURSIVE_REASON, text);
+  for (const shell of ['bash', 'powershell']) notStopped('git commit -m "rd/s docs"', shell);
+});
+
+test('.NET の削除（[IO.Directory]::Delete(場所, $true)・(Get-Item 場所).Delete($true)）は deny。2 つ目の引数が無い・偽の Delete、引数の無い .Delete()、引用やコメントの中の言及は止めない', () => {
+  for (const text of ['[IO.Directory]::Delete("docs",$true)', '[System.IO.Directory]::Delete("docs", $true)', '(Get-Item docs).Delete($true)', "[system.io.directory]::delete('docs', $TRUE)", '[IO.Directory]::Delete( "docs" , 1 )',
+    'cd src; [IO.Directory]::Delete("docs",$true)', 'echo a && [IO.Directory]::Delete("docs",$true)', '(gi docs).Delete($true)', "(Get-Item 'docs').Delete( $true )", '$d = Get-Item docs; $d.Delete($true)',
+    "[System.IO.DirectoryInfo]::new('docs').Delete($true)", '[IO.Directory]:: Delete("docs",$true)', '(Get-Item docs).\nDelete($true)', '(Get-Item docs)."Delete"($true)', "[IO.Directory]::'Delete'(\"docs\",$true)",
+    '(Get-Item docs).Delete.Invoke($true)', '[IO.Directory]::Delete((Join-Path $PWD "docs"), $true)', '[IO.Directory]::Delete("a,b", $true)', '[IO.Directory]::Delete("docs", $recurse)', '$t = [IO.Directory]; $t::Delete("docs", $true)', '[IO.Directory]::Delete("docs", $true',
+    "# 片付け\n[IO.Directory]::Delete(\"docs\",$true)", "# don't\n[IO.Directory]::Delete(\"docs\",$true)",
+    // 引用・コメントの始まりに見えて閉じない字の後ろも読む（語の途中の @' と <# は、引用やコメントの始まりではない）。
+    "echo x@'y'; (gi docs).Delete($true)", 'git log --author=me@"x.com"; [IO.Directory]::Delete("docs",$true)', 'echo a<#b; (gi docs).Delete($true)', "echo 'a; (gi docs).Delete($true)"]) deniedAsRecursive(text, 'powershell');
+  for (const text of ["pwsh -c '[IO.Directory]::Delete(\"docs\",$true)'", "powershell -Command '(Get-Item docs).Delete($true)'"]) deniedAsRecursive(text, 'bash');
+  for (const text of ['[IO.Directory]::Delete("docs")', '[IO.Directory]::Delete("docs",$false)', '[IO.Directory]::Delete("docs", 0)', '(Get-Item docs).Delete()', '(Get-Item docs).Delete($false)', '[IO.File]::Delete("docs/a.md")',
+    '[IO.Directory]::Delete("a,b")', '$client.Delete($id)', '$client.Delete("api/items/1")', '$table.Delete($key, $true)', '[Store]::Delete($a, $b)', "Write-Output '[IO.Directory]::Delete(\"docs\",$true)'", 'echo "(Get-Item docs).Delete($true)"', 'git commit -m "[IO.Directory]::Delete(docs, $true) を止める"',
+    'Get-Item docs # [IO.Directory]::Delete("docs",$true)', '<# (Get-Item docs).Delete($true) #> Get-Item docs', "@'\n[IO.Directory]::Delete(\"docs\",$true)\n'@ | Out-File note.txt"]) notStopped(text, 'powershell');
+  notStopped("echo \"[IO.Directory]::Delete('docs',1)\"", 'bash');
 });

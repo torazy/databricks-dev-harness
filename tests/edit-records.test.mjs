@@ -8,7 +8,7 @@ import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, hostname, tmpdir } from 'node:os';
 import test from 'node:test';
-import { appendWorkLog, commandRecords, productShellDenial, requirementsChanged, requirementsFingerprint, riskyPath, stopRecordCheck, trackBaseline, trackCommand, trackEdits } from '../tools/lib/edit-records.mjs';
+import { WILDCARD_FIXED, appendWorkLog, commandRecords, productShellDenial, requirementsChanged, requirementsFingerprint, riskyPath, stopRecordCheck, trackBaseline, trackCommand, trackEdits } from '../tools/lib/edit-records.mjs';
 import { overlapCheck, policyDecision } from '../tools/lib/hook-policy.mjs';
 import { bindConversation, recordResponseEnd } from '../tools/lib/work-claims.mjs';
 import { sha256 } from '../tools/lib/shared.mjs';
@@ -21,9 +21,10 @@ async function put(root, path, value) {
   await mkdir(dirname(join(root, path)), { recursive: true });
   await writeFile(join(root, path), typeof value === 'string' ? value : JSON.stringify(value));
 }
+// 一時フォルダーの名前の頭は、最後のハイフンの直後を数字にする（乱数の英字が続くと、名前の一部が旗の束 -…r…f に見えて、拒否の理由の文が変わる事がある）。
 // nested: 一時フォルダーの下に1段深く作る（親のフォルダーをGitのリポジトリにする試験のため）。
 async function fixture(t, { product = true, nested = false } = {}) {
-  const base = await realpath(tmpdir()), top = await mkdtemp(join(base, 'harness-edit-records-'));
+  const base = await realpath(tmpdir()), top = await mkdtemp(join(base, 'harness-edit-records-0'));
   const root = nested ? join(top, 'project') : top;
   t.after(async () => {
     assert.ok(top.startsWith(base + sep));
@@ -1380,7 +1381,7 @@ function gitPast(root, ...args) {
   return result.stdout;
 }
 async function tempRepository(t) {
-  const base = await realpath(tmpdir()), directory = await mkdtemp(join(base, 'harness-edit-records-'));
+  const base = await realpath(tmpdir()), directory = await mkdtemp(join(base, 'harness-edit-records-0'));
   t.after(async () => {
     assert.ok(directory.startsWith(base + sep));
     await rm(directory, { recursive: true, force: true });
@@ -1677,6 +1678,7 @@ test('パイプの入力で渡す保護したパスの削除・移動・改名�
 
 test('パイプの入力で渡す製品のファイル・保護していないフォルダーの一覧と、引数に対象のある受け手・範囲外の受け手は止めない', async t => {
   const root = await fixture(t);
+  // 「gci dist -Recurse | ri」は、この判定では何も決めない。hook の最終の判定は、フォルダーごとの削除（command-policy）で deny になる。
   for (const command of [
     'Get-ChildItem apps | Select-Object Name', 'Get-ChildItem apps -Recurse -Filter *.ts | Select-Object -First 20 FullName,Length',
     'Get-Content a.txt -Encoding utf8 | Select-Object -First 5', 'gci tmp | Remove-Item', 'gci tmp -Filter *.log | ri', 'gci -Filter *.log | ri',
@@ -1714,8 +1716,8 @@ test('パイプで渡す一覧が案件の根の祖先・根の外の時も、�
   const root = await fixture(t);
   await mkdir(join(root, 'apps'), { recursive: true });
   await put(root, 'AGENTS.md', 'x');
-  const base = await realpath(tmpdir()), outside = await mkdtemp(join(base, 'harness-edit-records-outside-'));
-  const homes = await mkdtemp(join(base, 'harness-edit-records-home-'));
+  const base = await realpath(tmpdir()), outside = await mkdtemp(join(base, 'harness-edit-records-outside-0'));
+  const homes = await mkdtemp(join(base, 'harness-edit-records-home-0'));
   t.after(async () => {
     for (const made of [outside, homes]) { assert.ok(made.startsWith(base + sep)); await rm(made, { recursive: true, force: true }); }
   });
@@ -1782,6 +1784,7 @@ test('パイプで渡す一覧の下のどこでも守る名前と、実際に�
     assert.match(actual ?? '', reason, command);
     assert.match(actual ?? '', /範囲を絞れば通ります/, command);
   }
+  // 「gci dist -Recurse | ri」は、この判定では何も決めない。hook の最終の判定は、フォルダーごとの削除（command-policy）で deny になる。
   for (const command of ['gci dist -Recurse | ri', 'gci dist | Remove-Item', 'gci tmp | Remove-Item', 'gci tmp -Filter *.log | ri', 'gci -Filter *.log | ri',
     'gci apps -Filter *.txt | ri', 'gci work/reviews -Filter draft.json | ri', "'apps/old.txt' | Remove-Item", 'gi apps/a.txt | Move-Item -Destination apps/archive/']) {
     assert.equal(await productShellDenial(root, command, { cwd: root }, 'powershell'), null, command);
@@ -1940,6 +1943,147 @@ test('パイプで渡す一覧を書き方を変えて 30 本並べても 2 秒�
   assert.equal(reason, null);
   // 別の型の一覧を足すと、歩く件数を分け合うので上限を超えて止まる。
   assert.match(await productShellDenial(root, 'gci deep -Recurse | ri; gci deep -Recurse -Filter d1? | ri', { cwd: root }, 'powershell') ?? '', /合わせて 5000 件を超える.*範囲を絞って/);
+});
+
+// ワイルドカードを含む書き込み先は、字のままの 1 つのパスとしては守る場所に当たらない。実物へ広げて確かめる。
+const WILDCARD_STOPPED = [
+  // 消す・動かす形
+  ['bash', 'rm *'], ['bash', 'rm *.md'], ['bash', 'rm -- *'], ['bash', 'rm AGENT[S].md'], ['bash', 'mv *.md docs/'], ['bash', 'sed -i s/a/b/ *.md'],
+  ['powershell', 'Remove-Item *'], ['powershell', 'ri *.json'], ['powershell', 'Clear-Content AGENTS.*'], ['powershell', 'Move-Item AGENT?.md src/'],
+  ['cmd', 'del *.*'], ['cmd', 'del AGENT?.md'],
+  // 書き込む形
+  ['bash', 'echo x > AGENT?.md'], ['bash', 'cp src/a.txt AGENT?.md'], ['bash', 'echo x | tee AGENT?.md'], ['bash', 'truncate -s 0 *.md'],
+  ['bash', 'git checkout -- *.md'], ['bash', 'git restore *.md'], ['powershell', 'Set-Content -Path *.config.json -Value x'], ['bash', 'cmd /c "copy src\\a.txt AGENT?.md"'],
+  // 途中のフォルダーの名前がワイルドカードの形
+  ['bash', 'rm .claud?/settings.json'], ['bash', 'cp src/a.txt tool?/agent-hook.mjs'], ['bash', 'rm .githu?/hooks/harness.json'], ['bash', 'cp src/a.txt .gi?/config'], ['bash', 'rm */agent-hook.mjs'],
+  // 自然な変種: { }、**、否定の [ ]、大文字小文字、8.3 形式の短い名前、cd で最上位へ戻った後、変数の入った区切り
+  ['bash', 'rm {AGENTS,notes}.md'], ['bash', 'rm AGENT{S,X}.m?'], ['bash', 'rm **/agent-hook.mjs'], ['bash', 'rm AGENT[!x].md'], ['bash', 'rm AGENT[^x].md'],
+  ['powershell', 'Remove-Item agents.M?'], ['cmd', 'del PRODUC~1.JSO*'], ['bash', 'cd docs && cd .. && rm *.md'],
+  // 中身を書く PowerShell の命令のパスの側（位置の 1 つ目、-Path、-Value がある時の位置引数）
+  ['powershell', 'Set-Content *.config.json x'], ['powershell', 'Add-Content *.md x'], ['powershell', 'Set-Content -Path *.json -Value x'], ['powershell', 'Set-Content -Value x *.json'],
+  ['powershell', 'sc *.md x'], ['powershell', 'ac -Value x *.md'], ['powershell', "'x' | Out-File *.md"],
+  // 略しすぎた旗・知らない旗がある時は、位置引数を中身と決めつけない（パスかもしれないので広げて確かめる）
+  ['powershell', 'Set-Content -Va x *.md'], ['powershell', 'Set-Content -En utf8 *.md x'], ['powershell', "'x' | Out-File -En utf8 AGENT?.md"], ['powershell', 'Set-Content -Stream s x.txt *.md'], ['powershell', 'Set-Content \u2013Va x *.md'],
+  // { } を広げた後の型ごとに変数を見る（変数の無い側は確かめる）
+  ['bash', 'rm {AGENTS.md,%a%}'], ['bash', 'rm {*.md,$x}'],
+  ['powershell', 'Remove-Item -Path *.md'], ['powershell', "Remove-Item '*.md'"], ['bash', 'rm ./*.md'], ['bash', 'rm tools/../*.md'],
+];
+test('ワイルドカードを含む書き込み先（消す・動かす・書き込む・途中のフォルダーの名前）が、最上位の決まった名前の守るファイルに当たる形を、実物が無くても止める', async t => {
+  const root = await fixture(t);
+  for (const name of ['src/a.txt', 'docs/a.md', 'notes.md']) await put(root, name, 'x');
+  for (const [shell, command] of WILDCARD_STOPPED) {
+    const actual = await productShellDenial(root, command, { cwd: root }, shell);
+    assert.match(actual ?? '', /シェルからも|Databricksの資格情報/, `${shell}: ${command}`);
+    assert.match(actual ?? '', /ワイルドカードが「[^」]+」に当た(?:ります|りえます)。対象のファイルを名前で書くか/, `${shell}: ${command}`);
+  }
+  // 理由には、何に当たったかを書く。実物が無い時は「当たりえます」、ある時は「当たります」。
+  assert.match(await productShellDenial(root, 'rm *.md', { cwd: root }) ?? '', /「AGENTS\.md」はハーネスの安全装置.*書き込み先「\*\.md」のワイルドカードが「AGENTS\.md」に当たりえます/);
+  assert.match(await productShellDenial(root, 'rm *.json', { cwd: root }) ?? '', /書き込み先「\*\.json」のワイルドカードが「product\.config\.json」に当たります/);
+});
+
+test('ワイルドカードを含む書き込み先が守る物に当たらない形・読むだけの形・-LiteralPath は何も決めず、下の階層とフォルダーの下の守る場所は実物が当たる時だけ止める', async t => {
+  const root = await fixture(t);
+  for (const name of ['a.log', 'a.png', 'tmp/a.log', 'tmp/sub/b.txt', 'docs/a.md', 'src/a.ts', 'src/deep/b.ts', 'apps/web/a.txt']) await put(root, name, 'x');
+  const passed = [
+    ['bash', 'rm *.log'], ['bash', 'rm tmp/*'], ['bash', 'rm docs/*.md'], ['bash', 'mv *.png docs/'], ['bash', 'cd docs && rm *.md'], ['bash', 'sed -i s/a/b/ src/**/*.ts'],
+    ['bash', 'ls *.md'], ['bash', 'cat *.md'], ['bash', 'git add *.md'], ['bash', 'git diff -- *.md'], ['bash', 'rm */x.log'], ['bash', 'rm src/{a,b}.ts'], ['bash', 'rm apps/*/a.txt'],
+    ['powershell', 'Remove-Item src/*.ts'], ['powershell', "Remove-Item -LiteralPath '*.md'"], ['powershell', 'Remove-Item -LiteralPath:*.md'], ['cmd', 'del tmp\\*.log'],
+    // 書き込む中身（位置で決まる中身）は、書き込み先として広げない。
+    ['powershell', "Add-Content .gitignore '*.json'"], ['powershell', "Set-Content .prettierignore '**/*.md'"], ['powershell', "Set-Content x.txt '*'"],
+    ['powershell', "sc x.txt '*.md'"], ['powershell', "ac -Path x.txt '*.md'"], ['powershell', "Set-Content x.txt '*' -Force"], ['powershell', "Add-Content .gitignore '*.json' -Encoding utf8"], ['powershell', "Set-Content -NoNewline x.txt '*'"], ['powershell', "Set-Content -LiteralPath x.txt '*'"], ['powershell', "'x' | Out-File x.txt '*'"],
+    // 変数・コマンド置換の入ったパスは広げない（この判定では何も決めない。hook の関門が承認に回す）。
+    ['bash', 'rm $d/*.md'], ['bash', 'rm "$OUT"/*.json'], ['bash', 'rm $d/agent-hook.mj?'], ['bash', 'rm $(pwd -P)/tools/*.mjs'], ['cmd', 'del %D%\\*.md'], ['powershell', 'Remove-Item $d/*.mjs'],
+  ];
+  for (const [shell, command] of passed) assert.equal(await productShellDenial(root, command, { cwd: root }, shell), null, `${shell}: ${command}`);
+  // 実物を置くと、同じ形が止まる（何に当たったかを理由に書く）。
+  await put(root, 'docs/AGENTS.md', 'x');
+  await put(root, 'tools/x.log', 'x');
+  await put(root, 'apps/web/.claude/settings.json', '{}');
+  for (const [shell, command, reason] of [
+    ['bash', 'rm docs/*.md', /「docs\/AGENTS\.md」.*ワイルドカードが「docs\/AGENTS\.md」に当たります/],
+    ['bash', 'cd docs && rm *.md', /「docs\/AGENTS\.md」/],
+    ['bash', 'rm */x.log', /「tools\/x\.log」.*当たります/],
+    ['bash', 'rm **/*.md', /AGENTS\.md」/],
+    ['bash', 'rm apps/*/.claude/*.json', /Databricksの資格情報.*「apps\/web\/\.claude\/settings\.json」に当たります/],
+    ['powershell', 'Remove-Item docs/AGENT?.md', /「docs\/AGENTS\.md」/],
+    ['cmd', 'del docs\\*.md', /「docs\/AGENTS\.md」/],
+  ]) assert.match(await productShellDenial(root, command, { cwd: root }, shell) ?? '', reason, `${shell}: ${command}`);
+  // 最後の区切りがフォルダーに当たった時は、そのフォルダー自身だけを確かめ、下は歩かない（rm tmp/* は tmp/sub の下を見ない）。
+  await put(root, 'tmp/sub/AGENTS.md', 'x');
+  assert.equal(await productShellDenial(root, 'rm tmp/*', { cwd: root }), null);
+  assert.match(await productShellDenial(root, 'rm tmp/*/*.md', { cwd: root }) ?? '', /「tmp\/sub\/AGENTS\.md」/);
+  // 案件でない場では何も決めない。
+  const plain = await fixture(t, { product: false });
+  assert.equal(await productShellDenial(plain, 'rm *.md', { cwd: plain }), null);
+});
+
+test('実物が無くても止める決まった名前の守るファイルの一覧は、どれも名前で書いた時に守る場所として止まる（一覧が古くならない）', async t => {
+  const root = await fixture(t);
+  assert.ok(WILDCARD_FIXED.length >= 10);
+  for (const name of WILDCARD_FIXED) assert.match(await productShellDenial(root, `rm ${name}`, { cwd: root }) ?? '', /シェルからも/, name);
+});
+
+test('ワイルドカードを含む書き込み先は、同じフォルダーを 1 回の判定で 1 度だけ読む。1 段の型はフォルダーの大きさでは止めず当たった物だけを確かめ、** で下を歩く件数と型を当てる回数が上限を超えたら、次の手を書いて止める', async t => {
+  const root = await fixture(t);
+  for (let index = 0; index < 10; index += 1) await put(root, `deep3/d${index}/a${index}.txt`, 'x');
+  const reads = new Map();
+  // huge・tree は、中身を作らずに件数だけを決める（fake の数だけのファイルがあるフォルダーとして読ませる）。
+  const fake = { huge: 0, tree: 0 };
+  const file = name => ({ name, isDirectory: () => false, isSymbolicLink: () => false });
+  const readDirectory = path => {
+    const key = path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+    reads.set(key, (reads.get(key) ?? 0) + 1);
+    const made = fake[basename(key)];
+    return made === undefined ? readdirSync(path, { withFileTypes: true }) : Array.from({ length: made }, (_, index) => file(`f${index}.txt`));
+  };
+  const judge = command => productShellDenial(root, command, { cwd: root }, 'bash', { readDirectory });
+  const command = ['a*', 'b*', 'd1*', '*.txt', '*'].map(pattern => `rm deep3/*/${pattern}`).join('; ') + '; rm ./deep3/*/*.txt; rm deep3/**/*.txt';
+  assert.equal(await judge(command), null);
+  assert.equal(reads.size, 11, [...reads.keys()].join(', '));
+  assert.deepEqual([...new Set(reads.values())], [1]);
+  // 多い引数（300 個の型）でも、フォルダーを読むのは 1 度だけ。
+  await put(root, 'logs/a.log', 'x');
+  reads.clear();
+  assert.equal(await judge('rm ' + Array.from({ length: 300 }, (_, index) => `logs/n${index}*.log`).join(' ')), null);
+  assert.deepEqual([...reads.values()], [1]);
+  // 1 つの平らなフォルダーに 5,001 個あっても、当たった物だけを確かめて答えを出す（普通の形を上限で止めない）。
+  await mkdir(join(root, 'big'), { recursive: true });
+  for (let start = 0; start < 5001; start += 500) {
+    await Promise.all(Array.from({ length: Math.min(500, 5001 - start) }, (_, index) => writeFile(join(root, 'big', `f${start + index}.txt`), '')));
+  }
+  await put(root, 'big/sub/a.txt', 'x');
+  for (const each of ['rm big/*.zzz', 'rm big/*.txt', 'rm big/*.js big/*.map big/*.css', 'rm big/*.{js,map,css}', 'rm -f big/a* big/b* big/c*', 'rm big/sub/*']) {
+    const started = performance.now();
+    assert.equal(await judge(each), null, each);
+    t.diagnostic(`5,001 個の平らなフォルダー「${each}」: ${Math.round(performance.now() - started)}ms`);
+  }
+  // 当たった物に守る名前があれば止まる。
+  await put(root, 'big/AGENTS.md', 'x');
+  assert.match(await judge('rm big/*.md') ?? '', /「big\/AGENTS\.md」に当たります/);
+  await rm(join(root, 'big/AGENTS.md'));
+  // ** で下を歩く件数は 5,000 件まで。同じフォルダーは、型を変えて並べても 1 度だけ数える。
+  assert.match(await judge('rm big/**') ?? '', /書き込み先「big\/\*\*」.*下を歩く件数が、1 回の判定で合わせて 5000 件を超える.*下のフォルダーから始める・コマンドを分ける/);
+  fake.tree = 3000;
+  assert.equal(await judge('rm tree/**/*.log; rm tree/**/*.tmp; rm tree/**/a*'), null);
+  fake.tree = 5001;
+  assert.match(await judge('rm tree/**/*.log') ?? '', /5000 件を超える.*範囲を絞って/);
+  // 続いた ** は 1 つにまとめる（300 個並べても、1 つの時と同じ道を 1 度だけ歩く）。まとめても、下の守る名前は今までどおり止まる。
+  fake.tree = 3000;
+  const many = performance.now();
+  assert.equal(await judge(`rm tree/${'**/'.repeat(300)}zzz`), null);
+  const repeated = performance.now() - many;
+  assert.ok(repeated < 6000, `** を 300 個並べた形が、hook の時間の予算（6 秒）に収まる: ${Math.round(repeated)}ms`);
+  assert.match(await judge('rm **/**/agent-hook.mjs') ?? '', /シェルからも/);
+  // 1 段の型を名前に当てる回数は 200,000 回まで（ちょうどは確かめて答えを出し、超えたら止める）。
+  fake.huge = 200000;
+  const started = performance.now();
+  assert.equal(await judge('rm huge/*.zzz'), null);
+  const flat = performance.now() - started;
+  t.diagnostic(`200,000 個の平らなフォルダー（型 1 つ。読む手間は除く）: ${Math.round(flat)}ms`);
+  assert.ok(flat < 6000, `上限ちょうどの形が、hook の時間の予算（6 秒）に収まる: ${Math.round(flat)}ms`);
+  fake.huge = 50000;
+  assert.equal(await judge('rm huge/*.a huge/*.b huge/*.c huge/*.d'), null);
+  assert.match(await judge('rm huge/*.a huge/*.b huge/*.c huge/*.d huge/*.e') ?? '', /型を名前に当てる回数が、1 回の判定で合わせて 200000 回を超える.*コマンドを分ける/);
 });
 
 // cmd は語の先頭の @ を外して実行する（2026-11-08 手元の cmd で観測）。
@@ -2524,7 +2668,7 @@ test('実体の場所 AC-04: 凍結の対象（まだ無い時を含む）と案
   // 一時フォルダーの下の、設定でない場所は今までどおり止めない。
   await assertNone(root, EDIT_FORMS[0][1](`${elsewhere}/notes::$INDEX_ALLOCATION/a.md`), '一時フォルダーの下の設定でない場所');
   // 4. 試験用のホーム（一時フォルダーの下。hook を起動して ~ をそこへ向ける）の下の、まだ無い Databricks の資格情報とエージェントの設定。
-  const base = await realpath(tmpdir()), home = await mkdtemp(join(base, 'harness-edit-records-home-'));
+  const base = await realpath(tmpdir()), home = await mkdtemp(join(base, 'harness-edit-records-home-0'));
   t.after(async () => { assert.ok(home.startsWith(base + sep)); await rm(home, { recursive: true, force: true }); });
   const env = { ...process.env, USERPROFILE: home, HOME: home };
   for (const name of ['.databrickscfg', '.claude.json']) {
@@ -3992,4 +4136,16 @@ test('実体の場所 AC-13（プロセスの作業フォルダーを変える�
   t.diagnostic(`確かめた書き方: ${verified.length}（${verified.join('、')}）`);
   if (skipped.length) t.diagnostic(`読み飛ばした書き方: ${skipped.length}（${skipped.join('、')}）`);
   if (!verified.length) t.skip('実際の PowerShell で確かめられた書き方が無い');
+});
+
+test('守る場所を消す・上書きする形（shred、rsync --delete、行き先を位置で書いた Expand-Archive）は、守る場所へのシェルの書き込みとして deny。守らない場所が相手の時は none', async t => {
+  const root = await spelledFixture(t);
+  await put(root, 'AGENTS.md', '# 規約\n');
+  await put(root, 'docs/a.md', 'x');
+  for (const command of ['shred -u AGENTS.md', 'shred AGENTS.md', 'shred -u tools/agent-hook.mjs', "echo a; shred -u 'AGENTS.md'", 'echo a && shred -u -n 3 AGENTS.md', 'bash -c "shred -u AGENTS.md"',
+    'rsync -a --delete src/ .claude/', 'rsync -a --delete src/ tools', 'bash -c "rsync -a --delete src/ .claude/"', 'pwsh -c "Expand-Archive src/a.zip .claude -Force"']) await assertDeny(root, bashTool(command), /シェルからも/);
+  for (const command of ['Expand-Archive src/a.zip -DestinationPath .claude -Force', 'Expand-Archive src/a.zip .claude -Force', 'Expand-Archive -Path src/a.zip .claude', 'expand-archive src/a.zip tools -force',
+    'cd src; Expand-Archive a.zip ..\\.claude -Force']) await assertDeny(root, powershellTool(command), /シェルからも/);
+  for (const command of ['shred -u docs/a.md', 'shred -u src/a.txt', 'rsync -a --delete src/ docs/', 'rsync -a src/ docs/']) await assertNone(root, bashTool(command));
+  for (const command of ['Expand-Archive src/a.zip -DestinationPath docs -Force', 'Expand-Archive src/a.zip docs -Force', 'Expand-Archive -Path src/a.zip docs']) await assertNone(root, powershellTool(command));
 });

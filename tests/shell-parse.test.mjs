@@ -705,6 +705,7 @@ test('pipelineWriteTargets は読める前の段の対象の一覧を返し、�
   assert.equal(read('echo tools\\agent-hook.mjs | del', 'cmd'), null);
   // 関門が印にするのは、読めない前の段と、今の場所の下と決まらないフォルダーを -Filter・-Include で絞らずに渡す一覧（pipeWriteUnreadable）。
   for (const text of ['Get-Content list.txt | Remove-Item', 'gci .. | ri', 'gci ~ -Recurse | ri', 'gci C:/temp/x | Remove-Item', 'gci ../x -Force | ri']) assert.equal(pipeWriteUnreadable(read(text)), true, text);
+  // 「gci dist -Recurse | ri」は、この判定では何も決めない。hook の最終の判定は、フォルダーごとの削除（command-policy）で deny になる。
   for (const text of ['gci tmp | Remove-Item', 'gci dist -Recurse | ri', 'gci ~ -Filter .databrickscfg | ri', 'gci .. -Include *.log | ri', "'x' | ri", "'x' | Set-Content a"]) assert.equal(pipeWriteUnreadable(read(text)), false, text);
 });
 

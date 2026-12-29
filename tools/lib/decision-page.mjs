@@ -473,9 +473,10 @@ const BRIEF_FIX_HINT = "（書くと、AI が反映して見せ直します）";
 const BRIEF_FIX_SHORT = "直し（書くと、見せ直します）";
 const BRIEF_NOTE_HINT = "補足（任意。選んだ答えと一緒に記録します）";
 const BRIEF_CHECK_LABELS = Object.freeze({ long: ["○ 合っている", "× 違う", "？ まだ決められない"], sketch: ["○ こういう物", "× 思っていた物と違う", "？ まだ決められない"], short: ["○", "×", "？"] });
-const BRIEF_AFTER_STEPS = (ui) => [
+// 見てよい範囲をこの頁の「気になった点」で聞く時（印 aspect: 権限）は、後で聞く物の例に「見てよい人の範囲」を入れない（同じ事を 2 回聞くように読める）。
+const BRIEF_AFTER_STEPS = (ui, permissionAsked) => [
   "AI が、この骨子から要件の文書を作ります（数分）。",
-  "残りの細かい決め事（見てよい人の範囲、データの持ち出し、費用、使う環境など 10 問ほど）を、同じように選んで答える画面で聞きます。",
+  `残りの細かい決め事（${permissionAsked ? "" : "見てよい人の範囲、"}データの持ち出し、費用、使う環境など 10 問ほど）を、同じように選んで答える画面で聞きます。`,
   ui ? "その後、架空のデータで動く画面の試作を見せます。実データにつなぐのは、あなたの承認の後です。" : "その後、架空のデータで動きを確かめる試作を見せます。実データにつなぐのは、あなたの承認の後です。",
 ];
 
@@ -557,7 +558,7 @@ function renderBriefPageHtml(page) {
   } else body.push(`<p class="small">${e("まだ決まっていないことはありません。")}</p>`);
 
   body.push(`<h2>${e("合意の後に起きること")}</h2>`);
-  body.push(`<ol class="steps">${BRIEF_AFTER_STEPS(sheet.ui !== false).map((step) => `<li>${e(step)}</li>`).join("")}</ol>`);
+  body.push(`<ol class="steps">${BRIEF_AFTER_STEPS(sheet.ui !== false, (sheet.concerns ?? []).some((entry) => entry.aspect === "権限")).map((step) => `<li>${e(step)}</li>`).join("")}</ol>`);
 
   body.push(`<h2>${e("答えを渡す")}</h2>`);
   body.push(`<p class="small">${e("× か ？ が 1 つでもあれば合意にはならず、AI が直してもう一度見せます。全部 ○（と選んだ答え）なら、この骨子で進みます。")}${e("○ を選んでも、直しの欄に何か書くと合意にはならず、AI が反映してもう一度見せます（○ のままでよければ、直しの欄を空にしてください）。気になった点の補足は、選んだ答えと一緒に記録します。")}</p>`);

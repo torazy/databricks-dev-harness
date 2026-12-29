@@ -72,6 +72,43 @@ Appのリソースと、アプリのservice principalを最小権限で使う。
 - ジョブの操作: AppKitのjobs機能。
 - それ以外の更新・API: 認可と入力スキーマを持つ、検証されたサーバーのエンドポイント。
 
+### 誰の権限でデータを読むか
+
+使う人によって見えてよいデータが違うアプリを、全員に全部が見える形で作らない。要件の「権限」の答え（見えるデータが使う人によって違うか）を受けて、全体設計の「構成と技術の判断」とデータ設計の「関連と整合性」の行で決める。技術の選択は人に選ばせず、AIが根拠を書いて提案し、設計の承認で人が見る。
+
+公式の頁にある事（2026-12-29 に読んだ。読み直していない頁は、出典に分けて書く）:
+
+- アプリの権限（app authorization）: アプリのservice principalの権限で動き、アプリを使う全員が同じ権限になる。公式は、全員が同じデータを見る時に合うとしている。
+- 利用者の権限（user authorization。利用者の代理で動く）: 利用者本人の権限で動く。公式は、人ごとの権限を守る必要がある時に使うとしている。この方式で読むと、Unity Catalogの行フィルター・列マスクがそのまま効き、アプリの中に出し分けを書かなくてよい。
+- 利用者の権限は、アプリが使う権限の範囲（scope）を宣言して使う。workspaceの管理者は、アプリに足せるscopeを許可リストで制限でき、選び方によっては利用者の権限を使えなくできる。
+- 2つの方式は、1つのアプリで別々にも一緒にも使える。
+- 渡される利用者のtokenは、アプリが動くworkspaceの中だけで有効（別のworkspaceのSQL warehouseには使えない）。
+- アプリの権限で動く時も、利用者のメール・ID・名前はHTTPのヘッダーで渡る。利用者を見分けるヘッダー（6つ）にtokenは入らない。利用者のtokenを渡すヘッダーは、認可の頁にある。
+- 基盤のデータの分類（Data Classification）の結果は、system tableで読める。
+- Lakebase: アプリからつなぐ身元は、アプリのservice principalのPostgresのrole。表の権限は標準のPostgresの `GRANT` で与え、新しいroleは既定で権限を持たない。`databricks_superuser` は行の制限（RLS）を素通りし、公式は自動のアプリで使わないとしている。
+
+公式の頁に記述が無い事（「できる」とも「できない」とも前提にしない。案件ごとに確かめる）:
+
+- 利用者の権限の提供の状態（正式版かどうか）。対象のworkspaceで使えるかを、基盤の担当に確かめる。
+- アプリから、利用者ごとの身元でLakebaseにつなぐ方法。
+- Unity Catalogの行フィルター・列マスクが、Lakebaseの表に効くか。Lakebaseの表の出し分けは別に設計する。
+- 基盤の監査ログ（`system.access.audit`。Public Preview）に、アプリの中の業務の操作が載るか。
+
+決め方（ハーネスの勧め。上の事実から選んだ最初の案で、案件の条件で変えてよい。変えた理由を設計に書く）:
+
+| 要件の答え・データの置き場 | まず検討する案 | 確かめる事 |
+|---|---|---|
+| 全員が同じ物を見てよい | アプリの権限で読む | アプリの権限が、見せてよい範囲を超えていない |
+| 人によって見える行・項目が違う（Unity Catalogの表） | 利用者の権限で読み、出し分けはUnity Catalogの側（行フィルター・列マスク）で掛ける。アプリの中に書かない | 対象のworkspaceで利用者の権限が使えるか。出し分けの設定は人の承認を受ける。役割の違う2つの身元で見え方を比べる |
+| 同じ（利用者の権限が使えない・使わない時） | アプリの権限で読み、アプリの中の1か所で出し分ける。利用者はヘッダーで見分ける | 出し分けを通らない読み口が無い。役割の違う2つの身元で見え方を比べる。利用者の権限を採らなかった理由を設計に書く |
+| 分析は人によって違い、訂正などの書き込みもある | 読む時は利用者の権限、書く時はアプリの権限。誰が変えたかの記録をアプリが残す | 読む口と書く口で、使う権限を取り違えていない |
+| Lakebaseの表 | アプリのroleに、要る権限だけを表ごとに与える。管理者のroleを使わない。行の出し分けは、アプリの中かPostgresの決まりで設計する | Unity Catalogの出し分けが効くとは書かない。実物のdevで確かめるまで「未確認」 |
+| 後から確かめたい記録がある | アプリが記録を残す（誰が・いつ・何を・結果） | 基盤の監査ログは補助にする |
+| 外のサービスへ出す・呼ぶ | 相手を全体設計に並べ、要る先だけにする | workspaceに外向きの通信の制限があるかを、基盤の担当に確かめる |
+| 既にある表を使う | 機密の区分を人に一から聞く前に、基盤の分類の結果（Data Classification）を読み取りで調べる（使える時。分類のtagの一覧の頁は 2026-12-16 に読んだ） | 使えない・結果が無い時は「未確認」と書いて人に聞く |
+
+tokenの扱い・記録・外向きの通信の決まりは [セキュリティの標準](SECURITY.md) の「作るアプリの認可・記録・外向きの通信」。実装の書き方は、CLIが入れた公式のskill（無ければ同梱の写し）に従い、ここに写さない。
+
 ## Appsの配備
 
 新しいDatabricks Appsは、ゼロ停止の配備（zero-downtime deployments）を使い、無効にできない。既存のアプリは設定で切り替えられる。次の3点を前提にする。
@@ -100,3 +137,24 @@ Appのリソースと、アプリのservice principalを最小権限で使う。
 - https://docs.databricks.com/aws/en/dev-tools/databricks-apps/zero-downtime-deployments
 - https://docs.databricks.com/aws/en/release-notes/product/2026/december
 - https://docs.databricks.com/aws/en/agents/legacy
+
+「誰の権限でデータを読むか」の節は、2026-12-29 に読んだ。
+
+- https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth
+- https://docs.databricks.com/aws/en/dev-tools/databricks-apps/best-practices
+- https://docs.databricks.com/aws/en/dev-tools/databricks-apps/lakebase
+- https://docs.databricks.com/aws/en/dev-tools/databricks-apps/http-headers
+- https://docs.databricks.com/aws/en/data-governance/unity-catalog/filters-and-masks/
+- https://docs.databricks.com/aws/en/data-governance/unity-catalog/abac/
+- https://docs.databricks.com/aws/en/data-governance/unity-catalog/data-classification
+- https://docs.databricks.com/aws/en/oltp/projects/manage-roles-permissions
+- https://docs.databricks.com/aws/en/oltp/projects/postgres-roles
+- https://docs.databricks.com/aws/en/admin/system-tables/audit-logs
+- https://docs.databricks.com/aws/en/security/network/serverless-network-security/network-policies
+
+次の頁は 2026-12-16 に読み、2026-12-29 には読み直していない（分類のtagの一覧・ABACのpolicy・監査ログの参照・Lakebaseの入口）。
+
+- https://docs.databricks.com/aws/en/data-governance/unity-catalog/data-classification-tags
+- https://docs.databricks.com/aws/en/data-governance/unity-catalog/abac/policies
+- https://docs.databricks.com/aws/en/admin/account-settings/audit-logs
+- https://docs.databricks.com/aws/en/oltp/projects/

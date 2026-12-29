@@ -44,8 +44,8 @@ const FILE_FORMS = [
 // 作業記録の無い案件と、開いている作業記録（骨子の段の依頼が作る形: 要件定義・人の判断待ち）のある案件。
 const SESSION = '---\nid: S-1\ntitle: demo\nstatus: active\nintent: define\nprovider: claude\nphase: define\ngate_status: pending\nrequirement: unassigned\narchitecture: unassigned\nplan: unassigned\nupdated: 2026-12-17T00:00:00Z\n---\n\n# Session\n';
 async function projects(t) {
-  const bare = await hookFixture(t, { product: true, prefix: 'harness-answer-file-gate-' });
-  const recorded = await hookFixture(t, { product: true, prefix: 'harness-answer-file-gate-' });
+  const bare = await hookFixture(t, { product: true, prefix: 'harness-answer-file-gate-0' });
+  const recorded = await hookFixture(t, { product: true, prefix: 'harness-answer-file-gate-0' });
   await put(recorded, 'work/sessions/S-1.md', SESSION);
   await put(recorded, `docs/product/intake/${ID}/intake.json`, { id: ID, sessionId: 'S-1', tier: 2 });
   return [['作業記録の無い案件', bare], ['作業記録のある案件', recorded]];
@@ -76,7 +76,7 @@ test('答えのファイルを Write・create で依頼の記録のフォルダ�
 });
 
 test('比べる相手: 旗の形を変数に入れた実機の形は、今と同じく対話で ask・無人で deny', async (t) => {
-  const root = await hookFixture(t, { product: true, prefix: 'harness-answer-file-gate-' });
+  const root = await hookFixture(t, { product: true, prefix: 'harness-answer-file-gate-0' });
   const command = `B="${SET} --via chat"; $B --item B-04 --quote "${QUOTE}" 2>&1 | tail -3`;
   for (const [tool, make] of SHELLS) {
     assert.equal(actionOf(await policyDecision(root, make(root, command), { env: TALK })), 'ask', `${tool}・対話`);

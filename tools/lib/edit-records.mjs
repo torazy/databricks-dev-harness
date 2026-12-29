@@ -467,7 +467,7 @@ export function editTargetNames(root, targets, input = {}) {
 
 // ---- シェルの書込み先の推定 ----
 const verbOf = token => token.replace(/^[&.]$/, '').replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
-const WRITE_VERB = /^(?:cp|copy|copy-item|cpi|tee|tee-object|out-file|set-content|sc|add-content|ac|new-item|ni|clear-content|clc|mv|move|move-item|mi|rm|del|erase|rd|rmdir|remove-item|ri|unlink|rename|ren|rename-item|rni|truncate|touch|ln|link|install|rsync|xcopy|robocopy|mklink|fsutil|tar|unzip|expand-archive|compress-archive|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|dd|sed|perl|git)$/;
+const WRITE_VERB = /^(?:cp|copy|copy-item|cpi|tee|tee-object|out-file|set-content|sc|add-content|ac|new-item|ni|clear-content|clc|mv|move|move-item|mi|rm|del|erase|rd|rmdir|remove-item|ri|unlink|shred|rename|ren|rename-item|rni|truncate|touch|ln|link|install|rsync|xcopy|robocopy|mklink|fsutil|tar|unzip|expand-archive|compress-archive|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|dd|sed|perl|git)$/;
 // 前置き・ランナーの引数の中から取り出さない書込みのコマンドの名前（readingTargets の wrapped）。パッケージの導入・結び付けの下位コマンド
 // （npm install harness・pip install tools、npm link・yarn link・pnpm link・bun link・brew link・ip link）は、ファイルを写す install・hardlink を作る link として読まない。
 const NOT_WRAPPED_VERBS = new Set(['install', 'link']);
@@ -504,6 +504,11 @@ const PS_VALUED = [['destination', 3], ['destinationpath', 3], ['path', 3], ['li
 // パスを取るPowerShellの引数（-名前:値 の名前の前方一致を、この順で正式な名前にそろえる）。
 const PS_PATH_PARAMETERS = ['path', 'pspath', 'literalpath', 'lp', 'filepath', 'destination', 'destinationpath', 'target', 'outfile', 'name'];
 // PowerShell の書込みのコマンドの別名（PowerShell として読む時だけ cmdlet と同じに扱う。curl・wget は PowerShell 7 では別のプログラムなので含めない）。
+// 位置引数で中身を取る PowerShell の命令（Set-Content・Add-Content と別名）。
+const CONTENT_VERBS = new Set(['set-content', 'sc', 'add-content', 'ac']);
+// 値を取らない PowerShell の旗のうち、中身を書く命令で普通に使う物（正式な名前だけ。-名前:値 の形も読む）。
+const KNOWN_SWITCHES = new Set(['force', 'nonewline', 'passthru', 'whatif', 'confirm', 'append', 'noclobber']);
+const knownFlag = token => token.startsWith('-') && (KNOWN_SWITCHES.has(token.replace(/^-+/, '').replace(/[:=].*$/, '').toLowerCase()) || PS_VALUED.some(([full, minimum]) => parameter(token, full, minimum)));
 const PS_WRITE_ALIASES = new Set(['cpi', 'copy', 'cp', 'mi', 'move', 'mv', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir', 'ni', 'sc', 'ac', 'clc', 'rni', 'ren', 'iwr', 'irm', 'tee']);
 // PowerShellの引数名は、ほかと区別できる長さまで省略できる（-Dest、-LiteralP など）。
 const parameter = (token, full, minimum) => {
@@ -723,7 +728,28 @@ function commandTargetsAs(program, rawArgs, base, shell, platform) {
   }
   // New-Item -ItemType HardLink の -Value（別名 -Target）は hardlink の元（上の読み方は、-Value を書き込む中身として読み飛ばす）。
   if (verb === 'new-item' || verb === 'ni') for (const link of newItemLinkSources(args)) if (!found.has('l' + link)) found.set('l' + link, { link });
-  return [...found.values()].flatMap(item => typeof item === 'string' ? splitList(item).map(path => ({ path, base: at }))
+  // PowerShell の -LiteralPath（別名 -LP）だけで渡した値は、ワイルドカードとして広がらない（字のままの名前）。印を付けて、後の判定が実物へ広げない。
+  // 推し量った -名前:値、ほかの引数や位置引数にも同じ値がある時は、印を付けない（広がる読み方で確かめる）。
+  const literalKey = key => parameter(key, 'literalpath', 2) || parameter(key, 'lp', 2);
+  const literal = new Set(powershellCommand ? named.filter(entry => literalKey(entry[0]) && !entry[2]).map(entry => entry[1]) : []);
+  // 中身を書く PowerShell の命令（Set-Content・Add-Content と別名）の、位置で決まる中身も、ファイルの名前ではないので同じ印を付ける
+  // （.gitignore へ書く '*.json' を、書込み先の型として広げない）。パスの位置引数は、-Path・-LiteralPath が無ければ 1 つ目で、残りが中身。
+  // あれば位置引数は全部中身。-Value があれば位置引数はパス。Out-File の 2 つ目からの位置引数（文字コード）も名前ではない。
+  // 推し量った -名前:値 がある時は、どれがパスか決められないので印を付けない。字のままの判定は、印があっても今までどおり受ける。
+  // - で始まる語（PowerShell が - と同じに読む長いダッシュを含む）が全部、知っている旗（値を取る PS_VALUED の略、値を取らない KNOWN_SWITCHES）の時だけ印を付ける。
+  // 知らない旗・短すぎる略（-Va・-En）が 1 つでもあれば、その値が位置引数にずれて読まれているかもしれないので、印を付けない（広げて確かめる）。
+  const written = new Set();
+  if (powershellCommand && !named.some(entry => entry[2]) && args.every(token => !/^[-\u2013\u2014\u2015]./.test(token) || knownFlag(token))) {
+    const has = (...names) => named.some(([key]) => names.some(([full, minimum]) => parameter(key, full, minimum)));
+    const pathNamed = has(['path', 3], ['literalpath', 2], ['lp', 2], ['pspath', 3], ['filepath', 3]);
+    if (CONTENT_VERBS.has(verb)) for (const value of pathNamed ? positional : has(['value', 3]) ? [] : positional.slice(1)) written.add(value);
+    else if (verb === 'out-file') for (const value of positional.slice(pathNamed ? 0 : 1)) written.add(value);
+    if (!pathNamed) for (const value of positional.slice(0, 1)) written.delete(value);
+  }
+  for (const entry of named) if (!literalKey(entry[0]) || entry[2]) { literal.delete(entry[1]); written.delete(entry[1]); }
+  for (const value of positional) literal.delete(value);
+  for (const value of written) literal.add(value);
+  return [...found.values()].flatMap(item => typeof item === 'string' ? splitList(item).map(path => literal.has(item) ? { path, base: at, literal: true } : { path, base: at })
     : item.link !== undefined ? [{ path: item.link, base: at, linkSource: true }] : [{ path: item.contents, base: at, contents: true }]);
 }
 // 名前付きの引数（named）と位置引数から、コマンドの書込み先（パスの文字列か { contents }）を求める。
@@ -760,7 +786,9 @@ function targetsOf(verb, named, positional, at, hardlink = false) {
     case 'link': found = positional.length === 2 ? [positional[1], { link: positional[0] }] : []; break;
     case 'tar': found = value(key => ['-C', '--directory'].includes(key)); break;
     case 'unzip': found = value(key => key === '-d'); break;
-    case 'expand-archive': case 'compress-archive': found = destination; break;
+    // Expand-Archive は、-DestinationPath が無ければ、-Path があれば最初の、無ければ 2 番目の位置引数が行き先（Expand-Archive x.zip .claude）。
+    case 'expand-archive': found = destination.length ? destination : paths.length ? positional.slice(0, 1) : positional.slice(1, 2); break;
+    case 'compress-archive': found = destination; break;
     case 'curl': found = value(key => ['-o', '--output'].includes(key)).concat(paths); break;
     // PowerShell の wget（Invoke-WebRequest の別名）の -OutFile も書込み先。
     case 'wget': found = value(key => ['-O', '--output-document'].includes(key)).concat(value(key => parameter(key, 'outfile', 3))); break;
@@ -805,7 +833,7 @@ function shellTargets(root, command, cwd, shell, platform = process.platform, is
     for (const reading of differs ? ['value', 'written'] : ['value']) {
       const found = readingTargets(parsedCommands.map(parsed => reading === 'written' && parsed.written ? { ...parsed, args: parsed.written.args, redirects: parsed.written.redirects } : parsed), cwd, shell, platform, isDirectory, moved);
       for (const target of found.targets) {
-        const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base === PROCESS_MOVED ? '\u0002' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : target.linkSource ? 2 : 0}\u0000${target.listing ? JSON.stringify(target.listing) : ''}`;
+        const key = `${target.base === TOO_MANY_PLACES ? '\u0001' : target.base === PROCESS_MOVED ? '\u0002' : target.base}\u0000${target.path}\u0000${target.contents ? 1 : target.linkSource ? 2 : target.literal ? 3 : 0}\u0000${target.listing ? JSON.stringify(target.listing) : ''}`;
         if (seenTargets.has(key)) continue;
         seenTargets.add(key);
         targets.push(target);
@@ -1214,6 +1242,200 @@ async function listingPlaceDenial(root, { absolute, name }, folder, listing, fro
   return null;
 }
 
+// ---- ワイルドカードを含む書込み先 ----
+// 書込み先のパスにワイルドカード（* ? [abc] {a,b} **）がある時は、字のままの 1 つのパスとしては守る場所に当たらない（*.md は AGENTS.md と別の字）。
+// 区切りごとに実際のファイル・フォルダーへ広げ、当たった名前を、書込み先 1 つの場所の判定（placeReason）へ渡す。判定は 2 段:
+// 1. 最上位からの決まった名前の守るファイル（WILDCARD_FIXED と凍結の対象）に型が合えば、実物が無くても止める（写し先・書き出し先は、無い名前を作る）。
+// 2. 実物を歩き、当たった名前が守る場所なら止める。** で下を歩く件数は LISTING_WALK_LIMIT 件まで（パイプで渡す一覧と分け合う）、
+//    1 段の型を名前に当てる回数は WILDCARD_MATCH_LIMIT 回まで。フォルダーの下の全部を守る場所
+//    （tools/ など）と、どの階層でも守る名前（下の階層の AGENTS.md など）は、実物が当たる時だけ止める。上限を超えたら、確かめられないので止める。
+// 当たらなければ何も決めない（今までの字のままの判定が続く）。最後の区切りがフォルダーに当たった時は、そのフォルダー自身だけを確かめ、下は歩かない
+// （字で書いたフォルダーと同じ扱い。フォルダーごとの削除は command-policy が見る）。** だけは下の全部を歩く。
+// シェルの違いは止める側に寄せる: * は . で始まる名前にも当て、大文字小文字を区別せず、Win32 の緩い照合と 8.3 形式の短い名前の近似でも当てる。
+// 否定の [!a]・[^a] は 1 文字なら何にでも合うと読む（PowerShell は ! を普通の文字として読むので、合わない側に倒さない）。
+// extglob・広げきれない { } の入った区切りは * と読む。変数・コマンド置換の入ったパスは広げない（今までの判定に任せる）。引用符の中かどうかは、ここへ渡る語に残らないので見分けない（広がるものとして読む）。
+// PowerShell の -LiteralPath で渡した値と、中身を書く命令の位置で決まる中身（どちらも target.literal）は広げない。
+const WILDCARD_TEXT = /[*?]|\[[^\]\\/]+\]|\{[^{}]*,[^{}]*\}/;
+const WILDCARD_SEGMENT = /[*?]|\[[^\]]+\]/;
+const UNREADABLE_SEGMENT = /[{}]|[@!+]\(/;
+// 変数・コマンド置換の入ったパス（$d/*.md・"$OUT"/*.json・%D%\*.md・`cmd`/*.md）。
+const VARIABLE_TEXT = /\$|`|%[^%\\/]+%/;
+// 1 段の区切り（** でない型）を、フォルダーの中の名前に当てる回数の上限（1 回の判定の合計）。超えたら、確かめきれないので止める。
+const WILDCARD_MATCH_LIMIT = 200000;
+export const WILDCARD_FIXED = [...LISTED_PROTECTED.filter(name => !LISTED_FOLDERS.has(name)), '.claude/settings.json', '.claude/settings.local.json', '.github/hooks/harness.json', '.git/config', 'tools/agent-hook.mjs'];
+// { } を広げた結果の数の上限。超える分は広げず、その区切りを * と読む。
+const BRACE_LIMIT = 64;
+function expandBraces(text) {
+  let list = [text];
+  for (;;) {
+    const next = [];
+    let changed = false;
+    for (const each of list) {
+      const match = /\{([^{}]*,[^{}]*)\}/.exec(each);
+      if (!match) { next.push(each); continue; }
+      changed = true;
+      for (const part of match[1].split(',')) next.push(each.slice(0, match.index) + part + each.slice(match.index + match[0].length));
+    }
+    if (!changed || next.length > BRACE_LIMIT) return list;
+    list = next;
+  }
+}
+// 区切り 1 つの読み方: { deep }（**）、{ up }（..）、{ literal }（字のままの名前）、{ text }（型）、{ any }（読めないので何にでも合う）。
+function wildcardSegment(text) {
+  if (text === '**') return { deep: true };
+  if (text === '..') return { up: true };
+  if (UNREADABLE_SEGMENT.test(text)) return { any: true, text: '*' };
+  if (!WILDCARD_SEGMENT.test(text)) return { literal: text };
+  return { text };
+}
+const segmentKey = segment => segment.deep ? '**' : segment.up ? '..' : segment.literal !== undefined ? `=${segment.literal}` : segment.any ? '*' : segment.text;
+function segmentMatches(segment, name, walk = null) {
+  if (segment.any) return true;
+  const regex = cachedPattern('glob', segment.text, () => {
+    const pattern = segment.text;
+    let source = '';
+    for (let index = 0; index < pattern.length; index += 1) {
+      const character = pattern[index];
+      if (character === '*') source += '.*';
+      else if (character === '?') source += '.';
+      else if (character === '[') {
+        const close = pattern.indexOf(']', index + 2);
+        if (close < 0) { source += '\\['; continue; }
+        const body = pattern.slice(index + 1, close);
+        source += /^[!^]/.test(body) ? '.' : `[${body.replace(/[\\\]^]/g, '\\$&')}]`;
+        index = close;
+      } else source += character.replace(/[.+^$(){}|\\\]]/g, '\\$&');
+    }
+    return new RegExp(`^${source}$`, 'i');
+  });
+  if (regex === null || regex.test(name) || win32FilterMatches(segment.text, name)) return true;
+  // 短い名前の近似は、1 回の判定の中で名前ごとに 1 度だけ作る。
+  const known = walk ? (walk.shorts ??= new Map()) : null;
+  let shorts = known?.get(name);
+  if (!shorts) { shorts = shortNames(name); known?.set(name, shorts); }
+  return shorts.some(short => win32FilterMatches(segment.text, short));
+}
+// 区切りの並びが、名前の並び（決まった名前の守るファイルの道）に合うか。.. の入った並びは、実物を歩いて確かめる（ここでは合わないとする）。
+function segmentsMatch(segments, index, names, at) {
+  if (index === segments.length) return at === names.length;
+  const segment = segments[index];
+  if (segment.up) return false;
+  if (segment.deep) {
+    if (index === segments.length - 1) return at < names.length;
+    for (let next = at; next < names.length; next += 1) if (segmentsMatch(segments, index + 1, names, next)) return true;
+    return false;
+  }
+  if (at >= names.length) return false;
+  const hit = segment.literal !== undefined ? trimNames(segment.literal).toLowerCase() === names[at].toLowerCase() : segmentMatches(segment, names[at]);
+  return hit && segmentsMatch(segments, index + 1, names, at + 1);
+}
+// 理由に添える文。実物に当たった時（found）と、名前の型だけで止めた時で書き分ける。
+const wildcardHint = (target, hit, found) => `（書き込み先「${target}」のワイルドカードが「${hit}」に${found ? '当たります' : '当たりえます'}。対象のファイルを名前で書くか、守る物の無いフォルダーに絞れば通ります。）`;
+const wildcardTooLargeReason = (target, deep) => `書き込み先「${target}」のワイルドカードが当たりうる場所のファイルが多く（${deep ? `** で下を歩く件数が、1 回の判定で合わせて ${LISTING_WALK_LIMIT} 件を超える` : `型を名前に当てる回数が、1 回の判定で合わせて ${WILDCARD_MATCH_LIMIT} 回を超える`}）、保護したパス（安全装置・エージェントへの指示・設定）が無いことを確かめられないため止めました。範囲を絞って（src/**/*.ts のように下のフォルダーから始める・コマンドを分ける・対象のファイルを名前で書く）実行してください。`;
+async function wildcardDenial(root, base, target, frozen, walk) {
+  if (!WILDCARD_TEXT.test(target)) return null;
+  let head = expandHead(target);
+  if (NT_PREFIX.test(head)) head = head.slice(4);
+  // ドライブ相対（C:*.md）は、今の場所からの型として読む。
+  if (process.platform === 'win32') head = head.replace(/^[A-Za-z]:(?![\\/])/, '');
+  if (!WILDCARD_TEXT.test(head)) return null;
+  const realRoot = realRootOf(root, placeMemo.getStore());
+  const from = base ?? root;
+  let fixed = null;
+  for (const pattern of expandBraces(head)) {
+    // 変数・コマンド置換の入った型は、どこを指すか分からないので広げない（今までの判定に任せる。関門が承認に回す形を、ここで deny に変えない）。
+    // { } を広げた後の型ごとに見る（{AGENTS.md,%a%} の AGENTS.md は確かめる）。
+    if (VARIABLE_TEXT.test(pattern)) continue;
+    const parts = pattern.split(/[\\/]+/);
+    const first = parts.findIndex(part => part !== '' && wildcardSegment(part).literal === undefined && part !== '..');
+    if (first < 0) {
+      // { } だけを広げた字のままの名前は、書込み先 1 つとして確かめる。
+      for (const place of placesOf(root, from, pattern).all) {
+        if (place.unresolved) return unresolvedLinkReason(target);
+        const reason = await placeReason(place.absolute, place.name, frozen);
+        if (reason) return reason + wildcardHint(target, place.name ?? slash(place.absolute), true);
+      }
+      continue;
+    }
+    let prefix = parts.slice(0, first).join('/');
+    if (/^[A-Za-z]:$/.test(prefix)) prefix += '/';
+    if (!prefix) prefix = /^[\\/]/.test(pattern) ? '/' : '.';
+    // 続いた ** は 1 つと同じ意味なので、1 つにまとめる（並べた数だけ、同じフォルダーを歩き直さない）。
+    const segments = parts.slice(first).filter(part => part !== '' && part !== '.').map(wildcardSegment).filter((segment, at, all) => !(segment.deep && all[at - 1]?.deep));
+    const start = locate(root, from, prefix).absolute;
+    const trimmed = path => fold(path).replace(/[\\/]+$/, '');
+    // 1. 決まった名前の守るファイル（実物が無くても止める）。
+    const inside = trimmed(start) === trimmed(realRoot) ? '' : nameIn(start, realRoot);
+    if (inside !== null) {
+      fixed ??= [...WILDCARD_FIXED, ...await frozen.list()];
+      const lead = inside ? `${inside.toLowerCase()}/` : '';
+      for (const candidate of fixed) {
+        if (lead && !candidate.toLowerCase().startsWith(lead)) continue;
+        if (!segmentsMatch(segments, 0, candidate.slice(lead.length).split('/'), 0)) continue;
+        const { absolute } = locate(root, root, candidate);
+        const reason = await placeReason(absolute, candidate, frozen);
+        if (reason) return reason + wildcardHint(target, candidate, present(absolute));
+      }
+    }
+    // 2. 実物を歩く。同じ場所からの同じ型は、1 回の判定で 1 度だけ歩く。
+    const key = `wildcard\u0000${trimmed(start)}\u0000${segments.map(segmentKey).join('/')}`;
+    if (walk.done.has(key)) continue;
+    const check = async places => {
+      for (const at of places) {
+        const name = nameIn(at, realRoot), reason = await placeReason(at, name, frozen);
+        if (reason) return reason + wildcardHint(target, name ?? slash(at), true);
+      }
+      return null;
+    };
+    const visited = new Set(), stack = [{ folder: start, index: 0 }];
+    while (stack.length) {
+      const { folder, index } = stack.pop();
+      const mark = `${trimmed(folder)}\u0000${index}`;
+      if (visited.has(mark)) continue;
+      visited.add(mark);
+      const segment = segments[index], last = index === segments.length - 1;
+      if (segment.up || segment.literal !== undefined) {
+        // 型の後ろの字のままの名前は、実物がある時だけ先へ進む（フォルダーの下の全部を守る場所を、無い名前で止めない）。
+        const child = segment.up ? dirname(folder) : join(folder, segment.literal);
+        let real;
+        try { real = realpathSync.native(child); } catch { continue; }
+        if (last) { const reason = await check(fold(real) === fold(child) ? [child] : [child, real]); if (reason) return reason; }
+        else if (isFolder(real)) stack.push({ folder: real, index: index + 1 });
+        continue;
+      }
+      // ** は 0 個のフォルダーにも合う。
+      if (segment.deep && !last) stack.push({ folder, index: index + 1 });
+      const entries = folderEntries(walk, folder);
+      if (!entries) continue;
+      // ** で下を歩く時は、歩いた件数を一覧の歩きと同じ上限で数える（同じフォルダーは 1 回の判定で 1 度だけ数える）。
+      // 1 段の型は、当てた回数だけを別の上限で数え、当たった物だけを確かめる（平らなフォルダーの大きさでは止めない）。
+      if (segment.deep) {
+        const counted = (walk.counted ??= new Set());
+        if (!counted.has(trimmed(folder))) {
+          counted.add(trimmed(folder));
+          walk.seen += entries.length;
+          if (walk.seen > LISTING_WALK_LIMIT) return wildcardTooLargeReason(target, true);
+        }
+      } else {
+        walk.tested = (walk.tested ?? 0) + entries.length;
+        if (walk.tested > WILDCARD_MATCH_LIMIT) return wildcardTooLargeReason(target, false);
+      }
+      for (const entry of entries) {
+        if (!segment.deep && !segmentMatches(segment, entry.name, walk)) continue;
+        const child = join(folder, entry.name), link = entry.isSymbolicLink();
+        let real = child, directory = entry.isDirectory();
+        if (link) {
+          try { real = realpathSync.native(child); directory = statSync(real).isDirectory(); } catch { real = null; directory = false; }
+        }
+        if (last) { const reason = await check(link && real ? [child, real] : [child]); if (reason) return reason; }
+        if (directory && real && (segment.deep || !last)) stack.push({ folder: real, index: segment.deep ? index : index + 1 });
+      }
+    }
+    walk.done.add(key);
+  }
+  return null;
+}
+
 const TOO_MANY_PLACES_REASON = '場所の候補（パイプ・バックグラウンドの段の cd や、行き先の分からない cd で移りうる場所）が多すぎるため、編集対象を確認できず止めました。cd を減らすか、書き込む先を絶対パスで指定してください。';
 const PROCESS_MOVED_REASON = 'プロセスの作業フォルダーを変える書き方（[Environment]::CurrentDirectory への代入・SetCurrentDirectory など）と、相対の provider の表記（FileSystem::名前）の書き込み先が同じコマンドにあるため、編集対象の場所を確認できず止めました。書き込む先は、provider の表記を付けずに書くか、絶対パスで指定してください。';
 // 開発中プロジェクトで、シェルから安全装置・管理記録・設定へ書き込む操作を拒否する理由（日本語）。該当しなければnull。
@@ -1254,7 +1476,7 @@ async function shellDenial(root, command, input, shell, { hostPlatform, isDirect
   const top = absolute => fold(absolute).replace(/[\\/]+$/, '') === fold(realRoot).replace(/[\\/]+$/, '');
   // 止めない書込み先のうち、hardlink の物を覚える（最初の 1 件。止める理由がある時は使わない）。
   const noteLinked = (path, places) => { if (linked && !linked.length && places.some(hardlinked)) linked.push(path); };
-  for (const { path, base: placeBase, contents, listing, linkSource } of targets) {
+  for (const { path, base: placeBase, contents, listing, linkSource, literal } of targets) {
     if (!path) continue;
     // プロセスの作業フォルダーを変える語がある入力の、相対の provider の表記の書込み先（shellTargets の PROCESS_MOVED）は、読まれる場所を確かめられないので止める。
     // 絶対パスの書込み先は場所に関係なく決まるので、ここでは見ない（今の場所からの読み方で、今までどおり確かめる）。
@@ -1268,6 +1490,11 @@ async function shellDenial(root, command, input, shell, { hostPlatform, isDirect
       const reason = await listingDenial(root, base, path, listing, frozen, walk);
       if (reason) return reason;
       continue;
+    }
+    // ワイルドカードを含む書込み先は、実物へ広げて確かめる（当たらなければ、下の字のままの判定が今までどおり続く）。置き場所が分からない時は最上位から読む。
+    if (!linkSource && !literal) {
+      const reason = await wildcardDenial(root, base, path, frozen, walk);
+      if (reason) return reason;
     }
     // 中身をまとめて最上位へ写す・移す操作は、指示ファイルや安全装置を上書きしうるため止める。
     if (contents && (base !== null || isAbsolute(expandWritten(path))) && placesOf(root, base ?? root, path).all.some(place => top(place.absolute))) return 'プロジェクトの最上位へ、中身をまとめて写す・移す操作は、エージェントへの指示や安全装置を上書きするおそれがあるため止めています。写すファイルを名前で指定してください。ハーネス自体の変更は更新手順で行います。';

@@ -10,6 +10,13 @@
 import { BRIEF_REPLY_BAR_REPLACEMENT, BRIEF_REPLY_HEAD_WORDS, BRIEF_REPLY_ITEM_BAR, BRIEF_REPLY_NOTE_SEPARATOR, BRIEF_REPLY_UNANSWERED } from "./intake-brief-reply.mjs";
 import { cleanInline } from "./shared.mjs";
 
+/**
+ * 気になった点に付けられる印（任意の欄 aspect）。今は「権限」だけ（requirements-weight.mjs の BRIEF_CONCERN_ASPECTS と同じ値。
+ * このモジュールは重い依存を持たないので、ここに同じ値を置く）。
+ * 印の付いた点に人が選んだ答えは、展開が要件の文書の「権限」の行に入れ、展開の後に同じ問いをもう 1 回聞かない。
+ */
+export const OUTLINE_CONCERN_ASPECTS = Object.freeze(["権限"]);
+
 /** 上限（多すぎる骨子を作らせない）。字数は Unicode の文字の数。 */
 export const OUTLINE_LIMITS = Object.freeze({
   headline: 400, flow: 80, sketchColumns: 6, sketchRows: 6, sketchCell: 60, caption: 200, scope: 8, scopeText: 200, item: 400,
@@ -168,12 +175,18 @@ export function normalizeOutline(input) {
   const concerns = list(input.concerns, "concerns（AI が気になった点）", L.concerns).map((entry, index) => {
     const where = `concerns[${index}]`;
     if (!isObject(entry)) { problems.push(`${where}: { \"question\": 問い, \"note\": 補足, \"options\": [ { \"label\": 選択肢, \"effect\": 選ぶと変わること } ] } の形で書きます。`); return null; }
-    unknownKeys(entry, ["question", "note", "options"], where);
+    unknownKeys(entry, ["question", "note", "options", "aspect"], where);
     const concern = { question: text(entry.question, `${where}.question（問い）`, L.question, { required: true }) ?? "" };
     named(concern.question, `${where}.question（問い）`);
     noBar(concern.question, `${where}.question（問い）`);
     const note = text(entry.note, `${where}.note`, L.note);
     if (note) concern.note = note;
+    // aspect（任意の印）: 使う人によって見えるデータが違うかを聞く点にだけ付ける。知らない値は、何を書けばよいかを言って断る。
+    if (entry.aspect !== undefined && entry.aspect !== null) {
+      const aspect = typeof entry.aspect === "string" ? cleanInline(entry.aspect) : "";
+      if (OUTLINE_CONCERN_ASPECTS.includes(aspect)) concern.aspect = aspect;
+      else problems.push(`${where}.aspect: 書ける印は「${OUTLINE_CONCERN_ASPECTS.join("」「")}」だけです（指定: ${cleanInline(String(entry.aspect)).slice(0, 40) || "空"}）。使う人によって見えるデータが違うかを聞く点にだけ "aspect": "${OUTLINE_CONCERN_ASPECTS[0]}" を付け、ほかの点には aspect を書きません。`);
+    }
     if (!Array.isArray(entry.options)) { problems.push(`${where}.options: 選択肢を ${L.optionsMin}〜${L.optionsMax} 件の配列で書きます（最後の「${OUTLINE_ASK_LABEL}」は道具が足します）。`); concern.options = []; return concern; }
     if (entry.options.length < L.optionsMin || entry.options.length > L.optionsMax) {
       problems.push(`${where}.options: 選択肢は ${L.optionsMin}〜${L.optionsMax} 件です（今は ${entry.options.length} 件。最後の「${OUTLINE_ASK_LABEL}」は道具が足すので書きません）。`);
@@ -197,6 +210,9 @@ export function normalizeOutline(input) {
     if (new Set(labels).size !== labels.length) problems.push(`${where}.options: 同じ文の選択肢があります（選択肢は違う文にしてください）。`);
     return concern;
   }).filter(Boolean);
+  for (const aspect of OUTLINE_CONCERN_ASPECTS) {
+    if (concerns.filter((entry) => entry.aspect === aspect).length > 1) problems.push(`concerns: 印 "aspect": "${aspect}" の付いた点が 2 件あります（同じ事は 1 回だけ聞くので、1 件にまとめてください）。`);
+  }
   if (concerns.length) outline.concerns = concerns;
 
   // 件数の上限は、AI が足す未決（item の無い物）に当てる。道具が出す未決の行の言い直し（item つき）は必須なので、上限に数えない
@@ -254,5 +270,5 @@ export function shortName(text, limit = 30) {
 /** intake brief outline の断りと出力に付ける、形と上限の説明（1 文）。 */
 export const OUTLINE_USAGE = `整理した骨子（outline）は JSON で書きます: 必須は headline（ひとことで言うと。2〜4 文・${OUTLINE_LIMITS.headline} 字まで）、flow の who・when・sees・decides（短い句・各 ${OUTLINE_LIMITS.flow} 字まで）、scope.in（やること。1 件以上）。`
   + `任意は sketch（あら絵の表。${OUTLINE_LIMITS.sketchColumns} 列 × ${OUTLINE_LIMITS.sketchRows} 行まで）、scope.out（やらないこと）、items（${OUTLINE_ITEM_IDS.join("・")} の整理した文）、`
-  + `assumptions（AI が置いた仮定と置いた理由。${OUTLINE_LIMITS.assumptions} 件まで）、concerns（気になった点。${OUTLINE_LIMITS.concerns} 件まで。選択肢 options は { \"label\": 文, \"effect\": 選ぶと変わること（任意） } を ${OUTLINE_LIMITS.optionsMin}〜${OUTLINE_LIMITS.optionsMax} 件。文字列の配列にしない）、open（まだ決まっていないことと聞く相手。${OUTLINE_LIMITS.open} 件まで。道具が出す未決の行（台帳に「分からない」と記録した事と、記録の無いデータ・成功の姿）は、必ず open で人が読める文に言い直し、その 1 件に item（台帳の項目の ID。行が複数の項目は key も）を付ける。言い直していない行があると、頁を作れない）。scope は in・out とも ${OUTLINE_LIMITS.scope} 件まで。`
+  + `assumptions（AI が置いた仮定と置いた理由。${OUTLINE_LIMITS.assumptions} 件まで）、concerns（気になった点。${OUTLINE_LIMITS.concerns} 件まで。選択肢 options は { \"label\": 文, \"effect\": 選ぶと変わること（任意） } を ${OUTLINE_LIMITS.optionsMin}〜${OUTLINE_LIMITS.optionsMax} 件。文字列の配列にしない。使う人によって見えるデータが違うかを聞く点には、任意の印 \"aspect\": \"${OUTLINE_CONCERN_ASPECTS[0]}\" を 1 件だけ付けられる。印の付いた点に人が選んだ答えは要件の文書の「${OUTLINE_CONCERN_ASPECTS[0]}」の行に入り、展開の後に同じ問いをもう 1 回聞かない）、open（まだ決まっていないことと聞く相手。${OUTLINE_LIMITS.open} 件まで。道具が出す未決の行（台帳に「分からない」と記録した事と、記録の無いデータ・成功の姿）は、必ず open で人が読める文に言い直し、その 1 件に item（台帳の項目の ID。行が複数の項目は key も）を付ける。言い直していない行があると、頁を作れない）。scope は in・out とも ${OUTLINE_LIMITS.scope} 件まで。`
   + `字数は改行を数えない。選択肢の文に「${BRIEF_REPLY_NOTE_SEPARATOR}」（頁の答えの文の区切り）と「${BRIEF_REPLY_UNANSWERED}」は使えない。仮定の text・気になった点の question・選択肢の文に「${BRIEF_REPLY_ITEM_BAR}」（全角の縦棒。頁の答えの文で項目を分ける区切り）と「${BRIEF_REPLY_HEAD_WORDS}」（頁の答えの文の見出しの字）は使えない。サロゲートの片割れ・制御文字・ゼロ幅の字・向きを変える字のある文は断る。`;

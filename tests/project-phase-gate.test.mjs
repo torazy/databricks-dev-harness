@@ -51,7 +51,7 @@ const SALES = "20261201-000000-000-売上";
 const STOCK = "20261201-000000-001-在庫";
 
 async function pendingProject(t) {
-  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   await intake(root, SALES, { title: "売上の一覧", status: "needs-answers" });
   await intake(root, STOCK, { title: "在庫の画面", status: "ready-for-approval" });
   return root;
@@ -115,7 +115,7 @@ test("編集ツールの形の違い: MultiEdit・NotebookEdit・Copilot の edi
 // 画面の試作は製品のコード（apps/…）に書いてから ui-mock の承認を受ける（AGENTS.md の 5、approval create --gate ui-mock --artifact apps/…）ので、
 // 止めると試作を書けず、無人では試作を作れない。編集の確認の対象は要件の承認の受領証が無いまとまりだけにし、ここでは止めないことを確かめる。
 test("設計・人の承認待ち（画面の承認が要るのに ui-mock の受領証が無い）では止めない。試作のコードは対話でも無人でも書ける。要件の受領証の無いまとまりが加わると止める", async (t) => {
-  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   const screen = "20261201-000000-000-売上画面", api = "20261201-000000-001-受注API", next = "20261201-000000-002-在庫";
   await intake(root, api, { title: "受注API", status: "accepted" });
   await receipt(root, api);
@@ -148,7 +148,7 @@ test("設計・人の承認待ち（画面の承認が要るのに ui-mock の�
 // 子を起こし、子の worktree は work/ の記録を commit する前に切るので未 commit の受領証が見えない。そのため drive の子
 // （HARNESS_DRIVE_ID と HARNESS_SESSION_ID）では判定しない形にし、ここで確かめる。loop は前提の検査で受領証を確かめないので今のまま。
 test("drive の子（HARNESS_DRIVE_ID と HARNESS_SESSION_ID）は、別のまとまりの要件が未承認でも、自分のまとまりの受領証が worktree に見えなくても止まらない。作業記録の ID の無い無人・loop は今のまま deny", async (t) => {
-  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   const mine = "20261201-000000-000-受注API", other = "20261201-000000-001-在庫";
   await intake(root, mine, { title: "受注API", status: "accepted" });
   await receipt(root, mine);
@@ -163,7 +163,7 @@ test("drive の子（HARNESS_DRIVE_ID と HARNESS_SESSION_ID）は、別のま�
     assertAsked(invoke(root, provider, write(provider, "src/orders.ts")), `${provider} 対話`);
   }
   // drive の worktree の形: 自分のまとまりの受領証が見えない（未 commit）。それでも drive の子は止まらない。
-  const worktree = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const worktree = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   await intake(worktree, mine, { title: "受注API", status: "ready-for-approval" });
   for (const provider of PROVIDERS) {
     assertNothing(invoke(worktree, provider, write(provider, "src/orders.ts"), driveOf(sessionOf(mine))), provider, "受領証の見えない worktree の drive");
@@ -175,7 +175,7 @@ test("drive の子（HARNESS_DRIVE_ID と HARNESS_SESSION_ID）は、別のま�
 });
 
 test("intake.json の status を書き換えても（ready-for-approval → needs-answers → accepted）確認は外れない", async (t) => {
-  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   for (const status of ["ready-for-approval", "needs-answers", "accepted"]) {
     await intake(root, SALES, { title: "売上の一覧", status });
     for (const provider of PROVIDERS) assertAsked(invoke(root, provider, write(provider, "src/app.ts")), `${provider} ${status}`);
@@ -183,7 +183,7 @@ test("intake.json の status を書き換えても（ready-for-approval → need
 });
 
 test("作業記録が閉じた（completed・superseded）まとまりだけなら止めない。作業記録が開いている・無いまとまりがあれば止める", async (t) => {
-  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   await intake(root, SALES, { title: "売上の一覧", status: "ready-for-approval" });
   await session(root, SALES, "blocked-on-intent");
   assertAsked(invoke(root, "claude", write("claude", "src/app.ts")), "開いている作業記録");
@@ -200,8 +200,8 @@ test("作業記録が閉じた（completed・superseded）まとまりだけな�
 });
 
 test("依頼の記録の無い案件・ハーネス本体（product.config.json が無い）では止めない", async (t) => {
-  const plain = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
-  const harness = await hookFixture(t, { product: false, prefix: "harness-phase-gate-" });
+  const plain = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
+  const harness = await hookFixture(t, { product: false, prefix: "harness-phase-gate-0" });
   await intake(harness, SALES, { title: "売上の一覧", status: "ready-for-approval" });
   for (const provider of PROVIDERS) {
     assertNothing(invoke(plain, provider, write(provider, "apps/sales/src/SalesTable.tsx")), provider, "依頼の記録の無い案件");
@@ -260,7 +260,7 @@ test("工程の部品が壊れている（読み込みで例外・関数が無�
 });
 
 test("時間: 承認待ちのまとまりが多い案件でも、1 回の hook が時間の試験の上限の内", async (t) => {
-  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-" });
+  const root = await hookFixture(t, { product: true, prefix: "harness-phase-gate-0" });
   // 要件の受領証の無いまとまり 40 件（確認の対象）と、要件の受領証のある画面の承認待ちのまとまり 14 件（対象外だが受領証を読む）。
   for (let n = 0; n < 54; n += 1) {
     const id = `20261201-000000-${String(n).padStart(3, "0")}-機能${n}`;

@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { answerIntake, approveIntake, createIntake } from '../tools/lib/intake.mjs';
-import { screenAnsweredQuestions } from '../tools/lib/intake-issues.mjs';
+import { INTAKE_ASPECT_QUESTIONS, screenAnsweredQuestions } from '../tools/lib/intake-issues.mjs';
 import { importAnswerExport } from '../tools/lib/requirements-import.mjs';
 import { ANSWER_EXPORT_FORMAT } from '../tools/lib/requirements-import.mjs';
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
@@ -109,6 +109,26 @@ test('AC-06: intake create（段 2）の直後の views --write では 回答-�
   for (const id of ['Q-06', 'Q-22', 'Q-50']) assert.deepEqual(byQuestion(id), [], `AI が調べる ${id} は人の未決にしない`);
   const aspects = issues.map(issue => aspectOf(issue.title)).filter(Boolean);
   assert.deepEqual([...aspects].sort(), [...HEAVY_NON_FUNCTIONAL_ASPECTS].sort(), '重い観点ごとに 1 行');
+  // 「権限」の問いは、使う人によって見えるデータが違うかを聞き、4 つの候補から選べる（重い問いなので、おすすめは置かない）。
+  // 「機密と出力」は外のサービス、「監査・法規」は後から確かめたい記録を聞く。問いの文と候補は、道具の 1 か所の定数。
+  const aspectIssue = name => issues.find(issue => aspectOf(issue.title) === name);
+  const permission = aspectIssue('権限');
+  assert.equal(permission.title, `非機能の観点「権限」: ${INTAKE_ASPECT_QUESTIONS['権限'].text}（非機能の観点）`);
+  assert.equal(INTAKE_ASPECT_QUESTIONS['権限'].text, 'このアプリで見えるデータは、使う人によって違いますか（誰がどのデータ・画面を使えるか）');
+  assert.equal(permission.candidates.kind, 'choices', '候補は、要件の正本の読み取りが選択肢として読む形');
+  assert.deepEqual(permission.candidates.choices, [
+    { label: 'A', text: '全員が同じ物を見てよい' },
+    { label: 'B', text: '役割・部署・担当によって、見える範囲（行）が違う' },
+    { label: 'C', text: '見える範囲は同じだが、一部の項目（金額・個人の情報など）を見せない人がいる' },
+    { label: 'D', text: '範囲も項目も、人によって違う' },
+  ]);
+  assert.deepEqual(permission.candidates.choices.map(choice => choice.text), [...INTAKE_ASPECT_QUESTIONS['権限'].candidates]);
+  assert.equal(permission.columns['仮の答え（おすすめ）と理由'], '—', '重い問いに、おすすめ（仮の答え）を置かない');
+  assert.equal(permission.recommendationLabel ?? null, null);
+  assert.equal(permission.approval.stops, true, '権限の未決は承認を止める');
+  assert.equal(aspectIssue('機密と出力').title, '非機能の観点「機密と出力」: 扱うデータの機密の区分と、画面・ファイル・外のサービスへ出してよい範囲（非機能の観点）');
+  assert.equal(aspectIssue('監査・法規').title, '非機能の観点「監査・法規」: 従う法規・社内の決まりと、後から確かめたい記録（誰がいつ何を見た・変えたか）（非機能の観点）');
+  for (const name of HEAVY_NON_FUNCTIONAL_ASPECTS.filter(aspect => aspect !== '権限')) assert.equal(aspectIssue(name).candidates.kind, 'none', `${name} は今までどおり書いて答える`);
   // 観点でない未決は、ちょうど 1 つの問いに結ぶ（同じ問いの未決が 2 行無い）。
   for (const issue of issues.filter(item => !aspectOf(item.title))) {
     assert.equal(Object.values(manifest.questionIssues).filter(ids => ids.includes(issue.id)).length, 1, `${issue.id} は 1 つの問いに結ぶ`);
@@ -124,6 +144,11 @@ test('AC-06: intake create（段 2）の直後の views --write では 回答-�
   const { data } = await sheetFor(root);
   const asked = new Set(data.qs.map(question => question.id));
   for (const id of [...byQuestion('Q-01'), ...byQuestion('Q-02'), ...issues.filter(item => aspectOf(item.title)).map(item => item.id)]) assert.ok(asked.has(id), `${id} が問いに出る`);
+  // 回答の画面の「権限」の問いは 1 回だけ出て、4 つの候補を選べる。
+  const permissionShown = data.qs.filter(question => question.id === permission.id);
+  assert.equal(permissionShown.length, 1, '権限の問いは 1 回だけ');
+  for (const text of INTAKE_ASPECT_QUESTIONS['権限'].candidates) assert.ok(JSON.stringify(permissionShown[0]).includes(text), `回答の画面の権限の問いに候補がある: ${text}`);
+  assert.ok(JSON.stringify(permissionShown[0]).includes('使う人によって違いますか'), '回答の画面の権限の問いの文');
   assert.ok(data.qs.filter(question => question.heavy).length >= 8, '重い問いは目的・範囲と重い観点 6 つ');
   // 作った直後の組の点検に、問い ID の未定義の参照が出ない。
   const { checkRequirementSet } = await import('../tools/lib/requirements-views.mjs');

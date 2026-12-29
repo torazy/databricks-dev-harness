@@ -19,11 +19,12 @@ import { BRIEF_REPLY_AGREE, BRIEF_REPLY_ITEM_SEPARATOR, hasBriefReply, judgeBrie
 import { expandIntake, setIntakeBrief, setIntakeBriefOutline, showIntakeBrief, showIntakeBriefOutline } from '../tools/lib/intake.mjs';
 import { answerGate, decisionPageData, gateActions } from '../tools/lib/project-board-gates.mjs';
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
-import { isAiAdded } from '../tools/lib/requirements-weight.mjs';
+import { BRIEF_CONCERN_ASPECTS, briefChoiceValue, isAiAdded } from '../tools/lib/requirements-weight.mjs';
+import * as outlineModule from '../tools/lib/intake-brief-outline.mjs';
 import { validateSchema } from '../tools/lib/schema.mjs';
 import { claudeAssistant, claudeHuman, transcriptLines, writeConversationPointer, writeTranscript } from './helpers/human-route-fixture.mjs';
 import { decisionStopReason, pendingCandidates } from '../tools/lib/decision-ledger.mjs';
-import { appendHumanTurn, BRIEF_ANSWERS, BRIEF_SHOWN_AT, chatTranscriptPath, createBriefIntake, fillRequirementTemplate, setBriefAsHuman } from './helpers/intake-human.mjs';
+import { appendHumanTurn, approveAsHuman, BRIEF_ANSWERS, BRIEF_SHOWN_AT, chatTranscriptPath, createBriefIntake, fillRequirementTemplate, setBriefAsHuman } from './helpers/intake-human.mjs';
 import { answerSheet, outlineFileOf, recordOutline, recordSampleBrief, SAMPLE_ITEM_IDS, SAMPLE_OUTLINE, SAMPLE_REQUEST, SAMPLE_WORDS, sheetDom } from './helpers/intake-brief-sample.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
 
@@ -882,6 +883,14 @@ test('AC-19: 合意した整理の文・○ の仮定・気になった点の答
   const shownText = JSON.stringify(JSON.parse(data));
   for (const text of confirmed) assert.ok(!shownText.includes(text), `回答の画面で聞き直さない: ${text}`);
   assert.ok(shownText.includes('骨子でまだ決まっていないこと「テーブルの列・何年分あるか・いつ最新の月が入るか」'), '未決にした物は回答の画面で聞く');
+  // 骨子で権限を聞かなかった依頼（印の付いた点が無い）では、展開の後の回答の画面に「権限」の問いが、候補つきで 1 回出る。
+  const permissionIssues = model.issues.filter(issue => issue.title.includes('非機能の観点「権限」'));
+  assert.equal(permissionIssues.length, 1, '権限の観点の未決は 1 件');
+  const permissionShown = JSON.parse(data).qs.filter(question => question.id === permissionIssues[0].id);
+  assert.equal(permissionShown.length, 1, '回答の画面に 1 回だけ出る');
+  for (const text of ['使う人によって違いますか', '全員が同じ物を見てよい', '役割・部署・担当によって、見える範囲（行）が違う', '見える範囲は同じだが、一部の項目（金額・個人の情報など）を見せない人がいる', '範囲も項目も、人によって違う']) {
+    assert.ok(JSON.stringify(permissionShown[0]).includes(text), `回答の画面の権限の問いにある: ${text}`);
+  }
   // 目的と範囲の問いは閉じている（答えは人の言葉の行。照合の記録を持つ）。
   for (const [questionId, itemId] of [['Q-01', 'B-01'], ['Q-02', 'B-03']]) {
     const question = expanded.questions.find(item => item.id === questionId);
@@ -889,6 +898,288 @@ test('AC-19: 合意した整理の文・○ の仮定・気になった点の答
     assert.equal(question.answeredVia, 'chat');
     assert.equal(question.answer, expanded.brief.items[itemId][0].answer);
   }
+});
+
+// ---- 気になった点の印（aspect: 権限）: 骨子で答えた事を、展開の後にもう 1 回聞かない ----
+
+// 見本の整理した骨子に、印（aspect: 権限）の付いた気になった点を 1 件足した物（使う人の役割が 2 つある依頼の形）。
+const PERMISSION_CONCERN = Object.freeze({
+  question: '支社長は、ほかの支社の数字も見てよいですか。', note: '使う人に「営業責任者」と「各支社長」がいるので聞いています。', aspect: '権限',
+  options: [{ label: '全員が、全部の支社を見てよい', effect: '見え方を分けません' }, { label: '支社長は自分の支社だけ。責任者は全部', effect: '人によって見える行を分けます' }, { label: '支社は全部見てよいが、粗利などの一部の項目は責任者だけ', effect: '人によって項目を隠します' }],
+});
+const OUTLINE_WITH_PERMISSION = Object.freeze({ ...SAMPLE_OUTLINE, concerns: [...SAMPLE_OUTLINE.concerns, PERMISSION_CONCERN] });
+// 02-全体に関わること の観点の行（列: 決めること・ID・観点・値・答える人・出どころ・状態・未決）。
+const aspectRowOf = async (root, aspect) => {
+  const line = (await readFile(join(root, SET, '02-全体に関わること.md'), 'utf8')).split('\n').find(row => row.split('|')[3]?.trim() === aspect);
+  const [title, id, , value, answerer, source, status, issue] = line.split('|').slice(1, -1).map(text => text.trim());
+  return { line, title, id, value, answerer, source, status, issue };
+};
+const permissionIssuesOf = model => model.issues.filter(issue => issue.title.includes('非機能の観点「権限」'));
+const blockerCodes = async (root, id) => {
+  const { checkRequirementSet } = await import('../tools/lib/requirements-views.mjs');
+  return (await checkRequirementSet(join(root, SET), { tier: 2 })).errors.filter(entry => entry.id === id).map(entry => entry.code);
+};
+
+test('気になった点の印（aspect）: 書けるのは「権限」だけで、知らない値と 2 件めは、何を書けばよいかを言って断る。印の無い点は今までどおり', () => {
+  const { OUTLINE_CONCERN_ASPECTS, OUTLINE_USAGE } = outlineModule;
+  assert.deepEqual([...OUTLINE_CONCERN_ASPECTS], ['権限']);
+  assert.deepEqual([...OUTLINE_CONCERN_ASPECTS], [...BRIEF_CONCERN_ASPECTS], '道具の 2 か所の一覧は同じ');
+  const made = normalizeOutline(structuredClone(OUTLINE_WITH_PERMISSION));
+  assert.deepEqual(made.problems, []);
+  assert.deepEqual(made.outline.concerns.map(entry => entry.aspect ?? null), [null, null, '権限'], '印は付けた点にだけ残る');
+  const unknown = structuredClone(OUTLINE_WITH_PERMISSION);
+  unknown.concerns[2].aspect = '費用';
+  assert.deepEqual(normalizeOutline(unknown).problems, ['concerns[2].aspect: 書ける印は「権限」だけです（指定: 費用）。使う人によって見えるデータが違うかを聞く点にだけ "aspect": "権限" を付け、ほかの点には aspect を書きません。']);
+  const twice = structuredClone(OUTLINE_WITH_PERMISSION);
+  twice.concerns[0].aspect = '権限';
+  assert.deepEqual(normalizeOutline(twice).problems, ['concerns: 印 "aspect": "権限" の付いた点が 2 件あります（同じ事は 1 回だけ聞くので、1 件にまとめてください）。']);
+  assert.ok(OUTLINE_USAGE.includes('任意の印 "aspect": "権限" を 1 件だけ付けられる'), '形の説明に印がある');
+});
+
+test('気になった点の印（aspect: 権限）: 人が骨子の 1 枚で選んだ答えは、展開が 02 の権限の行に入れ、同じ問いの未決を立てず、回答の画面で聞き直さない。行は骨子の合意の記録と受領証に照らし、出どころにそう書いただけの行・書き換えた行は承認を止める', async t => {
+  const { root, created, options } = await sampleIntake(t, { outline: OUTLINE_WITH_PERMISSION });
+  const { dom, html } = await shownSheet(root, options);
+  assert.ok(section(html, '合意の後に起きること').includes('残りの細かい決め事（データの持ち出し、費用、使う環境など 10 問ほど）'), 'この頁で聞く「見てよい範囲」を、後で聞く物に挙げない');
+  await paste(root, answerSheet(dom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 1 } }).text);
+  await fromReply(root, options);
+  const expanded = await expandIntake(root, { id: created.id });
+  const chosen = '支社長は自分の支社だけ。責任者は全部';
+  // 02 の権限の行: 値は人が選んだ答え、出どころは骨子の合意（版つき）、状態は合意、未決は無い。
+  const row = await aspectRowOf(root, '権限');
+  assert.equal(row.value, chosen);
+  assert.equal(row.title, PERMISSION_CONCERN.question);
+  assert.match(row.source, /^依頼した人が骨子の 1 枚で選んだ答え（骨子の合意 \d{4}-\d{2}-\d{2}。版 [0-9a-f]{16}）$/);
+  assert.equal(isAiAdded(row.source), false, '人の答えとして数える出どころ');
+  assert.deepEqual([row.answerer, row.status, row.issue], ['依頼した人', '合意', '—']);
+  // 同じ問いの未決を立てない（ほかの重い観点の未決は今までどおり 5 件）。
+  let model = parseRequirementSet(await readRequirementSources(join(root, SET)));
+  assert.deepEqual(permissionIssuesOf(model), [], '権限の観点の未決を立てない');
+  assert.equal(model.issues.filter(issue => issue.title.endsWith('（非機能の観点）')).length, 5, 'ほかの重い観点は今までどおり聞く');
+  assert.ok(!model.issues.some(issue => issue.title.includes('支社長は、ほかの支社')), '骨子で答えた問いは未決に無い');
+  // 骨子の合意の記録（取り込みの記録）と依頼の記録に、行・値・版・受領証を残す。
+  const manifest = await manifestOf(root, created.id);
+  const recordPath = join(root, SET, '取り込みの記録.json');
+  const record = JSON.parse(await readFile(recordPath, 'utf8'));
+  const entry = { id: row.id, aspect: '権限', value: chosen, intake: created.id, concern: 'C-03', briefVersion: manifest.brief.expandedVersion, receipt: `work/approvals/${manifest.sessionId}/brief.json` };
+  assert.deepEqual(record, { schemaVersion: 1, sections: [], briefAgreements: [entry] });
+  assert.deepEqual(expanded.briefAspects, [{ id: row.id, aspect: '権限', value: chosen, concern: 'C-03', briefVersion: manifest.brief.expandedVersion }]);
+  assert.deepEqual(lastLog().briefAspects, [{ id: row.id, aspect: '権限', value: chosen }]);
+  // 展開の出力の知らせ: 埋めた行を書き直さず、聞き直さない、と 1 行出る。
+  assert.deepEqual(lastLog().notes.filter(note => note.includes('権限')), [`docs/product/requirements/02-全体に関わること.md の権限の行（${row.id}）は、人が骨子の 1 枚で選んだ答え「${chosen}」で埋めました。書き直さず、聞き直しません（値や出どころを変えると、承認が止まります）。`]);
+  // 雛形を埋めた後の点検で、この行は止まらない。回答の画面は、同じ問いを出さない（問いにも、印を付ける行にも）。
+  await fillRequirementTemplate(root, { tier: 2, keepIntakeIssues: true });
+  assert.deepEqual(await blockerCodes(root, row.id), [], '骨子の合意の記録と合う行は止まらない');
+  const sheet = await readFile(join(root, SET, '表示/回答-依頼した人.html'), 'utf8');
+  const shown = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(sheet)[1]);
+  assert.ok(!shown.qs.some(question => /使う人によって違いますか|支社長は、ほかの支社/.test(JSON.stringify(question))), '回答の画面に同じ問いが出ない');
+  assert.ok(!shown.ai.some(entry => entry.id === row.id), '印を付ける行（AI が足したこと）にも出ない');
+  assert.ok(shown.qs.some(question => JSON.stringify(question).includes('機密の区分')), 'ほかの重い観点は問いに出る');
+  // 承認の止め（要件の点検）: 値を書き換えた行・記録の無い行・出どころにそう書いただけの行は heavy-aspect-provisional で止まる。
+  const overallPath = join(root, SET, '02-全体に関わること.md');
+  const overall = await readFile(overallPath, 'utf8');
+  const filledRow = (await aspectRowOf(root, '権限')).line;
+  const withRow = async line => { await writeFile(overallPath, overall.replace(filledRow, line)); const { refreshRequirementViews } = await import('../tools/lib/requirements-approval.mjs'); await refreshRequirementViews(root, { tier: 2 }); };
+  await withRow(filledRow.replace(chosen, '全員が、全部の支社を見てよい'));
+  assert.deepEqual(await blockerCodes(root, row.id), ['heavy-aspect-provisional'], '選んだ答えと違う値に書き換えた行は止まる');
+  const { requirementApprovalStatus } = await import('../tools/lib/requirements-approval.mjs');
+  const status = await requirementApprovalStatus(root, manifest.artifacts.requirementPath);
+  assert.equal(status.canApprove, false);
+  assert.deepEqual(status.heavyAspectProvisional.map(gap => gap.id), [row.id], '承認の止めにも出る');
+  await withRow(filledRow);
+  await writeFile(recordPath, `${JSON.stringify({ ...record, briefAgreements: [] }, null, 2)}\n`);
+  assert.deepEqual(await blockerCodes(root, row.id), ['heavy-aspect-provisional'], '骨子の合意の記録が無い行（出どころにそう書いただけ）は止まる');
+  await writeFile(recordPath, `${JSON.stringify({ ...record, briefAgreements: [{ ...entry, briefVersion: 'f'.repeat(64) }] }, null, 2)}\n`);
+  assert.deepEqual(await blockerCodes(root, row.id), ['heavy-aspect-provisional'], '版の違う記録とは合わない');
+  await writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  // AI が出どころを「人」「骨子の合意」と書いただけの行は、今までどおり止まる（重い観点の仮の答え・AI の提案だけの合意）。
+  for (const [source, state, codes] of [['人', '提案', ['heavy-aspect-provisional']], ['骨子の合意', '提案', ['heavy-aspect-provisional']], ['骨子の合意', '合意', ['ai-proposal-agreed', 'heavy-mark-not-from-screen']]]) {
+    await withRow(filledRow.replace(row.source, source).replace('| 合意 |', `| ${state} |`));
+    assert.deepEqual((await blockerCodes(root, row.id)).sort(), codes, `出どころ「${source}」・状態「${state}」の行は止まる`);
+  }
+  await withRow(filledRow);
+  assert.deepEqual(await blockerCodes(root, row.id), []);
+  // 依頼の承認（intake approve）は、記録を受領証と版と人が選んだ答えで照らす。行・記録・依頼の記録を全部、別の答えに書き換えても通らない。
+  const forged = '全員が、全部の支社を見てよい';
+  await withRow(filledRow.replace(chosen, forged));
+  await writeFile(recordPath, `${JSON.stringify({ ...record, briefAgreements: [{ ...entry, value: forged }] }, null, 2)}\n`);
+  assert.deepEqual(await blockerCodes(root, row.id), [], '行と記録だけを見る点検は通る（受領証は依頼の承認が照らす）');
+  await assert.rejects(approveAsHuman(root, { id: created.id, actor: '依頼した人' }), /骨子の合意で埋めた行を、受領証と照らせません: [^\n]*その依頼の記録に、この行を骨子の合意で埋めた記録がありません/);
+  await writeFile(manifestPathOf(root, created.id), `${JSON.stringify({ ...manifest, briefAspects: [{ ...manifest.briefAspects[0], value: forged }] }, null, 2)}\n`);
+  await assert.rejects(approveAsHuman(root, { id: created.id, actor: '依頼した人' }), /骨子の合意で埋めた行を、受領証と照らせません: [^\n]*骨子の合意の受領証で人が選んだ答えが、記録の値「全員が、全部の支社を見てよい」と違います/);
+  // 受領証が無い時も通らない。
+  await writeFile(manifestPathOf(root, created.id), `${JSON.stringify(manifest, null, 2)}\n`);
+  await writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  await withRow(filledRow);
+  await rm(receiptPath(root, manifest));
+  await assert.rejects(approveAsHuman(root, { id: created.id, actor: '依頼した人' }), /骨子の合意/);
+});
+
+test('気になった点の印（aspect: 権限）: 骨子の 1 枚で「分からない・ほかの人に聞く」を選んだ時は、承認を止める未決が 1 件だけ立ち、02 の権限の行はその 1 件を指す（観点の未決を別に立てない）。候補は骨子の 1 枚の選択肢', async t => {
+  const { root, created, options } = await sampleIntake(t, { outline: OUTLINE_WITH_PERMISSION });
+  const { dom } = await shownSheet(root, options);
+  await paste(root, answerSheet(dom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 3 } }).text);
+  await fromReply(root, options);
+  const expanded = await expandIntake(root, { id: created.id });
+  const model = parseRequirementSet(await readRequirementSources(join(root, SET)));
+  assert.deepEqual(permissionIssuesOf(model), [], '権限の観点の未決を別に立てない');
+  const asked = model.issues.filter(issue => issue.title.includes('支社長は、ほかの支社'));
+  assert.deepEqual(asked.map(issue => issue.title), [`骨子で気になった点「${PERMISSION_CONCERN.question}」: 骨子の合意で「${OUTLINE_ASK_LABEL}」を選んだ（聞く相手: 未定）（骨子の未決）`], '未決は 1 件だけ');
+  assert.equal(asked[0].approval.stops, true, '承認を止める');
+  assert.deepEqual(asked[0].candidates.choices.map(choice => choice.text), PERMISSION_CONCERN.options.map(option => option.label), '回答の画面で、骨子の 1 枚の選択肢から選べる');
+  const row = await aspectRowOf(root, '権限');
+  assert.deepEqual([row.value, row.status, row.issue], ['', '未決', asked[0].id], '02 の権限の行は、値が空で、その未決を指す');
+  assert.ok(expanded.briefIssues.includes(asked[0].id));
+  assert.ok(expanded.questionIssues['Q-03'].includes(asked[0].id), '依頼の問い（Q-03）に結ぶ');
+  assert.equal(expanded.briefAspects, undefined, '答えで埋めた行は無い');
+  assert.equal(existsSync(join(root, SET, '取り込みの記録.json')), false, '骨子の合意の記録は作らない');
+});
+
+test('気になった点の印（aspect: 権限）: 人が選択肢を選んで補足も書いた時は、02 の行の値が「選んだ文（補足: 人の言葉）」になり、記録・点検・承認の照合も同じ形。補足の縦棒・改行で表が壊れない。補足に未定の語がある時は行を埋めず、今までどおり未決を立てる', async t => {
+  assert.equal(briefChoiceValue('自分の支社だけ', '課長も\n自分の課|部だけ'), '自分の支社だけ（補足: 課長も 自分の課／部だけ）', '改行と縦棒は 1 行の文に直す');
+  assert.equal(briefChoiceValue('自分の支社だけ', null), '自分の支社だけ');
+  const { root, created, options } = await sampleIntake(t, { outline: OUTLINE_WITH_PERMISSION });
+  const { dom } = await shownSheet(root, options);
+  await paste(root, answerSheet(dom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 1 }, notes: { 'C-03': '課長も自分の課|部だけです' } }).text);
+  await fromReply(root, options);
+  const expanded = await expandIntake(root, { id: created.id });
+  const value = '支社長は自分の支社だけ。責任者は全部（補足: 課長も自分の課／部だけです）';
+  const row = await aspectRowOf(root, '権限');
+  assert.equal(row.value, value, '補足が 02 の行に入る');
+  assert.equal(row.line.split('|').length, 10, '表の列の数は変わらない（8 列）');
+  assert.equal(row.status, '合意');
+  assert.equal(expanded.briefAspects[0].value, value);
+  assert.equal(JSON.parse(await readFile(join(root, SET, '取り込みの記録.json'), 'utf8')).briefAgreements[0].value, value);
+  await fillRequirementTemplate(root, { tier: 2, keepIntakeIssues: true });
+  assert.deepEqual(await blockerCodes(root, row.id), [], '点検は、補足つきの値を記録と照らして通す');
+  // 依頼の承認の照合（受領証の選んだ答えと補足）は通る。ほかの理由（まだ答えていない重い問い）では止まる。
+  const refused = await approveAsHuman(root, { id: created.id, actor: '依頼した人' }).then(() => null, error => error);
+  assert.ok(refused, 'ほかの重い問いが残るので、承認はまだ通らない');
+  assert.doesNotMatch(refused.message, /受領証と照らせません/, '補足つきの値は受領証と合う');
+  // 補足を落とした値に書き換えると（行・記録・依頼の記録の全部）、承認の照合で止まる。
+  const manifest = await manifestOf(root, created.id);
+  const recordPath = join(root, SET, '取り込みの記録.json');
+  const record = JSON.parse(await readFile(recordPath, 'utf8'));
+  const bare = '支社長は自分の支社だけ。責任者は全部';
+  await writeFile(recordPath, `${JSON.stringify({ ...record, briefAgreements: [{ ...record.briefAgreements[0], value: bare }] }, null, 2)}\n`);
+  await writeFile(manifestPathOf(root, created.id), `${JSON.stringify({ ...manifest, briefAspects: [{ ...manifest.briefAspects[0], value: bare }] }, null, 2)}\n`);
+  await assert.rejects(approveAsHuman(root, { id: created.id, actor: '依頼した人' }), /受領証と照らせません: [^\n]*骨子の合意の受領証で人が選んだ答えが、記録の値「支社長は自分の支社だけ。責任者は全部」と違います/);
+});
+
+test('気になった点の印（aspect: 権限）: 補足に未定の語がある時は、02 の行を埋めず、今までどおり権限の未決を候補つきで立てる', async t => {
+  const { root, created, options } = await sampleIntake(t, { outline: OUTLINE_WITH_PERMISSION });
+  const { dom } = await shownSheet(root, options);
+  await paste(root, answerSheet(dom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 1 }, notes: { 'C-03': '粗利を見せるかは未定です' } }).text);
+  await fromReply(root, options);
+  const expanded = await expandIntake(root, { id: created.id });
+  const model = parseRequirementSet(await readRequirementSources(join(root, SET)));
+  const issues = permissionIssuesOf(model);
+  assert.equal(issues.length, 1, '権限の未決を立てる');
+  assert.equal(issues[0].candidates.choices.length, 4);
+  assert.equal(issues[0].approval.stops, true);
+  const row = await aspectRowOf(root, '権限');
+  assert.deepEqual([row.value, row.status, row.issue], ['', '未決', issues[0].id], '行は埋めない');
+  assert.equal(expanded.briefAspects, undefined);
+});
+
+test('気になった点の印（aspect: 権限）: 2 件目からの依頼で人が選んだ答えは、02 の行を道具が書き換えず、展開の出力に「行に入れて、変更の記録に書く」と知らせる。1 件目が埋めた行は、2 件目の承認の時も 1 件目の受領証・版・選んだ答えで照らす', async t => {
+  const { root, created, options } = await sampleIntake(t, { outline: OUTLINE_WITH_PERMISSION });
+  const first = await shownSheet(root, options);
+  await paste(root, answerSheet(first.dom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 1 } }).text);
+  await fromReply(root, options);
+  await expandIntake(root, { id: created.id });
+  const chosen = '支社長は自分の支社だけ。責任者は全部';
+  const row = await aspectRowOf(root, '権限');
+  assert.equal(row.value, chosen);
+  // 2 件目の依頼（同じ製品の別のまとまり）。骨子の 1 枚で、権限の印の付いた点に別の答えを選ぶ。
+  const second = await createBriefIntake(root, { ...SAMPLE_REQUEST, title: '支社別の粗利を見る画面', summary: '支社別の粗利を見る画面を足して' });
+  await recordSampleBrief(root, second, { outline: OUTLINE_WITH_PERMISSION });
+  const secondOptions = { session: second.sessionId, gate: BRIEF_GATE };
+  const shown = await writeDecisionPage(root, secondOptions, { now: await justAfterLastHuman(root) });
+  const secondDom = sheetDom(await readFile(join(root, shown.path), 'utf8'));
+  await paste(root, answerSheet(secondDom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 2 } }).text);
+  await fromReply(root, secondOptions);
+  const expanded = await expandIntake(root, { id: second.id });
+  const other = '支社は全部見てよいが、粗利などの一部の項目は責任者だけ';
+  const source = `依頼した人（骨子の合意 ${String((await readBriefAgreement(root, await manifestOf(root, second.id))).decidedAt).slice(0, 10)}）`;
+  assert.deepEqual(lastLog().notes.filter(note => note.includes('権限')), [`骨子の 1 枚で人が選んだ権限の答え「${other}」は、まだ要件の文書に入っていません。docs/product/requirements/02-全体に関わること.md の権限の行（${row.id}）の値に入れ、出どころを「${source}」にして、変更の記録に書いてください（既にある行なので、道具は書き換えていません。骨子で答えた事なので、聞き直しません）。`]);
+  assert.equal((await aspectRowOf(root, '権限')).line, row.line, '02 の権限の行は書き換えない');
+  assert.equal(expanded.briefAspects, undefined, '2 件目は行を埋めていない');
+  const model = parseRequirementSet(await readRequirementSources(join(root, SET)));
+  assert.deepEqual(permissionIssuesOf(model), [], '観点の未決を立て直さない');
+  // 2 件目の承認: 1 件目の正しい答えがある時は、骨子の合意の照合では止まらない（ほかの理由では止まる）。
+  const approveSecond = () => approveAsHuman(root, { id: second.id, actor: '依頼した人' }).then(() => null, error => error);
+  const before = await approveSecond();
+  assert.ok(!before || !/受領証と照らせません/.test(before.message), `1 件目の正しい答えは、2 件目の承認を止めない: ${before?.message ?? ''}`);
+  // 知らせのとおりに値と出どころを直した行は、点検の重い観点の止めにも、骨子の合意の照合にも当たらない（行き止まりにしない）。値だけを直した行は止まる。
+  const plain = await readFile(join(root, SET, '02-全体に関わること.md'), 'utf8');
+  const rewritten = (value, from) => { const cells = row.line.split('|'); cells[4] = ` ${value} `; if (from) cells[6] = ` ${from} `; return plain.replace(row.line, cells.join('|')); };
+  await writeFile(join(root, SET, '02-全体に関わること.md'), rewritten(other, source));
+  assert.deepEqual((await blockerCodes(root, row.id)).filter(code => code === 'heavy-aspect-provisional'), [], '知らせのとおりに直した行は止まらない');
+  assert.doesNotMatch((await approveSecond())?.message ?? '', /受領証と照らせません/);
+  await writeFile(join(root, SET, '02-全体に関わること.md'), rewritten(other, null));
+  assert.ok((await blockerCodes(root, row.id)).includes('heavy-aspect-provisional'), '値だけを直して出どころを骨子の答えのままにした行は止まる');
+  await writeFile(join(root, SET, '02-全体に関わること.md'), plain);
+  // 行・記録・1 件目の依頼の記録を、別の答えに書き換えた形は、2 件目の承認で止まる（1 件目の受領証で人が選んだ答えと違う）。
+  const firstManifest = await manifestOf(root, created.id);
+  const recordPath = join(root, SET, '取り込みの記録.json');
+  const record = JSON.parse(await readFile(recordPath, 'utf8'));
+  const overallPath = join(root, SET, '02-全体に関わること.md');
+  const overall = await readFile(overallPath, 'utf8');
+  const forged = '全員が、全部の支社を見てよい';
+  await writeFile(overallPath, overall.replace(row.line, row.line.replace(chosen, forged)));
+  await writeFile(recordPath, `${JSON.stringify({ ...record, briefAgreements: [{ ...record.briefAgreements[0], value: forged }] }, null, 2)}\n`);
+  await writeFile(manifestPathOf(root, created.id), `${JSON.stringify({ ...firstManifest, briefAspects: [{ ...firstManifest.briefAspects[0], value: forged }] }, null, 2)}\n`);
+  assert.match((await approveSecond()).message, new RegExp(`骨子の合意で埋めた行を、受領証と照らせません: ${row.id}（権限。依頼「${created.id}」）: 骨子の合意の受領証で人が選んだ答えが、記録の値「全員が、全部の支社を見てよい」と違います`));
+  // 1 件目の受領証が無い時・1 件目の依頼の記録を読めない時も止まる。
+  await writeFile(overallPath, overall);
+  await writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  await writeFile(manifestPathOf(root, created.id), `${JSON.stringify(firstManifest, null, 2)}\n`);
+  await writeFile(recordPath, `${JSON.stringify({ ...record, briefAgreements: [{ ...record.briefAgreements[0], intake: 'no-such-intake' }] }, null, 2)}\n`);
+  assert.match((await approveSecond()).message, /受領証と照らせません: [^\n]*その依頼の記録を読めません/);
+  await writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  // 1 件目の骨子の台帳が後で変わった時も止まる。断りは、進めない手（骨子の合意の取り直し）を勧めない。
+  await setBriefAsHuman(root, { id: created.id, item: 'B-04', answer: BRIEF_ANSWERS['B-04'] + '（後で変えた）' });
+  const refused = (await approveSecond()).message;
+  assert.match(refused, /受領証と照らせません: [^\n]*骨子の合意の後に骨子の台帳が変わっています/);
+  assert.match(refused, /次の手: その行の値を空にして状態を「未決」にし、30-未決 に/);
+  assert.doesNotMatch(refused, /approval page/);
+  await rm(receiptPath(root, firstManifest));
+  assert.match((await approveSecond()).message, /受領証と照らせません: [^\n]*骨子の合意の受領証がありません/);
+  // 断りの「次の手」のとおりに行を未決へ戻すと、残った記録ではもう止まらない。行の値が空の重い観点なので、要件の点検の側が止める。
+  const cells = row.line.split('|');
+  cells[4] = '  ';
+  cells[6] = ' AI の提案 ';
+  cells[7] = ' 未決 ';
+  await writeFile(overallPath, overall.replace(row.line, cells.join('|')));
+  assert.equal((await aspectRowOf(root, '権限')).value, '');
+  const after = await approveSecond();
+  assert.ok(after, '人の答えの無い権限の行がある間は、承認しない');
+  assert.doesNotMatch(after.message, /受領証と照らせません/);
+});
+
+test('気になった点の印（aspect: 権限）: 2 件目で、今の行と同じ答えを選んだ時は「直さない」と、今の行が未決の時は「その未決を回答の画面で確かめる」と知らせる', async t => {
+  const secondNotes = async firstChoice => {
+    const { root, created, options } = await sampleIntake(t, { outline: OUTLINE_WITH_PERMISSION });
+    await paste(root, answerSheet((await shownSheet(root, options)).dom, { choices: { 'C-01': 0, 'C-02': 0, 'C-03': firstChoice } }).text);
+    await fromReply(root, options);
+    await expandIntake(root, { id: created.id });
+    const row = await aspectRowOf(root, '権限');
+    const second = await createBriefIntake(root, { ...SAMPLE_REQUEST, title: '支社別の粗利を見る画面', summary: '支社別の粗利を見る画面を足して' });
+    await recordSampleBrief(root, second, { outline: OUTLINE_WITH_PERMISSION });
+    const secondOptions = { session: second.sessionId, gate: BRIEF_GATE };
+    const shown = await writeDecisionPage(root, secondOptions, { now: await justAfterLastHuman(root) });
+    await paste(root, answerSheet(sheetDom(await readFile(join(root, shown.path), 'utf8')), { choices: { 'C-01': 0, 'C-02': 0, 'C-03': 1 } }).text);
+    await fromReply(root, secondOptions);
+    await expandIntake(root, { id: second.id });
+    assert.equal((await aspectRowOf(root, '権限')).line, row.line, '02 の権限の行は書き換えない');
+    return { row, notes: lastLog().notes.filter(note => note.includes('権限')) };
+  };
+  const place = id => `docs/product/requirements/02-全体に関わること.md の権限の行（${id}）`;
+  const same = await secondNotes(1);
+  assert.deepEqual(same.notes, [`骨子の 1 枚で人が選んだ権限の答え「${same.row.value}」は、今の${place(same.row.id)}の値と同じです。行を直さず、聞き直しません。`]);
+  const open = await secondNotes(3);
+  assert.deepEqual([open.row.value, open.row.status], ['', '未決']);
+  assert.deepEqual(open.notes, [`骨子の 1 枚で人が選んだ権限の答え「${same.row.value}」は、まだ要件の文書に入っていません。${place(open.row.id)}は、承認を止める未決 ${open.row.issue} を指しています。行は直さず、回答の画面の ${open.row.issue} で、この答えでよいかを依頼した人に確かめてください。`]);
 });
 
 test('整理した骨子の無い合意（前の版で記録した合意）の展開は、今までどおり台帳の行の文を入れる', async t => {

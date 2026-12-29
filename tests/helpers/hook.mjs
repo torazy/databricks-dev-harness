@@ -11,8 +11,9 @@ import { tmpdir } from "node:os";
 export const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const PRODUCT_CONFIG = { schemaVersion: 1, name: "demo", displayName: "demo", initializedAt: "2026-01-01T00:00:00Z" };
 
+// 一時フォルダーの名前の頭（prefix）は、最後のハイフンの直後を数字にする（乱数の英字が続くと、名前の一部が旗の束 -…r…f に見えて、拒否の理由の文が変わる事がある）。
 // product: 真なら product.config.json を置く（案件）。schemas: 真なら harness/schemas も写す（基盤の決め事を読む時）。
-export async function hookFixture(t, { product = false, schemas = false, prefix = "harness-hook-gate-" } = {}) {
+export async function hookFixture(t, { product = false, schemas = false, prefix = "harness-hook-gate-0" } = {}) {
   const temporaryBase = await realpath(tmpdir());
   const root = await mkdtemp(join(temporaryBase, prefix));
   t.after(async () => {

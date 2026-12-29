@@ -145,6 +145,23 @@ export function issueUnits(model, issueId) {
 export const INTAKE_QUESTION_MARK = '（依頼の問い）';
 export const INTAKE_ASPECT_MARK = '（非機能の観点）';
 export const BRIEF_UNKNOWN_MARK = '（骨子の未決）';
+// 骨子の 1 枚の気になった点に付けられる印（非機能の重い観点の名前。今は「権限」だけ）。印の付いた点に人が選んだ答えは、展開が
+// 02-全体に関わること のその観点の行に入れる（同じ問いを、展開の後の未決でもう 1 回聞かない）。
+export const BRIEF_CONCERN_ASPECTS = Object.freeze(['権限']);
+// 展開が、骨子の合意で人が選んだ答えを観点の行に入れた時の、出どころの文の印。この印を持つ重い観点の行は、点検が骨子の合意の記録
+// （取り込みの記録の briefAgreements。展開が書く）と照らし、合わなければ承認を止める（出どころにこう書いただけの行は通らない）。
+export const BRIEF_CHOICE_SOURCE_MARK = '骨子の 1 枚で選んだ答え';
+/** 骨子の合意で人が選んだ答えの行の出どころ（版は骨子の合意の版の先頭 16 字）。 */
+export const briefChoiceSource = ({ date, version }) => `依頼した人が${BRIEF_CHOICE_SOURCE_MARK}（骨子の合意 ${date}。版 ${String(version).slice(0, 16)}）`;
+/**
+ * 骨子の 1 枚で人が選んだ答えを、観点の行の値にする文。人が補足を書いた時は「選んだ文（補足: 人の言葉）」にする（補足を落とさない）。
+ * 展開（行と記録に書く）と依頼の承認（受領証の答えと照らす）が同じこの形を使う。表を壊す字（改行・縦棒）は 1 行の文に直す。
+ */
+export function briefChoiceValue(label, note = null) {
+  const line = text => String(text ?? '').replace(/\r\n|[\r\n]/g, ' ').replaceAll('|', '／').replace(/\s+/g, ' ').trim();
+  const extra = line(note);
+  return extra ? `${line(label)}（補足: ${extra}）` : line(label);
+}
 // 重い依頼の問い（仮の答えを置かず、道具が承認を止める未決にする）と、その行の文の先頭の名前。
 export const INTAKE_HEAVY_QUESTION_LABELS = Object.freeze({ 'Q-01': '依頼の目的', 'Q-02': '依頼の範囲' });
 

@@ -106,7 +106,7 @@ import { documentFormat } from './document-format.mjs';
 import { FORMAT3_DIRECTORY, markdownLines, productDocumentShape } from './document-shape.mjs';
 import { compareCodePoints, compareIds, documentLabel, parseRelationCell, parseRespondent } from './requirements-model.mjs';
 import { PRODUCT_DOCUMENT_NAME } from './product-documents.mjs';
-import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, isAiAdded, isFunctionalRequirement, isOpenIssue, isToolRaisedHeavyIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
+import { BRIEF_CHOICE_SOURCE_MARK, HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, isAiAdded, isFunctionalRequirement, isOpenIssue, isToolRaisedHeavyIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
 import { SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
 import { ASK_PREFIX, NO_TEXT_ANSWER, UNDECIDED_ANSWER_TERMS, UNKNOWN_ANSWER, askAnswer } from './requirements-answer-words.mjs';
 
@@ -954,8 +954,35 @@ export function parseAnswerImportRecord(text) {
     if (!section || typeof section !== 'object' || !['document', 'heading', 'exportSha', 'version', 'answerer', 'route', 'sectionSha256'].every(key => string(section[key]))
       || !/^[0-9a-f]{64}$/.test(section.sectionSha256)) throw new Error('取り込みの記録の節の形が違う（document・heading・exportSha・version・answerer・route・sectionSha256）');
   }
+  // 骨子の合意の記録（任意。展開が、骨子の 1 枚で人が選んだ答えで観点の行を埋めた時に足す）。
+  if (record.briefAgreements !== undefined) {
+    if (!Array.isArray(record.briefAgreements) || record.briefAgreements.some(entry => !entry || typeof entry !== 'object' || !BRIEF_AGREEMENT_KEYS.every(key => string(entry[key]))
+      || !/^[0-9a-f]{64}$/.test(entry.briefVersion))) throw new Error(`取り込みの記録の骨子の合意の記録（briefAgreements）の形が違う（${BRIEF_AGREEMENT_KEYS.join('・')}）`);
+  }
   return record;
 }
+
+// 骨子の合意の記録の 1 件の欄（id: 観点の行の ID、aspect: 観点、value: 人が選んだ答え、intake: 依頼、concern: 骨子の 1 枚の項目、
+// briefVersion: 骨子の合意の版、receipt: 受領証の場所）。
+const BRIEF_AGREEMENT_KEYS = Object.freeze(['id', 'aspect', 'value', 'intake', 'concern', 'briefVersion', 'receipt']);
+// モデルごとの、骨子の合意の記録と合った観点の行の ID（checkAnswerImports が置く。置かれていないモデルでは、合った行は 0 件として扱う）。
+const briefAgreedRows = new WeakMap();
+/** 出どころが、骨子の 1 枚で人が選んだ答え（展開が入れた行）だと言っているか。言っているだけで、ここでは確かめない。 */
+export const claimsBriefChoice = source => String(source ?? '').includes(BRIEF_CHOICE_SOURCE_MARK);
+/**
+ * 骨子の合意の記録の 1 件が、今の正本の行と合うか（純粋な関数）。合うのは、その ID の非機能の行があり、観点・値が記録と同じで、
+ * 出どころが骨子の合意の形で、記録の版（先頭 16 字）を持つ時だけ。受領証そのものは読まない（依頼の承認 intake approve が、記録と
+ * 受領証・版・選んだ答えを照らす）。
+ */
+export function briefAgreementMatches(model, entry) {
+  const definition = model.definitions[entry.id];
+  if (!definition || definition.kind !== 'NF') return false;
+  const column = name => String(definition.columns?.[name] ?? '').trim();
+  return column('観点') === entry.aspect && column('値') === entry.value && claimsBriefChoice(definition.source)
+    && String(definition.source).includes(`版 ${entry.briefVersion.slice(0, 16)}`);
+}
+/** このモデルで、骨子の合意の記録と合った観点の行の ID（checkAnswerImports を先に呼んでいなければ空）。 */
+export const briefAgreedRowIds = model => briefAgreedRows.get(model) ?? new Set();
 
 /**
  * 回答の記録の、画面からの取り込みの節を、取り込みの記録と照らし合わせる（純粋な関数。正本の組の点検が呼ぶ）。
@@ -976,6 +1003,9 @@ export function checkAnswerImports({ files, model, recordText = null } = {}) {
     try { record = parseAnswerImportRecord(recordText); }
     catch (error) { fail('answer-import-changed', recordPath, null, null, `取り込みの記録が読めない: ${error.message}`); record = { sections: [] }; }
   }
+  // 骨子の合意の記録と合う観点の行（templateGaps が、骨子の合意と書いた重い観点の行をこの一覧と照らす）。同じ ID の記録が 2 件以上ある時は、どれとも合わせない。
+  const briefEntries = Array.isArray(record.briefAgreements) ? record.briefAgreements : [];
+  briefAgreedRows.set(model, new Set(briefEntries.filter(entry => briefEntries.filter(other => other.id === entry.id).length === 1 && briefAgreementMatches(model, entry)).map(entry => entry.id)));
   const answerDocuments = model.documents.filter(document => document.part === '回答の記録').map(document => document.path);
   const textOfPath = new Map(files.map(file => [String(file.path).replaceAll('\\', '/'), String(file.text)]));
   const sectionsOf = new Map(answerDocuments.map(path => [path, answerImportSections(textOfPath.get(path) ?? '')]));
@@ -1172,6 +1202,7 @@ export function templateGaps(model) {
   const overall = model.documents.find(document => document.part === '全体');
   const tables = (model.tables ?? []).filter(table => nonFunctionalTable(table) && table.header.includes('観点'));
   const issueIds = new Set(model.issues.map(issue => issue.id));
+  const briefAgreed = briefAgreedRowIds(model);
   for (const aspect of NON_FUNCTIONAL_ASPECTS) {
     const rows = tables.flatMap(table => table.rows.filter(row => String(row.cells[table.header.indexOf('観点')] ?? '').trim() === aspect).map(row => ({ table, row })));
     let covered = false;
@@ -1187,6 +1218,10 @@ export function templateGaps(model) {
       // 「該当なし（理由）」も、AI が置いた物は仮の答えに数える（重い観点を外すかは答える人が決める）。人が答えた「該当なし」は止めない。
       if (HEAVY_NON_FUNCTIONAL_ASPECTS.includes(aspect) && (concrete || notApplicable) && isAiAdded(cell(SOURCE_COLUMN)) && cell('状態') !== AGREED) {
         heavyAspectProvisional.push(gap(id, table.document, row.line, `重い観点「${aspect}」の行に AI の仮の答え「${value}」がある（重い観点は値を空にして未決にし、答える人の画面で聞く）`));
+      } else if (HEAVY_NON_FUNCTIONAL_ASPECTS.includes(aspect) && claimsBriefChoice(cell(SOURCE_COLUMN)) && !briefAgreed.has(id)) {
+        // 出どころが「骨子の 1 枚で選んだ答え」なのに、骨子の合意の記録（展開が書く）と合わない行。出どころにそう書いただけの行・展開の後に
+        // 値を書き換えた行・記録の無い行は、人の答えとして数えない。
+        heavyAspectProvisional.push(gap(id, table.document, row.line, `重い観点「${aspect}」の行の出どころが骨子の 1 枚で選んだ答えなのに、骨子の合意の記録（${ANSWER_IMPORT_RECORD_NAME} の briefAgreements）に、この行の ID・観点・値「${value}」・版と合う物が無い（展開が入れた行を書き換えたか、出どころにそう書いただけ。値を空にして未決にし、答える人の画面で聞く）`));
       }
     }
     if (!covered) {

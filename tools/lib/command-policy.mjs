@@ -839,10 +839,117 @@ const POWERSHELL_JOINED_RECURSE = /[-\u2013-\u2015]r(?:e(?:c(?:u(?:r(?:s(?:e)?)?
 const POWERSHELL_DOTTED_RECURSE = /^\uE000*[-\u2013-\u2015]r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?[.[]/i;
 const joinedRecurse = command => command.shell === 'powershell' && String(command.text ?? '').replace(POWERSHELL_CLOSED, '\uE000').split(/[\s,;|&]+/)
   .some(word => { const at = word.search(/\uE000|(?:^|>)\]/); return (at >= 0 && POWERSHELL_JOINED_RECURSE.test(word.slice(at))) || POWERSHELL_DOTTED_RECURSE.test(word); });
+// rm の短い旗の束（-rvvvv・-Irvvv）。rm の短い旗（f i I r R d v）だけでできた束に r・R があれば、長さに関係なく再帰と読む。
+// 上の recursiveFlag の 5 字までの式は、ほかの道具（クラウドの道具の -region など）でも使うので広げない。-- の後ろは名前なので見ない。
+const RM_BUNDLE = /^-[fiIrRdv]+$/;
+const rmBundleRecursive = args => { for (const token of args) { if (token === '--') return false; if (RM_BUNDLE.test(token) && /r/i.test(token)) return true; } return false; };
+// cmd は、命令の名前と切り替え・切り替えどうしを続けて書ける（rd/s docs・rmdir/s/q docs・del /q/s docs）。分解は rd/s をパスと読むので、書かれた名前から読み直す。
+const CMD_DELETE_JOINED = /^(?:rd|rmdir|del|erase)((?:\/[^\s/]*)+)$/i;
+const CMD_SWITCHES = /^(?:\/[^\s/]*)+$/;
+const cmdSwitchRecursive = token => CMD_SWITCHES.test(token) && token.split('/').some(part => /^s$/i.test(part));
+const cmdDeleteWords = words => {
+  let deleting = false;
+  for (const word of words) {
+    const name = word.replace(/^@+/, ''), joined = CMD_DELETE_JOINED.exec(name);
+    if (joined || /^(?:rd|rmdir|del|erase)$/i.test(name)) deleting = true;
+    if (deleting && cmdSwitchRecursive(joined ? joined[1] : word)) return true;
+  }
+  return false;
+};
+// if exist 場所 rd/s/q 場所・for … do rd/s/q・start /b rd/s/q は、分解の結果では前置きの引数に削除の命令が入る。
+// Git Bash の cmd //c "…" は中身を入れ子として読まないので、語に分けてから同じに読む。
+const CMD_PREFIXED = /^(?:exist|not|defined|errorlevel|cmdextversion|i|for|start)$|==/i;
+const CMD_COMPARE = /^(?:equ|neq|lss|leq|gtr|geq|==)$/i;
+const cmdJoinedDelete = command => {
+  const { program, args } = command;
+  if (command.shell === 'cmd') return cmdDeleteWords([command.raw ?? '']) || (/^(?:rd|rmdir|del|erase)$/.test(program) && args.some(cmdSwitchRecursive))
+    || (CMD_DELETE_JOINED.test(command.raw ?? '') && args.some(cmdSwitchRecursive)) || ((CMD_PREFIXED.test(program) || CMD_COMPARE.test(args[0] ?? '')) && cmdDeleteWords(args));
+  const at = program === 'cmd' ? args.findIndex(token => /^\/\/[ck]$/i.test(token)) : -1;
+  return at >= 0 && args.slice(at + 1).join(' ').split(/[&|()]+/).some(part => cmdDeleteWords(part.split(/\s+/)));
+};
+// PowerShell で、再帰の一覧（Get-ChildItem -Recurse。別名 gci・ls・dir、旗の略 -r〜-Recurse と別名 -s、長いダッシュ、/s）をパイプで削除へ渡す形。
+// 間に絞り込み・並べ替えが挟まっても、一覧の下の全部が削除の対象になりうる（find … -delete と同じ扱い）。再帰の無い一覧は rm docs/* と同じで、止めない。
+// パイプの前を 32 段より前までたどれない時は、読み切れない形として止める。
+const LISTING_PROGRAM = /^(?:get-childitem|gci|ls|dir)$/;
+const LISTING_RECURSE = /^[-\u2013-\u2015](?:s|r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?)(?::(?!\$?false$|0+$).*)?$/i;
+const listsRecursively = command => LISTING_PROGRAM.test(command.program ?? '') && (joinedRecurse(command)
+  || (command.args ?? []).some((token, index, args) => (LISTING_RECURSE.test(token) || /^\/s$/i.test(token)) && !(token.endsWith(':') && /^(?:\$?false|0+)$/i.test(args[index + 1] ?? ''))));
+function pipedFromRecursiveListing(command) {
+  if (command.shell !== 'powershell') return false;
+  let from = command.pipedFrom;
+  for (let hops = 0; from; from = from.pipedFrom, hops += 1) { if (hops >= 32 || listsRecursively(from)) return true; }
+  return false;
+}
+// .NET の削除（PowerShell）。[IO.Directory]::Delete(場所, $true) と、フォルダーの物の .Delete($true) は、下ごと消す。
+// 2 つ目の引数が無い・偽の Delete（空のフォルダーだけ）と、引数の無い .Delete() は止めない。引用の中・コメントの中の言及は見ない。
+// 名前の引用（."Delete"(…)）、. と :: の後ろの空白と改行、.Delete.Invoke(…) は同じ呼び出し（PowerShell 5.1 の構文解析で確かめた）。
+// かっこが閉じない・入れ子が深くて読み切れない時は止める。引用・コメントが閉じない時は、残りをコードとして読む（捨てて素通りにしない）。
+const DOTNET_QUOTED_NAME = /(::|\.)(\s*)(["'])delete\3(?=\()/gi;
+const DOTNET_DELETE = /(::|\.)\s*delete(?:\.invoke)?\(/gi;
+const DOTNET_FALSE = /^\s*(?:\$false|0+)?\s*$/i;
+const DOTNET_TRUE = /^\s*(?:\$true|0*[1-9]\d*)\s*$/i;
+// Directory の Delete は、2 つ目の引数が偽と分かる時のほかは止める。型や物がフォルダーと分からない Delete（$client.Delete($id) など）は、真と書いた時だけ止める。
+const DOTNET_DIRECTORY = /directory\]\s*$/i;
+// ヒアストリングの始まりは、行の終わりの @' と @" だけ（語の途中の x@'y' は普通の引用）。
+const HERE_STRING = /@["'][ \t]*\r?\n/y;
+function powershellCode(text) {
+  let out = '';
+  // 終わりの字が最後にある場所。それより後ろの始まりは閉じないので、毎回末尾まで探さない。
+  const last = { '#>': text.lastIndexOf('#>'), '"': text.lastIndexOf('\n"@'), "'": text.lastIndexOf("\n'@") };
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at], next = text[at + 1];
+    if (char === '`') { at += 1; continue; }
+    if (char === '<' && next === '#' && last['#>'] >= at + 2) { const end = text.indexOf('#>', at + 2); if (end >= 0) { at = end + 1; continue; } }
+    if (char === '#' && (at === 0 || /[\s;|&(){},]/.test(text[at - 1]))) { const end = text.indexOf('\n', at); at = end < 0 ? text.length : end - 1; continue; }
+    HERE_STRING.lastIndex = at;
+    if (char === '@' && last[next] >= at + 2 && HERE_STRING.test(text)) { const end = text.indexOf('\n' + next + '@', at + 2); if (end >= 0) { at = end + 2; out += '\uE000'; continue; } }
+    if (char === "'") {
+      let end = at + 1;
+      for (; end < text.length; end += 1) { if (text[end] !== "'") continue; if (text[end + 1] === "'") { end += 1; continue; } break; }
+      if (end >= text.length) return out + text.slice(at + 1);
+      at = end; out += '\uE000'; continue;
+    }
+    if (char === '"') {
+      let end = at + 1;
+      for (; end < text.length; end += 1) { if (text[end] === '`') { end += 1; continue; } if (text[end] !== '"') continue; if (text[end + 1] === '"') { end += 1; continue; } break; }
+      if (end >= text.length) return out + text.slice(at + 1);
+      at = end; out += '\uE000'; continue;
+    }
+    out += char;
+  }
+  return out;
+}
+export function dotnetRecursiveDelete(text) {
+  const source = String(text ?? '');
+  if (!/delete/i.test(source)) return false;
+  const code = powershellCode(source.replace(DOTNET_QUOTED_NAME, '$1$2Delete'));
+  let budget = code.length * 2 + 64;
+  for (const match of code.matchAll(DOTNET_DELETE)) {
+    const args = [''];
+    let depth = 1, at = match.index + match[0].length;
+    for (; at < code.length && depth > 0; at += 1) {
+      if ((budget -= 1) < 0) return true;
+      const char = code[at];
+      if ('([{'.includes(char)) depth += 1;
+      else if (')]}'.includes(char)) { depth -= 1; if (depth === 0) break; }
+      if (depth === 1 && char === ',') args.push(''); else args[args.length - 1] += char;
+    }
+    if (depth > 0) return true;
+    if (match[1] === '.') { if (args.length === 1 && DOTNET_TRUE.test(args[0])) return true; continue; }
+    if (args.length >= 2 && (DOTNET_DIRECTORY.test(code.slice(Math.max(0, match.index - 40), match.index)) ? !DOTNET_FALSE.test(args[1]) : DOTNET_TRUE.test(args[1]))) return true;
+  }
+  return false;
+}
 function recursiveDeleteViolation(command) {
   const { program, args } = command;
   // -Recurse: $false（コロンの後ろに空白）は、値が次の語にある。
-  if (/^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/.test(program)) return joinedRecurse(command) || args.some((token, index) => recursiveFlag(token) && !(token.endsWith(':') && /^(?:\$?false|0+)$/i.test(args[index + 1] ?? ''))) ? REASON.recursive : null;
+  if (/^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/.test(program)) {
+    if (joinedRecurse(command) || args.some((token, index) => recursiveFlag(token) && !(token.endsWith(':') && /^(?:\$?false|0+)$/i.test(args[index + 1] ?? '')))) return REASON.recursive;
+    if ((program === 'rm' && rmBundleRecursive(args)) || pipedFromRecursiveListing(command)) return REASON.recursive;
+  }
+  if (cmdJoinedDelete(command)) return REASON.recursive;
+  // 別のシェルから PowerShell へ渡す台本の中の .NET の削除（pwsh -c "[IO.Directory]::Delete('docs',$true)"）。
+  if (/^(?:pwsh|powershell)$/.test(program) && args.some(dotnetRecursiveDelete)) return REASON.recursive;
   // フォルダーごと消す専用の道具（npx rimraf dist など）。
   if (program === 'rimraf') return REASON.recursive;
   // find は探し始めの場所の下をたどる。-delete と、-exec などで削除のコマンドを実行する形を止める。
@@ -2573,6 +2680,8 @@ function violationOfText(text, { root = null, shell = 'bash', sql = false, platf
   // scriptCache: この呼び出しの中だけで共有する展開の記憶（コマンドごとに cwd を差し替えた options の写しでも同じものを使う）。
   const reason = violationOf(commands, 0, { asWritten: gateSilent === true && inputReadsAsWritten(String(text ?? ''), shell), root, platform, cwd, readScripts, isDirectory, hostPlatform, readPnpmWorkspace, listDirectories, unattendedDeny: Array.isArray(unattendedDeny) && unattendedDeny.length ? unattendedDeny : null, scriptCache: scriptCache() });
   if (reason) return reason;
+  // PowerShell の入力に直接書いた .NET の削除（かっこの外の .Delete(…) は分解の語に残らないので、入力の全体で見る）。
+  if (shell === 'powershell' && dotnetRecursiveDelete(text)) return REASON.recursive;
   // 同じ入力の中でファイルや標準入力へ書いたSQLを実行する形（cat > x.sql <<EOF … EOF の後の psql -f x.sql、prisma db execute --stdin <<< "…"）。
   return commands.some(readsSql) && SQL_TEXT.test(String(text)) ? REASON.sql : null;
 }

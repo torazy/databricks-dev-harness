@@ -22,7 +22,7 @@ const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 async function fixture(t) {
   const temporaryBase = await realpath(tmpdir());
-  const root = await mkdtemp(join(temporaryBase, "harness-hook-contract-"));
+  const root = await mkdtemp(join(temporaryBase, "harness-hook-contract-0"));
   t.after(async () => {
     assert.ok(root.startsWith(`${temporaryBase}${sep}`));
     assert.match(root.slice(temporaryBase.length + 1), /^harness-hook-contract-/);
@@ -826,15 +826,24 @@ test("hook は PowerShell のパイプの入力で渡す安全装置の削除を
       for (const env of [{}, { HARNESS_LOOP_ID: "loop-under-test" }]) {
         const result = invoke(root, provider, "policy", { ...payload, cwd: root }, env);
         assertDenied(result, `${provider}: ${command} ${JSON.stringify(env)}`);
-        assert.match(reason(result), /シェルからも|案件のフォルダー自身/, `${provider}: ${command}`);
+        // 再帰の一覧を削除へ渡す形は、フォルダーごとの削除の判定が先に止める（理由はその文）。ほかは守る場所の文。
+        assert.match(reason(result), /-Recurse/.test(command) ? /フォルダーごとの削除/ : /シェルからも|案件のフォルダー自身/, `${provider}: ${command}`);
       }
     }
   }
-  // 止めすぎない: 保護していないフォルダーの一覧の削除は通す。
+  // 止めすぎない: 保護していないフォルダーの、再帰の無い一覧の削除は通す。
   await put(root, "dist/x.js", "x");
-  for (const command of ["gci tmp | Remove-Item", "gci dist -Recurse | ri"]) {
+  for (const command of ["gci tmp | Remove-Item", "gci dist | ri"]) {
     for (const [provider, payload] of payloads(command)) {
       for (const env of [{}, { HARNESS_LOOP_ID: "loop-under-test" }]) assertAllowed(invoke(root, provider, "policy", { ...payload, cwd: root }, env), `${provider}: ${command} ${JSON.stringify(env)}`);
+    }
+  }
+  // 保護していないフォルダーでも、再帰の一覧を削除へ渡す形はフォルダーごとの削除として deny（find … -delete と同じ扱い）。
+  for (const [provider, payload] of payloads("gci dist -Recurse | ri")) {
+    for (const env of [{}, { HARNESS_LOOP_ID: "loop-under-test" }]) {
+      const result = invoke(root, provider, "policy", { ...payload, cwd: root }, env);
+      assertDenied(result, `${provider}: gci dist -Recurse | ri ${JSON.stringify(env)}`);
+      assert.match(reason(result), /フォルダーごとの削除/, `${provider}: gci dist -Recurse | ri`);
     }
   }
 });
