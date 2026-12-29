@@ -1765,23 +1765,26 @@ function cmdRereadReason(source, reread, { unattended, execPath, answerFile }) {
   const others = names.filter(name => !isNode(name));
   const visible = reread.characters.length > 0;
   const characters = reread.characters.map(character => CMD_CHARACTER_LABELS[character] ?? character).join(' ');
-  const parts = [`この PC では、${names.join('・')} が cmd.exe を通る入口（Volta などの入口、.cmd・.bat）で起き、引数の行を cmd.exe が読み直します（読み切れない書き方: ${MARKS.reread}）。`];
+  const parts = [`この PC では、${names.join('・')} が cmd.exe を通る入口（Volta など、.cmd・.bat）で起き、引数を cmd.exe が読み直します（読み切れない書き方: ${MARKS.reread}）。`];
+  // 直し方は、案内どおりに打った形がこの関門を通る物だけを書く（通らない呼び方へ誘導しない）。
   parts.push(visible
-    ? `入力の値に cmd が読み直す字（${characters}）があり、値が変わって届くか、別のコマンドが動くため止めます（承認して実行しても同じ事が起きるので、承認は求めません）。`
-    : `入力に値の見えない書き方（変数の展開・コマンドの置換・$'…'・PowerShell の ( ) の式・xargs で渡す引数）があり、cmd が読み直す字が入らない事を確かめられないため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。`);
+    ? `値に cmd が読み直す字（${characters}）があり、値が変わるか別のコマンドが動くため止めます（承認しても同じ事が起きるので求めません）。`
+    : `入力に値の見えない書き方（変数の展開・コマンドの置換・$'…'・PowerShell の ( ) の式・xargs で渡す引数）があり、cmd が読み直す字が入らない事を確かめられないため、${unattended ? '無人の実行では止めます' : '承認を求めます'}。変数や置換を使わず、値を直に書けば通ります（cmd が読み直す字の無い値の時）。`);
   // 入口の名前と字の位置で選ぶ案内（拒否は変えない）。位置を読めない時（字数の上限の外）は両方を短く書く。
-  const split = '入口の名前のコマンドと、cmd が読み直す字のあるコマンドが別の時は、コマンドを分けて 1 つずつ実行すれば通ります。';
+  const split = 'コマンドを分けて 1 つずつ実行すれば通ります（変数（$X など）を使わず、値を直に書く。後ろに grep などをつながない）。';
   const text = '入口の名前（node など）が引用の中の文言にあるだけの時は、文言をコマンドの行に書かずにファイルで渡してください（git commit -F ファイル、gh pr create --body-file ファイル など）。';
   if (visible && reread.place === 'split') parts.push(split);
   if (visible && reread.place === 'text') parts.push(text);
-  if (visible && reread.place === 'unknown') parts.push(split, text);
-  const real = `実体の node の場所で呼び直せば、値はそのまま届きます（後ろの引数は同じ）。bash: '${String(execPath).replaceAll('\\', '/')}' …、PowerShell: & '${execPath}' …。`;
+  if (visible && reread.place === 'unknown') parts.push(`入口の名前のコマンドと、cmd が読み直す字のあるコマンドが別の時は、${split}`, text);
+  // 実体の node の場所は、入口のコマンドの引数そのものに字がある時（と、位置を読めない時）だけ、最後の手として示す。
+  const last = visible && (reread.place === 'same' || reread.place === 'unknown');
+  const real = `最後の手: 実体の node の場所で呼び直せば、値はそのまま届きます（案件の許可の設定によっては承認を求められます）。bash: '${String(execPath).replaceAll('\\', '/')}' …、PowerShell: & '${execPath}' …。`;
   if (HARNESS_CLI.test(source)) {
     parts.push('人の言葉は、字を削らず、言い換えずに、そのまま渡してください。');
     if (answerFile && ANSWER_FILE_COMMAND.test(source)) parts.push('人の答えは、コマンドの行に書かずにファイルで渡せます: 編集の道具で docs/product/intake/<依頼>/answers.json に書き、node tools/harness.mjs intake brief set --id <依頼> --file docs/product/intake/<依頼>/answers.json（問いの答えは intake answer --id <依頼> --file …）で記録します。');
   }
   if (others.length) parts.push(`${others.join('・')} のような入口では、字のある引数をコマンドの行に書かず、設定のファイルに書くか、ファイルで渡してください。`);
-  if (names.some(isNode)) parts.push(real);
+  if (last && names.some(isNode)) parts.push(real);
   return parts.join('');
 }
 

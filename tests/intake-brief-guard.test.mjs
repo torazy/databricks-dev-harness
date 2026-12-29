@@ -301,7 +301,7 @@ test('AC-06: 前からある形 3 の組（依頼の記録が無い案件）に�
   // 前からある正本への編集かもしれないので、会話の終わりの点検は直し方（表示の作り直し）を但し書きつきで出し、締めの文は条件つきにする
   // （人に聞く前に書いた文書には書き足さない。前からある正本への編集は直してよい）。無条件の「書き足さない」と消す案内は出さない。
   const stopReason = await requirementsStopReason(root, { deadline: 30_000 });
-  assert.ok(stopReason?.includes(`次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。${UNOWNED_LATER_NOTE}。`), stopReason);
+  assert.ok(stopReason?.includes(`次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。ハーネスを更新した後にも出る（その時は作り直すだけでよく、承認は変わらない）。${UNOWNED_LATER_NOTE}。`), stopReason);
   assert.match(stopReason, /前からある正本への編集は、今までどおり点検の失敗を直してかまいません（表示だけが古い時は node tools\/harness\.mjs requirements views --tier 2 --write で作り直す。雛形の行を AI の案で埋めることは、骨子の合意の前にはしない）。この会話で人に聞く前に書いた文書には、書き足したり、雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。$/);
   assert.ok(!stopReason.includes('要件の文書を書き足したり') && !stopReason.includes(BEFORE_BRIEF_REMOVE), stopReason);
   assert.doesNotMatch(stopReason, /AI が雛形の「未確定」の行・節を中身で埋める/);
@@ -464,7 +464,7 @@ test('AC-06: 依頼を作る前に手で書いた形 3 の文書（組を作っ�
   const expanded = JSON.parse(console.log.mock.calls.at(-1).arguments[0]);
   assert.equal(expanded.stage, 'expanded');
   assert.equal(expanded.next, `${PRODUCT_KEPT_STEP} → ${intakeNextStep(2)}`);
-  assert.match(PRODUCT_KEPT_STEP, /^00-製品 の「背景と目的」「範囲」「利用者と関係者」は前からある文のままです.*合意した骨子と違う時は、骨子の文に合わせて直す$/);
+  assert.match(PRODUCT_KEPT_STEP, /^目的と範囲の文書の「背景と目的」「範囲」「利用者と関係者」は前からある文のままです（展開は既にある文書を上書きしない）。合意した骨子と違う時は、骨子の文に合わせて直す$/);
   assert.match(await readFile(join(root, SET, '00-製品.md'), 'utf8'), /想像で書いた目的。/, '前提: 展開は前からある 00-製品 を書き換えていない');
   // 合意・展開の後は、知らせも新しい次の手も出ない（展開の後の「雛形を埋める」の次の手は今までどおり）。
   assert.equal((await writtenBeforeBrief(root)).unowned, undefined);
@@ -553,7 +553,7 @@ test('AC-06: 出どころの分からない組の文書を消すか置き場の�
   assert.doesNotMatch(await requirementsStopReason(second, { deadline: 30_000 }) ?? '', /set-without-intake|依頼の記録の無い要件の文書/);
   assert.deepEqual(requirementsNextSteps(['template-row-left'], 2, { unowned: null }), requirementsNextSteps(['template-row-left'], 2), '印が無い時の次の手は今までと同じ');
   assert.deepEqual(requirementsNextSteps(['template-row-left', 'views-differ'], 2, { unowned: { count: 1 } }),
-    [`次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。${UNOWNED_LATER_NOTE}。`], '印がある間は、雛形を埋める手と「回答の画面はまだ渡さない」を出さず、表示の作り直しには但し書きを付ける');
+    [`次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。ハーネスを更新した後にも出る（その時は作り直すだけでよく、承認は変わらない）。${UNOWNED_LATER_NOTE}。`], '印がある間は、雛形を埋める手と「回答の画面はまだ渡さない」を出さず、表示の作り直しには但し書きを付ける');
 });
 
 // 試験の Git は利用者の設定・hook を持ち込まない（道具の側の読み取りも同じ環境で読む）。
@@ -579,24 +579,24 @@ test('AC-06: Git のある案件では、依頼を作った時に commit 済み�
   git(root, ['commit', '-q', '-m', '初回（合成）']);
   const committed = [...(await readdir(join(root, SET))).filter(name => name.endsWith('.md')).map(name => `${SET}/${name}`),
     ...(await readdir(join(root, SET, '要求'))).filter(name => name.endsWith('.md')).map(name => `${SET}/要求/${name}`)];
-  // commit の後に書いた物: 未追跡のまとまりの文書・要求の文書・設計の文書と、commit 済みの 00-製品 への書き足し。
+  // commit の後に書いた物: 未追跡のまとまりの文書・要求の文書・設計の文書と、commit 済みの 00-目的と範囲 への書き足し。
   await put(root, `${SET}/10-売上の見える化.md`, unitText('売上の見える化'));
   await put(root, `${SET}/要求/REQ-90-地域別に見る.md`, requirementText('REQ-90', '売上の見える化'));
   await put(root, 'docs/product/functions/FN-90-地域別の集計.md', '# 地域別の集計\n');
-  await writeFile(join(root, SET, '00-製品.md'), `${await readFile(join(root, SET, '00-製品.md'), 'utf8')}\n想像で書き足した文。\n`);
-  const uncommitted = [`${SET}/00-製品.md`, `${SET}/10-売上の見える化.md`, `${SET}/要求/REQ-90-地域別に見る.md`, 'docs/product/functions/FN-90-地域別の集計.md'].sort();
+  await writeFile(join(root, SET, '00-目的と範囲.md'), `${await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8')}\n想像で書き足した文。\n`);
+  const uncommitted = [`${SET}/00-目的と範囲.md`, `${SET}/10-売上の見える化.md`, `${SET}/要求/REQ-90-地域別に見る.md`, 'docs/product/functions/FN-90-地域別の集計.md'].sort();
   const created = await createBriefIntake(root, REQUEST);
   const { existing } = created.briefStage;
   assert.equal(existing.unowned, true);
   assert.equal(existing.git.counted, true);
   assert.deepEqual([...existing.git.uncommitted].sort(), uncommitted);
-  assert.equal(existing.git.committed, committed.length - 1, 'commit 済みで変わっていない文書の数（書き足した 00-製品 を除く）');
+  assert.equal(existing.git.committed, committed.length - 1, 'commit 済みで変わっていない文書の数（書き足した 00-目的と範囲 を除く）');
   // 点検は記録だけを使う: 未追跡・変更ありの文書だけが失敗になり、commit 済みの組は失敗にならない。
   const found = await writtenBeforeBrief(root);
   assert.deepEqual(pathsOf(found), uncommitted);
   assert.ok(found.errors.every(entry => entry.code === WRITTEN_BEFORE_BRIEF_CODE && entry.intake === created.id && /Git で未追跡か変更ありだった/.test(entry.detail)));
   assert.equal(found.first, false);
-  // 知らせの本数は、未追跡・変更ありの要件の文書だけ（00-製品・10-売上の見える化・要求/REQ-90）。commit 済みの物は「依頼の記録の無い文書」に数えない。
+  // 知らせの本数は、未追跡・変更ありの要件の文書だけ（00-目的と範囲・10-売上の見える化・要求/REQ-90）。commit 済みの物は「依頼の記録の無い文書」に数えない。
   assert.deepEqual(found.unowned, { intake: created.id, count: 3 });
   assert.deepEqual(existing.git.ignored, [], '無視の対象は無い');
   assert.ok(JSON.parse(console.log.mock.calls.at(-1).arguments[0]).next.startsWith(`${setWithoutIntakeStep(3)}。その後の順: `), 'intake create の next の本数も同じ');
@@ -604,9 +604,9 @@ test('AC-06: Git のある案件では、依頼を作った時に commit 済み�
   git(root, ['add', '-A']);
   git(root, ['commit', '-q', '-m', '後から（合成）']);
   assert.deepEqual(pathsOf(await writtenBeforeBrief(root)), uncommitted);
-  // 未追跡の文書を消し、00-製品 は残す: 残った 00-製品 だけが失敗のまま（前からある正本を直しただけの時は、人に確かめる）。
-  for (const path of uncommitted.filter(entry => entry !== `${SET}/00-製品.md`)) await rm(join(root, path));
-  assert.deepEqual(pathsOf(await writtenBeforeBrief(root)), [`${SET}/00-製品.md`]);
+  // 未追跡の文書を消し、00-目的と範囲 は残す: 残った 00-目的と範囲 だけが失敗のまま（前からある正本を直しただけの時は、人に確かめる）。
+  for (const path of uncommitted.filter(entry => entry !== `${SET}/00-目的と範囲.md`)) await rm(join(root, path));
+  assert.deepEqual(pathsOf(await writtenBeforeBrief(root)), [`${SET}/00-目的と範囲.md`]);
   assert.deepEqual((await writtenBeforeBrief(root)).unowned, { intake: created.id, count: 1 }, '残った未 commit の文書だけを数える');
 });
 
@@ -719,7 +719,7 @@ test('道具の次の手: 骨子の合意の前の依頼がある時は「骨子
   assert.deepEqual(plain, [
     `次の手（template-row-left）: ${AI_FILL_STEP.replaceAll('2|3', '2')}。`,
     `${SCREEN_NOT_YET}。`,
-    '次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。',
+    '次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier 2 --write で作り直す（表示を手で直さない）。ハーネスを更新した後にも出る（その時は作り直すだけでよく、承認は変わらない）。',
     '次の手（undefined-reference）: 表示/点検の結果.md の場所を読み、正本の行を直す。',
     // 失敗の種類ごとの「次に書く物の形」の行と、「ソースは読まない」の 1 行が後ろに付いた（今までの 4 行は同じ文・同じ順）。
     `書き方（template-row-left）: ${WRITING_FORMS['template-row-left']}。`,
@@ -738,8 +738,8 @@ test('道具の次の手: 骨子の合意の前の依頼がある時は「骨子
   assert.deepEqual(requirementsNextSteps([], 2, { brief }), [`次の手（骨子の合意の前の依頼がある）: ${BEFORE_BRIEF_STEP}。`, `- 依頼 R-1「在庫の照会」: ${brief[0].next}`]);
   // 言い回しは手順の文（define-work の「骨子の段」の節）の言葉。
   assert.match(BEFORE_BRIEF_STEP, /^骨子の問いを人に出して止まる。骨子の合意と展開（intake expand）の前は、要件の正本の組・設計の文書・実行計画を書かない$/);
-  // 展開の後の順は今の文のまま（AI が埋める物の code も 4 つのまま）。
-  assert.equal(INTAKE_NEXT_STEP, '要件の正本の組の雛形の行を AI の案で埋める → requirements views --tier <段> --write → requirements check --tier <段> の AI が埋める物（template-row-left・non-functional-aspect-uncovered・heavy-aspect-provisional・unknown-answerer）を 0 件にする → 回答の画面を人に渡して止まる');
+  // 展開の後の順: 行は requirements fill で 1 回で渡し、残りを手で直した後だけ views と check を打つ（AI が埋める物の code は 4 つのまま）。
+  assert.equal(INTAKE_NEXT_STEP, '要件の正本の組の雛形の行を requirements fill --file <依頼の記録のフォルダーの JSON> --tier <段> で 1 回で埋める（道具が番号・表示・点検まで行う）→ 出力の check に残りがあれば、その行だけを編集して requirements views --tier <段> --write → requirements check --tier <段> で、AI が埋める物（template-row-left・non-functional-aspect-uncovered・heavy-aspect-provisional・unknown-answerer）を 0 件にする → 出力の tell のとおり、回答の画面を人に渡して止まる');
   assert.match(intakeNextStep(3), /requirements views --tier 3 --write → requirements check --tier 3 /);
   assert.deepEqual([...AI_FILL_CODES], ['template-row-left', 'non-functional-aspect-uncovered', 'heavy-aspect-provisional', 'unknown-answerer']);
 });
@@ -768,9 +768,9 @@ test('会話の終わりの点検の文: written-before-brief だけの時は、
 // ---- AC-07: 展開の後は今までどおり ----
 
 const modelOf = async root => parseRequirementSet(await readRequirementSources(join(root, SET)));
-const productSectionGaps = model => templateGaps(model).templateRows.filter(row => /^00-製品 の「/.test(row.detail));
+const productSectionGaps = model => templateGaps(model).templateRows.filter(row => /^00-目的と範囲 の「/.test(row.detail));
 
-test('AC-07: 00-製品 の「背景と目的」「範囲」「利用者と関係者」は、骨子を通って展開した組では骨子の文が入っているので AI が埋める物に数えず、骨子を通らない組では今までどおり 3 節とも数える（判定は同じ templateGaps）', async t => {
+test('AC-07: 00-目的と範囲 の「背景と目的」「範囲」「利用者と関係者」は、骨子を通って展開した組では骨子の文が入っているので AI が埋める物に数えず、骨子を通らない組では今までどおり 3 節とも数える（判定は同じ templateGaps）', async t => {
   const root = await project(t);
   await createThroughBrief(root, REQUEST);
   const expanded = await modelOf(root);
@@ -781,7 +781,7 @@ test('AC-07: 00-製品 の「背景と目的」「範囲」「利用者と関係
   await createIntake(reference, REQUEST);
   assert.deepEqual(productSectionGaps(await modelOf(reference)).map(row => /「(.+?)」/.exec(row.detail)[1]), [...PRODUCT_REQUIRED_SECTIONS]);
   // 判定は緩めていない: 展開した組でも、節を雛形の「未確定」に戻せば数える（骨子に無い時は点検の失敗のまま）。
-  const path = join(root, SET, '00-製品.md');
+  const path = join(root, SET, '00-目的と範囲.md');
   const product = await readFile(path, 'utf8');
   const start = product.indexOf('## 背景と目的\n'), end = product.indexOf('\n## ', start + 1);
   await writeFile(path, `${product.slice(0, start)}## 背景と目的\n\n未確定\n${product.slice(end)}`);

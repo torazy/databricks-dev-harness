@@ -52,7 +52,7 @@ const quiet = t => t.mock.method(console, 'log', () => {});
 test('試験の材料: 正本の組の全部が形 3 で、形の検査の指摘 0。まとまりの文書は受入条件の解析器で読め、各受入条件が要求を指す', async () => {
   const files = await fixtureFiles();
   assert.deepEqual(files, [
-    '00-製品.md', '01-回答の記録.md', '02-全体に関わること.md',
+    '00-目的と範囲.md', '01-回答の記録.md', '02-全体に関わること.md',
     ...UNITS.slice().sort(),
     '20-業務フロー.md', '21-機能と画面.md', '22-データ.md', '23-用語.md', '24-確かめる例.md', '30-未決.md',
     '変更/0001-取扱終了の商品を一覧で隠す.md', '番号の記録.json',
@@ -93,10 +93,10 @@ async function broken(name, from, to) {
 
 test('形 3 の検査: 節が欠けると error（part ごとの節の表）', async () => {
   assert.deepEqual(errors(await broken('10-商品の管理.md', '## 業務の決まり\n', '## 業務の約束\n')), ['missing-section']);
-  assert.deepEqual(errors(await broken('00-製品.md', '## 答える人\n', '## 答える方\n')), ['missing-section']);
+  assert.deepEqual(errors(await broken('00-目的と範囲.md', '## 答える人\n', '## 答える方\n')), ['missing-section']);
   assert.deepEqual(errors(await broken('30-未決.md', '## 未決の一覧\n', '')), ['missing-section']);
   // 形 3 は「変更の履歴」の節を求めない。
-  assert.doesNotMatch(await fixture('00-製品.md'), /^## 変更の履歴$/m);
+  assert.doesNotMatch(await fixture('00-目的と範囲.md'), /^## 変更の履歴$/m);
 });
 
 test('形 3 の検査: ID が先頭の列の表と、表の外の行頭の ID は error（文法）', async () => {
@@ -105,10 +105,10 @@ test('形 3 の検査: ID が先頭の列の表と、表の外の行頭の ID �
   // 表の外の箇条の行頭が ID。
   assert.deepEqual(errors(await broken('21-機能と画面.md', '- 機能 FN-11 の記録を書く側は', '- FN-11 の記録を書く側は')), ['format3-id-line-start']);
   // 行頭の「語:」に ID（受入条件の解析器が定義の候補と見る形）。
-  assert.deepEqual(errors(await broken('00-製品.md', '- 作るもの: 商品の登録', '- 作る（Q-02）: 商品の登録')), ['format3-id-line-start']);
+  assert.deepEqual(errors(await broken('00-目的と範囲.md', '- 作るもの: 商品の登録', '- 作る（Q-02）: 商品の登録')), ['format3-id-line-start']);
   // 地の文の行頭の ID と、ID の形の番号（商品コード A-100 など）。
   assert.deepEqual(errors(await broken('22-データ.md', '- 機能 FN-06 は商品の在庫数を', 'FN-06 は商品の在庫数を')), ['format3-id-line-start']);
-  assert.deepEqual(errors(await broken('00-製品.md', '- 決まっていないことは、必ず', '- A-100 の例: 決まっていないことは、必ず')), ['format3-id-line-start']);
+  assert.deepEqual(errors(await broken('00-目的と範囲.md', '- 決まっていないことは、必ず', '- A-100 の例: 決まっていないことは、必ず')), ['format3-id-line-start']);
 });
 
 test('形 3 の検査: 受入条件の節はまとまりの文書だけ。節の中は「- AC-NN: 本文」の行だけ', async () => {
@@ -127,7 +127,7 @@ test('形 3 の検査: 受入条件の節はまとまりの文書だけ。節の
 });
 
 test('形 3 の検査: part が無い・不明、requirements の外の形 3 は error。doc_format: 4 と 1 は旧形式のまま', async () => {
-  const product = await fixture('00-製品.md');
+  const product = await fixture('00-目的と範囲.md');
   assert.deepEqual(errors(productDocumentShape(product.replace('part: 製品\n', ''), 'requirements')), ['format3-part']);
   assert.deepEqual(errors(productDocumentShape(product.replace('part: 製品\n', 'part: 製品の外\n'), 'requirements')), ['format3-part']);
   assert.deepEqual(errors(productDocumentShape(product, 'functions')), ['format3-location']);
@@ -171,14 +171,14 @@ test('形 3 の検査: 質問台帳の除外は、まとまりの文書で開始
 });
 
 test('形 3 の検査: 置き場所は requirements/ の直下（ベンチマークの名前を除く）と 変更/ の直下だけ。part: 変更 は 変更/ だけ', async () => {
-  const product = await fixture('00-製品.md');
+  const product = await fixture('00-目的と範囲.md');
   const change = await fixture('変更/0001-取扱終了の商品を一覧で隠す.md');
   const located = (text, path) => errors(productDocumentShape(text, 'requirements', path));
-  assert.deepEqual(located(product, 'docs/product/requirements/00-製品.md'), []);
+  assert.deepEqual(located(product, 'docs/product/requirements/00-目的と範囲.md'), []);
   assert.deepEqual(located(change, 'docs/product/requirements/変更/0001-取扱終了の商品を一覧で隠す.md'), []);
   for (const [text, path] of [
-    [product, 'docs/product/requirements/sub/00-製品.md'],
-    [product, 'docs/product/requirements/変更/00-製品.md'],
+    [product, 'docs/product/requirements/sub/00-目的と範囲.md'],
+    [product, 'docs/product/requirements/変更/00-目的と範囲.md'],
     [change, 'docs/product/requirements/0002-直下の変更.md'],
     [change, 'docs/product/requirements/変更/sub/0003-下の変更.md'],
   ]) assert.deepEqual(located(text, path), ['format3-location'], path);
@@ -190,7 +190,7 @@ test('案件の形の検査: 形 3 の文書を下のフォルダー・ベンチ
   await installFixtures(root);
   const misplaced = {
     'docs/product/requirements/sub/23-用語.md': await fixture('23-用語.md'),
-    'docs/product/requirements/売上-ベンチマーク.md': await fixture('00-製品.md'),
+    'docs/product/requirements/売上-ベンチマーク.md': await fixture('00-目的と範囲.md'),
     'docs/product/requirements/変更/23-用語.md': await fixture('23-用語.md'),
     'docs/product/requirements/0002-直下の変更.md': await fixture('変更/0001-取扱終了の商品を一覧で隠す.md'),
   };
@@ -217,7 +217,7 @@ test('案件の形の検査: 材料の組は指摘 0 で旧形式に数えず、
   let report = await inspectProductDocuments(root);
   assert.deepEqual({ legacy: report.legacy, errors: report.errors, warnings: report.warnings }, { legacy: ['docs/product/requirements/表示の下書き/y.md'], errors: [], warnings: [] });
   assert.equal(report.current, 15);
-  await put(root, 'docs/product/functions/正本の写し.md', await fixture('00-製品.md'));
+  await put(root, 'docs/product/functions/正本の写し.md', await fixture('00-目的と範囲.md'));
   report = await inspectProductDocuments(root);
   assert.deepEqual(report.errors.map(item => `${item.path}:${item.code}`), ['docs/product/functions/正本の写し.md:format3-location']);
 });
@@ -245,7 +245,7 @@ test('作り直し: 形 3 だけの組は「旧形式なし」。--doc に形 3 
   await installFixtures(root);
   await put(root, 'docs/product/requirements/表示/x.md', '# 表示（front matter なし）\n');
   await assert.rejects(planReformat(root, { out: 'work/evidence/2026-12-05-x' }), /旧形式の設計書がありません/);
-  await assert.rejects(planReformat(root, { out: 'work/evidence/2026-12-05-y', docs: ['docs/product/requirements/00-製品.md'] }), /形 3（doc_format: 3/);
+  await assert.rejects(planReformat(root, { out: 'work/evidence/2026-12-05-y', docs: ['docs/product/requirements/00-目的と範囲.md'] }), /形 3（doc_format: 3/);
   await assert.rejects(planReformat(root, { out: 'work/evidence/2026-12-05-z', docs: ['docs/product/requirements/表示/x.md'] }), /役割のフォルダー/);
 });
 
@@ -308,7 +308,7 @@ test('intake create --tier 2: 正本の組と採番の記録ができ、要件�
   assert.deepEqual({ legacy: report.legacy, errors: report.errors, warnings: report.warnings }, { legacy: [], errors: [], warnings: [] });
 
   // 2 件目: 共有の正本は直したものを上書きしない。同名のまとまりの文書は断る。
-  const productPath = join(root, 'docs/product/requirements/00-製品.md');
+  const productPath = join(root, 'docs/product/requirements/00-目的と範囲.md');
   const edited = (await readFile(productPath, 'utf8')).replace('## 背景と目的\n\n未確定', '## 背景と目的\n\n雑貨の卸の会社の受注を置き換える。');
   await writeFile(productPath, edited);
   const second = await create(root, '注文の受付', { tier: '3' });

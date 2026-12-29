@@ -24,7 +24,10 @@
 //   requirement-without-function  機能の要求（種類が機能か、種類の列が無い）を指す機能が無い
 //   function-without-requirement  機能が要求を指していない
 //   screen-without-function    画面（と帳票・処理・連携）が機能を指していない
-//   data-without-function      機能とデータの対応の表で、どの機能も「作」をしないデータ
+//   data-without-function      機能とデータの対応の表で、どの機能も「作」をしないデータ。データの一覧の置き場所が「既存（名前）」の
+//                              データ（この製品で作らない、既にあるデータ）は、「作」が無くても、どれかの機能が「読」か「直」を
+//                              すれば通す。「作」が無く、使う機能も無い時・名前が無い時は失敗にする（existingDataPlace）。
+//                              「作」が 1 つでもあるデータは、置き場所の字によらず通す（前の版で通っていた文書を失敗に変えない）
 //   requirement-without-acceptance  要求を指す受入条件が無い（除く物は下の「受入条件をまだ書けない行」）
 //   rule-without-acceptance    業務の決まりを（決まり: …）で指す受入条件が無い（除き方は要求と同じ）
 //   heavy-issue-not-stopping   開いている未決で、決める時が「試作を見て」「使い始める前」でなく（空・— は作る前と見る）、
@@ -35,8 +38,8 @@
 //                              または結ぶ例の人の答えが空のまま、または画面から取り込んだ前提の印が正本の行に反映されていない
 //                              （下の「反映の点検の範囲」）
 //   unknown-unit-in-approval   未決の承認の列のまとまり名が、まとまりに無い
-//   unknown-answerer           未決・例・非機能の答える人（と相談先の括弧）が、00-製品 の答える人の表に無い
-//   template-row-left          雛形の行の残り（ID か先頭の列が「未確定」の行。00-製品 の「背景と目的」「範囲」「利用者と関係者」の節が
+//   unknown-answerer           未決・例・非機能の答える人（と相談先の括弧）が、目的と範囲の文書の答える人の表に無い
+//   template-row-left          雛形の行の残り（ID か先頭の列が「未確定」の行。目的と範囲の文書の「背景と目的」「範囲」「利用者と関係者」の節が
 //                              「未確定」のまま。1 件 1 文書の front matter の欄が「未確定」のまま。受入条件の本文が「未確定」のまま）。
 //                              templateGaps の templateRows（承認の止めにも同じ物を数える）
 //   non-functional-aspect-uncovered  非機能の観点（NON_FUNCTIONAL_ASPECTS）のどれかに、ID のある行で、値（測れる文）・「該当なし（理由）」・
@@ -48,6 +51,8 @@
 //                              id-document-owner-missing・id-document-unit-unknown）
 //   requirement-function-mismatch  要求が、要求の文書の 機能 の欄と 21 の機能の行の 要求 の列（旧い組）の両方に現れ、機能の組が違う
 //                              （21 の列に無い要求は比べない）
+//   product-duplicate          目的と範囲の文書（part: 製品）が 2 つ以上ある（モデルの warnings の product-duplicate。読まれるのはパスの順で先の
+//                              1 つだけで、後ろの文書の答える人・まとまりの順番は使われない。2 つのパスと直し方を文に出す）
 // 追跡（requirement-* ・ function-* ・ screen-* ・ data-* ・ rule-*）は、段 3 は全部を見る。段 2 は、要求の 2 つと業務の決まりを
 // 「重要な要求」（requirementCriticality）とそれにつながる行だけ見る。機能・画面・データの 3 つは、つながる先が無いこと自体が
 // 抜けなので、段 2 でも全部を見る。
@@ -99,8 +104,9 @@
 import { createHash } from 'node:crypto';
 import { documentFormat } from './document-format.mjs';
 import { FORMAT3_DIRECTORY, markdownLines, productDocumentShape } from './document-shape.mjs';
-import { compareCodePoints, compareIds, parseRelationCell, parseRespondent } from './requirements-model.mjs';
-import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, isAiAdded, isFunctionalRequirement, isOpenIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
+import { compareCodePoints, compareIds, documentLabel, parseRelationCell, parseRespondent } from './requirements-model.mjs';
+import { PRODUCT_DOCUMENT_NAME } from './product-documents.mjs';
+import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, isAiAdded, isFunctionalRequirement, isOpenIssue, isToolRaisedHeavyIssue, issueLinks, issueUnits, issueWeight, requirementKind, rowWeight, unitsOf } from './requirements-weight.mjs';
 import { SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
 import { ASK_PREFIX, NO_TEXT_ANSWER, UNDECIDED_ANSWER_TERMS, UNKNOWN_ANSWER, askAnswer } from './requirements-answer-words.mjs';
 
@@ -109,9 +115,10 @@ export const CHECK_ERROR_CODES = Object.freeze([
   'requirement-without-function', 'function-without-requirement', 'screen-without-function', 'data-without-function',
   'requirement-without-acceptance', 'rule-without-acceptance', 'heavy-issue-not-stopping', 'answer-not-reflected',
   'unknown-unit-in-approval', 'unknown-answerer', 'template-row-left', 'non-functional-aspect-uncovered', 'heavy-aspect-provisional',
-  'requirement-unit-invalid', 'requirement-function-mismatch',
+  'requirement-unit-invalid', 'requirement-function-mismatch', 'product-duplicate',
 ]);
 // 要求の文書の属する先の誤り（モデルの warnings の code）。点検は失敗（requirement-unit-invalid）にする。
+const PRODUCT_DUPLICATE_CODE = 'product-duplicate';
 const UNIT_WARNINGS = Object.freeze(['id-document-owner-missing', 'id-document-unit-unknown']);
 export const CHECK_NOTICE_CODES = Object.freeze(['unconfirmed-light-assumption', 'issue-after-prototype', 'model-warning', 'acceptance-pending', 'approval-unreadable']);
 export const REQUIREMENT_TIERS = Object.freeze([2, 3]);
@@ -137,6 +144,31 @@ const CLOSED_ROW = /^(?:不採用|取り下げ)/;
 const AGREED = '合意';
 const SENSITIVE_REQUIREMENT_KIND = /権限|セキュリティ|個人情報|記録|移行/;
 const DATA_WRITE = /^(?:作|直|消)$/;
+// データの一覧の「置き場所」の列で、この製品で作らない（既にある）データを表す書き方。「既存（名前）」（括弧は全角・半角）。
+// 「既存」だけ・括弧の中が空は、名前の書き忘れ。ほかの字（空・未確定・「既存のテーブル …」などの文）は既存と見ない。
+export const EXISTING_DATA_PLACE_COLUMN = '置き場所';
+export const EXISTING_DATA_PLACE_EXAMPLE = '既存（sales.daily_sales）';
+// 名前の所に書いても名前にならない仮置きの語（全体がこの語だけの時。名前の一部に含むだけなら名前として読む）と、記号だけの字。
+const EXISTING_DATA_PLACEHOLDER_NAMES = new Set(['未確定', '未定', '未確認', '確認中', '設計で決める', '後で決める', 'あとで決める', '不明', 'なし', '無し', '無', 'tbd', '名前']);
+const SYMBOLS_ONLY = /^[\p{P}\p{S}\s]+$/u;
+const isPlaceholderName = name => EXISTING_DATA_PLACEHOLDER_NAMES.has(name.toLowerCase()) || SYMBOLS_ONLY.test(name);
+/**
+ * 置き場所の字が、既にあるデータの書き方か。欄の全体が「既存」か「既存（…）」の時だけ既存と見る（後ろに字が続く物は見ない）。
+ * 正規表現を使わずに切り出す（空白の長い欄でも、字数に比例する時間で終わる）。
+ * @param {unknown} place 置き場所の列の字（列が無ければ undefined）
+ * @returns {{ existing: boolean, name: string|null }} existing が真で name が null なら、名前の書き忘れ（括弧が無い・中が空・仮置きの語だけ）
+ */
+export function existingDataPlace(place) {
+  const none = { existing: false, name: null };
+  // NFKC の後で見るので、全角の括弧も半角になっている。
+  const text = String(place ?? '').normalize('NFKC').trim();
+  if (!text.startsWith('既存')) return none;
+  const rest = text.slice('既存'.length).trimStart();
+  if (rest === '') return { existing: true, name: null };
+  if (rest.length < 2 || !rest.startsWith('(') || !rest.endsWith(')')) return none;
+  const name = rest.slice(1, -1).trim();
+  return { existing: true, name: name && !isPlaceholderName(name) ? name : null };
+}
 const SCREEN_KINDS = Object.freeze(['UI', 'RP', 'BT', 'IF']);
 // 受入条件をまだ書けない行の (2) で、行の直接の隣に数えない種類。
 const NOT_NEIGHBOR_KINDS = Object.freeze(['G', 'Q', 'ISS']);
@@ -522,8 +554,11 @@ export const decidedBeforeBuild = issue => !DEFERRED_WHEN.test(String(issue.when
  * 後で決める重い未決か: 開いていて重く（issueWeight）、決める時が作る前でなく、承認の列が「止めない」。
  * その未決に答える人の画面に「〈ID〉は〈決める時〉に決めてよい」の印の行を出し、照合の通った ○ が無ければ承認を止める。
  */
-// 承認の列から来る重さ（blocks-start）を除くと軽い未決か（止めるにした軽い未決の数）。
-const lightApartFromStop = (model, issueId) => !issueWeight(model, issueId).reasons.some(reason => reason !== 'blocks-start');
+// 承認の列から来る重さ（blocks-start）を除くと軽い未決か（止めるにした軽い未決の数）。道具が重い問いとして立てた未決
+// （重い非機能の観点の行が指す未決・骨子の未決・重い依頼の問い。isToolRaisedHeavyIssue）は、止めを AI が増やした物ではないので数えない。
+// 重さ（issueWeight）と止める・止めないの判定は変えない。
+const lightApartFromStop = (model, issueId) => !issueWeight(model, issueId).reasons.some(reason => reason !== 'blocks-start')
+  && !isToolRaisedHeavyIssue(model, model.issues.find(row => row.id === issueId));
 export const isDeferredHeavyIssue =(model, issue) => isOpenIssue(issue) && !decidedBeforeBuild(issue) && issue.approval.stops === false && issueWeight(model, issue.id).heavy;
 /**
  * 後で決めてよいことを、その未決に答える人が画面で確かめたか（screenMarkState の印のうち、答える人の、指紋のある今の文
@@ -704,8 +739,19 @@ export function checkRequirements({ files, model, tier, answerImportRecord = nul
       fail('screen-without-function', definition.document, definition.line, definition.id, `${definition.id} が機能（FN）を指していない`);
     }
     if (definition.kind === 'DATA' && adopted(definition)) {
-      const created = model.dataMatrix?.rows.some(row => row.function !== null && (row.cells[definition.id] ?? []).includes('作'));
-      if (!created) fail('data-without-function', definition.document, definition.line, definition.id, `どの機能もデータ ${definition.id} を作らない（機能とデータの対応の表に「作」が無い）`);
+      const marksOf = mark => (model.dataMatrix?.rows ?? []).filter(row => row.function !== null && (row.cells[definition.id] ?? []).includes(mark));
+      // 「作」が 1 つでもあれば、置き場所の字によらず通す（前の版と同じ）。「作」が無い時だけ、既にあるデータの書き方を見る。
+      if (!marksOf('作').length) {
+        const place = existingDataPlace(definition.columns[EXISTING_DATA_PLACE_COLUMN]);
+        const made = 'この製品で作るデータなら、置き場所を「既存」でない字に直して、作る機能の行に「作」を書く';
+        if (!place.existing) {
+          fail('data-without-function', definition.document, definition.line, definition.id, `どの機能もデータ ${definition.id} を作らない（機能とデータの対応の表に「作」が無い）`);
+        } else if (place.name === null) {
+          fail('data-without-function', definition.document, definition.line, definition.id, `データ ${definition.id} の置き場所が「既存」だけで、名前が無い（既にあるデータは「既存（名前）」と書く。例: ${EXISTING_DATA_PLACE_EXAMPLE}。「未確定」「設計で決める」などの仮置きの語や記号だけは名前に数えない。${made}）`);
+        } else if (!marksOf('読').length && !marksOf('直').length) {
+          fail('data-without-function', definition.document, definition.line, definition.id, `既存のデータ ${definition.id}（${place.name}）を読む機能が無い（機能とデータの対応の表で、使う機能の行に「読」か「直」を書く。${made}）`);
+        }
+      }
     }
     if (definition.kind === 'BR' && adopted(definition)) {
       if (tier === 2) {
@@ -830,6 +876,8 @@ export function checkRequirements({ files, model, tier, answerImportRecord = nul
   // 要求の文書の属する先（まとまり）が無い・まとまりに無い名前は失敗にする（受入条件の読み手と同じ規則で「属する」を決めるため）。
   for (const warning of model.warnings) {
     if (UNIT_WARNINGS.includes(warning.code)) fail('requirement-unit-invalid', warning.document, null, null, `${warning.code}: ${warning.missing}（要求の文書の まとまり の欄を、まとまりの文書の題と同じにする）`);
+    // 目的と範囲の文書が 2 つ以上ある時は失敗にする（どちらを読んでいるかが人にも AI にも分からなくなるため）。
+    else if (warning.code === PRODUCT_DUPLICATE_CODE) fail(PRODUCT_DUPLICATE_CODE, warning.document, null, null, warning.missing);
     // 画面の移り変わりの表が無い知らせには、次の手（表の足し方）を付ける。
     else notice('model-warning', warning.document, null, null, `${warning.code}: ${warning.missing}${warning.code === SCREEN_TRANSITIONS_CODE ? `。次の手: ${SCREEN_TRANSITIONS_STEP}` : ''}`);
   }
@@ -1029,7 +1077,7 @@ export function screenFlowState(model) {
 //   laterUnconfirmed    後で決める重い未決（isDeferredHeavyIssue）で、答える人の照合の通った「〈ID〉は〈決める時〉に決めてよい」の
 //                       ○（決める時と題の文の指紋に合う物）が無い物
 // 止めない（数と中身を出す）: lightUnconfirmed  AI が足した軽い行で状態が合意でない物と、AI が足した軽い例で人の答えが無い物。
-//   lightStopping  stopping のうち、承認の列から来る重さを除くと軽い未決。
+//   lightStopping  stopping のうち、承認の列から来る重さを除くと軽い未決（道具が重い問いとして立てた未決は数えない）。
 // 「分からない」は答えに数えない（点検の check 7 の hasScreenAnswer とは違う）。画面の答えは、答えた人が未決・例の答える人と
 // 同じ時だけ数える。例の人の答えの「まだ聞いていない」は、先頭に無くても答え無しとして扱う。
 // 未決・行の範囲: 未決はこのまとまりに及ぶ物（issueUnits）と、どのまとまりにも及ばない物。行はこのまとまりに結ぶ物（unitsOf）と、
@@ -1051,7 +1099,7 @@ export function screenAnswerLookup(model, verified = []) {
 
 // ---- 雛形の残りと非機能の観点 ----
 const TEMPLATE_MARK = '未確定';
-// 00-製品 の、雛形のまま残してはいけない節。
+// 目的と範囲の文書の、雛形のまま残してはいけない節。
 export const PRODUCT_REQUIRED_SECTIONS = Object.freeze(['背景と目的', '範囲', '利用者と関係者']);
 const NOT_APPLICABLE = /^該当なし[（(]\s*\S[^]*[）)]$/;
 const idCellIndex = header => header.findIndex(cell => cell === 'ID' || cell.endsWith('ID'));
@@ -1105,8 +1153,10 @@ export function templateGaps(model) {
     if (!TEMPLATE_ACCEPTANCE.test(String(definition.body ?? '').trim())) continue;
     templateRows.push(gap(definition.id, definition.document, definition.line, `受入条件の本文が雛形の「${TEMPLATE_MARK}」のまま残っている（${definition.id}: ${definition.body}）`));
   }
-  // 00-製品 の節（背景と目的・範囲・利用者と関係者）が「未確定」のまま。
+  // 目的と範囲の文書の節（背景と目的・範囲・利用者と関係者）が「未確定」のまま。
   const product = model.documents.find(document => document.part === '製品');
+  // 文に出す名前は、この組に実際にある目的と範囲の文書の名前（拡張子なし。前の版までに作った組では 00-製品 で、文の字面は前の版と同じ）。
+  const productLabel = documentLabel(product?.path ?? PRODUCT_DOCUMENT_NAME);
   if (product) {
     for (const heading of PRODUCT_REQUIRED_SECTIONS) {
       const headingLine = (model.prose ?? []).find(entry => entry.document === product.path && entry.section?.h2 === heading && entry.text === heading);
@@ -1115,7 +1165,7 @@ export function templateGaps(model) {
         .map(entry => entry.text.trim()).filter(value => value && value !== TEMPLATE_MARK);
       const rows = (model.tables ?? []).filter(table => table.document === product.path && table.section?.h2 === heading)
         .flatMap(table => table.rows).filter(row => !row.cells.every(cell => EMPTY.test(String(cell).trim())) && String(row.cells[0] ?? '').trim() !== TEMPLATE_MARK);
-      if (!text.length && !rows.length) templateRows.push(gap(null, product.path, headingLine.line, `00-製品 の「${heading}」の節が「${TEMPLATE_MARK}」のまま（中身が無い）`));
+      if (!text.length && !rows.length) templateRows.push(gap(null, product.path, headingLine.line, `${productLabel} の「${heading}」の節が「${TEMPLATE_MARK}」のまま（中身が無い）`));
     }
   }
   // (b) 非機能の観点の被覆。重い観点は、AI の仮の答えを置かない。
@@ -1147,7 +1197,7 @@ export function templateGaps(model) {
   }
   // (c) 答える人が「未確定」か空の、開いた未決（人として扱わず、回答の画面を作らない）。
   for (const issue of model.issues) {
-    if (isOpenIssue(issue) && issue.answerer.name === null) answererMissing.push(gap(issue.id, issue.document, issue.line, `未決の答える人が「${issue.answerer.text || '空'}」（00-製品 の答える人の表の人を書く）`));
+    if (isOpenIssue(issue) && issue.answerer.name === null) answererMissing.push(gap(issue.id, issue.document, issue.line, `未決の答える人が「${issue.answerer.text || '空'}」（${productLabel} の答える人の表の人を書く）`));
   }
   return { templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing };
 }
@@ -1198,13 +1248,142 @@ export function answerScreenHolds(model) {
   return { total, counts, units, held, all };
 }
 
+// ---- 中身が 0 件の要件と、機能とデータの対応の列（点検では知らせ。新しい承認は断る） ----
+// 雛形の行を埋めずに全部消すと、雛形の残り（templateGaps）は 0 件になる。何を作るかが空のまま承認にならないように、行が無い事そのものを数える。
+// 点検（requirements check）は失敗にしない（前からある案件の合否を変えない）。まとまりの承認（approvalBlockers）は blocks の物を止める。
+// 行の有無でなく中身で数える（番号だけの行・「—」・TODO の行は数えない。hollowText）。知らせと断りの文は、行が無いのか、行はあるが中身が無いのかを言う。
+//   product-without-goal                 目的と範囲の文書の「目標と測り方」の表の目標（採用の行で、目標の欄に中身のある物）が 0 件。製品に 1 組なので、どのまとまりの承認も止める
+//   unit-without-requirement             まとまりの要求（採用の行で、題に中身のある物）が 0 件
+//   unit-without-acceptance              まとまりの受入条件（本文に中身があり、不採用・取り下げの要求だけの物でない物）が 0 件。
+//                                        採用の要求の全部が「受入条件をまだ書けない行」（acceptancePending）の時は止めない
+// 機能の要求（種類: 機能）が 0 件でも、ほかの種類の要求があるまとまり（権限・運用などの決まりだけを持つまとまり）は正しい形なので、数えない。
+//   data-matrix-unknown-column           機能とデータの対応の見出しの番号が、データの一覧に無い。製品に 1 つの表なので、どのまとまりの承認も止める
+//   data-matrix-duplicate-column         機能とデータの対応に同じ番号の列が 2 つ以上ある（後の列の印だけが読まれる）。同上
+// 中身の無い字: 空・「—」・「-」・「未確定」・「未定」・TODO・TBD（EMPTY の語も同じに見る）と、それだけに記号や空白が付いた物
+// （「（未定）」「TODO:」「**TBD**」）。語のほかに字が続く文（「未定の受注を一覧で見られる」）は中身がある。
+// 正規表現で端を削らない（記号の長い欄でも、字数に比例する時間で終わる）。
+const HOLLOW_WORDS = /^(?:未定|todo|tbd)$/i;
+const EDGE_SYMBOL = /^[\p{P}\p{S}\s]$/u;
+const GOAL_SECTION = '目標と測り方';
+export function hollowText(value) {
+  const letters = [...String(value ?? '').normalize('NFKC')];
+  let start = 0, end = letters.length;
+  while (start < end && EDGE_SYMBOL.test(letters[start])) start += 1;
+  while (end > start && EDGE_SYMBOL.test(letters[end - 1])) end -= 1;
+  const text = letters.slice(start, end).join('');
+  return EMPTY.test(text) || HOLLOW_WORDS.test(text);
+}
+// 受入条件の本文から、結ぶ先の括弧（「（要求: REQ-01）」「（決まり: BR-01）」）を除いた文。
+const ACCEPTANCE_LINK = /[（(](?:要求|決まり)[:：][^（）()]*[）)]/g;
+const acceptanceText = definition => String(definition.body ?? definition.name ?? '').replace(ACCEPTANCE_LINK, '');
+// 受入条件が結ぶ要求（本文の「（要求: …）」。無ければ、受入条件を書いた要求の文書の要求）の全部が閉じた行か。結ぶ要求が無い物は閉じたと見ない。
+function closedOnly(model, definition) {
+  const linked = (definition.requirements ?? []).map(id => model.definitions[id]).filter(Boolean);
+  const host = model.documents.find(document => document.path === definition.document && document.id);
+  const owners = linked.length ? linked : [host ? model.definitions[host.id] : null].filter(item => item && item.kind === 'REQ');
+  return owners.length > 0 && owners.every(owner => !adopted(owner));
+}
+export const SCOPE_GAP_NOTICE_CODES = Object.freeze([
+  'product-without-goal', 'unit-without-requirement', 'unit-without-acceptance', 'data-matrix-unknown-column', 'data-matrix-duplicate-column',
+]);
+const SCOPE_GAP_REDRAW = '書いた後に表示を作り直す（requirements views --tier 2|3 --write）';
+// code → 次の手（点検の知らせ・承認の断り・承認の 1 枚が同じ文を出す）。
+export const SCOPE_GAP_STEPS = Object.freeze({
+  'product-without-goal': `AI が目的と範囲の文書の「目標と測り方」の表に、この製品で何ができるようになるかと、どう測るかを 1 行以上書く（requirements fill の「目標と測り方」の表でも書ける）。${SCOPE_GAP_REDRAW}`,
+  'unit-without-requirement': `AI がこのまとまりの要求を 1 件以上書く（要求/ の要求の文書か、まとまりの文書の要求の表。何をできるようにするかを書く）。${SCOPE_GAP_REDRAW}`,
+  'unit-without-acceptance': `AI がこのまとまりの要求に、できたと確かめられる受入条件を 1 件以上書く（requirements fill の「受入条件」の表でも書ける）。${SCOPE_GAP_REDRAW}`,
+  'data-matrix-unknown-column': `AI が 22-データ の「データの一覧」にそのデータの行を足すか、「機能とデータの対応」の見出しの番号を一覧の番号に直す（要らない列は消す）。${SCOPE_GAP_REDRAW}`,
+  'data-matrix-duplicate-column': `AI が 22-データ の「機能とデータの対応」の、同じ番号の列を 1 つにまとめる（印は残す列へ移す）。${SCOPE_GAP_REDRAW}`,
+});
+
+/**
+ * 中身が 0 件の要件と、機能とデータの対応の列の誤り（純粋な関数）。
+ * @param {object} model  parseRequirementSet の結果
+ * @returns {{ code: string, document: string|null, line: number|null, id: string|null, unit: string|null, blocks: boolean, detail: string }[]}
+ *   unit はまとまりの名前（null は製品全体で、全部のまとまりに数える）。blocks は新しい承認を止めるか。detail は足りない物（次の手は SCOPE_GAP_STEPS）。
+ */
+export function scopeGaps(model) {
+  if (!model || !model.definitions) throw new TypeError('scopeGaps の model は parseRequirementSet の結果です。');
+  const gaps = [];
+  const push = (code, document, line, id, unit, blocks, detail) => gaps.push({ code, document: document ?? null, line: line ?? null, id: id ?? null, unit, blocks, detail });
+  // まとまりの無い組（要件の組を使わない道・移す前の組）には何も言わない。
+  if (!model.units.length) return gaps;
+  const idsOf = list => list.map(definition => definition.id).join('、');
+  const product = model.documents.find(document => document.part === '製品');
+  // 目標は、目的と範囲の文書の「目標と測り方」の表の採用の行で、目標の欄に中身のある物だけを数える。
+  const inGoalTable = definition => Boolean(product) && definition.document === product.path && definition.section?.h2 === GOAL_SECTION;
+  const adoptedGoals = Object.values(model.definitions).filter(definition => definition.kind === 'G' && adopted(definition)).sort((a, b) => compareIds(a.id, b.id));
+  const goalText = definition => (Object.hasOwn(definition.columns ?? {}, '目標') ? definition.columns['目標'] : definition.name);
+  const goals = adoptedGoals.filter(definition => inGoalTable(definition) && !hollowText(goalText(definition)));
+  if (!goals.length) {
+    const table = (model.tables ?? []).find(entry => product && entry.document === product.path && entry.section?.h2 === GOAL_SECTION);
+    const hollow = adoptedGoals.filter(definition => inGoalTable(definition));
+    const elsewhere = adoptedGoals.filter(definition => !inGoalTable(definition));
+    const label = documentLabel(product?.path ?? PRODUCT_DOCUMENT_NAME);
+    const found = [
+      hollow.length ? `行はあるが、目標の欄に中身が無い: ${idsOf(hollow)}` : null,
+      elsewhere.length ? `「${GOAL_SECTION}」でない表に書いた目標は数えない: ${idsOf(elsewhere)}` : null,
+    ].filter(Boolean);
+    const first = hollow[0] ?? elsewhere[0] ?? null;
+    push('product-without-goal', first?.document ?? product?.path ?? null, first?.line ?? table?.line ?? null, first?.id ?? null, null, true,
+      `製品の目標が 0 件（${label} の「${GOAL_SECTION}」の表に${found.length ? `中身のある目標の行が無い。${found.join('。')}` : '行が無い'}。何のために作るかが決まらないまま、作るものを承認しない）`);
+  }
+  for (const unit of model.units) {
+    // 要求は、採用の行で、題に中身のある物だけを数える。
+    const adoptedRequirements = unit.requirements.map(id => model.definitions[id]).filter(definition => definition && adopted(definition));
+    const requirements = adoptedRequirements.filter(definition => !hollowText(definition.name));
+    // 受入条件は、本文に中身があり、閉じた（不採用・取り下げの）要求だけの物でない物を数える
+    // （数える要求が 1 件も無いまとまりは、要求が 0 件の止めが言うので、閉じた要求の受入条件を重ねて言わない）。
+    const criteria = unit.acceptance.map(id => model.definitions[id]).filter(Boolean);
+    const hollowCriteria = criteria.filter(definition => hollowText(acceptanceText(definition)));
+    const closedCriteria = criteria.filter(definition => requirements.length > 0 && !hollowCriteria.includes(definition) && closedOnly(model, definition));
+    const acceptance = criteria.filter(definition => !hollowCriteria.includes(definition) && !closedCriteria.includes(definition));
+    if (!requirements.length) {
+      const first = adoptedRequirements[0] ?? null;
+      push('unit-without-requirement', first?.document ?? unit.path, first?.line ?? null, first?.id ?? null, unit.name, true,
+        `まとまり「${unit.name}」の要求が 0 件（${first ? `要求の行はあるが、題に中身が無い: ${idsOf(adoptedRequirements)}。` : ''}何を作るかが空）`);
+    }
+    if (!acceptance.length) {
+      // 採用の要求の全部が、未決の答えを待って受入条件をまだ書けない行なら、今までと同じに止めない（承認の 1 枚の「受入条件がまだ無い」に出る）。
+      const waiting = requirements.length > 0 && requirements.every(definition => acceptancePending(model, definition.id));
+      const found = [
+        hollowCriteria.length ? `受入条件の行はあるが、本文に中身が無い: ${idsOf(hollowCriteria)}` : null,
+        closedCriteria.length ? `不採用・取り下げの要求の受入条件は数えない: ${idsOf(closedCriteria)}` : null,
+      ].filter(Boolean);
+      const first = hollowCriteria[0] ?? closedCriteria[0] ?? null;
+      push('unit-without-acceptance', first?.document ?? unit.path, first?.line ?? null, first?.id ?? null, unit.name, !waiting,
+        `まとまり「${unit.name}」の受入条件が 0 件（${found.length ? `${found.join('。')}。` : ''}${waiting ? '要求の全部が未決の答えを待っている。未決が決まった時に書く' : 'できたかを確かめる物が無い'}）`);
+    }
+  }
+  const matrix = model.dataMatrix;
+  if (matrix) {
+    const seen = new Map();
+    for (const column of matrix.columns) seen.set(column.id, (seen.get(column.id) ?? 0) + 1);
+    for (const [id, count] of seen) {
+      if (model.definitions[id]?.kind !== 'DATA') {
+        push('data-matrix-unknown-column', matrix.document, matrix.line, id, null, true, `機能とデータの対応の列 ${id} が、データの一覧に無い（見出し「${matrix.columns.find(column => column.id === id).header}」）`);
+      }
+      if (count > 1) {
+        push('data-matrix-duplicate-column', matrix.document, matrix.line, id, null, true, `機能とデータの対応に ${id} の列が ${count} つある（後の列の印だけが読まれ、前の列の印は数えられない）`);
+      }
+    }
+  }
+  return gaps;
+}
+
+/** 中身が 0 件の要件の知らせ（点検の結果と requirements check の notices に足す。失敗にしない）。次の手を文の終わりに付ける。 */
+export function scopeGapNotices(model) {
+  return scopeGaps(model).map(gap => ({ code: gap.code, document: gap.document, line: gap.line, id: gap.id,
+    detail: `${gap.detail}。${gap.blocks ? 'このままでは、まとまりを承認できない（intake approve が断る）。' : ''}次の手: ${SCOPE_GAP_STEPS[gap.code]}` }));
+}
+
 /**
  * まとまり 1 つの承認を止める物を数える（純粋な関数）。
  * @param {{ model: object, verified: { document: string, start: number, end: number }[], unit: string }} input
  *   verified は checkAnswerImports の verified。unit はまとまりの名前（model.units の name）。
  * @returns {{ unit: string, stopping: Blocker[], unreadable: Blocker[], heavyWithoutScreen: Blocker[], unmarkedHeavy: Blocker[],
  *   lightUnconfirmed: string[], templateRows: Blocker[], uncoveredAspects: Blocker[], heavyAspectProvisional: Blocker[], answererMissing: Blocker[],
- *   screenTransitionsMissing: Blocker[],
+ *   screenTransitionsMissing: Blocker[], emptyScope: (Blocker & { code: string })[],
  *   canApprove: boolean }}  Blocker は { id, document, line, detail }。並びは ID の順（templateGaps の 4 つは templateGaps の順）。
  */
 export function approvalBlockers({ model, verified = [], unit } = {}) {
@@ -1269,12 +1448,15 @@ export function approvalBlockers({ model, verified = [], unit } = {}) {
   const flow = screenFlowState(model);
   const screenTransitionsMissing = flow.transitions ? [] : flow.screens.filter(definition => inUnit(definition.id))
     .map(definition => entry(definition, `画面の行があるのに、画面の移り変わりの表に行が無い（${definition.name}）`));
+  // 中身が 0 件（目標・要求・受入条件）と、機能とデータの対応の列の誤り（scopeGaps の blocks の物。製品全体の物は全部のまとまりに数える）。
+  const emptyScope = scopeGaps(model).filter(gap => gap.blocks && (gap.unit === null || gap.unit === unit))
+    .map(gap => ({ code: gap.code, id: gap.id, document: gap.document, line: gap.line, detail: gap.detail }));
   return {
-    screenTransitionsMissing,
+    screenTransitionsMissing, emptyScope,
     unit, stopping, unreadable, heavyWithoutScreen, unmarkedHeavy, laterUnconfirmed, lightUnconfirmed, lightStopping,
     templateRows, uncoveredAspects, heavyAspectProvisional, answererMissing,
     canApprove: !stopping.length && !unreadable.length && !heavyWithoutScreen.length && !unmarkedHeavy.length && !laterUnconfirmed.length
-      && !templateRows.length && !uncoveredAspects.length && !heavyAspectProvisional.length && !answererMissing.length && !screenTransitionsMissing.length,
+      && !templateRows.length && !uncoveredAspects.length && !heavyAspectProvisional.length && !answererMissing.length && !screenTransitionsMissing.length && !emptyScope.length,
   };
 }
 
@@ -1282,7 +1464,8 @@ export function approvalBlockers({ model, verified = [], unit } = {}) {
 //   ask-answerer-mismatch  照合の通った画面の答えが「ほかの人に聞く: X」（問いごとに最も新しい物）なのに、その開いた問い（未決・
 //                          人の答えの無い例）の答える人が X でない（答える人を変えた時。答える人を変えたら、答える人の列の括弧に元の答えを書く）
 //   light-issue-stopping   軽い未決（issueWeight が重くない）で、承認の列が止める物（止めるにした軽い未決。止めを増やすのは AI の判断で、
-//                          緩めではないので失敗にしない）
+//                          緩めではないので失敗にしない）。道具が重い問いとして立てた未決（重い非機能の観点の行が指す未決・骨子の未決・
+//                          重い依頼の問い）は出さない
 export const CONVERGENCE_NOTICE_CODES = Object.freeze(['ask-answerer-mismatch', 'light-issue-stopping']);
 const ASK_ANSWER = new RegExp(`^${UNKNOWN_ANSWER}（${ASK_PREFIX}: (.+)）$`);
 

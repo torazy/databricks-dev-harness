@@ -42,7 +42,7 @@ import { idDocumentKind, readIdDocument } from './id-documents.mjs';
  *   1 件 1 文書（要求の文書 part: 要求 など。id-documents.mjs）は id（front matter の id）と owner（属する先。要求はまとまりの名前）と
  *   fieldLines（front matter の欄 → 行の番号）を持つ。
  *
- * @typedef {object} Unit  まとまり。並びは 00-製品 の「まとまりと順番」の表の順（表に無い文書はその後ろにパスの順）。
+ * @typedef {object} Unit  まとまり。並びは 目的と範囲の文書の「まとまりと順番」の表の順（表に無い文書はその後ろにパスの順）。
  * @property {string} name
  * @property {string|null} path  まとまりの文書のパス（表にあるが文書が無ければ null）。
  * @property {number|null} order  表の中の位置（0 から）。表に無ければ null。
@@ -62,7 +62,7 @@ import { idDocumentKind, readIdDocument } from './id-documents.mjs';
  *   定義の無い ID への参照。column は表の列の名前（表の外の行は null）。変更/ の記録は数えない。
  *
  * @typedef {{ name: string, who: string|null, units: string[], note: string|null, line: number, columns: Record<string, string> }} Answerer
- *   00-製品 の「答える人」の 1 行。units は「主に読むまとまり」を区切った物（「—（…）」は [] と note）。
+ *   目的と範囲の文書の「答える人」の 1 行。units は「主に読むまとまり」を区切った物（「—（…）」は [] と note）。
  *
  * @typedef {{ stops: boolean|null, scope: 'none'|'units'|'all'|'unknown', units: string[], text: string }} Approval
  *   未決の承認の列。止めない → scope none、止める（全部）→ all、止める（まとまり名, …）→ units。読めない文は unknown。
@@ -174,6 +174,8 @@ import { idDocumentKind, readIdDocument } from './id-documents.mjs';
 export const MODEL_SCHEMA_VERSION = 1;
 // 表示の置き場（正本の組のフォルダーの中）。readRequirementSet は読まない。
 export const VIEW_DIRECTORY_NAME = '表示';
+// 22-データ の「機能とデータの対応」の表の見出し 2 の名前（雛形の名前。表そのものは parseRequirementSet の dataMatrix が見出しの行の形で見分ける）。
+export const DATA_MATRIX_HEADING = '機能とデータの対応';
 const INITIAL = '（はじめ）';
 const ID_CELL = /^[A-Z]+-\d+$/;
 const ID_SCAN = /(?<![A-Za-z0-9])([A-Z]+)-(\d+)(?![A-Za-z0-9])(?:\s*[〜～~]\s*([A-Z]+)-(\d+)(?![A-Za-z0-9]))?(?:[（(]([^（）()]*)[）)])?/g;
@@ -181,6 +183,11 @@ const RANGE_LIMIT = 500;
 const EMPTY_CELL = /^(?:|—|-|–|―|未確定|なし|無し)$/;
 
 // 符号位置の順（localeCompare は使わない）。
+/**
+ * 文に出す文書の名前（拡張子を落とす。例 00-製品.md → 00-製品）。表示/ に保存される文の字面なので、前の版と同じ形を保つ。
+ */
+export const documentLabel = path => String(path).replace(/\.md$/i, '');
+
 export function compareCodePoints(a, b) {
   const left = [...String(a)], right = [...String(b)];
   for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
@@ -416,7 +423,8 @@ export function parseRequirementSet(files) {
   const ofPart = part => parsed.filter(document => document.part === part);
   const product = ofPart('製品');
   if (!product.length) warn(null, 'product-missing', '製品の文書（part: 製品）');
-  else if (product.length > 1) warn(product[1].path, 'product-duplicate', `製品の文書は 1 つ（先の ${product[0].path} を使う）`);
+  // 2 つ以上ある時は、パスの順で先の 1 つだけを読む（後ろの文書の答える人・まとまりの順番は使われない）。点検はこれを失敗にする。
+  else if (product.length > 1) warn(product[1].path, 'product-duplicate', `目的と範囲の文書（part: 製品）が ${product.length} つある: ${product.map(document => document.path).join(' と ')}。中身を 1 つに合わせ、残りを消す（今は先の ${product[0].path} だけを読んでいる）`);
   const canonical = parsed.filter(document => document.part !== FORMAT3_CHANGE_PART);
 
   // 知っている種類: 採番できる種類と、ID の列に定義された種類（帳票 RP・処理 BT・連携 IF など）。
@@ -574,7 +582,7 @@ export function parseRequirementSet(files) {
   for (const reference of reverseUndefined) noteUndefined(reference.id, reference.document, reference.line, reference.column);
   undefinedReferences.sort((a, b) => placeOrder(a, b) || compareIds(a.id, b.id) || compareCodePoints(a.column ?? '', b.column ?? ''));
 
-  // まとまりと順番、答える人（00-製品）。
+  // まとまりと順番、答える人（目的と範囲の文書）。
   const units = [];
   const unitDocuments = ofPart(FORMAT3_UNIT_PART);
   const productDocument = product[0];
@@ -614,7 +622,7 @@ export function parseRequirementSet(files) {
   }
   for (const document of unitDocuments) {
     if (document.unit === null || units.some(unit => unit.name === document.unit)) continue;
-    if (productDocument) warn(document.path, 'unit-not-ordered', `00-製品 の「まとまりと順番」の表に、まとまり「${document.unit}」の行`);
+    if (productDocument) warn(document.path, 'unit-not-ordered', `${documentLabel(productDocument.path)} の「まとまりと順番」の表に、まとまり「${document.unit}」の行`);
     units.push({ name: document.unit, path: document.path, order: null, columns: {} });
   }
   // まとまりに結ぶ 1 件 1 文書（front matter の まとまり がまとまりの名前の物）。パスの順。

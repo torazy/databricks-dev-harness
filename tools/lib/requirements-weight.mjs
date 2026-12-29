@@ -140,6 +140,30 @@ export function issueUnits(model, issueId) {
   return orderUnits(model, found);
 }
 
+// 依頼の作成・展開の道具が立てる未決の行の文の印（行を立てるのは intake-issues.mjs）。依頼の問いの行は「（依頼の問い）」、
+// 非機能の観点の行は「（非機能の観点）」、骨子の合意で「分からない」とした項目の行は「（骨子の未決）」を文の末尾に持つ。
+export const INTAKE_QUESTION_MARK = '（依頼の問い）';
+export const INTAKE_ASPECT_MARK = '（非機能の観点）';
+export const BRIEF_UNKNOWN_MARK = '（骨子の未決）';
+// 重い依頼の問い（仮の答えを置かず、道具が承認を止める未決にする）と、その行の文の先頭の名前。
+export const INTAKE_HEAVY_QUESTION_LABELS = Object.freeze({ 'Q-01': '依頼の目的', 'Q-02': '依頼の範囲' });
+
+/**
+ * 道具が重い問いとして立てた未決か（承認を止めるのは道具の決まりで、AI が止めを増やした物ではない）。次のどれか:
+ * - 非機能の重い観点（HEAVY_NON_FUNCTIONAL_ASPECTS）の行が「未決」の列で指している
+ * - 行の文が骨子の未決の印で終わる
+ * - 行の文が重い依頼の問いの名前で始まり、依頼の問いの印で終わる
+ * 重さ（issueWeight）と、止める・止めないの判定には使わない。「止めるにした軽い未決」の数からこの未決を除く時だけ使う。
+ * @param {import('./requirements-model.mjs').RequirementModel} model
+ * @param {{ id: string, title?: string|null }} issue
+ */
+export function isToolRaisedHeavyIssue(model, issue) {
+  if ((model.incoming[issue.id] ?? []).some(entry => entry.column === '未決' && model.definitions[entry.id]?.kind === 'NF' && heavyAspect(model.definitions[entry.id]))) return true;
+  const title = String(issue.title ?? '').trim();
+  if (title.endsWith(BRIEF_UNKNOWN_MARK)) return true;
+  return title.endsWith(INTAKE_QUESTION_MARK) && Object.values(INTAKE_HEAVY_QUESTION_LABELS).some(label => title.startsWith(`${label}: `));
+}
+
 const issueCache = new WeakMap();
 const result = (reasons, order) => {
   const sorted = order.filter(code => reasons.has(code));

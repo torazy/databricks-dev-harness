@@ -21,7 +21,8 @@ import { answerGate, decisionPageData, gateActions } from '../tools/lib/project-
 import { parseRequirementSet, readRequirementSources } from '../tools/lib/requirements-model.mjs';
 import { isAiAdded } from '../tools/lib/requirements-weight.mjs';
 import { validateSchema } from '../tools/lib/schema.mjs';
-import { claudeAssistant, claudeHuman, writeConversationPointer } from './helpers/human-route-fixture.mjs';
+import { claudeAssistant, claudeHuman, transcriptLines, writeConversationPointer, writeTranscript } from './helpers/human-route-fixture.mjs';
+import { decisionStopReason, pendingCandidates } from '../tools/lib/decision-ledger.mjs';
 import { appendHumanTurn, BRIEF_ANSWERS, BRIEF_SHOWN_AT, chatTranscriptPath, createBriefIntake, fillRequirementTemplate, setBriefAsHuman } from './helpers/intake-human.mjs';
 import { answerSheet, outlineFileOf, recordOutline, recordSampleBrief, SAMPLE_ITEM_IDS, SAMPLE_OUTLINE, SAMPLE_REQUEST, SAMPLE_WORDS, sheetDom } from './helpers/intake-brief-sample.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
@@ -834,10 +835,10 @@ test('AC-19: 合意した整理の文・○ の仮定・気になった点の答
   const expanded = await expandIntake(root, { id: created.id });
   const output = lastLog();
   // unknowns は、「分からない・ほかの人に聞く」を選んだ点 1 件と、整理した骨子のまだ決まっていないこと 2 件（台帳の「分からない」の行の言い直し 1 件と、AI が足した 1 件）。
-  assert.deepEqual(output.fromBrief, { text: '合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を 00-製品 と最初の要求の文書の説明に入れた', confirmedAssumptions: 3, chosen: 1, unknowns: 3 });
+  assert.deepEqual(output.fromBrief, { text: '合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を docs/product/requirements/00-目的と範囲.md と最初の要求の文書の説明に入れた', confirmedAssumptions: 3, chosen: 1, unknowns: 3 });
   assert.deepEqual(output.closedQuestions, ['Q-01', 'Q-02']);
-  // 00-製品: 人の言葉の写しでなく、人が確かめた整理の文。出どころは「骨子の合意で確かめた文」で、根拠の人の言葉を添える。
-  const product = await readFile(join(root, SET, '00-製品.md'), 'utf8');
+  // 00-目的と範囲: 人の言葉の写しでなく、人が確かめた整理の文。出どころは「骨子の合意で確かめた文」で、根拠の人の言葉を添える。
+  const product = await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8');
   const part = heading => product.slice(product.indexOf(`## ${heading}\n`), product.indexOf('\n## ', product.indexOf(`## ${heading}\n`) + 1));
   assert.ok(part('背景と目的').includes(`${SAMPLE_OUTLINE.headline}\n\n${SAMPLE_OUTLINE.items['B-01']}\n\n出どころ: 骨子の合意 `));
   assert.match(part('背景と目的'), /出どころ: 骨子の合意 \d{4}-\d{2}-\d{2} で確かめた文（根拠: 依頼した人の言葉「毎月の営業会議の前に、前の年より落ちている支社を見つけて、支社長に理由を聞いて対策を決めたいです。先月は九州の落ち込みに会議の場で初めて気づいて、対応が1か月遅れました。」）/);
@@ -904,7 +905,7 @@ test('整理した骨子の無い合意（前の版で記録した合意）の�
   assert.equal(briefNextStep(manifest, briefStatus(manifest), await readBriefAgreement(root, manifest)), `intake expand --id ${created.id} で要件の正本の組を作る。`);
   const expanded = await expandIntake(root, { id: created.id });
   assert.equal(lastLog().fromBrief, undefined);
-  const product = await readFile(join(root, SET, '00-製品.md'), 'utf8');
+  const product = await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8');
   assert.match(product, new RegExp(`## 背景と目的\\n\\n${BRIEF_ANSWERS['B-01']}\\n\\n出どころ: 骨子の合意 2026-12-10（依頼した人の言葉）`));
   assert.ok(product.includes(`| ${BRIEF_ANSWERS['B-02']} | — | — | 骨子の合意のとおり |`) && product.includes(`| ${BRIEF_ANSWERS['B-03']} | 文のとおり | 骨子の合意 |`));
   const requirement = await readFile(join(root, expanded.createdDocuments.find(path => /要求\/REQ-\d+/.test(path))), 'utf8');
@@ -1009,6 +1010,49 @@ test('CLI の入口: approval page --gate brief --write の出力に、頁の場
   assert.equal(agree.status, 0, agree.stderr);
   assert.equal(JSON.parse(agree.stdout).agreed, true);
   assert.equal(JSON.parse(await readFile(receiptPath(root, created), 'utf8')).route.fromReply, true);
+  // 合意の後に同じ頁を作り直した時: 頁の場所・版・中身は同じで、答えを求める文を出さず、合意は済んでいる事と次の段（展開）を言う。
+  const again = run('approval', 'page', '--session', created.sessionId, '--gate', 'brief', '--write');
+  assert.equal(again.status, 0, again.stderr);
+  const after = JSON.parse(again.stdout);
+  assert.deepEqual([after.path, after.version, after.items], [output.path, output.version, output.items]);
+  assert.equal(await readFile(join(root, after.path), 'utf8'), html, '頁の中身は合意の前と同じ');
+  const agreedAt = JSON.parse(await readFile(receiptPath(root, created), 'utf8')).decidedAt;
+  assert.equal(after.tell, [`この骨子は合意済みです（合意の記録: ${agreedAt}）。合意した時と同じ中身の頁を作り直しました: ${join(root, after.path)}`, 'もう一度答えていただく必要はありません。'].join('\n'));
+  assert.equal(after.next, `骨子の合意は今の版で済んでいる（work/approvals/${created.sessionId}/brief.json）。人に答えを求め直さない（tell は、人が頁を見直したい時だけ伝える）。次の手: intake expand --id ${created.id} で要件の正本の組を作る。`);
+  assert.ok(!after.tell.includes('貼ってください') && !after.next.includes('--from-reply'), '合意の前の文を出さない');
+  // 展開の後に作り直した時は、次の段は残りの行を埋めて回答の画面を渡す段。
+  assert.equal(run('intake', 'expand', '--id', created.id).status, 0);
+  const expandedPage = JSON.parse(run('approval', 'page', '--session', created.sessionId, '--gate', 'brief', '--write').stdout);
+  assert.equal(expandedPage.version, output.version);
+  assert.match(expandedPage.tell, /^この骨子は合意済みです/);
+  assert.match(expandedPage.next, /次の手: 展開済み。残りの雛形の行を埋め、回答の画面を人に渡して止まる。$/);
+});
+
+test('骨子の 1 枚を作った後（人に渡した後）は、intake brief show と intake expand の断りの次の手の先頭が、頁を作る手ではなく、返事を待って記録する手になる', async t => {
+  const { root, created, options } = await sampleIntake(t);
+  const WAIT = '骨子の 1 枚は今の台帳の版で作ってある（';
+  const PAGE = `approval page --session ${created.sessionId} --gate brief --write で骨子の 1 枚を作り`;
+  // 頁を作る前: 先頭は頁を作る手。
+  const before = await showIntakeBrief(root, { id: created.id });
+  assert.ok(before.next.startsWith(PAGE), before.next);
+  await assert.rejects(expandIntake(root, { id: created.id }), error => error.message.includes(`骨子の合意がありません。要件の文書は作っていません。\n次の手: ${PAGE}`));
+  // 頁を作った後: 先頭は返事を待つ手（頁の場所を言う）。続けて、貼られた答えを記録する手と、まだ伝えていない時だけの作り直し。
+  const { written, dom } = await shownSheet(root, options);
+  assert.equal((await readBriefAgreement(root, await manifestOf(root, created.id))).shownPage, written.path, '頁の場所は、頁を作る道具の場所と同じ');
+  const waiting = await showIntakeBrief(root, { id: created.id });
+  assert.ok(waiting.next.startsWith(`${WAIT}${written.path}）ので、人の返事を待つ（頁を作り直さない。会話に ○× を書かせない）。人が頁の答えを会話に貼ったら approval create --session ${created.sessionId} --gate brief --via chat --from-reply で取り込む`), waiting.next);
+  assert.match(waiting.next, new RegExp(`頁の場所をまだ人に伝えていない時だけ、approval page --session ${created.sessionId} --gate brief --write を打ち直し、出力の tell の文だけを人に伝えて止まる`));
+  assert.equal(waiting.agreement.state, 'none', '合意の状態は変えない');
+  await assert.rejects(expandIntake(root, { id: created.id }), error => error.message.includes(`intake expand を実行できません: 骨子の合意がありません。要件の文書は作っていません。\n次の手: ${WAIT}${written.path}）ので、人の返事を待つ`));
+  assert.equal(existsSync(join(root, SET)), false, '止める判定は変えない（展開しない）');
+  // 人が × を貼った後（今の版への合意でない答えが台帳にある）: 返事を待つ手にしない。
+  await paste(root, answerSheet(dom, { marks: { 'B-03': '×' }, notes: { 'B-03': '対策の記録も入れたい' } }).text);
+  assert.equal((await fromReply(root, options)).agreed, false);
+  assert.ok(!(await showIntakeBrief(root, { id: created.id })).next.includes(WAIT));
+  // 台帳を変えると版が変わり、その版の頁はまだ無いので、先頭は頁を作る手に戻る。
+  await recordOutline(root, created.id, { ...SAMPLE_OUTLINE, headline: `${SAMPLE_OUTLINE.headline}（直し）` });
+  const changed = await showIntakeBrief(root, { id: created.id });
+  assert.ok(changed.next.startsWith(PAGE), changed.next);
 });
 
 // ---- 人が伝えた × や直しが、合意のまま通り抜けない（独立レビューの指摘の直し） ----
@@ -1892,4 +1936,116 @@ test('頁の答えの文の見出しの字（骨子の確認の答え）: 仮定
   assert.equal(judgeBriefReply(reply, written.page.items).agreed, true);
   await paste(root, clean);
   assert.equal((await fromReply(root, options)).decision, 'approved');
+});
+
+// ---- 記録した頁の答えを、会話の終わりの点検がもう一度求めない ----
+
+const RECORDED_NOTE_TEXT = 'この答えは記録済み。判断の台帳（decision add）には要りません。';
+const STOPPED = /未整理の判断の候補が 1 件あります/;
+const stopInput = (root, path) => ({ session_id: 'default', transcript_path: path, cwd: root, hook_event_name: 'Stop', stop_hook_active: false });
+const stopCheck = (root, input) => decisionStopReason(root, input, { env: {} });
+// 頁の答えの取り込みが付けた印（骨子の台帳への記録が付けた印は数えない）。
+async function approvalMarks(root) {
+  const directory = join(root, '.harness/runtime/decisions/recorded');
+  const names = existsSync(directory) ? await readdir(directory) : [];
+  const files = await Promise.all(names.map(async name => JSON.parse(await readFile(join(directory, name), 'utf8'))));
+  return files.flatMap(value => value.entries).filter(entry => entry.by === 'approval');
+}
+// 人が、頁の「答えをまとめる」でできた文を Copilot の会話に貼る（記録の形は events.jsonl）。
+async function pasteCopilot(root, text) {
+  const lines = transcriptLines('copilot', [{ ai: '骨子の 1 枚を作りました。頁で選んで、答えをまとめて、会話に貼ってください。' }, { human: text }]);
+  const path = await writeTranscript(root, lines, { name: 'copilot-brief/events.jsonl' });
+  await writeConversationPointer(root, path, { provider: 'copilot', session: 'copilot-brief', recordedAt: new Date(Date.now() + 2000) });
+  return { path, input: { sessionId: 'copilot-brief', transcriptPath: path, cwd: root } };
+}
+
+test('--from-reply が受け取った頁の答えは、会話の終わりの点検の候補にならない（合意の時も、× で差し戻した時も。Claude Code と Copilot）。出力に「記録済み」の 1 文が出る', async t => {
+  // 比べる相手: 道具が受け取っていない貼り付けは候補になり、点検で止まる。
+  const plain = await sampleIntake(t);
+  const plainSheet = await shownSheet(plain.root, plain.options);
+  const plainPasted = await paste(plain.root, answerSheet(plainSheet.dom, {}).text);
+  assert.match(await stopCheck(plain.root, stopInput(plain.root, plainPasted.path)), STOPPED, '受け取っていない頁の答えは候補になる');
+  // 合意（Claude Code）。
+  const { root, options } = await sampleIntake(t);
+  const { dom } = await shownSheet(root, options);
+  const pasted = await paste(root, answerSheet(dom, {}).text);
+  assert.equal((await fromReply(root, options)).decision, 'approved');
+  assert.equal(lastLog().decisionNote, RECORDED_NOTE_TEXT);
+  assert.equal((await approvalMarks(root)).length, 1);
+  assert.equal(await stopCheck(root, stopInput(root, pasted.path)), null, '点検で止まらない');
+  assert.deepEqual(await pendingCandidates(root), []);
+  // 合意（Copilot）。
+  const copilot = await sampleIntake(t);
+  const copilotSheet = await shownSheet(copilot.root, copilot.options);
+  const copilotPasted = await pasteCopilot(copilot.root, answerSheet(copilotSheet.dom, {}).text);
+  assert.equal((await fromReply(copilot.root, copilot.options)).decision, 'approved');
+  assert.equal(lastLog().decisionNote, RECORDED_NOTE_TEXT);
+  assert.equal(await stopCheck(copilot.root, copilotPasted.input), null);
+  assert.deepEqual(await pendingCandidates(copilot.root), []);
+  // × で差し戻した答え（合意でない答えの記録に、項目ごとの答えと直しの文が入る）。
+  const returned = await sampleIntake(t);
+  const returnedSheet = await shownSheet(returned.root, returned.options);
+  const returnedPasted = await paste(returned.root, answerSheet(returnedSheet.dom, { marks: { 'B-03': '×' }, notes: { 'B-03': '対策の記録も入れたい' } }).text);
+  assert.equal((await fromReply(returned.root, returned.options)).agreed, false);
+  assert.equal(lastLog().decisionNote, RECORDED_NOTE_TEXT);
+  assert.equal(await stopCheck(returned.root, stopInput(returned.root, returnedPasted.path)), null);
+  assert.deepEqual(await pendingCandidates(returned.root), []);
+});
+
+test('頁の答えの前後に人が足した文に、記録していない決定がある時・取り込みに失敗した時は、今までどおり候補になる', async t => {
+  // 足した文に決定がある。
+  for (const provider of ['claude', 'copilot']) {
+    const { root, options } = await sampleIntake(t);
+    const { dom } = await shownSheet(root, options);
+    const text = `あと、承認は部長も必要です。\n${answerSheet(dom, {}).text}`;
+    const input = provider === 'claude' ? stopInput(root, (await paste(root, text)).path) : (await pasteCopilot(root, text)).input;
+    const output = await fromReply(root, options);
+    assert.equal(output.agreed, false);
+    assert.deepEqual(output.otherLines, ['あと、承認は部長も必要です。']);
+    assert.equal(lastLog().decisionNote, undefined, `${provider}: 「記録済み」と言わない`);
+    assert.deepEqual(await approvalMarks(root), [], `${provider}: 頁の答えの印を書かない`);
+    assert.match(await stopCheck(root, input), STOPPED, `${provider}: 今までどおり候補になる`);
+  }
+  // 足した文が礼だけでも、記録済みにしない（人が足した字が 1 字でもあれば、今までどおり候補になる）。
+  const thanks = await sampleIntake(t);
+  const thanksSheet = await shownSheet(thanks.root, thanks.options);
+  const thanksPasted = await paste(thanks.root, `ありがとうございます。\n${answerSheet(thanksSheet.dom, {}).text}`);
+  assert.equal((await fromReply(thanks.root, thanks.options)).agreed, false);
+  assert.equal(lastLog().decisionNote, undefined);
+  assert.deepEqual(await approvalMarks(thanks.root), []);
+  assert.match(await stopCheck(thanks.root, stopInput(thanks.root, thanksPasted.path)), STOPPED);
+  // 取り込みに失敗した（読めない行がある）。
+  const failed = await sampleIntake(t);
+  const failedSheet = await shownSheet(failed.root, failed.options);
+  const failedPasted = await paste(failed.root, answerSheet(failedSheet.dom, {}).text.replace('○', '◎'));
+  await assert.rejects(fromReply(failed.root, failed.options), /貼られた答えに読めない行があります/);
+  assert.deepEqual(await approvalMarks(failed.root), [], '失敗した時は印を書かない');
+  assert.match(await stopCheck(failed.root, stopInput(failed.root, failedPasted.path)), STOPPED);
+});
+
+test('合意でない頁の答えの記録が上限（20 件）で消える時は、その発言の印を外して未整理の候補に戻し、出力に候補の番号を出す。合意の受領証に入った答えは対象外', async t => {
+  const { root, created, options } = await sampleIntake(t);
+  const { dom } = await shownSheet(root, options);
+  const pastes = [];
+  for (let at = 0; at < 21; at += 1) {
+    pastes.push(await paste(root, answerSheet(dom, { marks: { 'B-03': '×' }, notes: { 'B-03': `直しの文 ${at + 1}` } }).text));
+    assert.equal((await fromReply(root, options)).agreed, false);
+    if (at < 20) assert.equal(lastLog().droppedReplies, undefined, `${at + 1} 件目では消えない`);
+  }
+  const output = lastLog();
+  assert.deepEqual(output.droppedReplies.map(entry => entry.entryId), [pastes[0].entryId], '消えたのは一番古い答え');
+  assert.match(output.droppedRepliesNote, /古い頁の答え（合意でない答え）の記録が上限で消えた。判断の台帳に残す（decision add --candidate <番号>）か、残さない理由を書く/);
+  const replies = (await manifestOf(root, created.id)).brief.replies;
+  assert.equal(replies.length, 20);
+  assert.equal(replies.some(entry => entry.entryId === pastes[0].entryId), false);
+  assert.deepEqual((await pendingCandidates(root)).map(item => [item.id, item.entryId]), [[output.droppedReplies[0].candidate, pastes[0].entryId]]);
+  const marks = await approvalMarks(root);
+  assert.equal(marks.length, 20, '消えた答えの印は外れ、残った 20 件の印は残る');
+  assert.equal(marks.some(entry => entry.entryId === pastes[0].entryId), false);
+  // 合意の答えは受領証に入るので、台帳の上限とは関係なく記録済みのまま。
+  const agreed = await paste(root, answerSheet(dom, {}).text);
+  assert.equal((await fromReply(root, options)).decision, 'approved');
+  assert.equal(lastLog().droppedReplies, undefined);
+  assert.equal((await approvalMarks(root)).some(entry => entry.entryId === agreed.entryId), true);
+  assert.equal((await pendingCandidates(root)).length, 1);
 });

@@ -74,7 +74,7 @@ test('intake distinguishes business decisions from agent investigation without w
   assert.ok(work.humanDecisionTopics.some(q=>q.id==='Q-03'));
   assert.ok(work.humanDecisionTopics.some(q=>q.id==='Q-05'));
   assert.equal(work.executionAuthorized,false);
-  await assert.rejects(approveAsHuman(root,{id:m.id,actor:'owner',evidence:'fixture decision'}),/questions are open/);
+  await assert.rejects(approveAsHuman(root,{id:m.id,actor:'owner',evidence:'fixture decision'}),/大事な問いが \d+ 件、答えの無いまま開いています/);
   // Resolve technical investigations, but never infer permission/budget decisions from them.
   // AI が調べる問いは AI の案（経路 agent）で答える。
   for (const q of work.agentInvestigations) await answerIntake(root,{id:m.id,question:q.id,answer:'合成試験: ローカル資料で方式を調査。人の権限・予算の承認を含まない。',via:'agent'});
@@ -116,7 +116,7 @@ test('new Japanese UI intake exposes business, data and interaction definitions 
   assert.match(plan, /同じapp/);
   assert.equal(m.status, 'needs-answers');
   assert.equal(m.approval, undefined);
-  await assert.rejects(approveAsHuman(root, { id:m.id, actor:'human', evidence:'synthetic' }), /questions are open/);
+  await assert.rejects(approveAsHuman(root, { id:m.id, actor:'human', evidence:'synthetic' }), /大事な問いが \d+ 件、答えの無いまま開いています/);
   await assert.rejects(createIntake(root, { name:'売上', title:'別物', summary:'上書き', workload:['api'] }), /上書き/);
   assert.equal(await readFile(join(root,m.artifacts.requirementPath),'utf8'), req);
 });

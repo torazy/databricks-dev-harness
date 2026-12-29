@@ -2612,3 +2612,58 @@ test('cmd の読み直し AC-08: 理由の文に、入口で起きる事・当�
   // 値の見えない渡し方の理由の文に、PowerShell の ( ) と xargs がある。
   assert.match(reasonOf('cat a.txt | xargs node x.mjs'), /PowerShell の \( \) の式・xargs で渡す引数/);
 });
+
+test('cmd の読み直し: 理由の文の直し方は、案内どおりに打った形が入口の PC で通る物だけ（分ければ通る形に実体の node の場所を出さず、実体の node の場所は入口のコマンドの引数に字がある時だけ最後に示す）', () => {
+  const gate = (text, options = {}) => gateOf(text, { cmdEntry: entryOf('win32', true), ...options });
+  const REAL = /実体の node の場所で呼び直せば/;
+  const SPLIT = /コマンドを分けて 1 つずつ実行すれば通ります（変数（\$X など）を使わず、値を直に書く。後ろに grep などをつながない）。/;
+  const DIRECT = /変数や置換を使わず、値を直に書けば通ります/;
+  const PERMISSION = /案件の許可の設定によっては承認を求められます/;
+  // 変数の代入の後に、記録のコマンドと grep を改行でつないだ 1 回の入力（入口の名前のコマンドに字は無く、grep の引数に字がある）。
+  const steps = ['node tools/harness.mjs intake brief set --id r1 --file docs/product/intake/r1/answers.json', 'node tools/harness.mjs intake brief show --id r1',
+    'node tools/harness.mjs decision add --title "範囲" --quote "売上は純額で見る"'];
+  const joined = ['I=r1', 'D=docs/product/intake/r1', 'node tools/harness.mjs intake brief set --id $I --file $D/answers.json | grep -c ok',
+    `node tools/harness.mjs intake brief show --id $I | grep -A8 '"gaps"'`, steps[2]].join('\n');
+  for (const unattended of [false, true]) {
+    const result = gate(joined, { unattended });
+    assert.equal(result.action, 'deny', show(result));
+    assert.match(result.reason, SPLIT);
+    assert.doesNotMatch(result.reason, REAL, '分ければ通る形に、実体の node の場所を出さない');
+    assert.doesNotMatch(result.reason, PERMISSION);
+  }
+  // 案内どおり（1 つずつ、値を直に書き、後ろに grep をつながない）に打った形は、入口の PC でも止まらない。
+  for (const text of steps) for (const shell of REREAD_SHELLS) assert.equal(gate(text, { shell }).action, 'none', `[${shell}] ${text}`);
+  assert.equal(gateOfShells(steps[0], { cmdEntry: entryOf('win32', true) }).action, 'none');
+  // 案内の括弧の中を守らない形（分けただけ）は通らない: 変数のままは承認の問い、後ろの grep の引数に字があるままは拒否。
+  assert.equal(gate('node tools/harness.mjs intake brief show --id $I').action, 'ask');
+  assert.equal(gate(`node tools/harness.mjs intake brief show --id r1 | grep -A8 '"gaps"'`).action, 'deny');
+  for (const text of ['date +%Y%m%d && node x', "git commit -m 'R&D' && node --test"]) {
+    assert.match(gate(text).reason, SPLIT, text);
+    assert.doesNotMatch(gate(text).reason, REAL, text);
+  }
+  for (const text of ['node x', 'node --test', 'date +%Y%m%d', "git commit -m 'R&D'"]) assert.equal(gate(text).action, 'none', text);
+  // 値の見えない書き方だけで止まる・承認を求める時: 値を直に書けば通る事を言い、実体の node の場所を出さない。
+  for (const text of [...REREAD_HIDDEN, 'cat a.txt | xargs node x.mjs']) for (const unattended of [false, true]) {
+    const result = gate(text, { unattended });
+    assert.equal(result.action, unattended ? 'deny' : 'ask', text);
+    assert.match(result.reason, DIRECT, text);
+    assert.doesNotMatch(result.reason, REAL, text);
+  }
+  for (const text of [`node x.mjs "abc"`, "node x.mjs 'abc'", 'node x.mjs abc']) assert.equal(gate(text).action, 'none', text);
+  // 入口の名前が文言の中にあるだけの形: 実体の node の場所で呼び直しても変わらないので出さない。
+  assert.doesNotMatch(gate("git commit -m 'node の R&D'").reason, REAL);
+  // 入口のコマンドの引数そのものに字がある時だけ、実体の node の場所を最後に示し、承認を求められうる事を添える。分ければ通るとは言わない。
+  const same = ["node x.mjs 'a&b'", "node tools/harness.mjs log --summary 'R&D'", `node tools/harness.mjs intake answer --id r1 --question Q-01 --answer '売上は "純額" です'`,
+    "node x.mjs 'a&b' && git status"];
+  for (const text of same) {
+    const { reason } = gate(text);
+    assert.match(reason, REAL, text);
+    assert.match(reason, PERMISSION, text);
+    assert.doesNotMatch(reason, /1 つずつ実行すれば通ります/, text);
+    const at = reason.search(REAL);
+    for (const earlier of ['そのまま渡してください', '--file']) assert.ok(reason.indexOf(earlier) < at, `${text}: 実体の node の場所は最後`);
+    assert.ok(reason.endsWith(`PowerShell: & '${REAL_NODE}' …。`), reason);
+  }
+  // 分けただけでは通らない形（分けた後の 1 つに字が残る）は、分けても止まる。
+  assert.equal(gate("node x.mjs 'a&b'").action, 'deny');
+});

@@ -17,6 +17,7 @@ import { runVerdictCommand } from "../tools/lib/verdict.mjs";
 import { approveViaBoard } from "./helpers/approval-route.mjs";
 import { createTask, taskRecords } from "../tools/lib/tasks.mjs";
 import { validateSchema } from "../tools/lib/schema.mjs";
+import { NON_FUNCTIONAL_ASPECTS } from "../tools/lib/requirements-weight.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const temporaryBase = await realpath(tmpdir());
@@ -35,7 +36,10 @@ const IDS = ["APP-01", "APP-02", "APP-03"];
 const CONDITIONS = ["- AC-01: 商品を保存する", "- AC-02: 日別集計する", "- AC-03: 帳票を出す"];
 const requirement = (count) => `---\nstatus: accepted\n---\n# 売上\n\n## 受入条件\n\n${CONDITIONS.slice(0, count).join("\n")}\n`;
 // 形 3（doc_format: 3）のまとまりの文書。要求 REQ-05 を表に置き（ID は先頭の列にしない）、受入条件の本文から指す。
-const requirement3 = (count) => `---\ndoc_format: 3\npart: まとまり\nstatus: accepted\n---\n# 売上\n\n## 要求\n\n| 名前 | ID | 状態 |\n|---|---|---|\n| 売上を扱う | REQ-05 | 合意 |\n\n## 受入条件\n\n${CONDITIONS.slice(0, count).map((line) => `${line}（要求: REQ-05）`).join("\n")}\n`;
+const requirement3 = (count) => `---\ndoc_format: 3\npart: まとまり\nstatus: accepted\n---\n# 売上\n\n## 要求\n\n| 要求 | 要求ID | 種類 | 優先度 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|---|\n| 売上を扱う | REQ-05 | 機能 | 必須 | 合意 | 依頼 | — |\n\n## 受入条件\n\n${CONDITIONS.slice(0, count).map((line) => `${line}（要求: REQ-05）`).join("\n")}\n`;
+// 形 3 の組の、全体に関わること（非機能の観点を全部「該当なし」で覆う。承認を止める物の残る組は、作るものの決定を承認できない）。
+const shared3 = () => `---\ndoc_format: 3\npart: 全体\nstatus: draft\n---\n\n# 全体に関わること\n\n## 非機能\n\n| 決めること | 非機能ID | 観点 | 値 | 答える人 | 状態 | 出どころ | 要求 | 未決 |\n|---|---|---|---|---|---|---|---|---|\n${NON_FUNCTIONAL_ASPECTS.map((aspect, index) => `| ${aspect}の扱い | NF-${81 + index} | ${aspect} | 該当なし（合成） | 依頼者 | 合意 | 依頼 | — | — |`).join("\n")}\n`;
+const product3 = () => "---\ndoc_format: 3\npart: 製品\nstatus: draft\n---\n\n# 試験の製品 — 製品\n\n## 目標と測り方\n\n| 目標 | ID | 測り方 | 出どころ | 状態 |\n|---|---|---|---|---|\n| 依頼の業務を画面で行えるようにする | G-01 | 依頼者が画面で確かめる | 依頼 | 合意 |\n";
 const ARCHITECTURE = "# 設計\n\n全体の説明。\n\n## 保存（APP-01）\n\nAC-01 の保存。\n\n## 集計（APP-02）\n\nAC-02 の日別集計。\n\n## 帳票（APP-03）\n\nAC-03 の帳票。\n";
 const SESSION = `---\nid: S-1\ntitle: demo\nstatus: active\nintent: build\nprovider: claude\nphase: implement\ngate: product-intent\ngate_status: approved\nrequirement: docs/product/requirements/demo.md\narchitecture: docs/product/architecture/demo.md\ncheckpoint_format: 2\n---\n\n# 作業セッション: demo\n\n## Objective\n\n- 売上\n\n## Verified current state\n\n- 未確認\n\n## Next actions\n\n- 未定\n\n## Blockers and human gates\n\n- none\n`;
 // 検査: 案件の cwd に実装ファイルがあれば 0。argv に `/` を含めない（案件内のファイルと見なされない）。
@@ -68,6 +72,8 @@ async function fixture(t, { count = 2, touches = {}, usdMicros = null, format3 =
   for (const path of ["harness/router.json", "harness/workloads.json", "AGENTS.md", "harness.config.json"]) await put(root, path, await readFile(join(repository, path), "utf8"));
   await put(root, ".gitignore", "tmp/\n.harness/runtime/\n");
   await put(root, "docs/product/requirements/demo.md", format3 ? requirement3(count) : requirement(count));
+  if (format3) await put(root, "docs/product/requirements/02-全体に関わること.md", shared3());
+  if (format3) await put(root, "docs/product/requirements/00-製品.md", product3());
   await put(root, "docs/product/architecture/demo.md", ARCHITECTURE);
   for (const name of ["ac-01", "ac-02", "ac-03"]) await put(root, `tests/${name}.test.mjs`, `// 案件のテスト ${name}\n`);
   await put(root, "work/evidence/human.md", "人が決めた記録。\n");

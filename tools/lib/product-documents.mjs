@@ -5,6 +5,7 @@ import { sessionRecords } from './session-state.mjs';
 import { FORMAT3_VIEW_DIRECTORY } from './document-shape.mjs';
 import { ID_DOCUMENT_KINDS, idDocumentFileName } from './id-documents.mjs';
 import { documentFormat, frontMatterValue } from './document-format.mjs';
+import { otherRecordsHighest, parseIdRecordText } from './requirements-id-sources.mjs';
 
 // 製品に1つの文書（最初の依頼で作り、以後は既存を使う）と、機能（依頼）ごとの文書に分ける。
 const SHARED = [
@@ -99,8 +100,13 @@ async function sharedDocuments(root, role, label, bindings) {
 // 変更の記録（変更/NNNN-題.md）と表示（表示/）は作成時には作らない。
 export const REQUIREMENTS_DIRECTORY = 'docs/product/requirements';
 export const ID_RECORD_PATH = `${REQUIREMENTS_DIRECTORY}/番号の記録.json`;
+// 目的と範囲の文書（front matter の part: 製品）。新しく作る時の名前と、前の版までに作った案件に残る名前。
+// 読む側は名前でなく part で選ぶ。今ある文書は改名しない（承認の受領証の行の指紋に文書の名前が入るため）。
+export const PRODUCT_DOCUMENT_NAME = '00-目的と範囲.md';
+export const LEGACY_PRODUCT_DOCUMENT_NAME = '00-製品.md';
+const PRODUCT_TEMPLATE = 'product';
 const REQUIREMENTS_SET = Object.freeze([
-  ['00-製品.md', 'product'],
+  [PRODUCT_DOCUMENT_NAME, PRODUCT_TEMPLATE],
   ['01-回答の記録.md', 'answers'],
   ['02-全体に関わること.md', 'overall'],
   ['20-業務フロー.md', 'business-flow'],
@@ -113,6 +119,44 @@ const REQUIREMENTS_SET = Object.freeze([
 export const REQUIREMENTS_SET_FILES = Object.freeze(REQUIREMENTS_SET.map(([file]) => `${REQUIREMENTS_DIRECTORY}/${file}`));
 // 共有の正本と雛形の名前の組（requirementsSetDocuments の layout.requirementsSet と同じ形）。
 export const REQUIREMENTS_SET_TEMPLATES = Object.freeze(REQUIREMENTS_SET.map(([file, template]) => Object.freeze({ path: `${REQUIREMENTS_DIRECTORY}/${file}`, template })));
+// 目的と範囲の文書の名前として使われる（使われた）パス。どちらも共有の正本で、まとまりの文書ではない。
+export const PRODUCT_DOCUMENT_PATHS = Object.freeze([`${REQUIREMENTS_DIRECTORY}/${PRODUCT_DOCUMENT_NAME}`, `${REQUIREMENTS_DIRECTORY}/${LEGACY_PRODUCT_DOCUMENT_NAME}`]);
+/**
+ * この案件の目的と範囲の文書のパス（案件の根から）。作る・書き換える・案内する所は、名前を決めつけずにこれを使う。
+ * 1. 組のフォルダーの直下の形 3 の文書のうち、part: 製品 の物（複数ある時はパスの順で先。モデルが使う物と同じ）。
+ * 2. part を読める物が無い時（front matter が壊れている・読めない）は、前の名前のファイル、新しい名前のファイルの順に、ある物
+ *    （もう 1 本作らないため）。
+ * 3. どれも無い時（フォルダーが無い時を含む）は、新しい名前。
+ * フォルダーを読めない時（フォルダーの場所にファイルがあるなど）は、名前を決めずに止める（黙って新しい文書を作らない）。
+ */
+// モデル（requirements-model.mjs の compareCodePoints）と同じ並び。
+const compareCodePoints = (a, b) => {
+  const left = [...a], right = [...b];
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+    const difference = left[index].codePointAt(0) - right[index].codePointAt(0);
+    if (difference) return difference;
+  }
+  return left.length - right.length;
+};
+export async function productDocumentPath(root) {
+  const [fresh, legacy] = PRODUCT_DOCUMENT_PATHS;
+  let entries;
+  try { entries = await readdir(pathInside(root, REQUIREMENTS_DIRECTORY), { withFileTypes: true }); }
+  catch (error) {
+    if (error.code === 'ENOENT') return fresh;
+    throw new Error(`${REQUIREMENTS_DIRECTORY} を読めないため、目的と範囲の文書の場所を決められません（${error.message}）。`);
+  }
+  const names = entries.filter(entry => entry.isFile() && /\.md$/i.test(entry.name)).map(entry => entry.name).sort(compareCodePoints);
+  for (const name of names) {
+    let text;
+    try { text = await readFile(pathInside(root, `${REQUIREMENTS_DIRECTORY}/${name}`), 'utf8'); } catch { continue; }
+    if (documentFormat(text) === 3 && frontMatterValue(text, 'part') === '製品') return `${REQUIREMENTS_DIRECTORY}/${name}`;
+  }
+  // 名前だけで確かめる（中身を読めない物・リンク・フォルダーでも「ある」と見て、同じ役割の文書をもう 1 本作らない）。
+  const present = new Set(entries.map(entry => entry.name));
+  if (present.has(LEGACY_PRODUCT_DOCUMENT_NAME)) return legacy;
+  return fresh;
+}
 export const unitDocumentPath = name => `${REQUIREMENTS_DIRECTORY}/10-${name}.md`;
 
 export async function productDocumentLayout(root, name, { ui, interfaces, format = 2 }) {
@@ -148,7 +192,8 @@ export async function productDocumentLayout(root, name, { ui, interfaces, format
     layout.format = 3;
     layout.requirementsSet = [];
     for (const [file, template] of REQUIREMENTS_SET) {
-      const path = `${REQUIREMENTS_DIRECTORY}/${file}`;
+      // 目的と範囲の文書は、今ある物（前の名前の物を含む）があれば作らない。
+      const path = template === PRODUCT_TEMPLATE ? await productDocumentPath(root) : `${REQUIREMENTS_DIRECTORY}/${file}`;
       if (!await exists(pathInside(root, path))) layout.requirementsSet.push({ path, template });
     }
   }
@@ -172,15 +217,11 @@ export const ID_RECORD_LIMIT = 1_000_000;
 async function readIdRecord(root) {
   const path = pathInside(root, ID_RECORD_PATH);
   if (!await exists(path)) return null;
-  let record;
-  try { record = JSON.parse(await readFile(path, 'utf8')); }
-  catch (error) { throw new Error(`${ID_RECORD_PATH} を読めないため、ID を安全に割り当てられません（${error.message}）。記録を直してください。`); }
-  const highest = record?.highest;
-  if (record?.schemaVersion !== 1 || !highest || typeof highest !== 'object' || Array.isArray(highest)
-    || Object.entries(highest).some(([prefix, value]) => !/^[A-Z]+$/.test(prefix) || !Number.isSafeInteger(value) || value < 0 || value > ID_RECORD_LIMIT)) {
-    throw new Error(`${ID_RECORD_PATH} の形が違うため、ID を安全に割り当てられません（schemaVersion: 1 と、種類ごとの最大の番号 highest が要る）。`);
-  }
-  return { ...highest };
+  // 2 つの枝を合わせた後の形（同じ種類が 2 行・合わせた時の印）は、種類ごとの大きい方で読む（requirements-id-sources.mjs）。
+  const record = parseIdRecordText(await readFile(path, 'utf8'));
+  if (record.error === 'unreadable') throw new Error(`${ID_RECORD_PATH} を読めないため、ID を安全に割り当てられません（${record.message}）。記録を直してください。`);
+  if (record.error) throw new Error(`${ID_RECORD_PATH} の形が違うため、ID を安全に割り当てられません（schemaVersion: 1 と、種類ごとの最大の番号 highest が要る）。`);
+  return { ...record.highest };
 }
 async function writeIdRecord(root, highest) {
   const sorted = Object.fromEntries(Object.keys(highest).sort().map(prefix => [prefix, highest[prefix]]));
@@ -206,7 +247,9 @@ async function markdownTree(root, directory, found = [], depth = 0) {
 // 次の番号は「今の文書の走査の最大」と「採番の記録の種類ごとの最大」の大きい方 + 1。
 // 記録を書くのは、記録が既にある時か createRecord（正本の組を今作る時）だけ（形 2 だけの案件にはファイルを増やさない）。
 // 呼ぶ側が直列化する（依頼の作成と requirements id は同じロックの中で呼ぶ）。
-export async function allocateIds(root, needs, { createRecord = false } = {}) {
+// peek: 次に配る番号を数えるだけで、記録を書かない（requirements fill が、書く前のメモリの点検に使う）。
+// othersTimeoutMs: ほかの枝と作業場所を読む時間の上限（試験が時間切れを起こすための差し込み口。既定は読む側の上限）。
+export async function allocateIds(root, needs, { createRecord = false, peek = false, othersTimeoutMs } = {}) {
   const highest = {};
   for (const path of [...await markdownTree(root, 'docs/product'), ...await markdownTree(root, 'work/plans')]) {
     const text = await readFile(pathInside(root, path), 'utf8');
@@ -214,10 +257,30 @@ export async function allocateIds(root, needs, { createRecord = false } = {}) {
   }
   const recorded = await readIdRecord(root);
   for (const [prefix, value] of Object.entries(recorded ?? {})) highest[prefix] = Math.max(highest[prefix] ?? 0, value);
+  // 番号の記録を持つ案件だけ: 手元の枝・取得済みの相手の枝・ほかの作業場所の番号の記録も読み、採る種類はその最大の次から配る
+  // （別の枝で同じ番号を配らないため。ネットワークには出ない。読めない時は今のとおりに採り、読めなかった事を 1 行で言う）。
+  if (recorded || createRecord) {
+    const others = otherRecordsHighest(root, othersTimeoutMs === undefined ? {} : { timeoutMs: othersTimeoutMs });
+    const raised = [];
+    for (const [prefix, count] of Object.entries(needs)) {
+      if (!(count > 0) || !((others.highest[prefix] ?? 0) > (highest[prefix] ?? 0))) continue;
+      highest[prefix] = others.highest[prefix];
+      if (!(prefix === 'Q' && others.highest[prefix] <= QUESTION_ID_FLOOR)) raised.push(prefix);
+    }
+    if (!peek) {
+      const label = (prefix, number) => `${prefix}-${String(number).padStart(2, '0')}`;
+      if (raised.length) console.error(`ほかの枝か作業場所で ${raised.map(prefix => label(prefix, highest[prefix])).join('・')} まで使われているので、その次の番号から採りました。`);
+      if (others.ignored?.length) console.error(`ほかの枝か作業場所の番号の記録に、上限（${ID_RECORD_LIMIT}）以上の番号（${others.ignored.join('・')}）があるので、その値は採りませんでした。その枝の番号の記録を確かめてください。`);
+      if (others.unread) console.error(`ほかの枝と作業場所の番号の記録を読めなかったので（${others.unread}）、この作業場所の番号だけで採りました。合わせる時に番号が重なっていれば npm run harness:check が知らせます。`);
+    }
+  }
   const base = prefix => prefix === 'Q' ? Math.max(highest.Q ?? 0, QUESTION_ID_FLOOR) : (highest[prefix] ?? 0);
+  // 番号の記録を持つ案件だけ: 上限を超える番号は配らない（記録に書くと、次から記録を読めなくなる）。
+  const over = !(recorded || createRecord) ? [] : Object.entries(needs).filter(([prefix, count]) => count > 0 && base(prefix) + count > ID_RECORD_LIMIT).map(([prefix]) => prefix);
+  if (over.length) throw new Error(`番号の上限（${ID_RECORD_LIMIT}）を超えるため、${over.join('・')} の番号を配れません。文書か番号の記録に異常に大きい番号が無いか確かめてください。`);
   const ids = Object.fromEntries(Object.entries(needs).map(([prefix, count]) => [prefix,
     Array.from({ length: count }, (_, index) => `${prefix}-${String(base(prefix) + index + 1).padStart(2, '0')}`)]));
-  if (recorded || createRecord) {
+  if ((recorded || createRecord) && !peek) {
     const next = { ...highest };
     for (const [prefix, count] of Object.entries(needs)) if (count > 0) next[prefix] = base(prefix) + count;
     await writeIdRecord(root, next);

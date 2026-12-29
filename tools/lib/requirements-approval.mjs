@@ -12,6 +12,16 @@
 // - approvalScopeStatus: product-intent の受領証の requirementScopes を今の正本から作り直して比べ、要確認かを返す。
 //   変わった ID の下流（scopeChangeReview の needsReview）と、変更の記録に書かれていない変わった ID（unrecorded）も返す。
 //   unitRows の無い受領証（まとまりの文書の行を固定する前の物）は、共有の正本の行だけで比べる。
+//   共有の正本の行は、固定した指紋から見た形で比べる: 22-データ の「機能とデータの対応」の行で、承認の後に増えた空欄の列を落とすと
+//   固定した指紋と同じになる行だけを、変わっていないと見る（scopeDigestSeenFrom。指紋の作り方と受領証の形は変えない）。
+// - productRowsDigest: 要求と番号で結ばれず取り出しに入らない、製品全体の行（非機能の観点と値・要求に結ばない全体の決まり・目標と測り方・
+//   範囲の作る作らない・利用者・背景と目的の文）の鍵ごとの指紋。承認の受領証の requirementScopes の productRows（任意の欄）に書く。
+//   承認の後に固定した行が変わった・消えた時は要確認、足されただけの時は止めずに点検の知らせ（approvalScopeFindings の notices）で言う。
+//   重い観点（権限・費用など）の非機能の行の追加は、足しただけと見ずに変わった行に数える（打ち消す行を足すだけの書き換えを止める）。
+//   行が変わった・消えた表に足された行（shown）は、確かめの頁に出し、確かめの受領証で固定する（消して別の名前で足す書き換えを逃さない）。
+//   空の productRows なのに今の正本に固定する行がある受領証も、形の違う欄と同じに要確認にする。
+//   productRows の無い受領証（この固定の前の物）は比べない。欄があるのに形が違う受領証は、確かめられない物として要確認にする。
+// - requirementConfirmationScope: 承認した範囲の確かめの受領証に書く範囲（確かめの元から見た形）。
 // - previousApprovalScopeStatus: 承認を取り直す時に、前の受領証（取り消された物も）の requirementScopes と今の正本を同じ比べ方で比べる
 //   （intake approve が、変更の記録に無い変わった ID が残れば断る）。
 // - approvalScopeErrors: 案件の work/approvals の承認ごとに approvalScopeStatus を呼び、要確認を requirements check の失敗
@@ -23,13 +33,14 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ANSWER_IMPORT_RECORD_NAME, IMPORT_INTEGRITY_CODES, approvalBlockers, checkAnswerImports } from './requirements-checks.mjs';
-import { REQUIREMENTS_SET_FILES } from './product-documents.mjs';
-import { compareCodePoints, compareIds, downstreamOf, parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
+import { ANSWER_IMPORT_RECORD_NAME, IMPORT_INTEGRITY_CODES, SCOPE_GAP_STEPS, approvalBlockers, checkAnswerImports } from './requirements-checks.mjs';
+import { PRODUCT_DOCUMENT_PATHS, REQUIREMENTS_SET_FILES } from './product-documents.mjs';
+import { DATA_MATRIX_HEADING, compareCodePoints, compareIds, downstreamOf, parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
 import { APPROVAL_SCOPE_ERROR_CODE, compareApprovalSheet, extractRequirementScope, writeRequirementViews } from './requirements-views.mjs';
 import { VIEW_DIRECTORY_NAME } from './requirements-model.mjs';
 import { exists, parseFrontmatter, pathInside } from './shared.mjs';
 import { AI_FILL_STEP, SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
+import { HEAVY_NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
 
 export const REQUIREMENT_SET_DIRECTORY = 'docs/product/requirements';
 export const SCOPE_METHOD = 'requirements-scope/1';
@@ -41,7 +52,8 @@ const EXCLUDED_PARTS = Object.freeze(['回答の記録', '変更']);
 // 新しく作るまとまりは 10-<機能名>.md、既存の要件定義を形 3 へ移した物は元のパスのまま（例 受注.md）。
 // 承認の受領証の schema（harness/schemas/approval.schema.json の requirementScopes の unit）も同じ形にそろえる。
 const UNIT_DOCUMENT_PLACE = /^docs\/product\/requirements\/[^/]+\.md$/;
-const SHARED_DOCUMENTS = new Set(REQUIREMENTS_SET_FILES);
+// 目的と範囲の文書は、新しい名前も前の名前も共有の正本（どちらの名前の案件でも、まとまりの文書として承認しない）。
+const SHARED_DOCUMENTS = new Set([...REQUIREMENTS_SET_FILES, ...PRODUCT_DOCUMENT_PATHS]);
 const ID_KEY = /^[A-Z]+-\d+$/;
 
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -101,6 +113,8 @@ export async function requirementApprovalStatus(root, unitPath) {
     blockers.heavyAspectProvisional.length ? `仮の答えを置いた重い非機能の観点 ${blockers.heavyAspectProvisional.length} 件（${list(blockers.heavyAspectProvisional)}）` : null,
     blockers.answererMissing.length ? `答える人が決まっていない未決 ${blockers.answererMissing.length} 件（${list(blockers.answererMissing)}）` : null,
     blockers.screenTransitionsMissing.length ? `画面の移り変わりの表に行が無い（画面 ${blockers.screenTransitionsMissing.length} 件: ${list(blockers.screenTransitionsMissing)}）` : null,
+    // 中身が 0 件（目標・要求・受入条件）と、機能とデータの対応の列の誤り。足りない物を 1 件ずつ文で出す。
+    ...blockers.emptyScope.map(gap => gap.detail),
   ].filter(Boolean);
   // 理由ごとの次の手（同じ手は 1 回だけ）。
   const nextSteps = [...new Set([
@@ -110,6 +124,7 @@ export async function requirementApprovalStatus(root, unitPath) {
     blockers.unreadable.length ? NEXT_STEPS.unreadable : null,
     blockers.screenTransitionsMissing.length ? NEXT_STEPS.screenTransitions : null,
     importErrors.length ? NEXT_STEPS.importIntegrity : null,
+    ...blockers.emptyScope.map(gap => SCOPE_GAP_STEPS[gap.code]),
   ].filter(Boolean))];
   return {
     ...blockers, path: `${REQUIREMENT_SET_DIRECTORY}/${unit.path}`, importErrors, reasons, nextSteps,
@@ -168,9 +183,60 @@ function keyedRows(rows) {
   return keyed;
 }
 
+// 決まった形の行 1 つの指紋。
+const rowFingerprint = row => sha256(JSON.stringify(row));
+
 // 行の指紋（鍵は keyedRows と同じ）。
 function rowFingerprints(rows) {
-  return Object.fromEntries(Object.entries(keyedRows(rows)).map(([key, row]) => [key, sha256(JSON.stringify(row))]));
+  return Object.fromEntries(Object.entries(keyedRows(rows)).map(([key, row]) => [key, rowFingerprint(row)]));
+}
+
+// ---- 承認の後に「機能とデータの対応」に増えた空欄の列（比べる側だけの見方。指紋の作り方と受領証の形は変えない） ----
+// 後の依頼が新しいデータの列を足すと、前に承認した機能の行にも空欄のセルが増える（空欄 = そのデータに触らない）。
+// その行を、空欄の列（見出しとセルの組）を落とした形に戻すと承認の時の指紋と同じになる時だけ、変わっていないと見る。
+
+// 取り出しの行が「機能とデータの対応」の表の行か。見分けはモデルの dataMatrix（22-データ の、2 列目からの見出しが全部「ID 名前」の表）と
+// 同じで、さらに見出し 2 が雛形の名前の時だけ。ID の列を持つ行と、ほかの表の行は入らない。
+// 見出しの ID（モデルが見出しから読んだ dataMatrix.columns の id）が表の中で重なる時は、どの行も緩めない
+// （同じ ID の列が 2 つあると、モデルは後の列の印で読むので、空欄の列を足すだけで前の列の印が読みから消える）。
+function isDataMatrixRow(model, row) {
+  const matrix = model?.dataMatrix;
+  if (!matrix || row.id !== null || row.document !== matrix.document) return false;
+  if (row.section?.h2 !== DATA_MATRIX_HEADING || (row.section?.h3 ?? null) !== null) return false;
+  if (new Set(matrix.columns.map(column => column.id)).size !== matrix.columns.length) return false;
+  return matrix.rows.some(entry => entry.line === row.line);
+}
+
+// 空欄の列を落とした形の候補（決まった数だけ。組み合わせの総当たりはしない）: 右端から続く空欄を 1 つずつ落とした形と、空欄を全部落とした形。
+// 空欄は、読み取りの後のセルが空文字の時だけ（「—」・見えない字・注記は空欄でない）。先頭の列（機能の名前）は落とさない。
+function blankColumnsDropped(row) {
+  const blank = row.cells.map((value, index) => index > 0 && value === '');
+  const keep = test => ({ ...row, header: row.header.filter((_, index) => test(index)), cells: row.cells.filter((_, index) => test(index)) });
+  const forms = [];
+  for (let end = row.cells.length - 1; end >= 1 && blank[end]; end -= 1) forms.push(keep(index => index < end));
+  if (blank.some(Boolean)) forms.push(keep(index => !blank[index]));
+  return forms;
+}
+
+// 今の行を、前に固定した指紋（approved）と比べる時の形。今の形の指紋が同じならそのまま。違っても、対応の表の行で、
+// 空欄の列を落とした形の指紋が同じなら、その形。どちらでもなければ今の形（変わった行として出る）。
+function rowSeenFrom(model, row, normalized, approved) {
+  if (typeof approved !== 'string' || rowFingerprint(normalized) === approved || !isDataMatrixRow(model, row)) return normalized;
+  return blankColumnsDropped(normalized).find(form => rowFingerprint(form) === approved) ?? normalized;
+}
+
+// まとまりの共有の正本の行の指紋を、前に固定した行の指紋（approvedRows。無ければ今の形のまま）から見た形で作る。
+// 全体の指紋（sha256）も、変わっていないと見た行をその形に置き換えた並びで作る（行の差が無い事だけでは合格にならず、
+// 行の順の入れ替え・増減は全体の指紋が違って要確認になる）。
+function scopeDigestSeenFrom(model, unitPath, approvedRows) {
+  const unit = unitOf(model, unitPath);
+  const rows = sharedScopeRows(model, unit);
+  const fixed = isPlain(approvedRows) ? approvedRows : null;
+  const seen = Object.entries(keyedRows(rows)).map(([key, normalized], index) => [key, fixed && Object.hasOwn(fixed, key) ? rowSeenFrom(model, rows[index], normalized, fixed[key]) : normalized]);
+  return {
+    unit: `${REQUIREMENT_SET_DIRECTORY}/${unit.path}`, method: SCOPE_METHOD, sha256: sha256(JSON.stringify(seen.map(([, row]) => row))),
+    rows: Object.fromEntries(seen.map(([key, row]) => [key, rowFingerprint(row)])),
+  };
 }
 
 // まとまりの取り出しのうち、共有の正本の行（文書と行番号の順）。
@@ -200,10 +266,7 @@ export function requirementScopeRows(model, unitPath) {
  * @returns {{ unit: string, method: string, sha256: string, rows: Record<string, string> }}  unit は案件の根からのまとまりの文書のパス。
  */
 export function requirementScopeDigest(model, unitPath) {
-  const unit = unitOf(model, unitPath);
-  const rows = sharedScopeRows(model, unit);
-  const normalized = rows.map(normalizedRow);
-  return { unit: `${REQUIREMENT_SET_DIRECTORY}/${unit.path}`, method: SCOPE_METHOD, sha256: sha256(JSON.stringify(normalized)), rows: rowFingerprints(rows) };
+  return scopeDigestSeenFrom(model, unitPath, null);
 }
 
 /**
@@ -245,16 +308,202 @@ export function unitRowsDigest(model, unitPath) {
   return rowFingerprints(rows);
 }
 
+// ---- 製品全体の行（要求と番号で結ばれず、取り出しに入らない行）の固定 ----
+// 非機能の値・範囲の作る作らない・目標の測り方・利用者・背景と目的の文・要求に結ばない全体の決まりは、まとまりの取り出しに入らない。
+// 承認の時にその行の指紋を鍵ごとに受領証の productRows（任意の欄）へ書き、承認の後に変わった・消えた時だけ要確認にする
+// （足しただけの行は止めず、点検の知らせで言う）。rows・全体の指紋・版の作り方は変えない。欄の無い受領証とは比べない。
+const PRODUCT_PART = '製品';
+const OVERALL_PART = '全体';
+// 番号を持つ行: 文書の種類・見出し 2・番号の種類・指紋に入れる列。unlinked は、その列に番号がある行（要求に結ぶ行）を固定しない列。
+// 同じ表の、ID の列が番号の形でない行（「未確定」・空・「—」・小文字・注記つきなど）も集める。鍵は「文書#見出し#name の列のセル」
+// （同じ鍵が続けば #2 …）で、指紋に入れる列は番号の行と同じ。content の列が全部、空か「未確定」の行は、まだ何も書いていない
+// 雛形の行と見て数えない。
+const PRODUCT_ID_ROWS = Object.freeze([
+  Object.freeze({ part: OVERALL_PART, h2: '非機能', kind: 'NF', columns: Object.freeze(['観点', '値']), name: '観点', content: Object.freeze(['値']) }),
+  Object.freeze({ part: OVERALL_PART, h2: '業務の決まり', kind: 'BR', columns: Object.freeze(['決まり']), unlinked: '要求', name: '決まり', content: Object.freeze(['決まり']) }),
+  Object.freeze({ part: PRODUCT_PART, h2: '目標と測り方', kind: 'G', columns: Object.freeze(['目標', '測り方']), name: '目標', content: Object.freeze(['目標', '測り方']) }),
+]);
+const TEMPLATE_CELL = '未確定';
+const isUnwrittenCell = cell => cell === null || cell === undefined || ['', TEMPLATE_CELL].includes(String(cell).trim());
+// 番号の無い行（目的と範囲の文書）: 鍵は「文書#見出し#先頭のセル」。
+const PRODUCT_NAMED_ROWS = Object.freeze([
+  Object.freeze({ h2: '範囲', columns: Object.freeze(['範囲', '作る・作らない']) }),
+  Object.freeze({ h2: '利用者と関係者', columns: Object.freeze(['呼び名', '役割', '人数', '使う場面']) }),
+]);
+// 文で固定する節（段落ごと。鍵に文の指紋の先頭を入れるので、直した段落は「消えた」と「足した」になる）。出どころの行は入れない。
+const PRODUCT_PROSE_HEADING = '背景と目的';
+const PROSE_SOURCE_LINE = /^出どころ\s*[:：]/;
+const ANY_ID = /[A-Z]+-\d+/;
+const NON_FUNCTIONAL_HEADING = '非機能';
+// 鍵から、その行のある表（見出し 2 の名前）を引く。番号の鍵は番号の種類から、名前の鍵と文の鍵は「#見出し#」の一番前の物から。
+// 番号の表の、番号の形でない行の鍵（「文書#非機能#観点」など）も、範囲の行の鍵と同じに見出しの名前で引く。
+const PRODUCT_GROUP_HEADINGS = Object.freeze([...PRODUCT_NAMED_ROWS.map(rule => rule.h2), ...PRODUCT_ID_ROWS.map(rule => rule.h2), PRODUCT_PROSE_HEADING]);
+function productGroupOf(key) {
+  const text = String(key);
+  const numbered = /^([A-Z]+)-\d+$/.exec(text);
+  if (numbered) return PRODUCT_ID_ROWS.find(rule => rule.kind === numbered[1])?.h2 ?? null;
+  let found = null, at = Infinity;
+  for (const h2 of PRODUCT_GROUP_HEADINGS) { const index = text.indexOf(`#${h2}#`); if (index >= 0 && index < at) { found = h2; at = index; } }
+  return found;
+}
+// 鍵が、番号の表の、番号の形でない行の鍵か。
+const isUnnumberedKey = key => !ID_KEY.test(String(key)) && PRODUCT_ID_ROWS.some(rule => rule.h2 === productGroupOf(key));
+const isFingerprintMap = value => isPlain(value) && Object.values(value).every(print => typeof print === 'string' && HEX64.test(print));
+
+// 今の正本の製品全体の行。eligible は今から固定するならこの鍵になる行（鍵の順）、byId は番号を持つ行の全部
+// （まとまりの取り出しに入った行と、要求に結んだ全体の決まりも。固定した鍵を、今の結び方に関わらず番号で引くのに使う）。
+function productRowEntries(model, unit) {
+  const product = model.documents.find(document => document.part === PRODUCT_PART)?.path ?? null;
+  const overall = new Set(model.documents.filter(document => document.part === OVERALL_PART).map(document => document.path));
+  const inScope = new Set(Object.keys(keyedRows(sharedScopeRows(model, unit))));
+  const eligible = new Map(), byId = new Map();
+  const entry = (document, h2, header, cells) => ({ document, h2, h3: null, header: [...header], cells, fingerprint: sha256(JSON.stringify({ header, cells })) });
+  const put = (base, value, kind) => {
+    let key = base;
+    for (let count = 2; eligible.has(key); count += 1) key = `${base}#${count}`;
+    eligible.set(key, { ...value, key, base, kind });
+  };
+  // 列は見出しの名前で選ぶ。同じ名前の列が 2 つ以上ある時は、全部のセルを並べた形にする（後ろの列に別の値を書く書き換えを、変わった行と見る）。
+  const pick = (table, row, names) => names.map(name => {
+    const cells = table.header.flatMap((header, index) => (header === name ? [row.cells[index] ?? ''] : []));
+    return cells.length === 0 ? null : cells.length === 1 ? cells[0] : cells.join(' ／ ');
+  });
+  for (const table of model.tables) {
+    const part = table.document === product ? PRODUCT_PART : overall.has(table.document) ? OVERALL_PART : null;
+    if (!part) continue;
+    const h2 = table.section?.h2 ?? null;
+    const numbered = PRODUCT_ID_ROWS.find(rule => rule.part === part && rule.h2 === h2);
+    const named = part === PRODUCT_PART ? PRODUCT_NAMED_ROWS.find(rule => rule.h2 === h2) : null;
+    if (!numbered && !named) continue;
+    const idIndex = table.header.indexOf('ID');
+    for (const row of table.rows) {
+      if (named) { put(`${table.document}#${h2}#${row.cells[0] ?? ''}`, entry(table.document, h2, named.columns, pick(table, row, named.columns)), 'named'); continue; }
+      const id = idIndex >= 0 ? row.cells[idIndex] : '';
+      const value = entry(table.document, h2, numbered.columns, pick(table, row, numbered.columns));
+      if (!new RegExp(`^${numbered.kind}-\\d+$`).test(id)) {
+        // 番号の形でない行: 黙って飛ばさずに集める（要求に結ぶ行と、まだ何も書いていない雛形の行は除く）。
+        const tied = numbered.unlinked ? ANY_ID.test(pick(table, row, [numbered.unlinked])[0] ?? '') : false;
+        if (!tied && !pick(table, row, numbered.content).every(isUnwrittenCell)) put(`${table.document}#${h2}#${pick(table, row, [numbered.name])[0] ?? ''}`, value, 'unnumbered');
+        continue;
+      }
+      if (!byId.has(id)) byId.set(id, { ...value, key: id, base: id, kind: 'id' });
+      const linked = numbered.unlinked ? ANY_ID.test(pick(table, row, [numbered.unlinked])[0] ?? '') : false;
+      if (!inScope.has(id) && !linked) put(id, value, 'id');
+    }
+  }
+  let headingSeen = false;
+  for (const line of model.prose ?? []) {
+    if (line.document !== product || line.section?.h2 !== PRODUCT_PROSE_HEADING) continue;
+    const text = String(line.text).replace(/\s+/g, ' ').trim();
+    // 節の見出しの行そのものは文でない。
+    if (!headingSeen && (line.section?.h3 ?? null) === null && text === PRODUCT_PROSE_HEADING) { headingSeen = true; continue; }
+    if (!text || PROSE_SOURCE_LINE.test(text)) continue;
+    put(`${line.document}#${PRODUCT_PROSE_HEADING}#${sha256(text).slice(0, 12)}`, entry(line.document, PRODUCT_PROSE_HEADING, ['文'], [text]), 'prose');
+  }
+  return { eligible, byId, find: key => eligible.get(key) ?? byId.get(key) ?? null };
+}
+
+/**
+ * まとまりの承認で固定する、製品全体の行の指紋（純粋な関数）。鍵は、非機能・要求に結ばない全体の決まり・目標は番号
+ * （ID の列が番号の形でない行は「文書#見出し#観点・決まり・目標のセル」。まだ何も書いていない雛形の行は入れない）、
+ * 範囲と利用者は「文書#見出し#先頭のセル」（同じ鍵が続けば #2 …）、背景と目的は「文書#背景と目的#文の指紋の先頭 12 桁」。
+ * まとまりの取り出し（requirementScopeDigest の rows）に入った番号は入れない（そちらが固定する）。
+ * 指紋に入れる列は、非機能は観点と値、全体の決まりは決まり、目標は目標と測り方、範囲は範囲と作る・作らない、利用者は 4 列。
+ * 状態・出どころ・理由・決めること・答える人と、足された空欄の列は入らない。
+ * @returns {Record<string, string>}
+ */
+export function productRowsDigest(model, unitPath) {
+  const { eligible } = productRowEntries(model, unitOf(model, unitPath));
+  return Object.fromEntries([...eligible].map(([key, value]) => [key, value.fingerprint]));
+}
+
+// 固定した製品全体の行（fixed）と今の正本の差。changed と removed は要確認にする差、added は足しただけの行（止めない）。
+// - 固定した鍵は、今の結び方に関わらず引く（番号の行が後からまとまりの取り出しに入っても、要求に結ばれても「消えた」にしない）。
+// - 固定した行と同じ名前の行の追加（範囲・利用者の「鍵#2」）は、足しただけと見ずに変わった行に数える。
+// - 重い観点の非機能の行の追加も、変わった行に数える（固定した行を打ち消す行を別の番号で足す書き換えと、確かめで削除を認めた番号を
+//   別の値で足し直す書き換えを止める。同じ観点の固定した行がもう無い時も抜けないよう、重い観点の追加は常に数える）。
+//   heavy は、その鍵ごとの、同じ観点の固定済みの行の番号（確かめの頁に出す）。
+// - shown は、足しただけの行のうち、変わった・消えた行と同じ表の行（確かめの頁に今の中身を出し、確かめの受領証で固定する）。
+// - 番号の形でない鍵で固定した行が今は無く、同じ表に、固定していない行で指紋（列の中身）が同じ物がある時は、同じ行と見る
+//   （承認の後に「未確定」の番号を本当の番号に直しただけの時に、消えた行と足された行にしない）。find は、その固定した鍵を今の行へ引く。
+function productRowsDiff(model, unit, fixed) {
+  const entries = productRowEntries(model, unit);
+  const { eligible } = entries;
+  const changed = [], added = [], removed = [], heavy = {};
+  const renumbered = new Map(), taken = new Set();
+  const find = key => renumbered.get(key) ?? entries.find(key);
+  const aspectOf = value => (value && value.h2 === NON_FUNCTIONAL_HEADING && value.kind !== 'prose' ? String(value.cells[0] ?? '').trim() : null);
+  for (const [key, print] of Object.entries(fixed)) {
+    const now = find(key);
+    if (now) { if (now.fingerprint !== print) changed.push(key); continue; }
+    const same = isUnnumberedKey(key) ? [...eligible.values()].find(value => !Object.hasOwn(fixed, value.key) && !taken.has(value.key) && value.h2 === productGroupOf(key) && value.fingerprint === print) : null;
+    if (same) { renumbered.set(key, same); taken.add(same.key); } else removed.push(key);
+  }
+  for (const [key, value] of eligible) {
+    if (Object.hasOwn(fixed, key) || taken.has(key)) continue;
+    const aspect = aspectOf(value);
+    if (value.kind === 'named' && value.base !== key && Object.hasOwn(fixed, value.base)) changed.push(key);
+    else if (aspect !== null && HEAVY_NON_FUNCTIONAL_ASPECTS.includes(aspect)) {
+      changed.push(key);
+      heavy[key] = Object.keys(fixed).filter(other => aspectOf(find(other)) === aspect).sort(compareIds);
+    } else added.push(key);
+  }
+  const sorted = list => list.sort(compareCodePoints);
+  const touched = new Set([...changed, ...removed].map(productGroupOf));
+  return { changed: sorted(changed), added: sorted(added), removed: sorted(removed), shown: sorted(added.filter(key => touched.has(productGroupOf(key)))), heavy, find };
+}
+
+// 確かめの受領証に書く製品全体の行の固定: 元（baseline）が固定した鍵の今の指紋（消えた鍵は落とす）と、変わった行に数えた
+// 追加の鍵（同じ名前の追加と、重い観点の非機能の追加）と、頁に出した足された行（変わった・消えた行と同じ表の行。shown）。
+// 頁に出していない表の足された行は固定しない。
+function productRowsSeenFrom(model, unit, fixed) {
+  const diff = productRowsDiff(model, unit, fixed);
+  const rows = {};
+  for (const key of [...Object.keys(fixed), ...diff.changed, ...diff.shown]) { const now = diff.find(key); if (now) rows[key] = now.fingerprint; }
+  return rows;
+}
+
+/**
+ * 製品全体の行の今の中身を、鍵ごとの決まった形（文書・見出し・列の名前・セル）で返す（純粋な関数）。keys に渡した鍵
+ * （固定した鍵）は、今の結び方に関わらず引く。承認した範囲の確かめの頁が、今の行の中身を見せるのに使う。
+ * prose は、背景と目的の今の文（消えた段落は指紋しか残らないので、頁には今の文の全部を出す）。
+ * @returns {{ rows: Record<string, { document: string, h2: string|null, h3: null, header: string[], cells: string[] }>, prose: string[] }}
+ */
+export function requirementProductRows(model, unitPath, keys = []) {
+  const { eligible, find } = productRowEntries(model, unitOf(model, unitPath));
+  const shape = value => ({ document: value.document, h2: value.h2, h3: null, header: value.header, cells: value.cells.map(cell => cell ?? '（列がありません）') });
+  const rows = Object.fromEntries([...eligible].map(([key, value]) => [key, shape(value)]));
+  for (const key of keys) { const now = find(key); if (now && !Object.hasOwn(rows, key)) rows[key] = shape(now); }
+  return { rows, prose: [...eligible.values()].filter(value => value.kind === 'prose').map(value => value.cells[0]) };
+}
+
+/** 行の鍵が、製品全体の行のうち背景と目的の文の鍵か。 */
+export const isProductProseKey = key => String(key).includes(`#${PRODUCT_PROSE_HEADING}#`);
+
 // 変更の記録（変更/）のファイルの並び（正本の組のフォルダーからの相対パス。符号位置の順）。
 const changeRecordPaths = model => [...new Set((model.changes ?? []).map(change => change.path))].sort(compareCodePoints);
 
 /**
  * 承認で受領証に書く、まとまり 1 つの固定（共有の正本の取り出しの指紋、まとまりの文書の行の指紋 unitRows、
- * 承認の時点の変更の記録のファイルの並び changeRecords）。changeRecords は、承認の後に変わった ID を、承認の後に足した
- * 変更の記録とだけ照らし合わせるために使う（scopeChangeReview の since）。
+ * 承認の時点の変更の記録のファイルの並び changeRecords、製品全体の行の指紋 productRows）。changeRecords は、承認の後に変わった ID を、
+ * 承認の後に足した変更の記録とだけ照らし合わせるために使う（scopeChangeReview の since）。
  */
 export function requirementApprovalScope(model, unitPath) {
-  return { ...requirementScopeDigest(model, unitPath), unitRows: unitRowsDigest(model, unitPath), changeRecords: changeRecordPaths(model) };
+  return { ...requirementScopeDigest(model, unitPath), unitRows: unitRowsDigest(model, unitPath), changeRecords: changeRecordPaths(model), productRows: productRowsDigest(model, unitPath) };
+}
+
+/**
+ * 承認した範囲の確かめの受領証に書く、まとまり 1 つの固定。形は requirementApprovalScope と同じで、共有の正本の行だけを、
+ * 確かめの元（baseline。作るものの決定か前の確かめの固定）から見た形で作る: 元と変わっていないと見た「機能とデータの対応」の行
+ * （空欄の列が増えただけの行）は、元の指紋のまま固定する。確かめの頁に出していない行の指紋が受領証で変わらないので、
+ * 受領証の照合（validScopeConfirmation）は指紋をそのまま比べられ、後の列足しも同じ見方で比べられる。
+ * @param {object} model  parseRequirementSet の結果
+ * @param {{ unit: string, rows?: Record<string, string> }} baseline
+ */
+export function requirementConfirmationScope(model, baseline) {
+  // 製品全体の行は、元が固定している時だけ固定する（欄の無い前の承認の確かめには足さない）。
+  const product = isFingerprintMap(baseline.productRows) ? { productRows: productRowsSeenFrom(model, unitOf(model, baseline.unit), baseline.productRows) } : {};
+  return { ...scopeDigestSeenFrom(model, baseline.unit, baseline.rows), unitRows: unitRowsDigest(model, baseline.unit), changeRecords: changeRecordPaths(model), ...product };
 }
 
 // 前と今の指紋の差（鍵の符号位置の順）。
@@ -317,7 +566,7 @@ export async function approvalScopeStatus(root, session) {
   return { ...requirementScopesStatus(model, confirmation ? confirmation.receipt.requirementScopes : receipt.requirementScopes), confirmation: confirmation?.path ?? null };
 }
 
-const noScopeStatus = () => ({ state: 'none', changed: [], added: [], removed: [], needsReview: [], unrecorded: [], unitDocument: { changed: [], added: [], removed: [] }, units: [] });
+const noScopeStatus = () => ({ state: 'none', changed: [], added: [], removed: [], needsReview: [], unrecorded: [], unitDocument: { changed: [], added: [], removed: [] }, product: { changed: [], added: [], removed: [] }, units: [] });
 
 // 移行（document-migrate.mjs）が取り消した受領証の理由の頭（その時の依頼は新しい作業記録へ移っている）。
 export const MIGRATION_REVOKE_REASON = /^Requirement migrated to doc_format 3 \(round \d+\)/;
@@ -348,12 +597,15 @@ export async function comparedReceipt(root, session, receipt) {
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const sameFingerprints = (a, b) => isPlain(a) && isPlain(b) && Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([key, value]) => b[key] === value);
 
-// 2 つの範囲（requirementScopes）の、まとまりごとの共有の行の指紋が違う鍵の集合。
+// 2 つの範囲（requirementScopes）の、まとまりごとの共有の行と製品全体の行（productRows）の指紋が違う鍵の集合。
 function differingKeys(fromScopes, toByUnit) {
   const keys = new Set();
   for (const from of fromScopes) {
     const to = toByUnit.get(from?.unit);
-    for (const key of new Set([...Object.keys(from?.rows ?? {}), ...Object.keys(to?.rows ?? {})])) if (from?.rows?.[key] !== to?.rows?.[key]) keys.add(key);
+    for (const field of ['rows', 'productRows']) {
+      const before = from?.[field] ?? {}, after = to?.[field] ?? {};
+      for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[key] !== after[key]) keys.add(key);
+    }
   }
   return keys;
 }
@@ -391,6 +643,10 @@ export function validScopeConfirmation(confirmation, { session, receipt, basedOn
     const scope = byUnit.get(original?.unit);
     if (!isPlain(scope) || scope.method !== SCOPE_METHOD || !HEX64.test(scope.sha256 ?? '') || !isPlain(scope.rows)) return false;
     if (isPlain(original.unitRows) && !sameFingerprints(original.unitRows, scope.unitRows)) return false;
+    // 製品全体の行の固定は、作るものの決定が持つ時だけ確かめも持つ（形の違う物・片方だけの物は使わない）。
+    const fixesProduct = Object.hasOwn(original ?? {}, 'productRows');
+    if (fixesProduct !== Object.hasOwn(scope, 'productRows')) return false;
+    if (fixesProduct && !(isFingerprintMap(original.productRows) && isFingerprintMap(scope.productRows))) return false;
   }
   const confirmedSet = new Set(confirmed);
   for (const key of differingKeys(approved, byUnit)) if (!confirmedSet.has(key)) return false;
@@ -462,6 +718,7 @@ export async function previousApprovalScopeStatus(root, session) {
 export function requirementScopesStatus(model, requirementScopes) {
   const changed = new Set(), added = new Set(), removed = new Set(), units = [], unrecordedIds = new Set();
   const documentChanged = new Set(), documentAdded = new Set(), documentRemoved = new Set();
+  const productChanged = new Set(), productAdded = new Set(), productRemoved = new Set();
   const isFingerprints = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   // 変更の記録との照らし合わせは、まとまりの固定ごとに、承認の時点の記録の並び（changeRecords）の後に足した記録とだけ行う。
   const recordUnrecorded = (approved, keys) => {
@@ -470,13 +727,28 @@ export function requirementScopesStatus(model, requirementScopes) {
   };
   for (const approved of requirementScopes) {
     const approvedUnitRows = isFingerprints(approved.unitRows) ? approved.unitRows : null;
-    let current, currentUnitRows;
-    try { current = requirementScopeDigest(model, approved.unit); currentUnitRows = approvedUnitRows ? unitRowsDigest(model, approved.unit) : null; }
+    // 製品全体の行の固定（productRows）。欄の無い受領証（この固定の前の承認）とは比べない。欄があるのに形が違う受領証は、
+    // 欄が無い物と同じには扱わず、確かめられない物として要確認にする。
+    const fixesProduct = Object.hasOwn(approved ?? {}, 'productRows');
+    if (fixesProduct && !isFingerprintMap(approved.productRows)) {
+      units.push({ unit: approved.unit, state: 'needs-review', error: '承認の受領証の、製品全体の決まりの行の固定（productRows）の形が違う' });
+      continue;
+    }
+    let current, currentUnitRows, product;
+    // 共有の正本の行は、固定した指紋から見た形で比べる（「機能とデータの対応」に増えた空欄の列だけを、変わっていないと見る）。
+    try { current = scopeDigestSeenFrom(model, approved.unit, approved.method === SCOPE_METHOD ? approved.rows : null); currentUnitRows = approvedUnitRows ? unitRowsDigest(model, approved.unit) : null;
+      if (fixesProduct) { const { find, ...diff } = productRowsDiff(model, unitOf(model, approved.unit), approved.productRows); product = diff; } else product = null; }
     catch (error) {
       units.push({ unit: approved.unit, state: 'needs-review', error: error.message });
       for (const key of Object.keys(approved.rows ?? {})) removed.add(key);
       for (const key of Object.keys(approvedUnitRows ?? {})) { removed.add(key); documentRemoved.add(key); }
-      recordUnrecorded(approved, [...Object.keys(approved.rows ?? {}), ...Object.keys(approvedUnitRows ?? {})]);
+      for (const key of Object.keys(fixesProduct ? approved.productRows : {})) { removed.add(key); productRemoved.add(key); }
+      recordUnrecorded(approved, [...Object.keys(approved.rows ?? {}), ...Object.keys(approvedUnitRows ?? {}), ...Object.keys(fixesProduct ? approved.productRows : {})]);
+      continue;
+    }
+    // 空の固定なのに、今の正本に固定する行がある: 承認の時に行が 1 つも無かったとは見ず、形の違う欄と同じに扱う。
+    if (product && !Object.keys(approved.productRows).length && (product.added.length || product.changed.length)) {
+      units.push({ unit: approved.unit, state: 'needs-review', error: '承認の受領証の、製品全体の決まりの行の固定（productRows）が空なのに、今の正本には固定する行がある' });
       continue;
     }
     const shared = fingerprintDiff(approved.rows ?? {}, current.rows);
@@ -484,8 +756,12 @@ export function requirementScopesStatus(model, requirementScopes) {
     const document = approvedUnitRows ? fingerprintDiff(approvedUnitRows, currentUnitRows) : null;
     const sharedSame = approved.method === current.method && approved.sha256 === current.sha256;
     const documentSame = !document || (!document.changed.length && !document.added.length && !document.removed.length);
-    const union = key => [...new Set([...shared[key], ...(document?.[key] ?? [])])].sort(compareCodePoints);
-    units.push({ unit: approved.unit, state: sharedSame && documentSame ? 'current' : 'needs-review', changed: union('changed'), added: union('added'), removed: union('removed'), shared, document });
+    // 製品全体の行は、変わった・消えた時だけ要確認（足しただけの行は止めず、product.added に出すだけ。added の和にも入れない）。
+    const productSame = !product || (!product.changed.length && !product.removed.length);
+    const stopping = key => (key === 'added' ? [] : product?.[key] ?? []);
+    const union = key => [...new Set([...shared[key], ...(document?.[key] ?? []), ...stopping(key)])].sort(compareCodePoints);
+    units.push({ unit: approved.unit, state: sharedSame && documentSame && productSame ? 'current' : 'needs-review', changed: union('changed'), added: union('added'), removed: union('removed'), shared, document, product });
+    if (product) { product.changed.forEach(key => { changed.add(key); productChanged.add(key); }); product.added.forEach(key => productAdded.add(key)); product.removed.forEach(key => { removed.add(key); productRemoved.add(key); }); }
     for (const diff of [shared, document].filter(Boolean)) {
       diff.changed.forEach(key => changed.add(key)); diff.added.forEach(key => added.add(key)); diff.removed.forEach(key => removed.add(key));
     }
@@ -499,10 +775,18 @@ export function requirementScopesStatus(model, requirementScopes) {
   const unrecorded = [...unrecordedIds].sort(compareIds);
   return {
     state, changed: sorted(changed), added: sorted(added), removed: sorted(removed), needsReview, unrecorded,
-    unitDocument: { changed: sorted(documentChanged), added: sorted(documentAdded), removed: sorted(documentRemoved) }, units,
+    unitDocument: { changed: sorted(documentChanged), added: sorted(documentAdded), removed: sorted(documentRemoved) },
+    product: { changed: sorted(productChanged), added: sorted(productAdded), removed: sorted(productRemoved) }, units,
     ...(units.find(unit => unit.error) ? { error: units.find(unit => unit.error).error } : {}),
   };
 }
+
+/** 案内文で使う、製品全体の行の呼び名（どの文書の何の事かを普段の言葉で言う）。 */
+export const PRODUCT_ROWS_LABEL = '製品全体の決まり（非機能の値、範囲の作る・作らない、目標と測り方、利用者、背景と目的、要求に結ばない全体の業務の決まり）';
+// 重い観点の非機能の行が足された時に、案内文に添える言葉（足しただけでも止める理由を言う）。
+export const HEAVY_ADDED_NOTE = `承認の後に足された、重い観点（${HEAVY_NON_FUNCTIONAL_ASPECTS.join('、')}）の非機能の行（承認した値を打ち消しうるので、足しただけでも確かめる）`;
+// 承認の後に、製品全体の行が足されただけの時の知らせ（失敗ではない）の code。
+export const PRODUCT_ROWS_ADDED_CODE = 'approval-product-rows-added';
 
 /**
  * 要確認のまとまり 1 つ（requirementScopesStatus の units の要素）の次の手の文（純粋な関数）。
@@ -512,9 +796,28 @@ export function requirementScopesStatus(model, requirementScopes) {
 export function scopeNextStep(session, unit) {
   const document = unit?.document;
   const documentChanged = Boolean(unit?.error) || Boolean(document && (document.changed.length || document.added.length || document.removed.length));
+  const product = unit?.product, shared = unit?.shared;
+  const productChanged = Boolean(product && (product.changed.length || product.removed.length));
+  const sharedChanged = Boolean(shared && (shared.changed.length || shared.added.length || shared.removed.length));
+  // 承認の時に人が頁で見ていない行（製品全体の決まり）の差は、共有の正本の行の差と言い分ける。
+  // 重い観点の非機能の行が足された時は、足されたと言う（変わった・消えたとだけ言わない）。
+  const heavy = new Set(Object.keys(product?.heavy ?? {}));
+  const onlyHeavy = productChanged && !product.removed.length && product.changed.every(key => heavy.has(key));
+  const productWhat = onlyHeavy ? `${PRODUCT_ROWS_LABEL}に、承認の後に重い観点の非機能の行が足された` : `${PRODUCT_ROWS_LABEL}が、承認の後に変わったか消えたか、重い観点の非機能の行が足された`;
+  const what = !productChanged ? '共有の正本の行だけが変わったので'
+    : heavy.size ? (sharedChanged ? `${productWhat}うえ、共有の正本の行も変わったので` : `${productWhat}ので`)
+      : sharedChanged ? `${PRODUCT_ROWS_LABEL}と、共有の正本の行が変わったので` : `${PRODUCT_ROWS_LABEL}が、承認の後に変わったか消えたので`;
   return documentChanged
     ? 'まとまりの文書の行が変わったので、変わった行を人に見せて作るものの決定を取り直す（node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で）'
-    : `共有の正本の行だけが変わったので、差の行を人に見せて承認した範囲を確かめる（node tools/harness.mjs approval page --session ${session} --gate ${REQUIREMENT_SCOPE_GATE} --write で頁を作って人に見せ、人の承認の言葉で approval create --session ${session} --gate ${REQUIREMENT_SCOPE_GATE} --via chat）`;
+    : `${what}、差の行を人に見せて承認した範囲を確かめる（node tools/harness.mjs approval page --session ${session} --gate ${REQUIREMENT_SCOPE_GATE} --write で頁を作って人に見せ、人の承認の言葉で approval create --session ${session} --gate ${REQUIREMENT_SCOPE_GATE} --via chat）`;
+}
+
+// 要確認の詳細に足す、製品全体の行の差（無ければ空）。
+function productDetail(unit) {
+  const ids = [...(unit.product?.changed ?? []), ...(unit.product?.removed ?? [])];
+  const heavy = Object.keys(unit.product?.heavy ?? {});
+  return (ids.length ? `そのうち${PRODUCT_ROWS_LABEL}の行: ${ids.join('、')}。` : '')
+    + (heavy.length ? `${HEAVY_ADDED_NOTE}: ${heavy.join('、')}。` : '');
 }
 
 // 作業記録のフォルダー名（点で始まる物と、パスの区切りを含む物は読まない。名前は日本語を含みうる）。
@@ -531,16 +834,35 @@ const SESSION_NAME = /^[^./\\][^/\\]*$/;
  *   document はまとまりの文書の正本の組のフォルダーからの相対パス。並びは作業記録の名前、まとまりの順。
  */
 export async function approvalScopeErrors(root) {
+  return (await approvalScopeFindings(root)).errors;
+}
+
+/**
+ * 案件の承認の要確認（errors。approvalScopeErrors と同じ）と、承認の後に製品全体の行が足されただけの知らせ（notices。失敗ではない）。
+ * 知らせは、要確認でないまとまりにも出す（足した行は承認の時に人が見ていないので、点検のたびに言う）。
+ * @returns {Promise<{ errors: object[], notices: { code: string, document: string|null, line: null, id: null, detail: string, session: string, unit: string, added: string[] }[] }>}
+ */
+export async function approvalScopeFindings(root) {
   const approvals = pathInside(root, 'work/approvals');
   let sessions;
   try { sessions = (await readdir(approvals, { withFileTypes: true })).filter(entry => entry.isDirectory() && SESSION_NAME.test(entry.name)).map(entry => entry.name).sort(compareCodePoints); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  catch (error) { if (error.code === 'ENOENT') return { errors: [], notices: [] }; throw error; }
   let model = null;
   try { ({ model } = await readSet(root)); } catch { model = null; }
-  const errors = [];
+  const errors = [], notices = [];
   const list = values => (values.length ? values.join('、') : '無し');
   for (const session of sessions) {
     const status = await approvalScopeStatus(root, session);
+    for (const unit of status.units ?? []) {
+      const added = unit.product?.added ?? [];
+      if (!added.length) continue;
+      notices.push({
+        code: PRODUCT_ROWS_ADDED_CODE, document: setRelative(unit.unit), line: null, id: null, session, unit: unit.unit, added,
+        detail: `作業記録 ${session} で承認したまとまり ${unit.unit} の承認の後に、${PRODUCT_ROWS_LABEL}に行が足された: ${added.join('、')}。`
+          + '足しただけなので承認は止めない（承認した行が変わった・消えた時は要確認になる）。足した行は、この承認の時に人が見ていない。'
+          + '足した行が承認した行を打ち消していないか（例: 範囲に「上の行は取りやめる」と足す、背景と目的に「ただし…取りやめ」と足す）は、人が読んで確かめる',
+      });
+    }
     if (status.state !== 'needs-review') continue;
     const units = status.units.filter(unit => unit.state !== 'current');
     if (!units.length) {
@@ -557,9 +879,9 @@ export async function approvalScopeErrors(root) {
         detail: unit.error
           ? `作業記録 ${session} で承認したまとまり ${unit.unit} が読めない（${unit.error}）。要確認。${scopeNextStep(session, unit)}まで、設計・審判へ進まない`
           : `作業記録 ${session} で承認したまとまり ${unit.unit} が、承認の後に変わった（要確認）。変わった ID: ${list(unit.changed ?? [])}。足した ID: ${list(unit.added ?? [])}。消した ID: ${list(unit.removed ?? [])}。`
-            + `下流の要確認: ${list(review.needsReview)}。変更の記録に触れた ID が書かれていない: ${list(review.unrecorded)}。${scopeNextStep(session, unit)}まで、設計・審判へ進まない`,
+            + `${productDetail(unit)}下流の要確認: ${list(review.needsReview)}。変更の記録に触れた ID が書かれていない: ${list(review.unrecorded)}。${scopeNextStep(session, unit)}まで、設計・審判へ進まない`,
       });
     }
   }
-  return errors;
+  return { errors, notices };
 }

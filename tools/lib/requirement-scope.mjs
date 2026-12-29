@@ -1,5 +1,6 @@
-// 承認した範囲の確かめ（関門 requirement-scope）。形 3 の作るものの決定（product-intent）の受領証が、共有の正本の行の差だけで
-// 要確認になったまとまりを、人が差の行だけを見て確かめ直す。作業記録が完了していても受ける。
+// 承認した範囲の確かめ（関門 requirement-scope）。形 3 の作るものの決定（product-intent）の受領証が、共有の正本の行の差か、
+// 製品全体の決まりの行（受領証の productRows が固定した行）の差だけで要確認になったまとまりを、人が差の行だけを見て確かめ直す。
+// 作業記録が完了していても受ける。
 // - requirementScopePlan: 頁と承認が同じ物を見る計画（受ける条件・差の行の項目・頁の版）。断る時は理由と次の手の文で投げる。
 // - createRequirementScopeApproval: 会話の道（--via chat）だけの承認。product-intent.json と作業記録のファイルは書き換えず、
 //   work/approvals/<作業記録>/requirement-scope-<時刻>.json に確かめの受領証を書く。錠は作業記録ごとの専用の錠。
@@ -12,8 +13,8 @@ import {
 } from "./approval.mjs";
 import { verifyHumanQuote } from "./human-route.mjs";
 import {
-  comparedReceipt, cumulativeConfirmedKeys, latestScopeConfirmation, NEXT_STEPS, readScopeConfirmations, REQUIREMENT_SET_DIRECTORY, requirementApprovalScope, requirementApprovalStatus,
-  requirementScopeRows, requirementScopesStatus, SCOPE_CONFIRMATION_FILE, sessionStatusOf,
+  comparedReceipt, cumulativeConfirmedKeys, isProductProseKey, latestScopeConfirmation, NEXT_STEPS, readScopeConfirmations, REQUIREMENT_SET_DIRECTORY, requirementApprovalStatus, requirementConfirmationScope,
+  requirementProductRows, requirementScopeRows, requirementScopesStatus, SCOPE_CONFIRMATION_FILE, sessionStatusOf,
 } from "./requirements-approval.mjs";
 import { compareCodePoints, downstreamOf, parseRequirementSet, readRequirementSources } from "./requirements-model.mjs";
 import { assertNoSecrets, atomicWrite, cleanInline, compactTimestamp, exists, pathInside, redact, SESSION_ID, timestamp, withFileLock, writeJson } from "./shared.mjs";
@@ -105,6 +106,7 @@ export async function requirementScopePlan(root, session) {
   }
   // 差の行（共有の正本の行だけ。鍵ごとに 1 つ。まとまりをまたいで同じ鍵は 1 つにまとめる）。
   const byKey = new Map();
+  const heavyAdded = new Map();
   for (const unit of status.units) {
     if (unit.state === "current") continue;
     for (const change of ["added", "changed", "removed"]) {
@@ -114,11 +116,29 @@ export async function requirementScopePlan(root, session) {
         byKey.set(key, entry);
       }
     }
+    // 製品全体の決まりの行: 承認の時に固定した行が変わった・消えた物と、変わった行に数える追加（同じ名前の行・重い観点の非機能の行）。
+    // 行が変わった・消えた表に承認の後に足された行（shown）も、今の中身つきで出す（消して別の名前で足す書き換えを人が見られるようにし、
+    // 確かめの受領証でその行を固定する）。ほかの表に足されただけの行は止めないので、頁に出さない。
+    for (const [change, keys] of [["changed", unit.product?.changed ?? []], ["removed", unit.product?.removed ?? []], ["added", unit.product?.shown ?? []]]) {
+      for (const key of keys) {
+        const entry = byKey.get(key) ?? { id: scopeItemId(key), key, change, units: [], product: true };
+        if (!entry.units.includes(unit.unit)) entry.units.push(unit.unit);
+        byKey.set(key, entry);
+      }
+    }
+    for (const [key, same] of Object.entries(unit.product?.heavy ?? {})) heavyAdded.set(key, [...new Set([...(heavyAdded.get(key) ?? []), ...same])]);
   }
-  const diff = [...byKey.values()].sort((a, b) => compareCodePoints(a.key, b.key));
+  const productKeys = new Set([...byKey.values()].filter((entry) => entry.product).map((entry) => entry.key));
+  // 製品全体の決まりの行の、頁での変わり方の言い方（足された行は、どの表に足されたかが分かる言い方にする）。
+  const tableOf = (key) => currentRows.get(key)?.h2 ?? "同じ表";
+  const changeLabel = (entry) => (!productKeys.has(entry.key) ? CHANGE_LABEL[entry.change]
+    : heavyAdded.has(entry.key) ? "承認の後に足された重い観点の行"
+      : entry.change === "added" ? `「${tableOf(entry.key)}」の表に承認の後に足された行` : CHANGE_LABEL[entry.change]);
+  const diff = [...byKey.values()].map(({ product, ...entry }) => entry).sort((a, b) => compareCodePoints(a.key, b.key));
   if (!diff.length) throw refuse("承認した範囲の指紋が違いますが、差の行を出せません", INTAKE_APPROVE);
   if (diff.length > SCOPE_ITEM_LIMIT) throw refuse(`差の行が ${diff.length} 件あり、上限 ${SCOPE_ITEM_LIMIT} 件を超えます`, INTAKE_APPROVE);
-  const scopes = baseline.map((scope) => requirementApprovalScope(model, scope.unit));
+  // 固定する範囲は、確かめの元から見た形（元と変わっていないと見た行は、元の指紋のまま。差の行だけが新しい指紋になる）。
+  const scopes = baseline.map((scope) => requirementConfirmationScope(model, scope));
   // 断る条件の入力（変更の記録の全文と、未決の文書の全文）の指紋。頁を見せた後に変わると版が変わる。
   const changeSources = sources.filter((source) => source.path.startsWith("変更/")).sort((a, b) => compareCodePoints(a.path, b.path));
   const issueDocuments = new Set(model.documents.filter((document) => document.part === "未決").map((document) => document.path));
@@ -130,6 +150,14 @@ export async function requirementScopePlan(root, session) {
   // 項目（差の行ごと）。事実は道具が埋める。
   const currentRows = new Map();
   for (const scope of baseline) for (const [key, row] of Object.entries(requirementScopeRows(model, scope.unit))) if (!currentRows.has(key)) currentRows.set(key, row);
+  // 製品全体の決まりの行の今の中身（固定した鍵は、今の結び方に関わらず番号で引く）と、背景と目的の今の文。
+  let productProse = [];
+  for (const scope of baseline) {
+    if (!productKeys.size) break;
+    const product = requirementProductRows(model, scope.unit, [...productKeys]);
+    productProse = product.prose;
+    for (const [key, row] of Object.entries(product.rows)) if (productKeys.has(key) && !currentRows.has(key)) currentRows.set(key, row);
+  }
   const items = diff.map((entry) => {
     const id = /^[A-Z]+-\d+$/.test(entry.key) ? entry.key : null;
     const downstream = id ? downstreamOf(model, [id]) : [];
@@ -137,15 +165,20 @@ export async function requirementScopePlan(root, session) {
     const facts = [
       `行の鍵: ${short(entry.key)}`,
       `まとまり: ${entry.units.join("、")}`,
-      `変わり方: ${CHANGE_LABEL[entry.change]}`,
+      `変わり方: ${changeLabel(entry)}`,
+      ...(!productKeys.has(entry.key) ? []
+        : heavyAdded.has(entry.key) ? [`どの行か: 製品全体の決まりの非機能の表に、承認の後に足された重い観点の行（承認の時には無かった）。同じ観点の承認済みの行: ${heavyAdded.get(entry.key).length ? heavyAdded.get(entry.key).join("、") : "ありません（消したか、承認の時から無い）"}。承認済みの値を打ち消していないかを見る。確かめると、この行を今の中身で固定する`]
+          : entry.change === "added" ? [`どの行か: 製品全体の決まりの「${tableOf(entry.key)}」の表に、承認の後に足された行（承認の時には無かった）。同じ表の行が変わったか消えたので、代わりに入った行でないかを見る。確かめると、この行を今の中身で固定する`]
+            : ["どの行か: 製品全体の決まり（承認の時に固定した行。承認の頁には出ていない）。前の中身は受領証に残らないので、git の差分で見る"]),
       `今の行: ${rowText(currentRows.get(entry.key))}`,
+      ...(productKeys.has(entry.key) && isProductProseKey(entry.key) && !currentRows.has(entry.key) ? [`今の「背景と目的」の文: ${productProse.length ? short(productProse.join(" ／ ")) : "ありません"}`] : []),
       `下流の要確認: ${downstream.length ? downstream.join("、") : "無し"}`,
       ...(records.length ? records.map((source) => {
         const change = model.changes.find((candidate) => candidate.path === source.path);
         return `変更の記録 ${source.path}: 題 ${short(change?.title ?? "無し")}。何を変えるか: ${short(sectionText(source.text, "何を変えるか") ?? "節がありません")}。承認の表: ${short(approvalState(source.text))}`;
       }) : ["変更の記録: この行に触れた記録はありません"]),
     ];
-    return { id: entry.id, kind: "check", label: `共有の正本の行 ${short(entry.key)}（${CHANGE_LABEL[entry.change]}）を確かめた`, facts };
+    return { id: entry.id, kind: "check", label: `${productKeys.has(entry.key) ? "製品全体の決まりの行" : "共有の正本の行"} ${short(entry.key)}（${changeLabel(entry)}）を確かめた`, facts };
   });
   const shown = { [receiptPath]: basedOn, ...(base ? { [base.path]: base.sha256 } : {}) };
   // 確かめた鍵の累積（前の確かめの累積と今回の差の鍵の和）と、前の確かめ（鎖）。照合は requirements-approval.mjs の validScopeConfirmation。

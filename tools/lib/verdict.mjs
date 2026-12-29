@@ -269,13 +269,26 @@ export async function requirementScopeReview(root, session) {
   const unitDocument = status.unitDocument ?? { changed: [], added: [], removed: [] };
   const documentIds = [...new Set([...unitDocument.changed, ...unitDocument.added, ...unitDocument.removed])];
   const fromDocument = documentIds.length ? `（そのうちまとまりの文書の行: ${documentIds.join("、")}）` : "";
+  // 製品全体の決まりの行（承認の時に人が頁で見ていない行）の差は、共有の正本の行の差と言い分ける。
+  const product = status.product ?? { changed: [], removed: [] };
+  const productIds = [...new Set([...product.changed, ...product.removed])];
+  const productLabel = "製品全体の決まり（非機能の値、範囲の作る・作らない、目標と測り方、利用者、背景と目的、要求に結ばない全体の業務の決まり）";
+  // 重い観点の非機能の行は、足しただけでも変わった行に数える（承認した値を打ち消しうる）。足された行だと言い分ける。
+  const heavyIds = [...new Set((status.units ?? []).flatMap((unit) => Object.keys(unit.product?.heavy ?? {})))];
+  const fromHeavy = heavyIds.length ? `。そのうち ${heavyIds.join("、")} は、承認の後に足された重い観点（権限・費用など）の非機能の行で、足しただけでも確かめます` : "";
+  const fromProduct = productIds.length ? `（そのうち${productLabel}の行: ${productIds.join("、")}${fromHeavy}）` : "";
+  const onlyProduct = productIds.length === ids.length;
+  const productWhat = productIds.every((id) => heavyIds.includes(id)) ? `${productLabel}に、承認の後に重い観点の非機能の行が足された` : `${productLabel}が、承認の後に変わったか消えたか、重い観点の非機能の行が足された`;
+  const what = !productIds.length ? "共有の正本の行だけが変わったので"
+    : heavyIds.length ? (onlyProduct ? `${productWhat}ので` : `${productWhat}うえ、共有の正本の行も変わったので`)
+      : onlyProduct ? `${productLabel}が、承認の後に変わったか消えたので` : `${productLabel}と、共有の正本の行が変わったので`;
   const downstream = needsReview.length ? ` 下流の要確認: ${needsReview.join("、")}。` : "";
   const missingRecord = unrecorded.length ? ` 変更の記録に触れた ID が書かれていません: ${unrecorded.join("、")}（docs/product/requirements/変更/ の記録の「触れる ID」の表に書いてください）。` : "";
   // まとまりの文書の行の差か読めない時は作るものの決定の取り直し、共有の正本の行だけの差なら承認した範囲の確かめを案内する。
   const next = documentIds.length || status.error || !ids.length
     ? "変わった行を人に見せ、要件の承認を取り直してください（node tools/harness.mjs intake approve --id <依頼の ID> を人の承認の言葉で）。"
-    : `共有の正本の行だけが変わったので、差の行を人に見せて承認した範囲を確かめてください（node tools/harness.mjs approval page --session ${session} --gate requirement-scope --write で頁を作って人に見せ、人の承認の言葉で approval create --session ${session} --gate requirement-scope --via chat）。`;
-  const message = `承認した要件の範囲が変わっています: ${ids.length ? ids.join("、") : (status.error ?? "取り出しの指紋が違う")}${fromDocument}。${downstream}${missingRecord}${next}`;
+    : `${what}、差の行を人に見せて承認した範囲を確かめてください（node tools/harness.mjs approval page --session ${session} --gate requirement-scope --write で頁を作って人に見せ、人の承認の言葉で approval create --session ${session} --gate requirement-scope --via chat）。`;
+  const message = `承認した要件の範囲が変わっています: ${ids.length ? ids.join("、") : (status.error ?? "取り出しの指紋が違う")}${fromDocument}${fromProduct}。${downstream}${missingRecord}${next}`;
   return { state: status.state, changed: status.changed, added: status.added, removed: status.removed, needsReview, unrecorded, unitDocument, message };
 }
 

@@ -179,7 +179,7 @@ test('回答の画面には、答える人の主に読むまとまりに関わ�
 
 test('正本のセルに </script> を入れても、回答の画面の JSON の外へ出ない', () => {
   const injected = '</script><script>alert(1)</script>';
-  const sources = replaced(SOURCES, '00-製品.md', '月次の売上の CSV を受け取り、会社の売上を集計する人。', `月次の売上の CSV を受け取り、${injected}会社の売上を集計する人。`);
+  const sources = replaced(SOURCES, '00-目的と範囲.md', '月次の売上の CSV を受け取り、会社の売上を集計する人。', `月次の売上の CSV を受け取り、${injected}会社の売上を集計する人。`);
   const page = renderRequirementViews(sources, { tier: 3 }).get('回答-経理.html');
   assert.equal((page.match(/<\/script>/g) ?? []).length, 2, 'script の終わりは雛形の 2 つだけ');
   assert.equal((page.match(/<script/g) ?? []).length, 2, 'script の始まりは雛形の 2 つだけ');
@@ -189,7 +189,7 @@ test('正本のセルに </script> を入れても、回答の画面の JSON の
 
 test('正本の文字に雛形の差し込みの印（@@DATA@@ など）があっても、回答の画面の JSON が壊れず、印は文字として残る', () => {
   const marks = '@@DATA@@@@FIGS@@@@TITLE@@';
-  let sources = replaced(SOURCES, '00-製品.md', '月次の売上の CSV を受け取り、会社の売上を集計する人。', `月次の売上の CSV を受け取り、${marks}会社の売上を集計する人。`);
+  let sources = replaced(SOURCES, '00-目的と範囲.md', '月次の売上の CSV を受け取り、会社の売上を集計する人。', `月次の売上の CSV を受け取り、${marks}会社の売上を集計する人。`);
   sources = replaced(sources, '30-未決.md', '| 売上をいつの月に入れるか（受付日か発送日か） | ISS-04 |', `| 売上をいつの月に入れるか（受付日か発送日か）${marks} | ISS-04 |`);
   const page = renderRequirementViews(sources, { tier: 3 }).get('回答-経理.html');
   assert.equal((page.match(/<script/g) ?? []).length, 2, 'script の始まりは雛形の 2 つだけ');

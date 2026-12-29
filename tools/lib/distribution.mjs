@@ -29,7 +29,7 @@ export const OWNED_FILES = new Set([
   "tests/project-board-state.test.mjs", "tests/project-board-gates.test.mjs", "tests/project-board-activity.test.mjs", "tests/project-board-server.test.mjs",
   // 関門の承認の経路と判断の頁。helpers/approval-route.mjs は approval・acceptance などの配る試験も読む。
   "tests/answer-input.test.mjs", "tests/answer-file-gate.test.mjs",
-  "tests/approval-route.test.mjs", "tests/helpers/approval-route.mjs", "tests/decision-page.test.mjs", "tests/decision-page-board.test.mjs",
+  "tests/approval-route.test.mjs", "tests/approval-product-intent.test.mjs", "tests/helpers/approval-route.mjs", "tests/decision-page.test.mjs", "tests/decision-page-board.test.mjs",
   "tests/purpose-ui-probe.test.mjs", "tests/task-evidence.test.mjs", "tests/edit-records.test.mjs", "tests/language-guard.test.mjs", "tests/route-focus.test.mjs",
   "tests/session-size.test.mjs", "tests/project-phase.test.mjs", "tests/project-phase-inject.test.mjs", "tests/project-phase-gate.test.mjs",
   "tests/platform-nested-bundle.test.mjs",
@@ -46,7 +46,7 @@ export const OWNED_FILES = new Set([
   "tests/command-policy.test.mjs", "tests/shell-parse.test.mjs", "tests/waiting-lock.test.mjs", "tests/shared-atomic-write.test.mjs", "tests/temporary-root.test.mjs",
   "tests/python-requirement.test.mjs", "tests/helpers/python.mjs", "tests/update-verification.test.mjs", "tests/git-state.test.mjs",
   "tests/test-output.test.mjs", "tests/test-spec.test.mjs", "tests/document-shape.test.mjs", "tests/document-reformat.test.mjs",
-  "tests/verdict.test.mjs", "tests/benchmark.test.mjs", "tests/product-document-names.test.mjs",
+  "tests/verdict.test.mjs", "tests/benchmark.test.mjs", "tests/product-document-names.test.mjs", "tests/requirements-product-document.test.mjs",
   "tests/provider-launch.test.mjs", "tests/model-routing.test.mjs", "tests/drive.test.mjs", "tests/drive-parallel.test.mjs", "tests/touches.test.mjs", "tests/agent-assets.test.mjs",
   "tests/fixtures/benchmark/Q-01.expected.csv", "tests/fixtures/benchmark/Q-01.actual.csv",
   "tests/fixtures/benchmark/Q-02.expected.csv", "tests/fixtures/benchmark/Q-02.actual.csv",
@@ -57,9 +57,9 @@ export const OWNED_FILES = new Set([
   "tests/requirements-figures.test.mjs", "tests/requirements-checks.test.mjs", "tests/requirements-views.test.mjs",
   "tests/requirements-answer-page.test.mjs", "tests/requirements-answer-board.test.mjs", "tests/requirements-import.test.mjs", "tests/helpers/fake-dom.mjs",
   "tests/requirements-approval.test.mjs", "tests/requirements-convergence.test.mjs", "tests/helpers/mark-prints.mjs",
-  "tests/requirements-documents.test.mjs", "tests/intake-screen-issues.test.mjs", "tests/intake-brief.test.mjs", "tests/intake-brief-guard.test.mjs", "tests/intake-brief-sheet.test.mjs", "tests/intake-wait.test.mjs", "tests/fixtures/intake-wait/回答用紙の版-直す前.json", "tests/helpers/intake-brief-sample.mjs", "tests/requirement-acceptance-readers.test.mjs", "tests/design-documents.test.mjs",
+  "tests/requirements-documents.test.mjs", "tests/intake-screen-issues.test.mjs", "tests/intake-brief.test.mjs", "tests/intake-brief-guard.test.mjs", "tests/intake-brief-sheet.test.mjs", "tests/intake-wait.test.mjs", "tests/requirements-fill.test.mjs", "tests/requirements-renumber.test.mjs", "tests/requirements-renumber-shared.test.mjs", "tests/requirements-renumber-records.test.mjs", "tests/requirements-renumber-move.test.mjs", "tests/helpers/renumber-repo.mjs", "tests/requirements-duplicates.test.mjs", "tests/fixtures/requirements-fill/sales-correction.json", "tests/fixtures/intake-wait/回答用紙の版-直す前.json", "tests/helpers/intake-brief-sample.mjs", "tests/requirement-acceptance-readers.test.mjs", "tests/design-documents.test.mjs",
   "tests/requirements-prototype.test.mjs", "tests/helpers/prototype-urls.mjs", "tests/design-sets.test.mjs", "tests/design-flow.test.mjs",
-  "tests/fixtures/requirements-v3/00-製品.md", "tests/fixtures/requirements-v3/01-回答の記録.md", "tests/fixtures/requirements-v3/02-全体に関わること.md",
+  "tests/fixtures/requirements-v3/00-目的と範囲.md", "tests/fixtures/requirements-v3/01-回答の記録.md", "tests/fixtures/requirements-v3/02-全体に関わること.md",
   "tests/fixtures/requirements-v3/10-商品の管理.md", "tests/fixtures/requirements-v3/10-安全と運用.md", "tests/fixtures/requirements-v3/10-月次の売上一覧.md",
   "tests/fixtures/requirements-v3/10-注文の受付.md", "tests/fixtures/requirements-v3/10-発送の登録.md", "tests/fixtures/requirements-v3/20-業務フロー.md",
   "tests/fixtures/requirements-v3/21-機能と画面.md", "tests/fixtures/requirements-v3/22-データ.md", "tests/fixtures/requirements-v3/23-用語.md",
@@ -96,6 +96,8 @@ export const OWNED_FILES = new Set([
   // 0.16.1 まで配布し、開発元だけの試験（tests/requirements-acceptance.source.test.mjs）へ移した試験。上と同じく一覧からは外さない。
   // 開発元だけの試験は名前を *.source.test.mjs にし、この一覧に入れない（開発の文書 docs/development/ を読むため）。
   "tests/requirements-acceptance.test.mjs",
+  // 0.26.0 まで配布し、0.27.0 で 00-目的と範囲.md に名前を変えた材料。外すと、前の版の案件の導入の記録を読めず、更新の計画が止まる。
+  "tests/fixtures/requirements-v3/00-製品.md",
   "docs/USAGE.md",
 ]);
 const OWNED_DIRECTORIES = ["tools", "scripts", "harness", "docs/harness", "docs/site", "vendor/databricks-skills", ".claude/skills", ".claude/agents", ".claude/rules", ".github/skills", ".github/instructions", ".github/agents", ".github/hooks"];

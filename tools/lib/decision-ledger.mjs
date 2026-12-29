@@ -10,7 +10,7 @@ import { readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { atomicWrite, exists, pathInside, redact, sha256, withFileLock, withWaitingLock } from './shared.mjs';
-import { ACCEPTED_QUOTE_KINDS, AUTONOMOUS_ENV_KEYS, CONVERSATION_DIRECTORY, conversationPointerFile, humanQuoteKind, verifyHumanQuote } from './human-route.mjs';
+import { ACCEPTED_QUOTE_KINDS, AUTONOMOUS_ENV_KEYS, CONVERSATION_DIRECTORY, conversationPointerFile, humanQuoteKind, normalizeText, unquotedSentences, verifyHumanQuote } from './human-route.mjs';
 import { detectMarkers, freshTranscript, readTurnEntries, turnHumans } from './decision-markers.mjs';
 
 export const LEDGER_DIRECTORY = 'work/decisions';
@@ -24,6 +24,11 @@ const SEEN_DIRECTORY = `${DECISION_RUNTIME}/seen`;
 // 会話ごとに、最後に止めた時の最新の人の発言の識別子（2 回目の Stop の欄が無い provider でも、同じ候補で止め続けない）。本文は残さない。
 const BLOCKED_DIRECTORY = `${DECISION_RUNTIME}/blocked`;
 const COMPACT_DIRECTORY = `${DECISION_RUNTIME}/compact`;
+// 人の発言が、別の正式な記録（骨子の台帳・関門の合意の記録）に丸ごと入った印。会話の記録ごとに 1 ファイル（名前は記録のパスの sha256）。
+// 持つのは発言の識別子・時刻・本文の sha256・記録の種類・時刻だけで、本文は残さない。
+export const RECORDED_DIRECTORY = `${DECISION_RUNTIME}/recorded`;
+const RECORDED_ENTRY_LIMIT = 200;
+export const RECORDED_NOTE = 'この答えは記録済み。判断の台帳（decision add）には要りません。';
 // 書き込みの記録に持つ会話の数の上限（古い物から捨てる）。
 const ACTIVITY_CONVERSATION_LIMIT = 200;
 // 開始時に前の会話を見直す時の、中身を読む会話の数（新しい順。見た所から大きさの変わっていない会話は数えない）と持ち時間の上限。
@@ -306,7 +311,12 @@ export async function addDecision(root, options = {}, context = {}) {
   if (chars(summary) > SUMMARY_LIMIT) refuse(`--summary は ${SUMMARY_LIMIT} 字以内です（今 ${chars(summary)} 字）。`);
   if (typeof options.quote !== 'string' || !oneLine(options.quote)) refuse('--quote（人の言葉の原文）が要ります。人が会話で言った言葉をそのまま引いてください。');
   const quote = oneLine(options.quote);
-  if (chars(quote) > QUOTE_LIMIT) refuse(`--quote は ${QUOTE_LIMIT} 字以内です（今 ${chars(quote)} 字）。人の発言の中の 1 行か文 1 つ全体を引いてください。`);
+  if (chars(quote) > QUOTE_LIMIT) {
+    const given = list(options.candidate);
+    refuse(`--quote は ${QUOTE_LIMIT} 字以内です（今 ${chars(quote)} 字）。人の発言の中の 1 行か文 1 つ全体を引いてください。`
+      + `この文は長すぎて引用できません（文の一部だけを引く事もできません）。発言の中の別の文（${QUOTE_LIMIT} 字以内の 1 行か文 1 つ全体）を選ぶか、`
+      + (given.length ? `decision skip --candidate ${given.join(',')} --reason "…" で片付けてください。` : '残さない時は decision skip --reason "…" で理由を残してください。'));
+  }
   assertClean('要約', summary);
   assertClean('人の言葉', quote);
   const replaces = options.replaces === undefined ? null : String(options.replaces);
@@ -356,6 +366,8 @@ async function verifyCandidateQuote(items, quote, env) {
   const problems = [];
   const failed = [];
   let quoteProblem = false;
+  let tooLong = false;
+  let shorter = false;
   let matched = null;
   const cache = new Map();
   for (const item of items) {
@@ -383,6 +395,10 @@ async function verifyCandidateQuote(items, quote, env) {
     }
     failed.push(item.id);
     quoteProblem = true;
+    if (kind === 'partial') {
+      const state = longSentenceState(quote, entry.text);
+      if (state.tooLong) { tooLong = true; shorter ||= state.shorter; }
+    }
     problems.push(kind === 'partial'
       ? `原文が候補 ${item.id} の人の発言の一部だけです（言い換え・要約・文の一部・文の途中から始まる引用・文の途中で終わる引用・間の文を飛ばした引用・行をまたぐ引用は通りません）`
       : `原文が候補 ${item.id} の人の発言に見つかりません（AI の文・道具の結果・差し込みの文・要約は人の発言に数えません）`);
@@ -393,13 +409,28 @@ async function verifyCandidateQuote(items, quote, env) {
   return {
     ok: false,
     reason: `${several ? `渡した候補 ${items.length} 件のうち ${failed.length} 件を照らせません（照らせなかった候補: ${ids}）。--candidate に渡した候補は、どれも引用がその候補の発言に合う必要があります。` : ''}${problems.join('。')}。`,
-    next: several
+    next: several && tooLong
+      ? `${longQuoteNext(ids, shorter)}ほかの候補は、照らせなかった候補を --candidate から外して記録してください。`
+      : several
       ? `照らせなかった候補（${ids}）は --candidate から外し、その候補は別の引用で decision add --candidate <番号> するか、decision skip --candidate ${ids} --reason "…" で片付けてください。`
       : !quoteProblem
         ? `人の言葉を照らせないので台帳には残せません。要らなければ decision skip --candidate ${ids} --reason "…" で片付けてください（人が今の会話で言い直した時は、--candidate を付けずに decision add で残してから skip で片付ける）。`
+        : tooLong ? longQuoteNext(ids, shorter)
         : 'decision pending でその発言を見て、発言の全文か、その中の 1 行（箇条の 1 項目）全体か、文 1 つ全体か、同じ行の中の続いた文のまとまり（最初の文の頭から、最後の文の終わりまで）をそのまま引いてください。',
   };
 }
+
+// 文の一部だけの引用が断られた時に、引こうとした文（か行）そのものが引用の字数の上限を越えているか。
+// 越えている時は、その文をどう引いても残せない（全体は長すぎ、一部は照合が通らない）ので、別の文か skip へ案内する。
+// 戻り値: { tooLong: 引用を含む文がどれも上限を越える, shorter: 発言の中に上限の内の文がほかにある }。
+function longSentenceState(quote, text) {
+  const wanted = normalizeText(quote).replace(/[。！？!?]+$/u, '');
+  const all = unquotedSentences(text, []).uncovered;
+  const holding = wanted ? all.filter((sentence) => sentence.includes(wanted)) : [];
+  return { tooLong: holding.length > 0 && holding.every((sentence) => chars(sentence) > QUOTE_LIMIT), shorter: all.some((sentence) => chars(sentence) <= QUOTE_LIMIT) };
+}
+const longQuoteNext = (ids, shorter) => `この発言は長すぎて引用できません（引こうとした文が ${QUOTE_LIMIT} 字を超えていて、全体は引用の上限を越え、文の一部だけの引用は通りません）。`
+  + `${shorter ? `発言の中の別の文（${QUOTE_LIMIT} 字以内の 1 行か文 1 つ全体）を選ぶか、` : `この発言には ${QUOTE_LIMIT} 字以内で引ける文がありません。`}decision skip --candidate ${ids} --reason "…" で片付けてください。`;
 
 // options: { reason, candidate? }。人の言葉は残さない（理由・時刻・会話の ID・片付けた候補だけ）。
 export async function skipDecision(root, options = {}, context = {}) {
@@ -618,10 +649,12 @@ const sameConversation = (item, ids, transcriptPath) => ids.includes(item.conver
 // 元の会話の Stop（swept: false）が優先: 同じ発言の候補が未整理で残っている時だけ作り直さない（見直しの候補が別の会話で片付けられていても、
 // この会話に台帳への書き込みが無ければ候補を作る）。見直しは、同じ発言の候補が一度でもあれば作り直さない。
 // 戻り値: 新しく残した候補の数。
-function collectCandidates(items, { humans, conversation, ids, transcriptPath, provider, writtenAt, ledger, now, swept = false }) {
+function collectCandidates(items, { humans, conversation, ids, transcriptPath, provider, writtenAt, ledger, now, swept = false, recorded = [] }) {
   let created = 0;
   for (const human of humans) {
     const decided = ids.map((id) => ledger.get(`${id}\n${human.id}`)).find(Boolean) ?? null;
+    // 別の正式な記録（骨子の台帳・関門の合意の記録）に丸ごと入った発言は、候補にしない（既に候補なら片付ける）。
+    const kept = decided ? null : recordedMatch(recorded, human);
     const at = Date.parse(human.at ?? '');
     const written = writtenAt !== null && Number.isFinite(at) && writtenAt > at;
     const existing = items.filter((item) => item.entryId === human.id && sameConversation(item, ids, transcriptPath));
@@ -629,8 +662,9 @@ function collectCandidates(items, { humans, conversation, ids, transcriptPath, p
       if (item.resolved) continue;
       if (decided) Object.assign(item, { resolved: true, resolvedAt: now.toISOString(), resolvedBy: decided });
       else if (written && item.swept === true) Object.assign(item, { resolved: true, resolvedAt: now.toISOString(), resolvedBy: 'ledger-write' });
+      else if (kept && item.markStuck !== true) Object.assign(item, { resolved: true, resolvedAt: now.toISOString(), resolvedBy: `recorded-${kept.by ?? 'record'}` });
     }
-    if (decided || written) continue;
+    if (decided || written || kept) continue;
     if (swept ? existing.length : existing.some((item) => !item.resolved)) continue;
     const kinds = detectMarkers(human.text, human.prevAssistantTail);
     if (!kinds.length) continue;
@@ -713,18 +747,135 @@ export async function sweepPreviousConversations(root, input = {}, options = {})
     if (turn.length) {
       ledger ??= ledgerKeys(await readLedger(root));
       const writtenAt = await lastWriteAt(root, ids);
+      const recorded = await readRecorded(root, sha256(transcriptPath));
       const at = new Date();
       await withFileLock(candidateLock(root), async () => {
         const items = await readCandidates(root);
         const before = JSON.stringify(items);
         created += collectCandidates(items, { humans: turn, conversation: ids[0], ids, transcriptPath,
-          provider: pointer.provider ?? null, writtenAt, ledger, now: at, swept: true });
+          provider: pointer.provider ?? null, writtenAt, ledger, now: at, swept: true, recorded });
         if (JSON.stringify(items) !== before) await writeCandidates(root, items);
       });
     }
     await writeSeen(root, transcriptPath, { ...(seen ?? {}), schemaVersion: 1, sweptBytes: size });
   }
   return created;
+}
+
+// ---- 別の正式な記録に入った人の発言の印 ----
+
+const SHA256 = /^[a-f0-9]{64}$/;
+const recordedFile = (root, transcriptSha256) => pathInside(root, `${RECORDED_DIRECTORY}/${transcriptSha256}.json`);
+const validRecorded = (entry) => entry && typeof entry === 'object' && typeof entry.entryId === 'string' && entry.entryId
+  && typeof entry.textSha256 === 'string' && SHA256.test(entry.textSha256);
+// 会話の記録 1 つの印の一覧。無い・読めない・形の違う物は無い物として扱う（候補が残る側）。
+async function readRecorded(root, transcriptSha256) {
+  if (typeof transcriptSha256 !== 'string' || !SHA256.test(transcriptSha256)) return [];
+  try {
+    const value = JSON.parse(await readFile(recordedFile(root, transcriptSha256), 'utf8'));
+    return value?.schemaVersion === 1 && Array.isArray(value.entries) ? value.entries.filter(validRecorded) : [];
+  } catch { return []; }
+}
+// 道具が作った識別子（id の無い行の、行の番号・時刻・読んだ中の位置）。読み方で変わるので、時刻で照らす。
+const SYNTHETIC_ID = /^(?:line-\d+|tail-\d+|at-.+)$/u;
+// 人の発言 human（{ id, at, text }）に当たる印（無ければ null）。発言の識別子と本文の sha256 の両方が合う物だけ
+// （同じ会話の別の発言・同じ字の別の発言・本文の変わった発言には当てない）。
+function recordedMatch(entries, human) {
+  if (!entries.length) return null;
+  const textSha256 = sha256(String(human.text ?? ''));
+  return entries.find((entry) => entry.textSha256 === textSha256 && (entry.entryId === human.id
+    || (typeof entry.entryAt === 'string' && entry.entryAt && entry.entryAt === human.at && (SYNTHETIC_ID.test(entry.entryId) || SYNTHETIC_ID.test(String(human.id)))))) ?? null;
+}
+
+// 人の答えを別の正式な記録へ書いた道具（intake brief set・approval create --from-reply）が、記録できた後に呼ぶ。
+// answers: [{ transcriptSha256, entryId, entryAt, text（発言の本文。印には sha256 だけを残す）, leftover（記録に入らなかった文の配列）,
+//   by（記録の種類。例 'brief'・'approval'） }]
+// 記録に入らなかった文が 1 つでもある発言（頁の答えでは、人が足した字が空白のほかに 1 字でもある発言）には印を付けない（今までどおり候補になる）。
+// 残った文が決定かどうかは、ここでは見分けない（礼や問いだけが残った時も候補になる。落とさない側に倒す）。
+// 戻り値: 渡した発言の全部に印を付けられた時だけ、道具の出力に足す 1 文。ほかは null。印を書けない時は候補が残るだけで、記録は止めない。
+export async function markRecordedAnswers(root, answers, now = new Date()) {
+  const wanted = (Array.isArray(answers) ? answers : []).filter((answer) => answer && typeof answer.text === 'string'
+    && typeof answer.entryId === 'string' && answer.entryId && typeof answer.transcriptSha256 === 'string' && SHA256.test(answer.transcriptSha256));
+  if (!wanted.length || wanted.length !== (answers?.length ?? 0)) return null;
+  let all = true;
+  for (const answer of wanted) {
+    const leftover = (Array.isArray(answer.leftover) ? answer.leftover : []).map((line) => String(line)).filter((line) => line.trim());
+    if (leftover.length) { all = false; continue; }
+    try {
+      const file = recordedFile(root, answer.transcriptSha256);
+      await withWaitingLock(file, async () => {
+        const kept = (await readRecorded(root, answer.transcriptSha256)).filter((entry) => entry.entryId !== answer.entryId);
+        const entry = { entryId: answer.entryId, entryAt: typeof answer.entryAt === 'string' ? answer.entryAt : null, textSha256: sha256(answer.text),
+          by: typeof answer.by === 'string' && SAFE_ID.test(answer.by) ? answer.by : 'record', recordedAt: now.toISOString() };
+        await atomicWrite(file, `${JSON.stringify({ schemaVersion: 1, entries: [...kept, entry].slice(-RECORDED_ENTRY_LIMIT) }, null, 2)}\n`);
+      }, { waitMs: 2000, label: '記録済みの印' });
+    } catch { all = false; }
+  }
+  return all ? RECORDED_NOTE : null;
+}
+
+// 発言の識別子（と時刻）が、会話の記録の人の発言 human と同じ発言を指すか（本文は見ない）。
+const sameUtterance = (entryId, entryAt, human) => entryId === human.id
+  || (typeof entryAt === 'string' && Boolean(entryAt) && entryAt === human.at && (SYNTHETIC_ID.test(String(entryId)) || SYNTHETIC_ID.test(String(human.id))));
+
+// 人の言葉を持つ正式な記録（骨子の台帳の行・合意でない頁の答えの記録）が消えた・置き換わった時に、記録を書いた道具が呼ぶ。
+// answers: [{ transcriptSha256, entryId, entryAt, kept（その発言を指す、残った行の引用）, dropped（消えた行の引用）, gone（記録が丸ごと消えた時 true） }]
+// 消えた引用の文が、残った引用でまだ覆われていれば何もしない。覆われていなければ（会話の記録を読めない時も）、人の言葉が記録から消えたとして、
+// 印を外し、その発言をその場で未整理の候補に戻す（後のターンで消した時も、次の点検と次の会話の開始時の文に必ず出る）。
+// 判断の台帳にその発言が既にあれば候補は作らない。同じ発言の未整理の候補があれば、その番号を返す。
+// 戻り値: answers と同じ順の [{ lost, candidate（候補の番号。作らなかった時は null）, decision（台帳に既にある判断の番号。無ければ null）,
+//   failed（候補に戻せなかった時だけ true） }]。
+export async function reopenRecordedAnswers(root, answers, now = new Date()) {
+  const results = [];
+  let found = null, ledger = null;
+  for (const answer of Array.isArray(answers) ? answers : []) {
+    if (!answer || typeof answer.entryId !== 'string' || !answer.entryId || typeof answer.transcriptSha256 !== 'string' || !SHA256.test(answer.transcriptSha256)) {
+      results.push({ lost: false, candidate: null, decision: null });
+      continue;
+    }
+    found ??= await pointers(root, { limit: 1000 });
+    const pointer = found.find((item) => sha256(item.transcriptPath) === answer.transcriptSha256) ?? null;
+    const read = pointer ? await readTurnEntries(pointer.transcriptPath, CANDIDATE_READ) : null;
+    const human = read?.ok ? read.entries.find((entry) => entry.kind === 'human' && sameUtterance(answer.entryId, answer.entryAt ?? null, entry)) ?? null : null;
+    const quotes = (value) => (Array.isArray(value) ? value : []).filter((quote) => typeof quote === 'string');
+    const lost = answer.gone === true || !human
+      || unquotedSentences(human.text, quotes(answer.kept)).uncovered.length > unquotedSentences(human.text, [...quotes(answer.kept), ...quotes(answer.dropped)]).uncovered.length;
+    if (!lost) { results.push({ lost: false, candidate: null, decision: null }); continue; }
+    // 印を外す。外せなかった時は、戻した候補に markStuck を付け、残った印で点検がその候補を片付けないようにする（人の言葉を落とさない）。
+    let unmarked = true;
+    try {
+      const file = recordedFile(root, answer.transcriptSha256);
+      await withWaitingLock(file, async () => {
+        const entries = await readRecorded(root, answer.transcriptSha256);
+        const kept = entries.filter((entry) => !sameUtterance(entry.entryId, entry.entryAt, { id: human?.id ?? answer.entryId, at: human?.at ?? answer.entryAt ?? null }) && entry.entryId !== answer.entryId);
+        if (kept.length !== entries.length) await atomicWrite(file, `${JSON.stringify({ schemaVersion: 1, entries: kept }, null, 2)}\n`);
+      }, { waitMs: 2000, label: '記録済みの印' });
+    } catch { unmarked = false; }
+    const transcriptPath = pointer?.transcriptPath ?? null;
+    const seen = transcriptPath ? await readSeen(root, transcriptPath) : null;
+    const ids = [...new Set([typeof seen?.conversation === 'string' && SAFE_ID.test(seen.conversation) ? seen.conversation : null, transcriptPath ? conversationIdFromPath(transcriptPath) : null].filter(Boolean))];
+    const entryId = human?.id ?? answer.entryId;
+    ledger ??= ledgerKeys(await readLedger(root));
+    const decision = ids.map((id) => ledger.get(`${id}\n${entryId}`)).find(Boolean) ?? null;
+    if (decision) { results.push({ lost: true, candidate: null, decision }); continue; }
+    const kinds = human ? detectMarkers(human.text, human.prevAssistantTail) : [];
+    let candidate = null, failed = false;
+    // 候補の置き場を使えない時（別の処理が錠を持ったまま・書けない）は、例外にせず failed で返す（呼ぶ側は台帳を書いた後なので、出力で知らせる）。
+    try { await withWaitingLock(candidateLock(root), async () => {
+      const items = await readCandidates(root);
+      const open = items.find((item) => !item.resolved && item.entryId === entryId && (item.transcriptPath === transcriptPath || ids.includes(item.conversation)));
+      if (open) { candidate = open.id; if (!unmarked && open.markStuck !== true) { open.markStuck = true; await writeCandidates(root, items); } return; }
+      let id;
+      do id = newId('C', now); while (items.some((item) => item.id === id));
+      // 本文は入れない。reopened は、正式な記録から消えて戻した候補の印。
+      items.push({ schemaVersion: 1, id, kinds: kinds.length ? kinds : ['answer'], entryId, entryAt: human?.at ?? answer.entryAt ?? null, conversation: ids[0] ?? null, transcriptPath,
+        provider: human?.provider ?? pointer?.provider ?? null, createdAt: now.toISOString(), resolved: false, resolvedAt: null, resolvedBy: null, reopened: true, ...(unmarked ? {} : { markStuck: true }) });
+      await writeCandidates(root, items);
+      candidate = id;
+    }, { waitMs: 5000, label: '判断の候補' }); } catch { failed = true; }
+    results.push({ lost: true, candidate, decision: null, ...(failed ? { failed: true } : {}) });
+  }
+  return results;
 }
 
 // 会話ごとの「最後に止めた時の最新の人の発言」の記録。
@@ -764,10 +915,13 @@ export async function decisionStopReason(root, input = {}, options = {}) {
   stats.writes = await writeCount(root, ids);
   const now = new Date();
   const ledger = ledgerKeys(await readLedger(root));
+  const recorded = await readRecorded(root, sha256(transcriptPath));
   await withFileLock(candidateLock(root), async () => {
     const items = await readCandidates(root);
     const before = JSON.stringify(items);
-    stats.created = collectCandidates(items, { humans: turn, conversation, ids, transcriptPath, provider, writtenAt, ledger, now });
+    // 前のターンで候補になり、後から記録に入った発言も片付けるため、印のある発言はこのターンの外でも見る。
+    const marked = recorded.length ? humans.filter((human) => !turn.includes(human) && recordedMatch(recorded, human)) : [];
+    stats.created = collectCandidates(items, { humans: [...marked, ...turn], conversation, ids, transcriptPath, provider, writtenAt, ledger, now, recorded });
     if (JSON.stringify(items) !== before) await writeCandidates(root, items);
   });
   const lastHuman = humans.at(-1);

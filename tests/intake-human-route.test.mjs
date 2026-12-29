@@ -216,13 +216,13 @@ test("AC-04: CLI の intake answer と approve は、番号付きの行で答え
   assert.equal(ok.status, 0, ok.stderr);
 });
 
-test("intake answer --via chat は、台帳に無い問いの ID を会話の照合の前に Question not found で断る", async (t) => {
+test("intake answer --via chat は、台帳に無い問いの ID を会話の照合の前に「問いが台帳にありません」で断り、次の手を言う", async (t) => {
   const { root, m, manifestPath } = await project(t);
   const before = await readFile(manifestPath, "utf8");
   // 会話の記録の場所が無い（照合すれば no-pointer で断られる）状態でも、先に問いの有無で断る。
   const result = answer(root, m, "Q-99", "受注担当の照合作業を短縮する", ["--via", "chat", "--quote", "承認します。"]);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Question not found: Q-99/);
+  assert.match(result.stderr, new RegExp(`問いが台帳にありません: Q-99。台帳は変えていません。次の手: intake show --id ${m.id} で台帳の問いの ID を確かめて、指定し直してください。`));
   assert.doesNotMatch(result.stderr, /会話の記録の場所が見つかりません/);
   assert.equal(await readFile(manifestPath, "utf8"), before);
 });
@@ -626,7 +626,7 @@ test("AC-14: 評価の並び（承認を断られた後に、人が答えてい�
   await appendHumanTurn(root, { quote: approveQuote });
   const refused = approve(root, m, ["--via", "chat", "--quote", approveQuote]);
   assert.notEqual(refused.status, 0);
-  assert.match(refused.stderr, /material questions are open: Q-01/);
+  assert.match(refused.stderr, /大事な問いが 1 件、答えの無いまま開いています: Q-01「/);
   const before = await readFile(manifestPath, "utf8");
   const summary = "受注担当者が照合作業を短縮できるようにする（AI の要約）";
   // 評価で起きた形: 人の名を名乗って AI の要約で埋める。

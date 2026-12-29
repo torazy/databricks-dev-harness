@@ -589,7 +589,7 @@ test('質問 Q-07（正解が未確定な部分）は人が判断する material
   assert.ok(intakeWork(m).humanDecisionTopics.some(q => q.id === 'Q-07'));
   assert.match(await readFile(join(root, m.artifacts.requirementPath), 'utf8'), /^- \[ \] \*\*Q-07 ground-truth\*\* — \[業務の判断\] 正解が未確定な部分/m);
   await answerAll(root, m, ['Q-07']);
-  await assert.rejects(approveAsHuman(root, { id: m.id, actor: 'fixture', evidence: '合成の判断' }), /questions are open: Q-07$/);
+  await assert.rejects(approveAsHuman(root, { id: m.id, actor: 'fixture', evidence: '合成の判断' }), /intake approve を記録できません: 大事な問いが 1 件、答えの無いまま開いています: Q-07「[^」]*」。承認は記録していません。$/m);
   const answer = '月次の粗利の定義が未確定。手動プロトタイプで決める。';
   await answerAsHuman(root, { id: m.id, question: 'Q-07', answer, actor: 'owner' });
   const requirement = await readFile(join(root, m.artifacts.requirementPath), 'utf8');

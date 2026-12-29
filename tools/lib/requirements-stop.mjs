@@ -11,7 +11,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { cleanInline, exists, pathInside } from './shared.mjs';
 import { FORMAT_READ_BATCH, FORMAT_READ_LIMIT, STOP_HOOK_BUDGET_MS, isFormat3File } from './document-format.mjs';
 // 次の手の文（依存の無い小さなモジュール。hook の stop の普段の時間を延ばさない）。
-import { AI_FILL_CODES, BEFORE_BRIEF_CODE, requirementsNextSteps, setWithoutIntakeLine, unownedPending } from './requirements-next-steps.mjs';
+import { AI_FILL_CODES, BEFORE_BRIEF_CODE, VIEWS_AFTER_UPDATE_NOTE, requirementsNextSteps, setWithoutIntakeLine, unownedPending } from './requirements-next-steps.mjs';
 // 骨子の合意の前に書かれた文書（依頼の記録と置き場の先頭だけを読む軽いモジュール。worker の外で読む）。
 import { writtenBeforeBrief } from './intake-brief.mjs';
 
@@ -129,7 +129,7 @@ export function requirementsStopMessage(errors, tier, { brief = [], unowned = nu
       : beforeBriefOnly
       ? '終了する前に、骨子の合意の前に書いた文書を消すか置き場の外へ移し、骨子の問い（依頼の言い直しと、出どころの無い項目の問い）を会話に出してこの応答を終えてください。要件の文書を書き足したり、雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。'
       : viewsOnly
-      ? `失敗は表示が無いか正本と違うことだけです。表示は正本から道具が作る物なので、終了する前に node tools/harness.mjs requirements views --tier ${tier} --write で表示を作り、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示を手で直さない）。利用者にコマンドの実行を頼まないでください。`
+      ? `失敗は表示が無いか正本と違うことだけです。表示は正本から道具が作る物なので、終了する前に node tools/harness.mjs requirements views --tier ${tier} --write で表示を作り、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示を手で直さない。この失敗は${VIEWS_AFTER_UPDATE_NOTE}）。利用者にコマンドの実行を頼まないでください。`
       : `終了する前に正本か表示を直し、node tools/harness.mjs requirements check --tier ${tier} で失敗が 0 件になったことを確かめてください（表示だけが古い時は requirements views --tier ${tier} --write で作り直す）。利用者にコマンドの実行を頼まないでください。`,
   ].join('\n');
 }

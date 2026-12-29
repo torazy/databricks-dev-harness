@@ -486,7 +486,7 @@ test("Intake copies repository sources with hashes and an explicit untrusted-inp
 test("Intake refuses product approval while any material question is unanswered", async (t) => {
   const { root, manifest } = await intakeFixture(t);
   await answerAsHuman(root, { id: manifest.id, question: "Q-01", answer: "Sales owners correct orders.", actor: "product-owner" });
-  await assert.rejects(approveAsHuman(root, { id: manifest.id, actor: "product-owner", evidence: "Approved in review" }), /material questions are open/);
+  await assert.rejects(approveAsHuman(root, { id: manifest.id, actor: "product-owner", evidence: "Approved in review" }), /大事な問いが \d+ 件、答えの無いまま開いています/);
   const persisted = await readJson(join(root, "docs/product/intake", manifest.id, "intake.json"));
   assert.equal(persisted.status, "needs-answers");
   assert.equal(persisted.approval, undefined);

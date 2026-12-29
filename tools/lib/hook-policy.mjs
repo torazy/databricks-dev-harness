@@ -251,6 +251,18 @@ function patchUnreadable(body, targets) {
 const PATCH_CONTENT = /^(?:[+\- ]|@@)/;
 export const patchUnreadableReason = (unattended) => `パッチの書き込み先を読み切れない（*** で始まる行が決まった形でない、パッチの行として読めない行がある、*** End Patch の後ろに行が続く、本文の欄が 2 つ以上ある、または書き込み先の行が 1 件も無い）ため、${unattended ? "無人の実行では止めます" : "承認を求めます"}。見出しの行を行頭から決まった形（*** Add File: パス・*** Update File: パス・*** Delete File: パス・*** Move to: パス）で書き直せば自動で判定できます。`;
 
+// 裏で動かしたシェルの出力を読む・一覧するだけの道具（GitHub Copilot CLI。Windows では read_powershell・list_powershell、ほかの OS では read_bash・list_bash）。
+// コマンドを持たないので、下の 2 つを両方満たす時だけ、「コマンドの無いシェルの道具」として断らない（コマンドも書き込み先も無い呼び出しとして、後ろの判定を通る）。
+// - 道具の名前が、入力に書かれた字のまま（大文字と小文字を含めて）一覧のどれかと正確に同じ。名前の一部が同じだけの道具・MCP の道具・止める道具（stop_）・書き込む道具（write_）は含めない。
+// - 判定で読む引数の欄（コマンド・SQL・書き込み先・パッチの本文。JUDGED_FIELDS と TARGET_LISTS）が 1 つも無い。値が空や null でも、欄があれば今までどおり判定する。
+// 前提: この道具が受ける引数は shellId と delay だけ（GitHub Copilot CLI 1.0.121 の配布物の定義）。一覧する道具は引数なし（実機の呼び出しの記録）。道具の引数が変わったら、この条件を見直す。
+const SHELL_OUTPUT_TOOLS = new Set(["read_powershell", "list_powershell", "read_bash", "list_bash"]);
+const shellOutputRead = (name, args) => SHELL_OUTPUT_TOOLS.has(name) && ![...JUDGED_FIELDS, ...TARGET_LISTS].some((field) => field in args);
+// 裏で動かしたシェルへ字を書き込む・シェルを止める道具（同じ CLI）。受ける引数は shellId・input・delay で、実際に動く字は input の側にある（判定する欄ではない）。
+// 名前が入力に書かれた字のまま一覧のどれかと正確に同じなら、コマンドの欄に何があっても、コマンドの無いシェルの道具として断る（添えたコマンドだけを判定して通さない）。
+const SHELL_INPUT_TOOLS = new Set(["write_powershell", "write_bash", "stop_powershell", "stop_bash"]);
+const NO_SHELL_COMMAND = "シェルのコマンドが空、または文字列ではありません。";
+
 // ツールの呼び出しの形（ツール名・引数・コマンド・編集の対象）。形が壊れていれば { malformed: 理由 }。
 // 時間の予算を過ぎた時の main の側でも使う（正規表現は行頭に固定した 1 回の走査で、長さに比例する）。
 // patchUnreadable: apply_patch の本文（コマンドにしない形）で、書き込み先を読み切れない時だけ true。
@@ -260,7 +272,9 @@ export function toolCallOf(input) {
   const tool = String(input.toolName ?? input.tool_name ?? "").toLowerCase();
   if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = { command: args }; } }
   if (!tool || !args || typeof args !== "object" || Array.isArray(args)) return { malformed: MALFORMED };
-  if (/bash|powershell|terminal|execute/.test(tool) && ![args.command, args.cmd, args.script, args.query, args.sql, args.statement].some((value) => typeof value === "string" && value.trim())) return { malformed: "シェルのコマンドが空、または文字列ではありません。" };
+  const name = input.toolName ?? input.tool_name;
+  if (SHELL_INPUT_TOOLS.has(name)) return { malformed: NO_SHELL_COMMAND };
+  if (/bash|powershell|terminal|execute/.test(tool) && !shellOutputRead(name, args) && ![args.command, args.cmd, args.script, args.query, args.sql, args.statement].some((value) => typeof value === "string" && value.trim())) return { malformed: NO_SHELL_COMMAND };
   // apply_patch の本文が command の欄（JSON でない文字列の引数を含む）にある時は、その欄をコマンドに数えない。
   const patch = patchBodyOf(tool, args);
   // patch・input・command の欄のうち 2 つ以上に空でない文字列がある時は、どの欄が使われるかを読み切れない（本文でない欄は、今までどおりコマンドとしても判定する）。

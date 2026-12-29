@@ -6,7 +6,7 @@
 // 外への参照か script を含む絵が 1 枚でもあれば例外にして、表示を作らない。
 //
 // 作る物（キーは 表示/ からの相対パス）:
-//   回答用紙-<呼び名>.md        答える人ごと（00-製品 の答える人の表）。回答の画面の入力と控え
+//   回答用紙-<呼び名>.md        答える人ごと（目的と範囲の文書の答える人の表）。回答の画面の入力と控え
 //   回答-<呼び名>.html          回答の画面（答える人ごと。雛形は requirements-answer-page.html）
 //   承認の1枚-<まとまり>.md・.html  まとまりごと（HTML は script を持たない静的な頁）
 //   要求一覧.md・追跡表.md・前提の台帳.md・点検の結果.md
@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import {
   screenFlowState,
   ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_NAME, CHECK_ERROR_CODES, CHECK_NOTICE_CODES, IMPORT_INTEGRITY_CODES, acceptancePending, answerImportSections, answerScreenHolds, approvalBlockers,
-  approvalUnreadable, checkAnswerImports, checkRequirements, CONVERGENCE_NOTICE_CODES, convergenceNotices, decidedBeforeBuild, deferralConfirmed, deferralRowText,
+  approvalUnreadable, checkAnswerImports, checkRequirements, CONVERGENCE_NOTICE_CODES, convergenceNotices, SCOPE_GAP_NOTICE_CODES, SCOPE_GAP_STEPS, scopeGapNotices, decidedBeforeBuild, deferralConfirmed, deferralRowText,
   isDeferredHeavyIssue, markRowText, markedIssuesOf, parseAnswerImportRecord, screenAnswerLookup, screenAnswerRows, screenMarkState,
 } from './requirements-checks.mjs';
 import { assertSafeSvg, escapeXml, renderRequirementFigures, safeFileBase } from './requirements-figures.mjs';
@@ -46,7 +46,7 @@ export const VIEW_NOTICE_CODE = 'answer-sheet-size';
 export const APPROVAL_SCOPE_ERROR_CODE = 'approval-scope-changed';
 // 正本の組の点検（checkRequirementSet と、requirements check のコマンドが足す承認の要確認）が返す code の全部。
 export const SET_CHECK_ERROR_CODES = Object.freeze([...CHECK_ERROR_CODES, VIEW_ERROR_CODE, ...ANSWER_IMPORT_ERROR_CODES, APPROVAL_SCOPE_ERROR_CODE, ...DESIGN_SET_ERROR_CODES]);
-export const SET_CHECK_NOTICE_CODES = Object.freeze([...CHECK_NOTICE_CODES, ...CONVERGENCE_NOTICE_CODES, VIEW_NOTICE_CODE]);
+export const SET_CHECK_NOTICE_CODES = Object.freeze([...CHECK_NOTICE_CODES, ...CONVERGENCE_NOTICE_CODES, ...SCOPE_GAP_NOTICE_CODES, VIEW_NOTICE_CODE]);
 export const VIEW_RECORD_NAME = '作った記録.json';
 const RECORD_SCHEMA_VERSION = 1;
 // 候補の記号は正本では A〜Z（26 個まで）なので、付け直しの記号も 26 個を置く（落とさない）。
@@ -925,6 +925,8 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
       ...(blockers.answererMissing.length ? [`答える人が決まっていない未決: ${blockers.answererMissing.length} 件${ids(blockers.answererMissing)}`] : []),
       // 画面があるのに画面の移り変わりの行が無い（ある時だけ行を出す。AI が表を書くまで承認できない）。
       ...(blockers.screenTransitionsMissing.length ? [`画面の移り変わりの表に行が無い: 画面 ${blockers.screenTransitionsMissing.length} 件${ids(blockers.screenTransitionsMissing)}（AI が 21-機能と画面 に書くまで、承認できません。次の手: AI に「${SCREEN_TRANSITIONS_REQUEST}」と伝える）`] : []),
+      // 中身が 0 件（目標・要求・受入条件）と、機能とデータの対応の列の誤り（ある時だけ行を出す。1 件でもあれば承認できない）。
+      ...blockers.emptyScope.map(gap => `${gap.detail}。直すまで、承認できません。次の手: ${SCOPE_GAP_STEPS[gap.code]}`),
       `答えの無い「作り始めるのを止める」未決: ${stopping.length} 件${ids(stopping)}`,
       `承認の列が読めない未決: ${unreadable.length} 件${unreadable.length ? `（${unreadable.map(issue => `${issue.id}「${issue.approval.text || '空'}」`).join('、')}。「止める（まとまり名）」「止める（全部）」「止めない」のどれかに直すまで、承認できません）` : ''}`,
       `画面からの答えが無い重い問い: ${heavyIssues.length} 件${ids(heavyIssues)}${heavyIssues.length ? '（会話で聞いた答えは数えません。回答の画面で本人に確かめます）' : ''}`,
@@ -1207,6 +1209,8 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
   const approvalRedactions = [];
   // 収束の知らせ（答える人の食い違い・止めるにした軽い未決）。点検の結果と requirements check に出す。
   result.notices.push(...convergenceNotices(model, imports.verified));
+  // 中身が 0 件の要件（目標・要求・受入条件）と、機能とデータの対応の列の誤りの知らせ（失敗にしない。新しい承認は断る）。
+  result.notices.push(...scopeGapNotices(model));
   const unitNames = new Set();
   for (const unit of model.units) {
     let base = safeFileBase(unit.name);
@@ -1224,6 +1228,7 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
       importIntegrity: [...new Set(importErrors.filter(error => IMPORT_INTEGRITY_CODES.includes(error.code)).map(error => error.code))],
       lightUnconfirmed: [...blockers.lightUnconfirmed], lightStopping: [...blockers.lightStopping],
       screenTransitionsMissing: idsOf(blockers.screenTransitionsMissing),
+      emptyScope: blockers.emptyScope.map(gap => gap.code),
     });
     approvalRedactions.push({ unit: unit.name, canApprove, redactions: figureRedactions });
     views.set(`承認の1枚-${base}.md`, blocksToMarkdown(blocks));
@@ -1564,7 +1569,7 @@ export async function checkRequirementSet(dir, options = {}) {
   const errors = [...result.errors, ...importErrors];
   const viewPath = path => `${VIEW_DIRECTORY_NAME}/${path}`;
   for (const path of difference.missing) errors.push(entry(VIEW_ERROR_CODE, viewPath(path), '表示が無い（正本から作り直すとできる）'));
-  for (const path of difference.stale) errors.push(entry(VIEW_ERROR_CODE, viewPath(path), '表示が正本から作り直した物と違う（手で直したか、正本だけを直した）'));
+  for (const path of difference.stale) errors.push(entry(VIEW_ERROR_CODE, viewPath(path), '表示が正本から作り直した物と違う（手で直したか、正本だけを直したか、ハーネスを更新した。更新の後なら作り直すだけでよく、承認は変わらない）'));
   for (const path of difference.extra) errors.push(entry(VIEW_ERROR_CODE, viewPath(path), '作る物に無いファイルが表示にある'));
   const notices = [...result.notices];
   for (const sheet of sheets) {

@@ -16,6 +16,7 @@ import { checkDelivery, digest, OPERATIONS } from '../tools/lib/delivery-assuran
 import { captureDeploymentCandidate, runDeploymentSimulation, simulationIdentity } from '../tools/lib/deployment-simulation.mjs';
 import { initLoop, setLoopGate, approveLoopGate, recordLoop } from '../tools/lib/loop.mjs';
 import { readJson, writeJson, parseFrontmatter } from '../tools/lib/shared.mjs';
+import { NON_FUNCTIONAL_ASPECTS } from '../tools/lib/requirements-weight.mjs';
 import { approveViaBoard } from './helpers/approval-route.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,6 +43,38 @@ owner: unassigned
 依頼の要約: 注文を受け付ける。
 
 要求は 1 件 1 文書で 要求/ に置きます。
+`;
+// 全体に関わること（非機能の 12 の観点を「該当なし」で覆う。作るものの決定の承認は、形 3 の組の承認を止める物が残る組を断る）。
+const SHARED = 'docs/product/requirements/02-全体に関わること.md';
+const sharedDocument = () => `---
+doc_format: 3
+part: 全体
+status: draft
+---
+
+# 全体に関わること
+
+## 非機能
+
+| 決めること | 非機能ID | 観点 | 値 | 答える人 | 状態 | 出どころ | 要求 | 未決 |
+|---|---|---|---|---|---|---|---|---|
+${NON_FUNCTIONAL_ASPECTS.map((aspect, index) => `| ${aspect}の扱い | NF-${81 + index} | ${aspect} | 該当なし（合成） | 依頼した人 | 合意 | 依頼 | — | — |`).join('\n')}
+`;
+// 製品の文書（目標を 1 件持つ）。
+const PRODUCT = 'docs/product/requirements/00-製品.md';
+const productDocument = () => `---
+doc_format: 3
+part: 製品
+status: draft
+---
+
+# 試験の製品 — 製品
+
+## 目標と測り方
+
+| 目標 | ID | 測り方 | 出どころ | 状態 |
+|---|---|---|---|---|
+| 依頼の業務を画面で行えるようにする | G-01 | 依頼した人が画面で確かめる | 依頼 | 合意 |
 `;
 const requirementDocument = ({ id, unit = '注文の受付', title, ac, body }) => `---
 doc_format: 3
@@ -96,6 +129,8 @@ async function fixture(t, { tools = false } = {}) {
     await writeJson(join(root, 'harness.config.json'), { humanGates: ['product-intent'], loop: { maxIterations: 3 } });
   }
   await put(root, UNIT, unitDocument());
+  await put(root, SHARED, sharedDocument());
+  await put(root, PRODUCT, productDocument());
   await put(root, REQ_01, requirementDocument({ id: 'REQ-01', title: '注文を登録できる', ac: 'AC-01', body: '注文を登録できる' }));
   // 別のまとまりに結ぶ要求の文書。このまとまりの受入条件には入らない。
   await put(root, OTHER, requirementDocument({ id: 'REQ-03', unit: '在庫の確認', title: '在庫を見られる', ac: 'AC-03', body: '在庫を見られる' }));

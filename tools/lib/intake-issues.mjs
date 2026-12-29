@@ -1,5 +1,5 @@
 // 段 2・3 の intake create が、依頼の固定の問いのうち人に聞く物（humanDecisionTopics）を 30-未決 の行にする。
-// 答える人は 00-製品 の答える人の表の「依頼した人」。AI が調べる問い（agentInvestigations）は行にしない。
+// 答える人は 目的と範囲の文書の答える人の表の「依頼した人」。AI が調べる問い（agentInvestigations）は行にしない。
 // - 目的・範囲（Q-01・Q-02）は重い問いで、仮の答えを置かない。承認の列は「止める（まとまり名）」、決める時は「作る前」。
 // - 非機能の重い観点（権限・機密と出力・監査・法規・保持と削除・費用・配備先と実行の権限）は観点ごとに 1 行にし、02-全体に関わること の
 //   観点の行の「未決」の列にその ID を書く。依頼の問いと重なる物（Q-03・Q-05）は別の未決を立てず、観点の未決を問いに結ぶ。
@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { allocateIds, REQUIREMENTS_DIRECTORY } from './product-documents.mjs';
 import { ANSWER_IMPORT_RECORD_NAME, checkAnswerImports, screenAnswerLookup } from './requirements-checks.mjs';
 import { parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
-import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
+import { BRIEF_UNKNOWN_MARK, HEAVY_NON_FUNCTIONAL_ASPECTS, INTAKE_ASPECT_MARK, INTAKE_HEAVY_QUESTION_LABELS, INTAKE_QUESTION_MARK, NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
 import { atomicWrite, exists, pathInside } from './shared.mjs';
 
 export const INTAKE_ANSWERER = '依頼した人';
@@ -26,8 +26,8 @@ const TEMPLATE_ISSUE_ROW = /^\| 未確定 \| 未確定 \|[^\n]*\|[ \t]*$/m;
 
 // 重い依頼の問い（仮の答えを置かない）。
 const HEAVY_QUESTIONS = Object.freeze({
-  'Q-01': { label: '依頼の目的', trouble: '何のために作るかが決まらず、作るものを決められない' },
-  'Q-02': { label: '依頼の範囲', trouble: '作る物と作らない物の境が決まらず、作るものを決められない' },
+  'Q-01': { label: INTAKE_HEAVY_QUESTION_LABELS['Q-01'], trouble: '何のために作るかが決まらず、作るものを決められない' },
+  'Q-02': { label: INTAKE_HEAVY_QUESTION_LABELS['Q-02'], trouble: '作る物と作らない物の境が決まらず、作るものを決められない' },
 });
 // 非機能の重い観点の問いの文と、重なる依頼の問い。
 const ASPECTS = Object.freeze({
@@ -49,11 +49,9 @@ const LIGHT_RECOMMENDATIONS = Object.freeze({
 
 const cell = value => String(value ?? '').replace(/\r?\n/g, ' ').replaceAll('|', '／').trim() || '—';
 // 道具が立てた未決の行の文の末尾の印。依頼の問いの行は「（依頼の問い）」、非機能の観点の行は「（非機能の観点）」。
-export const INTAKE_QUESTION_MARK = '（依頼の問い）';
-export const INTAKE_ASPECT_MARK = '（非機能の観点）';
+// 骨子の合意で「分からない」とした項目から、展開（intake expand）が立てた未決の行の印は「（骨子の未決）」（定義は requirements-weight.mjs）。
+export { BRIEF_UNKNOWN_MARK, INTAKE_ASPECT_MARK, INTAKE_QUESTION_MARK };
 const marked = text => [INTAKE_QUESTION_MARK, INTAKE_ASPECT_MARK].some(mark => String(text ?? '').includes(mark));
-// 骨子の合意で「分からない」とした項目から、展開（intake expand）が立てた未決の行の印。
-export const BRIEF_UNKNOWN_MARK = '（骨子の未決）';
 const briefUnknownName = entry => entry.name ?? `${entry.label}${entry.key ? `「${entry.key}」` : ''}`;
 // 未決の一覧の表の見出しの行（雛形の未決の行が無い組で、行を表の終わりに足す時に探す）。
 const ISSUE_TABLE_HEADER = /^\| 決めること \| 未決ID \|[^\n]*\n\|[-| :]+\|[ \t]*$/m;

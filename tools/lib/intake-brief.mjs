@@ -9,13 +9,14 @@
 //   outline の文は人の言葉として数えない。outline は版に入る（outline を変えると版が変わり、前の合意は使えない）。
 // このモジュールは fs と shared.mjs と答えの文言の定数と文書の形の末端のモジュール（document-format.mjs）と、骨子の整理・答えの文の形の
 // 末端のモジュール（intake-brief-outline.mjs・intake-brief-reply.mjs）だけを読む（点検・会話の終わりの点検から、重い依存を読まずに使えるように）。
+import { realpathSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { documentFormat, FORMAT_HEAD_BYTES, FORMAT_READ_BATCH, FORMAT_READ_LIMIT, frontMatterValue } from "./document-format.mjs";
 import { assumptionId, concernChoices, concernId, normalizeOutline, OUTLINE_FILE_EXAMPLE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS, OUTLINE_ITEM_IDS, shortName } from "./intake-brief-outline.mjs";
 import { briefReplyHeading, briefReplySafe } from "./intake-brief-reply.mjs";
 import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
-import { cleanInline, pathInside, sha256, SESSION_ID } from "./shared.mjs";
+import { cleanInline, exists, pathInside, sha256, SESSION_ID } from "./shared.mjs";
 
 /** 骨子の合意の関門。案件の設定（humanGates）には無く、骨子の台帳を持つ依頼ではいつも人の関門として扱う。 */
 export const BRIEF_GATE = "brief";
@@ -53,11 +54,14 @@ export const BRIEF_STEPS = Object.freeze({
   // 人に伝える文は approval page --gate brief --write の出力の tell（tools/harness.mjs）だけが持つ。ここには写さない。
   page: "approval page --session <作業記録> --gate brief --write で骨子の 1 枚を作り、出力の tell の文（頁の場所・答え方・かなり初期の「やることの確認」であること）だけを人に伝えて止まる（会話に ○× を書かせない。board の「確かめて答える: 骨子の合意」でも答えられる）",
   reply: "人が頁の答えを会話に貼ったら approval create --session <作業記録> --gate brief --via chat --from-reply で取り込む（道具が会話の記録の人の発言から読む。AI は ○× を書き写さない。× か ？ か、○ の項目の直しの文か、足された文があれば合意にならないので、整理した骨子を直して頁を作り直し、見せ直す）",
+  // 今の台帳の版の骨子の 1 枚が既に作ってあり、合意も、今の版への合意でない答えも無い時（人に渡した後。返事を待つ手を先頭にする）。
+  waitReply: "骨子の 1 枚は今の台帳の版で作ってある（<頁>）ので、人の返事を待つ（頁を作り直さない。会話に ○× を書かせない）",
+  retell: "頁の場所をまだ人に伝えていない時だけ、approval page --session <作業記録> --gate brief --write を打ち直し、出力の tell の文だけを人に伝えて止まる（台帳が同じなら頁の版と中身は変わらない）",
   // 合意が取り消されている時（合意の後に、人が同じ版の骨子の 1 枚に、合意でない答えを会話に貼った。または board の同じ版の頁で × か ？ を付けて差し戻した）。
   revoked: "前の骨子の合意は取り消されている（合意の後に、人が同じ骨子の 1 枚に × か ？ か直しの文を貼ったか、board で差し戻した）ので、直して見せ直す: 人の直しの文（approval create --from-reply の出力の revise・otherLines。依頼の記録の brief.replies にも残る。board で差し戻した時は、受領証の reason に書いた証拠のファイルの、項目ごとの答えと書き添え）に合わせて整理した骨子を直し（JSON のファイルを直して intake brief outline --id <依頼> --file <そのパス>。人の言葉が増えた時は intake brief set で根拠も記録する）、その後に次の手で見せ直す（全部 ○ の答えに人が足した文だけで取り消された時は、人に「足した文があるので、前の合意は取り消しました。足した文に反映が要るなら直して見せ直します。要らなければ、頁でまとめた文だけを書き換えずに貼り直してもらえば合意に戻ります」と伝える。board で差し戻された後は、差し戻しより後に貼られた答えか、board での答え直しだけが合意になる）",
   expand: "intake expand --id <依頼> で要件の正本の組を作る",
   // 展開の後に合意を取り直す時の後始末（展開済みの依頼の次の手にだけ付く）。
-  reagreed: "合意を取り直した後、00-製品 と要求の文書の骨子の文を、合意した文に合わせてください。台帳を変えたまま取り直した時は、骨子の合意の経路（answeredVia: brief）で閉じた目的・範囲の問いを、JSON のファイル（docs/product/intake/<依頼>/answers.json。形は { \"rows\": [ { \"question\": \"<問い>\", \"answer\": \"…\", \"quote\": \"人の言葉そのまま\" } ] }）に書いて intake answer --id <依頼> --file <そのパス> で答え直してください（1 件だけの時は intake answer --id <依頼> --question <問い> --answer \"…\" --via chat --quote \"人の言葉そのまま\" でもよい。展開した版と違う合意では、承認の時に止まります）。",
+  reagreed: "合意を取り直した後、目的と範囲の文書と要求の文書の骨子の文を、合意した文に合わせてください。台帳を変えたまま取り直した時は、骨子の合意の経路（answeredVia: brief）で閉じた目的・範囲の問いを、JSON のファイル（docs/product/intake/<依頼>/answers.json。形は { \"rows\": [ { \"question\": \"<問い>\", \"answer\": \"…\", \"quote\": \"人の言葉そのまま\" } ] }）に書いて intake answer --id <依頼> --file <そのパス> で答え直してください（1 件だけの時は intake answer --id <依頼> --question <問い> --answer \"…\" --via chat --quote \"人の言葉そのまま\" でもよい。展開した版と違う合意では、承認の時に止まります）。",
 });
 
 const normalized = (text) => cleanInline(String(text ?? "")).normalize("NFKC");
@@ -205,9 +209,21 @@ export const briefReceiptPath = (sessionId) => `work/approvals/${sessionId}/${BR
  *   approval create --from-reply が受領証を取り消した。または、人が board の同じ版の骨子の 1 枚で × か ？ を付けて差し戻し、board が取り消した。
  *   受領証の decision が revoked）。合意としては使えない（展開は断る）。
  *   取り消しの印は受領証の側に残す（依頼の記録の brief.replies は hook の保護の外で手で書き換えられるので、正にしない）。
- * @returns {Promise<{ state: 'none'|'broken'|'stale'|'valid'|'revoked', path: string, version: string, agreedVersion?: string, decidedAt?: string, revokedAt?: string, via?: string, receipt?: object }>}
+ * - shownPage: 今の台帳の版の骨子の 1 枚（approval page --gate brief --write が書いた控えの頁）が既にあれば、その場所。無ければ null（次の手の文だけが使う。止めの判定には使わない）。
+ * @returns {Promise<{ state: 'none'|'broken'|'stale'|'valid'|'revoked', path: string, version: string, shownPage: string|null, agreedVersion?: string, decidedAt?: string, revokedAt?: string, via?: string, receipt?: object }>}
  */
 export async function readBriefAgreement(root, manifest) {
+  const agreement = await readBriefReceipt(root, manifest);
+  // 頁の場所の形は approval.mjs の decisionPagePath と同じ（approval.mjs はこのモジュールを読むので、ここからは読まない。試験が同じ場所かを照らす）。
+  const page = `${BRIEF_PAGE_DIRECTORY}/${manifest.sessionId}-${BRIEF_GATE}-${agreement.version.slice(0, 16)}.html`;
+  let shownPage = null;
+  try { if (await exists(pathInside(root, page, "brief page"))) shownPage = page; } catch { /* 場所を作れない作業記録の名前の時は、頁は無いとして扱う */ }
+  return { ...agreement, shownPage };
+}
+
+const BRIEF_PAGE_DIRECTORY = "work/evidence/decision-pages";
+
+async function readBriefReceipt(root, manifest) {
   const path = briefReceiptPath(manifest.sessionId);
   const version = briefVersion(manifest);
   let text;
@@ -243,6 +259,9 @@ export async function briefState(root, manifest) {
 
 const withIds = (text, manifest) => text.replaceAll("<依頼>", manifest.id).replaceAll("<作業記録>", manifest.sessionId);
 
+// 今の台帳の版へ、人が貼った合意でない答えが台帳に残っているか（残っていれば、次の手は「返事を待つ」ではなく、直して見せ直す）。
+const declinedOnVersion = (manifest, version) => (Array.isArray(manifest?.brief?.replies) ? manifest.brief.replies : []).some((entry) => entry?.version === version && entry?.agreed === false);
+
 /** 次の手の文（依頼の ID と作業記録を入れた 1 文）。 */
 export function briefNextStep(manifest, status = briefStatus(manifest), agreement = null) {
   const names = (list) => list.map((item) => `${item.id} ${item.label}`).join("、");
@@ -263,6 +282,9 @@ export function briefNextStep(manifest, status = briefStatus(manifest), agreemen
   // 整理した骨子（outline）が無い・足りない時は、頁を作る前に outline を書く（人の言葉の写しだけの頁は作らない）。
   const gaps = briefSheet(manifest, status).problems;
   if (gaps.length) return withIds(`${stale}${BRIEF_STEPS.outline}。今は足りない: ${gaps.join("／")}。その後に、${BRIEF_STEPS.page}。${tail}`, manifest);
+  // 今の版の骨子の 1 枚が既に作ってある時（合意の前で、今の版への合意でない答えも無い）は、頁を作る手ではなく、返事を待って記録する手を先頭にする。
+  const waiting = (agreement?.state === "none" || agreement?.state === "stale") && typeof agreement.shownPage === "string" && agreement.shownPage !== "" && !declinedOnVersion(manifest, agreement.version);
+  if (waiting) return withIds(`${stale}${BRIEF_STEPS.waitReply.replace("<頁>", agreement.shownPage)}。${BRIEF_STEPS.reply}。${BRIEF_STEPS.retell}。${tail}`, manifest);
   return withIds(`${stale}${BRIEF_STEPS.page}。${BRIEF_STEPS.reply}。${tail}`, manifest);
 }
 
@@ -294,6 +316,114 @@ export async function intakeForSession(root, session) {
   return null;
 }
 
+// ある所までを実際の名前（ファイルの置き場が持つ大文字と小文字・リンクの先）に直し、無い残りは書いたとおりに足す。
+function actualPath(target) {
+  const rest = [];
+  let current = target;
+  for (;;) {
+    try {
+      const actual = realpathSync.native(current);
+      return rest.length ? join(actual, ...rest) : actual;
+    } catch { /* 無い所は 1 つ上で確かめる。 */ }
+    const parent = dirname(current);
+    if (parent === current) return target;
+    rest.unshift(basename(current));
+    current = parent;
+  }
+}
+
+/**
+ * 要件の文書の実際の場所（案件の根からの相対パス。区切りは /）。書き方の違い（..・重なる区切り・先頭の ./・区切りの向き・
+ * 大文字と小文字を区別しないファイルの置き場での大文字と小文字・リンク）を畳む。文字の並びは比べず、ファイルの置き場が答える場所で
+ * 比べるので、大文字と小文字を区別する置き場では、大文字と小文字だけ違う別の文書は別の場所になる。
+ * 返すのは 1〜2 個: リンクを畳んだ先と、フォルダーの実際の場所 + 書いたとおりのファイル名（リンクそのものの場所）。
+ * 無いファイルは、ある所までを実際の名前にして残りを書いたとおりに足す。空・unassigned・案件の外は空の並び。
+ * @returns {string[]}
+ */
+export function requirementLocations(root, path, actualRoot = actualPath(resolve(root))) {
+  const text = String(path ?? "").trim().replaceAll("\\", "/");
+  if (!text || text === "unassigned") return [];
+  let resolved;
+  try { resolved = pathInside(root, text, "requirement"); } catch { return []; }
+  const locations = new Set();
+  for (const candidate of [actualPath(resolved), join(actualPath(dirname(resolved)), basename(resolved))]) {
+    const inside = relative(actualRoot, candidate);
+    if (!inside || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) continue;
+    locations.add(inside.split(sep).join("/").normalize("NFC"));
+  }
+  return [...locations];
+}
+
+/** 2 つの書き方が同じ要件の文書を指すか（実際の場所で比べる）。 */
+export function sameRequirementLocation(root, left, right) {
+  const other = new Set(requirementLocations(root, right));
+  return requirementLocations(root, left).some((location) => other.has(location));
+}
+
+/**
+ * 要件の文書が、要件の正本の組の置き場（docs/product/requirements/）の直下の .md なら、そろえた書き方のパスを返す（違えば null）。
+ * 置き場も文書も実際の場所で比べる。
+ */
+export const UNIT_REQUIREMENT_DIRECTORY = "docs/product/requirements/";
+export function unitRequirementPath(root, requirementPath) {
+  const directories = new Set(requirementLocations(root, UNIT_REQUIREMENT_DIRECTORY.slice(0, -1)));
+  const found = requirementLocations(root, requirementPath).find((location) => /\.md$/i.test(location) && directories.has(posix.dirname(location)));
+  return found ? `${UNIT_REQUIREMENT_DIRECTORY}${posix.basename(found)}` : null;
+}
+
+// 場所の書き方の末尾のファイルの名前（小文字・NFC）。実際の場所を引く前に、名前の違う物を落とすのに使う。
+const fileNameKey = (path) => posix.basename(String(path ?? "").trim().replaceAll("\\", "/").replace(/\/+$/, "")).normalize("NFC").toLowerCase();
+
+// 依頼の記録を読む。無い時は missing、あるのに読めない・JSON として読めない・中身が物でない時は unreadable。
+// directory は案件の中と確かめた依頼の記録の置き場（呼ぶ側が 1 回だけ確かめる）。id は置き場のフォルダーの名前。
+async function readManifestState(directory, id) {
+  let text;
+  try { text = await readFile(join(directory, id, "intake.json"), "utf8"); }
+  catch (error) { return { state: error?.code === "ENOENT" || error?.code === "ENOTDIR" ? "missing" : "unreadable" }; }
+  try {
+    const manifest = JSON.parse(text);
+    if (manifest && typeof manifest === "object" && !Array.isArray(manifest)) return { state: "ok", manifest };
+  } catch { /* 下で unreadable を返す。 */ }
+  return { state: "unreadable" };
+}
+
+/**
+ * 作業記録か要件の文書の場所に結ぶ依頼の記録を全部探す。要件の文書の front matter の intake: の欄は見ない
+ * （欄を消しただけで、依頼から作った要件でなくなる事は無い）。要件の場所は実際の場所で比べる（sameRequirementLocation）。
+ * 読めない依頼の記録は、結ぶかどうかを決められないので ID を unreadable に入れて返す（読み飛ばすかは呼び出す側が決める）。
+ * @returns {Promise<{ manifests: object[], unreadable: string[] }>}
+ */
+export async function intakesForRequirement(root, { session, requirementPath } = {}) {
+  const manifests = [];
+  const unreadable = [];
+  const ids = await intakeIds(root);
+  if (!ids.length) return { manifests, unreadable };
+  // 根と見たい要件の場所は 1 回だけ引く。台帳の要件のパスは、先にファイルの名前で落とし、見たい要件の名前（書いたとおりの名前と
+  // 実際の場所の名前）のどれかと同じ物だけ、実際の場所を引いて比べる（依頼の件数ぶん実際の場所を引かない）。
+  const actualRoot = actualPath(resolve(root));
+  const wanted = new Set(requirementLocations(root, requirementPath, actualRoot));
+  const wantedNames = new Set([requirementPath, ...wanted].map(fileNameKey));
+  const directory = pathInside(root, INTAKE_DIRECTORY, "intake directory");
+  for (let start = 0; start < ids.length; start += FORMAT_READ_BATCH) {
+    const batch = ids.slice(start, start + FORMAT_READ_BATCH);
+    const reads = await Promise.all(batch.map((id) => readManifestState(directory, id)));
+    for (const [index, id] of batch.entries()) {
+      const read = reads[index];
+      if (read.state === "unreadable") { unreadable.push(id); continue; }
+      if (read.state !== "ok" || read.manifest.id !== id) continue;
+      const bySession = typeof session === "string" && read.manifest.sessionId === session;
+      const recorded = read.manifest.artifacts?.requirementPath;
+      const byLocation = !bySession && wanted.size > 0 && wantedNames.has(fileNameKey(recorded))
+        && requirementLocations(root, recorded, actualRoot).some((location) => wanted.has(location));
+      if (bySession || byLocation) manifests.push(read.manifest);
+    }
+  }
+  return { manifests, unreadable };
+}
+
+/** 依頼の ID から依頼の記録を読む（無い・読めない時は null）。 */
+export const intakeById = (root, id) => readManifest(root, id);
+
 /**
  * 骨子の段を通る依頼の一覧と状態（点検と会話の終わりの点検が使う）。読めない依頼の記録は読み飛ばす。
  * @returns {Promise<{ id: string, title: string, sessionId: string, tier: number|null, name: string|null, manifest: object, state: Awaited<ReturnType<typeof briefState>> }[]>}
@@ -321,7 +451,7 @@ export async function intakesBeforeBrief(root) {
 //       題がその依頼の題のまとまりの文書（doc_format: 3・part: まとまり）。要求/ の下の、front matter の「まとまり」がその依頼の題
 //       （か、上のまとまりの文書の題）の要求の文書。
 //   (2) 製品の 1 件目（要件の正本の組を作ってよい段 2・3 の依頼が 1 件も無く、最初の骨子の段の依頼を作った時に形 3 の組が無かった）の時は、
-//       組の直下の形 3 の文書（00-製品 などの製品の文書と、名前の違うまとまりの文書）と、要求/ の下の文書の全部。
+//       組の直下の形 3 の文書（目的と範囲の文書などの製品の文書と、名前の違うまとまりの文書）と、要求/ の下の文書の全部。
 //   (3) 実行計画 work/plans/<名前>-実行計画.md と、機能ごとの設計の置き場（functions・ui・interfaces・tests）の <名前>- で始まる文書。
 //       依頼の記録が骨子の合意の前の物しか無い案件では、ID ごとの設計の文書とテスト仕様（FN-NN-… など。承認の後にしか作れない物）も。
 // 見ない物: その依頼を作った時に既にあった文書（依頼の記録の briefStage.existing。手で作った組・見本から写した組・依頼の記録が消えた案件の組を

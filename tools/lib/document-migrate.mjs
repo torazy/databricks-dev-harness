@@ -16,7 +16,7 @@ import {
 } from './document-reformat.mjs';
 import { DOCUMENT_ROLES, FORMAT3_DIRECTORY, FORMAT3_UNIT_PART, REQUIREMENTS_MIGRATION_GUIDE, documentShapeRole, markdownLines, markdownTableCells, normalizeText, productDocumentFiles } from './document-shape.mjs';
 import { intakeWork } from './intake.mjs';
-import { ID_RECORD_LIMIT, ID_RECORD_PATH, REQUIREMENT_ID_KINDS, REQUIREMENTS_SET_FILES, REQUIREMENTS_SET_TEMPLATES, requirementsSetDocuments, manifestDesignPath } from './product-documents.mjs';
+import { ID_RECORD_LIMIT, ID_RECORD_PATH, REQUIREMENT_ID_KINDS, REQUIREMENTS_SET_TEMPLATES, productDocumentPath, requirementsSetDocuments, manifestDesignPath } from './product-documents.mjs';
 import { ANSWER_IMPORT_RECORD_NAME, approvalReadable, checkAnswerImports, checkRequirements } from './requirements-checks.mjs';
 import { parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
 import { isOpenIssue, issueLinks, unitsOf } from './requirements-weight.mjs';
@@ -400,7 +400,7 @@ export async function planMigration(root, { out, docs = [], designs = [], now = 
   const set = { exists: setFiles.length > 0, files: [], create: [] };
   for (const path of setFiles) { const bytes = await readFile(pathInside(root, path)); await copy(path, bytes); set.files.push({ path, sha256: sha256(bytes) }); }
   if (!set.exists) {
-    set.create = [...REQUIREMENTS_SET_FILES];
+    set.create = draft.set.map(entry => entry.path);
     set.draft = await writeSetDraft(absolute, planPath, draft);
   }
   const record = path => intakes.find(entry => entry.manifest?.artifacts?.requirementPath === path);
@@ -421,7 +421,7 @@ export async function planMigration(root, { out, docs = [], designs = [], now = 
   await writeFile(join(absolute, INVENTORY_FILE), `${JSON.stringify(inventory, null, 2)}\n`, { flag: 'wx' });
   await writeFile(join(absolute, MIGRATE_MAPPING_FILE), renderMigrationMapping(inventory), { flag: 'wx' });
   await writeFile(join(absolute, ID_MAP_FILE), renderIdMap(inventory), { flag: 'wx' });
-  await writeFile(join(absolute, CONSENT_FILE), renderConsent(inventory), { flag: 'wx' });
+  await writeFile(join(absolute, CONSENT_FILE), renderConsent(inventory, await productDocumentPath(root)), { flag: 'wx' });
   const pendingGates = await pendingGateSessions(root);
   const warning = renderPendingGates(pendingGates);
   const count = documents.reduce((sum, document) => sum + document.items.length, 0);
@@ -464,11 +464,14 @@ async function prepareSetDraft(root, { createdAt, highest, title }) {
   let product = '';
   try { product = String(JSON.parse(await readFile(pathInside(root, 'product.config.json'), 'utf8'))?.displayName ?? ''); } catch { product = ''; }
   product = squash(product.replace(/[|\r\n]/g, ' ')) || squash(String(title ?? '').replace(/[|\r\n]/g, ' ')) || '製品';
-  const documents = await requirementsSetDocuments({ createdAt, updatedAt: createdAt }, { requirementsSet: REQUIREMENTS_SET_TEMPLATES }, { product });
-  const contents = Object.entries(documents).map(([path, content]) => [path, path === `${FORMAT3_DIRECTORY}/00-製品.md` ? content.replace(ANSWERERS_TABLE, `$1${READABLE_ANSWERERS}`) : content]);
+  // 目的と範囲の文書の名前は決めつけない（案件に今ある名前、無ければ新しい名前）。
+  const productPath = await productDocumentPath(root);
+  const set = REQUIREMENTS_SET_TEMPLATES.map(entry => (entry.template === 'product' ? { ...entry, path: productPath } : entry));
+  const documents = await requirementsSetDocuments({ createdAt, updatedAt: createdAt }, { requirementsSet: set }, { product });
+  const contents = Object.entries(documents).map(([path, content]) => [path, path === productPath ? content.replace(ANSWERERS_TABLE, `$1${READABLE_ANSWERERS}`) : content]);
   const idRecord = Object.fromEntries(Object.keys(highest).sort().map(kind => [kind, highest[kind]]));
   contents.push([ID_RECORD_PATH, `${JSON.stringify({ schemaVersion: 1, highest: idRecord }, null, 2)}\n`]);
-  return { contents, idRecord };
+  return { contents, idRecord, set };
 }
 async function writeSetDraft(absolute, planPath, { contents, idRecord }) {
   for (const [path, text] of contents) {
@@ -533,7 +536,7 @@ function renderIdMap(inventory) {
   return lines.join('\n');
 }
 
-function renderConsent(inventory) {
+function renderConsent(inventory, productPath) {
   const requirementDocs = inventory.documents.filter(entry => entry.kind === 'requirement');
   const lines = ['# 移行の了承の一覧', '', `移行の第 ${inventory.round} 回（計画のフォルダー ${code(inventory.plan)}）。移行の了承の時に利用者に見せる。`, '',
     '## 移せる件数と外した理由', '', `移す要件定義: ${requirementDocs.length} 件。外した要件定義: ${inventory.excluded.length} 件。`, ''];
@@ -541,7 +544,7 @@ function renderConsent(inventory) {
   for (const entry of inventory.excluded) lines.push(`- 外す: ${code(entry.path)} — ${entry.reason}`);
   lines.push('', '## 移す機能と段の見立て', '',
     inventory.tier.latest ? `段: ${inventory.tier.latest}（段のある依頼の記録のうち作った時刻が最も新しい物の段。照合はこれと同じ段を求める）。` : '段: 段のある依頼の記録が無い。2 か 3 を了承の時に決め、照合と確定に --tier で渡す。',
-    '答える人とまとまりの順番は、了承の時に利用者が決めた値を 00-製品 に書く。', '');
+    `答える人とまとまりの順番は、了承の時に利用者が決めた値を ${code(productPath)} に書く。`, '');
   lines.push(inventory.set.exists ? `形 3 の正本の組: あり（${inventory.set.files.length} 件。写しを ${code(BEFORE_DIRECTORY)} に置いた）。` : `形 3 の正本の組: 無い。雛形から作る物: ${inventory.set.create.map(code).join('、')}。`, '');
   if (inventory.set.draft) {
     lines.push(`- 下書き: 書き直しの前に、${code(`${inventory.set.draft.directory}/`)} の組の下書き（雛形の置き換え済み。「答える人」の表は列「主に読むまとまり」付き）と ${code(ID_RECORD_PATH.split('/').pop())}（旧の文書の番号を使用済みとして載せた）を ${code(`${FORMAT3_DIRECTORY}/`)} へ写してから書き直す（新しい番号は node tools/harness.mjs requirements id で採る）。`, '');

@@ -156,7 +156,7 @@ test('回答の画面の止め: intake create --tier 2 → 骨子の合意 → i
   // 雛形を埋める次の手は、骨子の合意の後の展開（intake expand）の出力に出る（前は intake create の出力）。
   const output = await expandCreated(root, created);
   assert.equal(typeof output.next, 'string', '展開の出力に next');
-  assert.match(output.next, /雛形の行を AI の案で埋める → requirements views --tier 2 --write → requirements check --tier 2 の AI が埋める物/);
+  assert.match(output.next, /雛形の行を requirements fill --file <依頼の記録のフォルダーの JSON> --tier 2 で 1 回で埋める（道具が番号・表示・点検まで行う）→ 出力の check に残りがあれば、その行だけを編集して requirements views --tier 2 --write → requirements check --tier 2 で、AI が埋める物/);
   assert.match(output.next, /回答の画面を人に渡して止まる$/);
   const views = run('requirements', 'views', '--tier', '2', '--write');
   assert.equal(views.status, 0, `views --write の終了コードは 0 のまま: ${views.stderr}`);
@@ -213,7 +213,7 @@ test('AC-09: 照合の通った画面からの取り込みで依頼の人の問�
   // 台帳の問いは intake answer で答えていない（open のまま）。承認は雛形の残りで止まるが、未回答の問い・人に聞く問いには数えない。
   assert.ok(current.questions.filter(item => item.resolutionOwner === 'human-decision').every(item => item.status !== 'answered'));
   await assert.rejects(approveIntake(root, await humanApprovalOptions(root, { id: manifest.id, actor: 'owner', evidence: '合成の判断' })), error => {
-    assert.doesNotMatch(error.message, /material questions are open/);
+    assert.doesNotMatch(error.message, /答えの無いまま開いています/);
     assert.doesNotMatch(error.message, /人に聞く問い/);
     assert.match(error.message, /承認を止める物/);
     return true;
@@ -232,5 +232,5 @@ test('AC-09: 取り込みの記録が無いまま未決の行の状態だけを�
   const current = JSON.parse(await readFile(join(root, `docs/product/intake/${manifest.id}/intake.json`), 'utf8'));
   assert.deepEqual([...await screenAnsweredQuestions(root, current)], []);
   await assert.rejects(approveIntake(root, await humanApprovalOptions(root, { id: manifest.id, actor: 'owner', evidence: '合成の判断' })),
-    /material questions are open: .*Q-01/);
+    /大事な問いが \d+ 件、答えの無いまま開いています: .*Q-01/);
 });

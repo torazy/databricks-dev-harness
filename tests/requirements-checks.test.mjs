@@ -7,6 +7,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CHECK_ERROR_CODES, CHECK_NOTICE_CODES, checkRequirements, hasScreenAnswer, requirementCriticality, templateGaps } from '../tools/lib/requirements-checks.mjs';
+import { EXISTING_DATA_PLACE_EXAMPLE, existingDataPlace } from '../tools/lib/requirements-checks.mjs';
+import { INTAKE_FILL, WRITING_FORMS } from '../tools/lib/requirements-next-steps.mjs';
 import { ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_SCHEMA_VERSION, answerImportSections, checkAnswerImports } from '../tools/lib/requirements-checks.mjs';
 import { parseRequirementSet, parseRespondent } from '../tools/lib/requirements-model.mjs';
 import { ISSUE_WEIGHT_REASONS, ROW_WEIGHT_REASONS, isAiAdded, isMigrationSource, issueWeight, rowWeight } from '../tools/lib/requirements-weight.mjs';
@@ -77,6 +79,8 @@ const CASES = [
   // 要求の文書の組（REQ-10 を表の行から要求の文書へ移した組）で 1 か所だけ誤りを入れる。
   ['requirement-unit-invalid', () => movedRequirement({ unit: '発送' })],
   ['requirement-function-mismatch', () => movedRequirement({ functions: 'FN-06' })],
+  // 目的と範囲の文書（part: 製品）を、前の名前でもう 1 本置く（ID の定義が重ならないよう、ID の行を持たない写し）。
+  ['product-duplicate', () => [...SOURCES, { path: '00-製品.md', text: SOURCES.find(source => source.path === '00-目的と範囲.md').text.split('\n').filter(line => !/\b[A-Z]+-\d+\b/.test(line)).join('\n') }]],
 ];
 
 // まとまり「発送の登録」の要求 REQ-10 と受入条件 AC-20 を、表の行から要求の文書（要求/REQ-10-….md）へ移した組。
@@ -563,4 +567,184 @@ test('入口の語の知らせ: 移り変わりの行の画面が、画面の表
   assert.match(found[2].detail, /（RP-01）/, '画面の表の ID でない ID（帳票）も知らせる');
   for (const entry of found) assert.equal(entry.document, '21-機能と画面.md');
   assert.ok(!check(sources).errors.some(entry => /screen-transition/.test(`${entry.code}${entry.detail}`)), '失敗にはしない');
+});
+
+// ---- 既にあるデータ（この製品で作らないデータ）: 置き場所が「既存（名前）」のデータには「作」を求めない ----
+// 材料の 22-データ の一覧には「置き場所」の列が無いので、列を足した写しで確かめる（places に無いデータは「設計で決める」）。
+function withPlaces(places, sources = SOURCES) {
+  return sources.map(source => {
+    if (source.path !== '22-データ.md') return source;
+    let rows = 0;
+    const lines = source.text.split('\n').map(line => {
+      if (line.startsWith('| データ | データID |')) return `${line} 置き場所 |`;
+      if (/^\|---\|---\|---\|---\|---\|---\|---\|---\|$/.test(line) && rows === 0) { rows = -1; return `${line}---|`; }
+      const match = /^\| [^|]+ \| (DATA-\d+) \|/.exec(line);
+      if (!match) return line;
+      rows = rows < 0 ? 1 : rows + 1;
+      return `${line} ${places[match[1]] ?? '設計で決める'} |`;
+    });
+    assert.equal(rows, 7, '一覧の 7 行に置き場所を足した');
+    return { path: source.path, text: lines.join('\n') };
+  });
+}
+// 機能とデータの対応の表で、データ 1 つの列の欄を行ごとに書き換えた写し（change は今の印の配列を受けて、新しい印の配列を返す）。
+function withMarks(dataId, change, sources = SOURCES) {
+  return sources.map(source => {
+    if (source.path !== '22-データ.md') return source;
+    const lines = source.text.split('\n');
+    const header = lines.findIndex(line => line.startsWith('| 機能 | DATA-01 '));
+    const index = lines[header].split('|').findIndex(cell => cell.trim().startsWith(`${dataId} `));
+    assert.ok(header >= 0 && index > 0, `${dataId} の列がある`);
+    for (let at = header + 2; lines[at]?.startsWith('|'); at += 1) {
+      const cells = lines[at].split('|');
+      cells[index] = ` ${change(cells[index].split(/\s+/).filter(Boolean)).join(' ')} `;
+      lines[at] = cells.join('|');
+    }
+    return { path: source.path, text: lines.join('\n') };
+  });
+}
+const dataErrors = (sources, tier = 3) => check(sources, tier).errors.filter(entry => entry.code === 'data-without-function');
+const OLD_DATA_DETAIL = id => `どの機能もデータ ${id} を作らない（機能とデータの対応の表に「作」が無い）`;
+const without = mark => marks => marks.filter(item => item !== mark);
+
+test('既にあるデータ: 置き場所が「既存（名前）」で「読」か「直」が 1 つあれば、「作」が無くても失敗にしない（段 2・段 3。括弧は全角・半角）', () => {
+  for (const place of ['既存（sales.customers）', '既存(sales.customers)', '既存 （ sales.customers ）', '既存（外部の顧客 API（v2））']) {
+    assert.deepEqual(existingDataPlace(place).existing, true, place);
+    // 取引先（DATA-02）: 作る機能を無くす（FN-10 は「直」だけ。ほかの機能は「読」）。
+    const sources = withMarks('DATA-02', without('作'), withPlaces({ 'DATA-02': place }));
+    for (const tier of [2, 3]) assert.deepEqual(check(sources, tier).errors, [], `${place} 段 ${tier}`);
+    // 「読」だけ（「直」も無い）でも、「直」だけ（「読」が無い）でも通る。
+    assert.deepEqual(dataErrors(withMarks('DATA-02', marks => marks.filter(item => item === '読'), withPlaces({ 'DATA-02': place }))), [], `${place}: 読だけ`);
+    assert.deepEqual(dataErrors(withMarks('DATA-02', marks => marks.filter(item => item === '直'), withPlaces({ 'DATA-02': place }))), [], `${place}: 直だけ`);
+  }
+  assert.deepEqual(existingDataPlace('既存（sales.daily_sales）'), { existing: true, name: 'sales.daily_sales' });
+  assert.equal(existingDataPlace(EXISTING_DATA_PLACE_EXAMPLE).name, 'sales.daily_sales', '案内の見本は、既存として読める形');
+});
+
+test('既にあるデータ: 「作」が無く、どの機能も使わない時・名前が無い時は失敗にし、文が直し方を 1 回で言う', () => {
+  // どの機能も読まない・直さない（「消」だけでも使っているとは見ない）。
+  for (const [label, change] of [['印が無い', () => []], ['消だけ', () => ['消']]]) {
+    const unused = dataErrors(withMarks('DATA-02', change, withPlaces({ 'DATA-02': '既存（sales.customers）' })));
+    assert.equal(unused.length, 1, label);
+    assert.equal(unused[0].id, 'DATA-02');
+    assert.equal(unused[0].document, '22-データ.md');
+    assert.match(unused[0].detail, /^既存のデータ DATA-02（sales\.customers）を読む機能が無い（機能とデータの対応の表で、使う機能の行に「読」か「直」を書く。/, label);
+    assert.match(unused[0].detail, /この製品で作るデータなら、置き場所を「既存」でない字に直して、作る機能の行に「作」を書く/);
+  }
+  // 名前の無い「既存」で「作」も無い時は、書き忘れとして失敗（正しい形の見本を文に出す。「読」があっても通さない）。
+  for (const place of ['既存', '既存（）', '既存()', '既存（ ）']) {
+    assert.deepEqual(existingDataPlace(place), { existing: true, name: null }, place);
+    const nameless = dataErrors(withMarks('DATA-02', without('作'), withPlaces({ 'DATA-02': place })));
+    assert.equal(nameless.length, 1, place);
+    assert.match(nameless[0].detail, /^データ DATA-02 の置き場所が「既存」だけで、名前が無い（既にあるデータは「既存（名前）」と書く。例: 既存（sales\.daily_sales）。/, place);
+    assert.deepEqual(codes(check(withMarks('DATA-02', without('作'), withPlaces({ 'DATA-02': place }))).errors), ['data-without-function'], place);
+  }
+});
+
+test('既にあるデータ: 名前が仮置きの語だけ・記号だけの時は、名前なしと同じ失敗にする（作り忘れを「既存（何か）」で隠せない）。名前の一部に含むだけなら名前として通す', () => {
+  for (const place of ['既存（未確定）', '既存（未定）', '既存（設計で決める）', '既存（後で決める）', '既存（不明）', '既存（なし）', '既存（TBD）', '既存（tbd）', '既存（—）', '既存（-）', '既存(?)', '既存（？）', '既存（…）', '既存（ ― ― ）', '既存（未確認）', '既存（確認中）', '既存（名前）']) {
+    assert.deepEqual(existingDataPlace(place), { existing: true, name: null }, place);
+    const found = dataErrors(withMarks('DATA-02', without('作'), withPlaces({ 'DATA-02': place })));
+    assert.equal(found.length, 1, `${place}: 「読」があっても通さない`);
+    assert.match(found[0].detail, /名前が無い（既にあるデータは「既存（名前）」と書く。例: 既存（sales\.daily_sales）。「未確定」「設計で決める」などの仮置きの語や記号だけは名前に数えない。/, place);
+    assert.deepEqual(dataErrors(withPlaces({ 'DATA-02': place })), [], `${place}: 「作」があれば今までどおり通る`);
+  }
+  for (const [place, name] of [['既存（未確定売上テーブル）', '未確定売上テーブル'], ['既存（tbd_sales）', 'tbd_sales'], ['既存（なしの台帳）', 'なしの台帳'], ['既存（a-b）', 'a-b']]) {
+    assert.deepEqual(existingDataPlace(place), { existing: true, name }, place);
+    assert.deepEqual(dataErrors(withMarks('DATA-02', without('作'), withPlaces({ 'DATA-02': place }))), [], place);
+  }
+});
+
+test('既にあるデータの書き方の切り出し: 入れ子の括弧・全角と半角の混ざり・空白入り・括弧が 2 組の形の結果と、空白の長い欄でも遅くならない事', () => {
+  const cases = [
+    ['既存（sales.daily_sales）', true, 'sales.daily_sales'], ['既存(sales.daily_sales)', true, 'sales.daily_sales'], ['既存（sales.daily_sales)', true, 'sales.daily_sales'],
+    ['  既存 　（ sales.daily_sales 　）  ', true, 'sales.daily_sales'], ['既存（外部の顧客 API（v2））', true, '外部の顧客 API(v2)'], ['既存（a）（b）', true, 'a)(b'],
+    ['既存', true, null], ['既存 ', true, null], ['既存（）', true, null], ['既存（', false, null], ['既存）', false, null], ['既存（a', false, null], ['既存a）', false, null],
+    ['既存（x）。', false, null], ['既存（x） ※確認中', false, null], ['**既存（x）**', false, null], ['既存のテーブル x', false, null], ['新規', false, null], ['', false, null],
+  ];
+  for (const [place, existing, name] of cases) assert.deepEqual(existingDataPlace(place), { existing, name }, JSON.stringify(place));
+  // 空白の長い欄（正規表現で切り出すと、字数の 3 乗で遅くなった形）。上限は余裕を持たせる。
+  const space = ' '.repeat(200_000);
+  const started = performance.now();
+  assert.equal(existingDataPlace(`既存${space}（${space}x${space}`).existing, false);
+  assert.equal(existingDataPlace(`既存${space}（${space}x${space}）${space}`).name, 'x');
+  assert.equal(existingDataPlace(`既存${space}（${space}）${space}y`).existing, false);
+  assert.ok(performance.now() - started < 5_000, `空白 20 万字の欄を 5 秒以内に読む（${Math.round(performance.now() - started)} ms）`);
+});
+
+test('前の版で合格していた形は、全部合格のまま: 置き場所の字（既存の形を含む）×「作」の有無 × 段で、「作」があれば失敗 0 件。「作」が無い時に通るのは、名前つきの既存で「読」か「直」がある時だけ', () => {
+  const places = [undefined, '', '未確定', '設計で決める', 'Databricks の sales.daily_sales', '既存のテーブル sales.customers', '既存（sales.customers）を写した新しいテーブル',
+    '既存', '既存（）', '既存()', '既存（未確定）', '既存（設計で決める）', '既存（—）', '既存（sales.customers）', '既存(sales.customers)', '既存（外部の顧客 API（v2））'];
+  // 印の形: 材料のまま（FN-10 が 作 直、ほかは 読）、「作」だけ、「作」を消す、「読」だけ、印なし。
+  const shapes = [['材料のまま', marks => marks], ['作だけ', marks => marks.filter(item => item === '作')], ['作を消す', without('作')], ['読だけ', marks => marks.filter(item => item === '読')], ['印なし', () => []]];
+  // 直す前の判定の式: どの機能の行にも「作」が 1 つも無ければ失敗。
+  const failedBefore = sources => !parseRequirementSet(sources).dataMatrix.rows.some(row => row.function !== null && (row.cells['DATA-02'] ?? []).includes('作'));
+  let passedBefore = 0;
+  for (const place of places) {
+    for (const [label, change] of shapes) {
+      const sources = withMarks('DATA-02', change, place === undefined ? SOURCES : withPlaces({ 'DATA-02': place }));
+      for (const tier of [2, 3]) {
+        const found = dataErrors(sources, tier);
+        const name = `置き場所「${place}」・${label}・段 ${tier}`;
+        if (!failedBefore(sources)) {
+          passedBefore += 1;
+          assert.deepEqual(found, [], `${name}: 前の版で通っていた形は通る`);
+          continue;
+        }
+        // 前の版で失敗していた形: 通るように変わるのは、名前つきの既存で「読」か「直」がある時だけ。ほかは失敗のまま。
+        const existing = existingDataPlace(place);
+        const used = label === '作を消す' || label === '読だけ';
+        assert.equal(found.length, existing.existing && existing.name !== null && used ? 0 : 1, name);
+        if (found.length && !existing.existing) assert.equal(found[0].detail, OLD_DATA_DETAIL('DATA-02'), `${name}: 文も前の版と同じ`);
+      }
+    }
+  }
+  assert.equal(passedBefore, places.length * 2 * 2, '「作」のある形を全部見た');
+});
+
+test('既存と書かないデータ: 置き場所がほかの字（列が無い・空・未確定・「既存」で始まる文）の時は、今までどおり「作」を求め、文も変わらない', () => {
+  const others = ['', '未確定', '設計で決める', 'Databricks の sales.daily_sales', '既存のテーブル sales.customers', '既存テーブル（sales.customers）', '既存（sales.customers）を写した新しいテーブル', '新規（既存（sales.customers）から作る）'];
+  for (const place of others) {
+    assert.deepEqual(existingDataPlace(place), { existing: false, name: null }, place);
+    assert.deepEqual(dataErrors(withPlaces({ 'DATA-02': place })), [], `${place}: 「作」があれば通る`);
+    const missing = dataErrors(withMarks('DATA-02', without('作'), withPlaces({ 'DATA-02': place })));
+    assert.deepEqual(missing.map(entry => [entry.id, entry.detail]), [['DATA-02', OLD_DATA_DETAIL('DATA-02')]], place);
+  }
+  for (const place of [undefined, null]) assert.deepEqual(existingDataPlace(place), { existing: false, name: null });
+  // 置き場所の列が無い材料のまま。
+  assert.deepEqual(dataErrors(withMarks('DATA-02', without('作'))).map(entry => entry.detail), [OLD_DATA_DETAIL('DATA-02')]);
+});
+
+test('前からある材料: どの組にも既存の書き方のデータが無く（新しい分かれ道に入らない）、データの失敗は「作」が無いデータだけで、文が今までと同じ', async () => {
+  const sets = [['requirements-v3', SOURCES], ['document-migrate/migrated', await fixtureSources(join(repository, 'tests/fixtures/document-migrate/migrated/docs/product/requirements'))]];
+  for (const [label, sources] of sets) {
+    const model = parseRequirementSet(sources);
+    const data = Object.values(model.definitions).filter(definition => definition.id.startsWith('DATA-'));
+    // 移した組の材料にはデータの行が無い（データの失敗が 0 件のままであることだけを見る）。
+    assert.equal(data.length, label === 'requirements-v3' ? 7 : 0, `${label}: データの行の数`);
+    if (!data.length) for (const tier of [2, 3]) assert.deepEqual(checkRequirements({ files: sources, model, tier }).errors.filter(entry => entry.code === 'data-without-function'), [], label);
+    for (const definition of data) assert.equal(existingDataPlace(definition.columns['置き場所']).existing, false, `${label} ${definition.id}`);
+    const created = id => Boolean(model.dataMatrix?.rows.some(row => row.function !== null && (row.cells[id] ?? []).includes('作')));
+    for (const tier of [2, 3]) {
+      const found = checkRequirements({ files: sources, model, tier }).errors.filter(entry => entry.code === 'data-without-function');
+      for (const entry of found) {
+        assert.equal(entry.detail, OLD_DATA_DETAIL(entry.id), `${label} 段 ${tier}`);
+        assert.equal(created(entry.id), false, `${label} ${entry.id}`);
+      }
+      for (const definition of data) if (created(definition.id)) assert.ok(!found.some(entry => entry.id === definition.id), `${label} ${definition.id}`);
+    }
+  }
+});
+
+test('既にあるデータの書き方の見本（既存（sales.daily_sales））が、雛形・展開の出力の埋める所・失敗の時の次の手にあり、「どのデータにも作が要る」と言い切らない', async () => {
+  const template = await readFile(join(repository, 'harness/templates/requirements-v3/data.md'), 'utf8');
+  const fill = INTAKE_FILL.find(line => line.startsWith('22-データ の「機能とデータの対応」'));
+  for (const [label, text] of [['雛形', template], ['埋める所', fill], ['次の手', WRITING_FORMS['data-without-function']]]) {
+    assert.ok(text.includes(`「既存（名前）」`) && text.includes(EXISTING_DATA_PLACE_EXAMPLE), `${label}: 形と見本`);
+    assert.match(text, /「読」か「直」/, label);
+    assert.match(text, /作る機能を足(?:さ|しません)/, `${label}: 作る機能を足さない`);
+    assert.doesNotMatch(text, /どのデータにも「作」/, label);
+  }
+  assert.match(WRITING_FORMS['data-without-function'], /置き場所の欄には「既存（名前）」だけを書く（後ろに字や印を付けない。/);
+  assert.match(template, /\| データ \| ID \| 中身 \| 機能 \| 置き場所 \|/, '雛形の一覧に置き場所の列がある');
 });

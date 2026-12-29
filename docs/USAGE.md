@@ -115,7 +115,22 @@ Rich appは **Databricks AppKit / React / TypeScript / AppKit UI** が既定。�
 
 案件の今の様子は、案件のフォルダーで `node tools/harness.mjs board` を打ち、端末に出た URL（`#token=` 付き）をブラウザーで開くと 1 画面で見られます。作業記録ごとのカード、人の判断待ち（関門・駆動役の確認待ち・依頼の未回答の質問）、設計とテストの閲覧、配備の記録が並び、作るものの決定・画面の承認・配備の承認は画面のボタンから記録できます（配備の承認は記録するだけで、配備はしません）。待ち受けは 127.0.0.1 だけで、止めるには Ctrl+C。詳しくは[案件の board の使い方](harness/operations/PROJECT_BOARD.md)。
 
-## 7. 改善と更新
+## 7. 2 人以上で進める
+
+2 人が別々に要求を足すと、同じ番号が 2 人に配られる事があります。合わせた後も git は衝突と言わず、同じ番号の別の要求が両方残ります。道具が見つけて直すので、手で番号を書き換えないでください。AI に「番号の重なりを直して」と頼んでも同じです。
+
+共有の枝に合わせる直前に、上から順に打ちます。
+
+1. 取り込む: `git pull --no-rebase origin main`（共有の枝の名前が違えば読み替えます）。`docs/product/requirements/表示/` がぶつかったら、`node tools/harness.mjs requirements views --tier 2 --write`（段 3 の案件は 3）で作り直し、`git add -A` をしてから commit します（表示は道具が作る物。`番号の記録.json` は衝突しない設定です）。
+2. 確かめる: `node tools/harness.mjs requirements renumber`。重なっていなければ「番号の重なりはありません。」と出ます。あれば、振り直す番号と書き換える行が出ます（まだ書きません）。
+3. 書く: `node tools/harness.mjs requirements renumber --write`。commit して push します。
+
+- 動かすのは、共有の枝（remote の既定の枝）にまだ無い側の要求です。決められない時は 2 つの文書を見せて止まるので、後から足した側を `--move <文書>` で選びます。範囲の書き方（AC-05〜08）が動かす番号に掛かる時も止まるので、1 つずつの番号に書き直します。
+- 書き換えた行は `rewritten`、ほかの文書に残る古い番号は `remaining` に出るので、AI が読んで直します。承認済みの要求を動かした時は、承認を取り直します。
+- 重なりは `npm run harness:check`（案件の CI も回します）が番号と 2 つの場所を言って失敗し、次の会話の開始時にも AI に 1 行で伝わります。GitHub の画面で「衝突」と出た時も、手元で 1〜3 を打って push します。
+- 3 の後に共有の枝が進んだら、1 からもう一度打ちます。別の PC の未共有の番号は道具から見えないので、最後は `npm run harness:check` が受けます。
+
+## 8. 改善と更新
 
 失敗を最小の再現例にし、注意書きよりテスト・schema・hook・generatorへ変換します。同じgolden tasksを各providerで3回以上評価。未実行を成功扱いせずsecurity退行や欠けた評価があれば昇格しません。
 

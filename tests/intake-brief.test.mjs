@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import process from 'node:process';
 import { answerIntake, approveIntake, assertBriefRowsVerified, createIntake, expandIntake, removeIntakeBrief, setIntakeBrief, showIntake, showIntakeBrief, writeBoardDecision } from '../tools/lib/intake.mjs';
@@ -23,6 +23,8 @@ import { validateSchema } from '../tools/lib/schema.mjs';
 import { parseFrontmatter } from '../tools/lib/shared.mjs';
 import { agreeBriefAsHuman, answerAsHuman, appendHumanTurn, approveAsHuman, BRIEF_ANSWERS, BRIEF_SHOWN_AT, briefChecks, createBriefIntake, createThroughBrief, fillRequirementTemplate, recordBriefOutline, setBriefAsHuman } from './helpers/intake-human.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
+import { addDecision, decisionStopReason, pendingCandidates, skipDecision } from '../tools/lib/decision-ledger.mjs';
+import { setupHumanConversation, transcriptLines, writeConversationPointer, writeTranscript } from './helpers/human-route-fixture.mjs';
 
 const SET = 'docs/product/requirements';
 const TITLE = '地域別の売り上げ分析';
@@ -132,7 +134,7 @@ test('AC-01: --tier 1 と形 2 の案件の intake create は今までどおり�
   const root = await project(t);
   const manifest = await createIntake(root, REQUEST);
   assert.equal(hasBriefLedger(manifest), false);
-  assert.ok(existsSync(join(root, SET, '00-製品.md')));
+  assert.ok(existsSync(join(root, SET, '00-目的と範囲.md')));
   assert.ok(existsSync(join(root, manifest.artifacts.requirementPath)));
   assert.deepEqual((await briefState(root, manifest)), { applicable: false, expanded: false, status: null, agreement: null, canWriteDocuments: true, next: null }, '前の依頼には何も当てない');
 });
@@ -506,7 +508,7 @@ test('AC-05: intake expand は、骨子の合意が無い・古い時に断っ�
   assert.equal((await manifestOf(root, created.id)).brief.expandedAt, undefined);
 });
 
-test('AC-05: 有効な骨子の合意があれば、要件の正本の組を作り、00-製品 の 3 節と最初の要求の文書の説明に骨子の文を入れ、目的と範囲の未決の行を立てず、「分からない」の項目を承認を止める未決の行にし、Q-01・Q-02 を閉じる', async t => {
+test('AC-05: 有効な骨子の合意があれば、要件の正本の組を作り、00-目的と範囲 の 3 節と最初の要求の文書の説明に骨子の文を入れ、目的と範囲の未決の行を立てず、「分からない」の項目を承認を止める未決の行にし、Q-01・Q-02 を閉じる', async t => {
   const root = await project(t);
   const expanded = await createThroughBrief(root, REQUEST, {
     answers: { 'B-01': BRIEF_ANSWERS['B-01'], 'B-02': BRIEF_ANSWERS['B-02'], 'B-03': BRIEF_ANSWERS['B-03'] },
@@ -516,7 +518,7 @@ test('AC-05: 有効な骨子の合意があれば、要件の正本の組を作�
   assert.equal(output.stage, 'expanded');
   assert.deepEqual(output.closedQuestions, ['Q-01', 'Q-02']);
   assert.equal(output.notClosed, undefined);
-  assert.match(output.next, /雛形の行を AI の案で埋める → requirements views --tier 2 --write/);
+  assert.match(output.next, /雛形の行を requirements fill --file <依頼の記録のフォルダーの JSON> --tier 2 で 1 回で埋める（道具が番号・表示・点検まで行う）→ 出力の check に残りがあれば、その行だけを編集して requirements views --tier 2 --write/);
   // 作る物は、内部の createIntake（段 2・3）が作る物と同じ組。
   const reference = await project(t);
   const direct = await createIntake(reference, REQUEST);
@@ -529,8 +531,8 @@ test('AC-05: 有効な骨子の合意があれば、要件の正本の組を作�
   assert.equal(session.gate, 'product-intent');
   assert.equal(session.gate_status, 'pending');
   assert.doesNotMatch(await readFile(join(root, expanded.artifacts.sessionPath), 'utf8'), /骨子の合意（brief）待ち|要件の文書はまだ書かない/);
-  // 00-製品 の 3 節。
-  const product = await readFile(join(root, SET, '00-製品.md'), 'utf8');
+  // 00-目的と範囲 の 3 節。
+  const product = await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8');
   const section = heading => product.slice(product.indexOf(`## ${heading}\n`), product.indexOf('\n## ', product.indexOf(`## ${heading}\n`) + 1));
   // 入るのは、人が骨子の 1 枚で確かめた整理の文（既定の整理: ひとこと・目的の整理・使われ方・やること）。出どころは「骨子の合意で確かめた文」で、根拠の人の言葉を添える。
   assert.ok(section('背景と目的').includes(`${TITLE}を作る。使う人が、決まった場面で見て、次の手を決められるようにする。\n\n目的の整理: ${BRIEF_ANSWERS['B-01']}\n`), '背景と目的に、ひとことと目的の整理した文');
@@ -541,8 +543,8 @@ test('AC-05: 有効な骨子の合意があれば、要件の正本の組を作�
   assert.match(section('範囲'), /根拠: 依頼した人の言葉「今回は売上を見るだけにして、登録と通知はやらない（骨子の答え \d+）」/);
   for (const heading of ['背景と目的', '利用者と関係者', '範囲']) assert.doesNotMatch(section(heading), /未確定/, `${heading} に雛形の残りが無い`);
   const errors = (await checkRequirementSet(join(root, SET), { tier: 2 })).errors;
-  const productGaps = list => list.filter(entry => entry.code === 'template-row-left' && /00-製品 の「/.test(entry.message ?? entry.detail ?? ''));
-  assert.deepEqual(productGaps(errors), [], '点検が 00-製品 の 3 節を雛形の残りに数えない');
+  const productGaps = list => list.filter(entry => entry.code === 'template-row-left' && /00-目的と範囲 の「/.test(entry.message ?? entry.detail ?? ''));
+  assert.deepEqual(productGaps(errors), [], '点検が 00-目的と範囲 の 3 節を雛形の残りに数えない');
   assert.equal(productGaps((await checkRequirementSet(join(reference, SET), { tier: 2 })).errors).length, 3, '骨子を通らない組では 3 節が雛形の残りに数えられる（上の確かめが空振りでない）');
   assert.deepEqual(errors.filter(entry => entry.code === 'undefined-reference'), [], '未定義の ID の参照が無い');
   // 最初の要求の文書の説明。
@@ -639,17 +641,17 @@ test('AC-05: 目的が資料の出どころ・範囲が AI の見せた案への
   assert.deepEqual(work.humanRouteReanswers, []);
   assert.ok(!work.humanDecisionTopics.some(item => ['Q-01', 'Q-02'].includes(item.id)));
   assert.match(work.instruction, /今は展開の後: 目的・範囲（Q-01・Q-02）は骨子の合意で閉じているので聞き直さない。/);
-  const product = await readFile(join(root, SET, '00-製品.md'), 'utf8');
+  const product = await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8');
   assert.match(product, /出どころ: 骨子の合意 \d{4}-\d{2}-\d{2} で確かめた文（根拠: 資料 docs\/product\/intake\/営業の資料\.md）/);
   assert.match(product, /根拠: AI が見せた案「今回は見るだけにする」への依頼した人の了承「はい、範囲はその案でお願いします。」/, 'AI が見せた案への了承は、根拠にそう書く');
   assert.deepEqual(expanded.briefIssues ?? [], []);
-  // 2 件目の依頼: 新しいまとまりの文書を足す。00-製品 は上書きしない。骨子の未決の行は表の終わりに足す。
+  // 2 件目の依頼: 新しいまとまりの文書を足す。00-目的と範囲 は上書きしない。骨子の未決の行は表の終わりに足す。
   const issuesBefore = await readFile(join(root, SET, '30-未決.md'), 'utf8');
   const second = await createThroughBrief(root, { title: '在庫の照会', summary: '在庫を照会する画面を作りたい。', workload: ['api'], tier: '2' }, {
     answers: { 'B-01': '倉庫の担当が欠品に早く気づく', 'B-02': '倉庫の担当 5 人が毎朝使う', 'B-03': '照会だけにして、発注はやらない', 'B-05': '欠品を朝のうちに挙げられる' },
     extra: [{ item: 'データ', answer: '分からない', ask: '倉庫の管理者' }],
   });
-  assert.equal(await readFile(join(root, SET, '00-製品.md'), 'utf8'), product, '00-製品 は上書きしない');
+  assert.equal(await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8'), product, '00-目的と範囲 は上書きしない');
   assert.ok(existsSync(join(root, SET, '10-在庫の照会.md')));
   assert.ok(existsSync(join(root, SET, `10-${TITLE}.md`)));
   const issuesAfter = await readFile(join(root, SET, '30-未決.md'), 'utf8');
@@ -684,7 +686,25 @@ test('骨子の段を通る依頼は、骨子の合意と展開の前の intake 
   const old = await project(t);
   const manifest = await createIntake(old, REQUEST);
   await appendHumanTurn(old, { quote: 'この内容で承認します。' });
-  await assert.rejects(approveIntake(old, { id: manifest.id, via: 'chat', quote: 'この内容で承認します。' }), /Cannot approve while material questions are open/);
+  // 開いた問いの ID と題、問いの種類ごとの次の手を言う。形 3 の依頼（未決の行に結んだ人の問い）は、回答の画面と取り込みの手。
+  await assert.rejects(approveIntake(old, { id: manifest.id, via: 'chat', quote: 'この内容で承認します。' }), error => {
+    assert.match(error.message, /^intake approve を記録できません: 大事な問いが 8 件、答えの無いまま開いています: Q-01「[^」]+」、.* ほか 3 件。承認は記録していません。$/m);
+    assert.match(error.message, /^次の手（回答の画面で人が答える問い: Q-01, Q-02, Q-03, Q-04, Q-05, Q-07）: .*requirements import --tier 2 --file <そのパス> で取り込む/m);
+    assert.match(error.message, /人の判断の問いを、人に聞かずに AI が埋めないでください。$/);
+    return true;
+  });
+  // 形 2 の依頼（回答の画面の無い依頼）: 人の判断の問いは、会話で聞いて intake answer で記録する手を言う（画面の手を言わない）。
+  const plain = await project(t);
+  const { tier, ...withoutTier } = REQUEST;
+  const second = await createIntake(plain, withoutTier);
+  await appendHumanTurn(plain, { quote: 'この内容で承認します。' });
+  await assert.rejects(approveIntake(plain, { id: second.id, via: 'chat', quote: 'この内容で承認します。' }), error => {
+    assert.match(error.message, /^intake approve を記録できません: 大事な問いが \d+ 件、答えの無いまま開いています: Q-01「[^」]+」/);
+    assert.match(error.message, new RegExp(`^次の手（会話で人に聞く問い: Q-01, [^）]*）: 会話で人に聞いて止まり、人の言葉をもらってから、その原文を答えのファイル（.*intake answer --id ${second.id} --file <そのパス> で記録する`, 'm'));
+    assert.ok(!error.message.includes('回答の画面で人が答える問い') && !error.message.includes('requirements import'), '画面を使わない依頼に、画面の手を言わない');
+    return true;
+  });
+  assert.equal(existsSync(join(old, 'work/approvals', manifest.sessionId, 'product-intent.json')), false);
 });
 
 test('展開の後は今の順のまま進み、残りの問いに答えて雛形を埋めれば intake approve が通る（Q-01・Q-02 は骨子の照合の記録で照らし直される）。合意の後に台帳を変えると承認を断る', async t => {
@@ -692,6 +712,14 @@ test('展開の後は今の順のまま進み、残りの問いに答えて雛�
   const expanded = await createThroughBrief(root, REQUEST);
   assert.deepEqual(expanded.briefIssues ?? [], [], '既定の答えは「分からない」が無い');
   const before = await manifestOf(root, expanded.id);
+  // 大事な問いが開いたままの承認の断り: どの問いが開いているかと、問いの種類ごとの次の手を言う（英語の 1 文だけにしない）。
+  await appendHumanTurn(root, { quote: 'この内容で承認します。' });
+  const refused = await approveIntake(root, { id: expanded.id, via: 'chat', quote: 'この内容で承認します。' }).then(() => null, error => error.message);
+  assert.match(refused, /^intake approve を記録できません: 大事な問いが 6 件、答えの無いまま開いています: Q-03「機密区分、利用者、必要権限、監査要件は何ですか。」、Q-04「[^」]+」、Q-05「[^」]+」、Q-06「[^」]+…」、Q-07「[^」]+」 ほか 1 件。承認は記録していません。$/m, '開いた問いの ID と題（先頭の 5 件と残りの件数）');
+  assert.match(refused, /^次の手（回答の画面で人が答える問い: Q-03, Q-04, Q-05, Q-07）: 回答の画面で人に答えてもらう（.*requirements views --tier 2 --write .*）。人が保存したファイルの場所を伝えたら requirements import --tier 2 --file <そのパス> で取り込む（intake answer は要らない）。$/m);
+  assert.match(refused, new RegExp(`^次の手（AI が調べる問い: Q-06, Q-40）: 資料を調べ、intake answer --id ${expanded.id} --question <問い> --answer "調べた答え" --via agent で記録する。$`, 'm'));
+  assert.ok(!/Cannot approve|material questions/.test(refused), '英語だけの断りにしない');
+  assert.equal(existsSync(join(root, 'work/approvals', expanded.sessionId, 'product-intent.json')), false, '止める判定は変えない（承認は記録しない）');
   for (const question of before.questions.filter(item => item.status !== 'answered')) {
     if (question.resolutionOwner === 'agent-investigation') await answerIntake(root, { id: expanded.id, question: question.id, answer: `資料で確かめた（${question.id}）`, via: 'agent' });
     else await answerAsHuman(root, { id: expanded.id, question: question.id, answer: `${question.id} は依頼のとおりにする` });
@@ -700,7 +728,7 @@ test('展開の後は今の順のまま進み、残りの問いに答えて雛�
   // 展開の後に台帳を変えると、骨子の合意が古くなり、承認を断る。
   await setIntakeBrief(root, { id: expanded.id, item: '仮定と未決', key: '比べる期間', answer: '前の年の同じ月', via: 'agent' });
   await appendHumanTurn(root, { quote: 'この内容で承認します（古い合意）。' });
-  await assert.rejects(approveIntake(root, { id: expanded.id, via: 'chat', quote: 'この内容で承認します（古い合意）。' }), /骨子の合意の後に骨子の台帳が変わっています（合意が古い）。\n次の手: .*合意を取り直した後、00-製品 と要求の文書の骨子の文を、合意した文に合わせてください。/s);
+  await assert.rejects(approveIntake(root, { id: expanded.id, via: 'chat', quote: 'この内容で承認します（古い合意）。' }), /骨子の合意の後に骨子の台帳が変わっています（合意が古い）。\n次の手: .*合意を取り直した後、目的と範囲の文書と要求の文書の骨子の文を、合意した文に合わせてください。/s);
   // 展開済みの時の次の手は、実際に通る道だけ（台帳を戻す・合意を取り直す・目的と範囲の答え直し）で、「要件の文書はまだ書かない」を出さない。
   await assert.rejects(approveIntake(root, { id: expanded.id, via: 'chat', quote: 'この内容で承認します（古い合意）。' }), error => {
     const next = error.message.split('\n').find(line => line.startsWith('次の手: ')) ?? '';
@@ -1294,4 +1322,329 @@ test('骨子の 1 枚の中身（briefPagePlan）は台帳と整理した骨子�
   const old = await createIntake(root, REQUEST);
   await assert.rejects(buildDecisionPage(root, { session: old.sessionId, gate: BRIEF_GATE }), /骨子の台帳がありません/);
   await assert.rejects(createApproval(root, { session: old.sessionId, gate: BRIEF_GATE, via: 'chat', quote: '合意します', check: ALL_OK }), /骨子の台帳がありません/);
+});
+
+// ---- 記録した答えを、会話の終わりの点検がもう一度求めない ----
+
+const RECORDED_NOTE_TEXT = 'この答えは記録済み。判断の台帳（decision add）には要りません。';
+const BRIEF_REPLY_LINES = ['1. 営業責任者が地域別の売上の落ち込みに早く気づけるようにしたいです。', '2. 営業責任者 3 人が毎週月曜の会議の前に使います。', '3. 今回は売上を見るだけにして、登録と通知はやりません。'];
+const BRIEF_REPLY_ROWS = [{ item: 'B-01', quote: BRIEF_REPLY_LINES[0] }, { item: 'B-02', quote: BRIEF_REPLY_LINES[1] }, { item: 'B-03', quote: BRIEF_REPLY_LINES[2] }];
+// 最初の問いに人が 1 通で答えた会話（provider ごとの記録の形）と、その会話の終わりの点検の入力。
+async function answeredConversation(root, provider, lines) {
+  const { transcriptPath } = await setupHumanConversation(root, [{ ai: '目的と、使う人と、今回やらない事を教えてください。' }, { human: lines.join('\n') }], { provider, session: 'conv-brief' });
+  return provider === 'claude' ? { session_id: 'conv-brief', transcript_path: transcriptPath, cwd: root, hook_event_name: 'Stop', stop_hook_active: false }
+    : { sessionId: 'conv-brief', transcriptPath, cwd: root };
+}
+const stopCheck = (root, input) => decisionStopReason(root, input, { env: {} });
+// 依頼の作業記録の区切りが人の発言より後なので、候補が 1 件でも点検は止める（測った会話と同じ形）。
+const STOPPED = /未整理の判断の候補が 1 件あります/;
+
+test('骨子の台帳に丸ごと入った人の答えは、会話の終わりの点検の候補にならない（Claude Code と Copilot。答えのファイルの形）。記録の出力に「記録済み」の 1 文が出る', async t => {
+  for (const provider of ['claude', 'copilot']) {
+    // 比べる相手: 記録していなければ候補になる。
+    const plain = await project(t);
+    await createBriefIntake(plain, REQUEST);
+    assert.match(await stopCheck(plain, await answeredConversation(plain, provider, BRIEF_REPLY_LINES)), STOPPED, `${provider}: 記録していない答えは候補になり、点検で止まる`);
+    assert.equal((await pendingCandidates(plain)).length, 1);
+    const root = await project(t);
+    const created = await createBriefIntake(root, REQUEST);
+    const input = await answeredConversation(root, provider, BRIEF_REPLY_LINES);
+    await setFromFile(root, created.id, BRIEF_REPLY_ROWS);
+    assert.equal(lastLog(t).decisionNote, RECORDED_NOTE_TEXT, `${provider}: 出力に 1 文`);
+    assert.deepEqual(lastLog(t).notQuoted, []);
+    assert.equal(await stopCheck(root, input), null, `${provider}: 点検で止まらない`);
+    assert.deepEqual(await pendingCandidates(root), [], `${provider}: 候補にならない`);
+  }
+});
+
+test('答えのほかに記録していない決定が混ざる発言・引用が発言の一部だけの発言は、今までどおり候補になる。残りを記録すると片付く（旗の形）', async t => {
+  for (const provider of ['claude', 'copilot']) {
+    const extra = 'あと、承認は部長も必要です。';
+    const root = await project(t);
+    const created = await createBriefIntake(root, REQUEST);
+    const input = await answeredConversation(root, provider, [...BRIEF_REPLY_LINES, extra]);
+    await setFromFile(root, created.id, BRIEF_REPLY_ROWS);
+    assert.equal(lastLog(t).decisionNote, undefined, `${provider}: 記録していない決定がある時は「記録済み」と言わない`);
+    assert.deepEqual(lastLog(t).notQuoted.flatMap(entry => entry.sentences), [extra]);
+    assert.match(await stopCheck(root, input), STOPPED);
+    assert.equal((await pendingCandidates(root)).length, 1, `${provider}: 今までどおり候補になる`);
+    // 残りの文を旗の形で記録すると、発言の全部が台帳に入り、次の点検で候補が片付く。
+    await setIntakeBrief(root, { id: created.id, item: 'B-07', key: '承認の経路', via: 'chat', quote: extra });
+    assert.equal(lastLog(t).decisionNote, RECORDED_NOTE_TEXT);
+    assert.equal(await stopCheck(root, input), null);
+    assert.deepEqual(await pendingCandidates(root), [], `${provider}: 残りを記録したら片付く`);
+    // 引用が発言の一部（3 行のうち 2 行）だけ。
+    const part = await project(t);
+    const partCreated = await createBriefIntake(part, REQUEST);
+    const partInput = await answeredConversation(part, provider, BRIEF_REPLY_LINES);
+    await setFromFile(part, partCreated.id, BRIEF_REPLY_ROWS.slice(0, 2));
+    assert.equal(lastLog(t).decisionNote, undefined);
+    assert.match(await stopCheck(part, partInput), STOPPED);
+    assert.equal((await pendingCandidates(part)).length, 1, `${provider}: 引用が一部だけの時は候補になる`);
+  }
+});
+
+test('骨子の台帳への記録に失敗した時は印を付けず、候補が残る。AI の補いだけの記録では「記録済み」と言わない', async t => {
+  const root = await project(t);
+  const created = await createBriefIntake(root, REQUEST);
+  const input = await answeredConversation(root, 'claude', BRIEF_REPLY_LINES);
+  await assert.rejects(setFromFile(root, created.id, [...BRIEF_REPLY_ROWS.slice(0, 2), { item: 'B-03', quote: '会話に無い言葉です。' }]), /台帳は変えていません/);
+  assert.equal(existsSync(join(root, '.harness/runtime/decisions/recorded')), false, '印を書かない');
+  assert.match(await stopCheck(root, input), STOPPED);
+  assert.equal((await pendingCandidates(root)).length, 1);
+  await setIntakeBrief(root, { id: created.id, item: 'B-07', key: '異常の幅', via: 'agent', answer: '前年同月比で 2 割以上の落ち込みを異常とする' });
+  assert.equal(lastLog(t).decisionNote, undefined);
+  assert.equal(existsSync(join(root, '.harness/runtime/decisions/recorded')), false);
+});
+
+test('intake create の出力に、答えのファイルの行の決まり（1 項目 1 行）が出る。同じ項目の 2 行は今までどおり断る', async t => {
+  const root = await project(t);
+  const created = await createBriefIntake(root, REQUEST);
+  const output = JSON.parse(console.log.mock.calls.find(call => { try { return JSON.parse(call.arguments[0]).stage === 'brief'; } catch { return false; } }).arguments[0]);
+  assert.match(output.briefRows, /1 項目 1 行/);
+  assert.match(output.briefRows, /同じ項目を 2 行書くと断る/);
+  assert.match(output.briefRows, /やること・やらないことは同じ行に書く/);
+  for (const item of BRIEF_ITEMS) assert.ok(output.briefRows.includes(item.id), `${item.id} が、1 行だけの項目か行を複数持てる項目のどちらかに出る`);
+  await answeredConversation(root, 'claude', BRIEF_REPLY_LINES);
+  const before = await ledgerText(root, created.id);
+  await assert.rejects(setFromFile(root, created.id, [BRIEF_REPLY_ROWS[0], { item: 'B-03', quote: BRIEF_REPLY_LINES[1] }, BRIEF_REPLY_ROWS[2]]), /行 3: 行 2 と同じ行き先（B-03）です。同じ行き先は 1 行にまとめます。/);
+  assert.equal(await ledgerText(root, created.id), before, '台帳は変わらない');
+});
+
+test('CLI の入口: どのコマンドでも --help・-h は、そのコマンドの説明の行だけを出して終了 0。何も実行せず、ファイルを書かない。無いコマンドは全体の説明と断りで終了 1', async t => {
+  const { root, run } = await installedProject(t);
+  const snapshot = async () => (await readdir(root, { recursive: true })).filter(name => !name.startsWith(`tools${sep}`) && !name.startsWith(`harness${sep}`)).sort();
+  const before = await snapshot();
+  const full = run('--help');
+  assert.equal(full.status, 0, full.stderr);
+  // 1 語目だけ: そのコマンドの行の全部。ほかのコマンドの行は出ない。
+  const intake = run('intake', '--help');
+  assert.equal(intake.status, 0, intake.stderr);
+  assert.match(intake.stdout, /^intake の使い方/);
+  assert.match(intake.stdout, /^ {2}intake create --title TITLE/m);
+  assert.match(intake.stdout, /^ {2}intake brief set --id ID --file/m);
+  assert.doesNotMatch(intake.stdout, /^ {2}(?!intake )\S/m, 'ほかのコマンドの行は出ない');
+  assert.ok(intake.stdout.length < full.stdout.length / 2, '全体の説明より短い');
+  // 2 語目まで: その行と、続きの行。
+  const checkpoint = run('session', 'checkpoint', '--help');
+  assert.equal(checkpoint.status, 0, checkpoint.stderr);
+  assert.match(checkpoint.stdout, /^session checkpoint の使い方/);
+  assert.match(checkpoint.stdout, /^ {2}session checkpoint --id ID --summary TEXT --next TEXT/m);
+  assert.match(checkpoint.stdout, /\[--blocker TEXT\]/, '続きの行も出る');
+  assert.doesNotMatch(checkpoint.stdout, /^ {2}session (?!checkpoint )/m);
+  assert.doesNotMatch(checkpoint.stderr, /Specify --id/);
+  // 書くコマンドに付けても実行しない（引数がそろっていても）。
+  for (const args of [['intake', 'create', '--title', TITLE, '--summary', SUMMARY, '--workload', 'api', '--help'], ['intake', 'create', '-h', '--title', TITLE, '--summary', SUMMARY],
+    ['log', '--summary', '説明を見る', '--help'], ['session', 'start', '--title', '説明', '--intent', 'define', '--objective', '説明を見る', '-h'], ['decision', 'skip', '--reason', '説明を見る', '--help'], ['check', '-h']]) {
+    const result = run(...args);
+    assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
+    assert.match(result.stdout, new RegExp(`^${args[0]}(?: ${args[1]})? の使い方`), args.join(' '));
+    assert.equal(result.stderr, '', args.join(' '));
+  }
+  // 当たる行が無い: 全体の説明と断りの文で終了 1。
+  const unknown = run('nosuch', 'thing', '--help');
+  assert.equal(unknown.status, 1);
+  assert.equal(unknown.stdout, full.stdout, '全体の説明を出す');
+  assert.match(unknown.stderr, /そのコマンドはありません: nosuch/);
+  assert.deepEqual(await snapshot(), before, '説明を見るだけでは、案件のファイルは 1 つも増えも減りもしない');
+  // 旗の直後の --help・-h は、説明の求めか旗の値かを見分けられない: 本体を動かさず、説明と断りの文を stderr に出して終了 1（成功と返さない）。
+  for (const args of [['log', '--summary', '--help'], ['log', '--summary', '-h'], ['approval', 'page', '--session', 'none', '--gate', 'brief', '--write', '-h'],
+    ['intake', 'brief', 'set', '--id', 'none', '--item', '目的', '--via', 'agent', '--answer', '-h'], ['session', 'start', '--title', '説明', '--intent', 'define', '--objective', '--help'], ['check', '--strict', '--help']]) {
+    const result = run(...args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.equal(result.stdout, '', `${args.join(' ')}: stdout には何も出さない`);
+    assert.match(result.stderr, new RegExp(`^${args[0]}(?: ${args[1]})? の使い方`), args.join(' '));
+    assert.match(result.stderr, /旗の直後の --help・-h は値と区別できないので、何も実行していない。説明はコマンドのすぐ後に --help/, args.join(' '));
+    assert.equal(result.stderr.split('Harness error:').length, 2, `${args.join(' ')}: 本体の断りの文は出ない（本体は走っていない）`);
+  }
+  assert.deepEqual(await snapshot(), before, '旗の直後の --help・-h でも、案件のファイルは 1 つも増えも減りもしない');
+  // 値を = で渡した時（--summary=-h）は旗の値で、説明の求めではない（本体が動く）。
+  const inline = run('intake', 'brief', 'set', '--id', 'none', '--item', '目的', '--via', 'agent', '--answer=-h');
+  assert.equal(inline.status, 1, '依頼が無いので、コマンドの本体が断る');
+  assert.doesNotMatch(inline.stderr, /の使い方|旗の直後/);
+  // 準備（setup）も同じ分岐を通る: 説明の求めは、どのコマンドの分岐よりも先に見る（試験では準備を走らせず、入口の順を読む）。
+  const source = await readFile(join(repository, 'tools/harness.mjs'), 'utf8');
+  const dispatch = source.slice(source.indexOf('const wantsCommandHelp ='));
+  assert.match(dispatch, /^const wantsCommandHelp = [^\n]*helpRequested\(process\.argv\.slice\(3\)\);\ntry \{\n {2}if \(wantsCommandHelp === "clear"\) \{ if \(!commandHelp\(process\.argv\.slice\(2\)\)\) process\.exitCode = 1; \}\n {2}else if \(wantsCommandHelp === "after-flag"\) \{\n[^}]*process\.exitCode = 1;\n {2}\}\n {2}else if \(command === "setup"\)/);
+  assert.match(source, /function helpRequested\(args\) \{\n[^}]*return "none";\n[^}]*\? "after-flag" : "clear";\n\}/, '説明の求めがあれば、戻り値は none 以外（準備の分岐へ進まない）');
+  assert.equal(source.split('command === "setup"').length, 2, '準備の分岐は 1 つだけで、説明の求めの後ろにある');
+  assert.match(full.stdout, /^ {2}setup \[--project-name NAME\]/m, '準備の説明の行がある（setup --help はこの行を出す）');
+});
+
+// ---- 台帳から人の言葉が消えた時（remove・置き換え） ----
+
+const MONTHLY_Q = '集計の単位は日次と月次のどちらにしますか？';
+const MONTHLY = '月次にしてください。';
+// 人の答えを台帳に記録した会話（記録済みの印が付いている）。turns を足すと、後のターンの形になる。
+async function recordedAnswer(t, provider, { laterTurn = false } = {}) {
+  const root = await project(t);
+  const created = await createBriefIntake(root, REQUEST);
+  const turns = [{ ai: MONTHLY_Q }, { human: MONTHLY }];
+  const input = async (all) => {
+    const { transcriptPath } = await setupHumanConversation(root, all, { provider, session: 'conv-brief' });
+    return provider === 'claude' ? { session_id: 'conv-brief', transcript_path: transcriptPath, cwd: root, hook_event_name: 'Stop', stop_hook_active: false } : { sessionId: 'conv-brief', transcriptPath, cwd: root };
+  };
+  let stopInput = await input(turns);
+  await setIntakeBrief(root, { id: created.id, item: 'B-01', via: 'chat', quote: MONTHLY });
+  assert.equal(lastLog(t).decisionNote, RECORDED_NOTE_TEXT);
+  if (laterTurn) {
+    assert.equal(await stopCheck(root, stopInput), null, '記録したターンの点検は止まらない');
+    assert.deepEqual(await pendingCandidates(root), []);
+  }
+  return { root, created, stopInput, laterTurn };
+}
+// 消した後の点検。後のターンの形では、点検の入力は同じ会話の記録（人の新しい発言は無い）。
+async function assertBackToCandidate(t, { root, stopInput }, label) {
+  const output = lastLog(t);
+  assert.equal(output.lostHumanWords.length, 1, label);
+  assert.deepEqual(output.lostHumanWords[0].words, [MONTHLY], `${label}: 消えた言葉を出力に出す`);
+  assert.match(output.lostHumanWords[0].candidate, /^C-\d{8}-[0-9a-f]{6}$/);
+  assert.match(output.lostHumanWordsNote, /人の言葉が台帳から消えた。判断の台帳に残す（別の決定なら decision add [^）]*）か、残さない理由を書く（言い直しなら decision skip [^）]*）。候補: C-/);
+  assert.ok(output.lostHumanWordsNote.includes(output.lostHumanWords[0].candidate));
+  assert.deepEqual((await pendingCandidates(root)).map(item => item.id), [output.lostHumanWords[0].candidate], `${label}: 点検を待たずに、未整理の候補に戻っている`);
+  await stopCheck(root, stopInput);
+  assert.equal((await pendingCandidates(root)).length, 1, `${label}: 点検の後も候補が残る`);
+  assert.deepEqual(JSON.parse(await readFile(join(root, '.harness/runtime/decisions/recorded', (await readdir(join(root, '.harness/runtime/decisions/recorded')))[0]), 'utf8')).entries, [], `${label}: 記録済みの印は外れている`);
+}
+
+test('intake brief remove と、AI の補い・資料での置き換えで台帳から人の言葉が消えた時は、印を外して未整理の候補に戻し、消えた言葉と候補の番号を出力に出す（同じターン・後のターン。Claude Code と Copilot）', async t => {
+  for (const provider of ['claude', 'copilot']) {
+    for (const laterTurn of [false, true]) {
+      const label = `${provider}・${laterTurn ? '後のターン' : '同じターン'}`;
+      const removed = await recordedAnswer(t, provider, { laterTurn });
+      await removeIntakeBrief(removed.root, { id: removed.created.id, item: 'B-01' });
+      await assertBackToCandidate(t, removed, `${label}・remove`);
+      const replaced = await recordedAnswer(t, provider, { laterTurn });
+      await setIntakeBrief(replaced.root, { id: replaced.created.id, item: 'B-01', via: 'agent', answer: '日次で集計する' });
+      await assertBackToCandidate(t, replaced, `${label}・AI の補いでの置き換え`);
+      assert.equal(lastLog(t).decisionNote, undefined);
+    }
+  }
+  // 答えのファイルでの置き換えも同じ。
+  const filed = await recordedAnswer(t, 'claude');
+  await setFromFile(filed.root, filed.created.id, [{ item: 'B-01', via: 'agent', answer: '日次で集計する' }]);
+  await assertBackToCandidate(t, filed, '答えのファイルでの置き換え');
+  // 行を複数持つ項目（key つき）の remove と、同じ key の置き換えも同じ。
+  for (const how of ['remove', 'replace']) {
+    const root = await project(t);
+    const created = await createBriefIntake(root, REQUEST);
+    const { transcriptPath } = await setupHumanConversation(root, [{ ai: MONTHLY_Q }, { human: MONTHLY }], { session: 'conv-brief' });
+    await setIntakeBrief(root, { id: created.id, item: 'B-07', key: '集計の単位', via: 'chat', quote: MONTHLY });
+    if (how === 'remove') await removeIntakeBrief(root, { id: created.id, item: 'B-07', key: '集計の単位' });
+    else await setIntakeBrief(root, { id: created.id, item: 'B-07', key: '集計の単位', via: 'agent', answer: '日次で集計する' });
+    await assertBackToCandidate(t, { root, stopInput: { session_id: 'conv-brief', transcript_path: transcriptPath, cwd: root, hook_event_name: 'Stop', stop_hook_active: false } }, `B-07・${how}`);
+  }
+});
+
+test('人の別の発言での置き換えも、前の言葉を候補に戻す（言い直しは skip の 1 回で片付く）。同じ引用の記録し直し・同じ文を引く行が残る時は何も変えない。同じ発言の別の文への置き換えで消えた文は候補に戻す', async t => {
+  // 言い直し: 道具は別の決定と見分けないので、前の言葉を候補に戻す。新しい発言の側には印が付く。
+  const root = await project(t);
+  const created = await createBriefIntake(root, REQUEST);
+  const { transcriptPath } = await setupHumanConversation(root, [{ ai: MONTHLY_Q }, { human: MONTHLY }, { ai: '月次で集計します。' }, { human: 'やはり週次にしてください。' }], { session: 'conv-brief' });
+  const input = { session_id: 'conv-brief', transcript_path: transcriptPath, cwd: root, hook_event_name: 'Stop', stop_hook_active: false };
+  await setIntakeBrief(root, { id: created.id, item: 'B-01', via: 'chat', quote: MONTHLY });
+  await setIntakeBrief(root, { id: created.id, item: 'B-01', via: 'chat', quote: 'やはり週次にしてください。' });
+  const restated = lastLog(t);
+  assert.deepEqual([restated.restated, restated.restatedNote], [undefined, undefined], '言い直しだけの欄は無い（出力の文は 1 つ）');
+  assert.deepEqual(restated.lostHumanWords.map(entry => [entry.rows, entry.words]), [[['B-01'], [MONTHLY]]]);
+  assert.match(restated.lostHumanWordsNote, /（別の決定なら decision add [^）]*--candidate <番号>）か、残さない理由を書く（言い直しなら decision skip --candidate <番号> --reason "言い直し"）。候補: C-/);
+  assert.equal(restated.decisionNote, RECORDED_NOTE_TEXT, '新しい発言は記録済み');
+  assert.match(await stopCheck(root, input), STOPPED);
+  assert.deepEqual((await pendingCandidates(root)).map(item => item.id), [restated.lostHumanWords[0].candidate]);
+  // 言い直しは、案内のとおりの skip の 1 回で片付く。
+  await skipDecision(root, { reason: '言い直し', candidate: restated.lostHumanWords[0].candidate });
+  assert.deepEqual(await pendingCandidates(root), []);
+  // 同じ引用の記録し直し。
+  await setIntakeBrief(root, { id: created.id, item: 'B-01', via: 'chat', quote: 'やはり週次にしてください。' });
+  assert.deepEqual([lastLog(t).lostHumanWords, lastLog(t).restated, lastLog(t).decisionNote], [undefined, undefined, RECORDED_NOTE_TEXT]);
+  assert.deepEqual(await pendingCandidates(root), []);
+  // 同じ文を引く行がほかに残っている時は、消しても人の言葉は台帳に残る。
+  const twice = await recordedAnswer(t, 'claude');
+  await setIntakeBrief(twice.root, { id: twice.created.id, item: 'B-07', key: '集計の単位', via: 'chat', quote: MONTHLY });
+  await removeIntakeBrief(twice.root, { id: twice.created.id, item: 'B-01' });
+  assert.equal(lastLog(t).lostHumanWords, undefined);
+  assert.equal(await stopCheck(twice.root, twice.stopInput), null);
+  assert.deepEqual(await pendingCandidates(twice.root), []);
+  // 同じ発言の別の文で置き換えた: 消えた文は台帳のどこにも無いので、候補に戻す。
+  const part = await project(t);
+  const partCreated = await createBriefIntake(part, REQUEST);
+  const said = ['月次にしてください。', '部門別に見ます。'];
+  const talk = await setupHumanConversation(part, [{ ai: MONTHLY_Q }, { human: said.join('\n') }], { session: 'conv-brief' });
+  await setFromFile(part, partCreated.id, [{ item: 'B-01', quote: said[0] }, { item: 'B-02', quote: said[1] }]);
+  assert.equal(lastLog(t).decisionNote, RECORDED_NOTE_TEXT);
+  await setIntakeBrief(part, { id: partCreated.id, item: 'B-01', via: 'chat', quote: said[1] });
+  assert.deepEqual(lastLog(t).lostHumanWords.map(entry => entry.words), [[said[0]]]);
+  assert.equal(lastLog(t).decisionNote, undefined);
+  assert.match(await stopCheck(part, { session_id: 'conv-brief', transcript_path: talk.transcriptPath, cwd: part, hook_event_name: 'Stop', stop_hook_active: false }), STOPPED);
+  // AI の補い・資料の行を消した時は、人の言葉は消えていない。
+  await setIntakeBrief(part, { id: partCreated.id, item: 'B-07', key: '異常の幅', via: 'agent', answer: '2 割以上の落ち込み' });
+  await removeIntakeBrief(part, { id: partCreated.id, item: 'B-07', key: '異常の幅' });
+  assert.equal(lastLog(t).lostHumanWords, undefined);
+});
+
+test('引用に入らなかった文が問いの形だけでも、記録済みにしない（1 行目だけを引いた発言は、今までどおり候補になる）', async t => {
+  const root = await project(t);
+  const created = await createBriefIntake(root, REQUEST);
+  const { transcriptPath } = await setupHumanConversation(root, [{ ai: '骨子を作ります。' }, { human: `${MONTHLY}\n集計は粗利だけに絞ります。問題ありますか？` }], { session: 'conv-brief' });
+  await setIntakeBrief(root, { id: created.id, item: 'B-01', via: 'chat', quote: MONTHLY });
+  assert.equal(lastLog(t).decisionNote, undefined);
+  assert.equal(existsSync(join(root, '.harness/runtime/decisions/recorded')), false);
+  assert.match(await stopCheck(root, { session_id: 'conv-brief', transcript_path: transcriptPath, cwd: root, hook_event_name: 'Stop', stop_hook_active: false }), STOPPED);
+});
+
+test('別の事を決めた発言で同じ項目を置き換えた時、前の決定が候補に残る（同じターン・後のターン。Claude Code と Copilot）', async t => {
+  const first = '売上訂正を登録できるようにしてください。';
+  const second = '部門長は自分の部門だけ見るようにしてください。';
+  for (const provider of ['claude', 'copilot']) {
+    for (const laterTurn of [false, true]) {
+      const label = `${provider}・${laterTurn ? '後のターン' : '同じターン'}`;
+      const root = await project(t);
+      const created = await createBriefIntake(root, REQUEST);
+      // 会話の記録の行は 1 回だけ作り、後のターンは同じ記録に書き足す（発言の識別子を変えない）。
+      const lines = transcriptLines(provider, [{ ai: '今回の範囲を教えてください。' }, { human: first }, { ai: 'ほかにありますか？' }, { human: second }]);
+      const input = async count => {
+        const transcriptPath = await writeTranscript(root, lines.slice(0, count), { name: provider === 'claude' ? 'claude.jsonl' : 'events.jsonl' });
+        await writeConversationPointer(root, transcriptPath, { provider, session: 'conv-brief' });
+        return provider === 'claude' ? { session_id: 'conv-brief', transcript_path: transcriptPath, cwd: root, hook_event_name: 'Stop', stop_hook_active: false } : { sessionId: 'conv-brief', transcriptPath, cwd: root };
+      };
+      let stopInput = await input(laterTurn ? 2 : 4);
+      await setIntakeBrief(root, { id: created.id, item: 'B-03', via: 'chat', quote: first });
+      if (laterTurn) {
+        assert.equal(await stopCheck(root, stopInput), null, label);
+        stopInput = await input(4);
+      }
+      await setIntakeBrief(root, { id: created.id, item: 'B-03', via: 'chat', quote: second });
+      const output = lastLog(t);
+      assert.deepEqual(output.lostHumanWords.map(entry => entry.words), [[first]], `${label}: 消えた言葉が出力に出る`);
+      assert.equal(output.decisionNote, RECORDED_NOTE_TEXT, `${label}: 新しい発言は記録済み`);
+      assert.equal(JSON.stringify((await manifestOf(root, created.id)).brief).includes(first), false, `${label}: 前の決定は台帳に無い`);
+      await stopCheck(root, stopInput);
+      const pending = await pendingCandidates(root);
+      assert.deepEqual(pending.map(item => item.id), [output.lostHumanWords[0].candidate], `${label}: 前の決定が候補に残る`);
+      // 別の決定は、案内のとおり decision add で残せる。
+      const record = await addDecision(root, { kind: 'decision', summary: '売上訂正を登録できるようにする。', quote: first, candidate: pending[0].id }, { env: {} });
+      assert.deepEqual(record.candidates, [pending[0].id]);
+      assert.deepEqual(await pendingCandidates(root), []);
+    }
+  }
+});
+
+test('台帳から人の言葉が消えたのに候補に戻せない時（候補の置き場を別の処理が使用中）は、消えた言葉を出力に出して終了コードを 1 にする', async t => {
+  const { root, created } = await recordedAnswer(t, 'claude');
+  // 候補のファイルの錠を、生きている別の処理の物として先に置く。
+  const lock = join(root, '.harness/runtime/decisions/candidates.jsonl.lock');
+  await mkdir(join(root, '.harness/runtime/decisions'), { recursive: true });
+  await writeFile(lock, JSON.stringify({ pid: process.pid, host: hostname(), createdAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'), token: 'held-by-test' }));
+  const before = process.exitCode;
+  t.after(() => { process.exitCode = before; });
+  await removeIntakeBrief(root, { id: created.id, item: 'B-01' });
+  const output = lastLog(t);
+  assert.equal(output.removed, 'B-01', '台帳は書かれ、出力も出る');
+  assert.deepEqual(output.lostHumanWords, [{ rows: ['B-01'], words: [MONTHLY], candidate: null }]);
+  assert.equal(output.lostHumanWordsNote, undefined);
+  assert.match(output.lostHumanWordsFailed, /人の言葉が台帳から消えたが、候補に戻せなかった。言葉は 「月次にしてください。」。decision add /);
+  assert.equal(process.exitCode, 1, '終了コードは 1');
+  process.exitCode = before;
+  await rm(lock, { force: true });
+  assert.deepEqual(await pendingCandidates(root), [], '候補は作られていない（出力が唯一の知らせ）');
 });

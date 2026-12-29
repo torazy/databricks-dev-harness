@@ -23,7 +23,8 @@ import { documentFormat } from "./lib/document-format.mjs";
 import { REQUIREMENTS_SET_DIRECTORY, importAnswerExport } from "./lib/requirements-import.mjs";
 import { answerHoldNotice, checkRequirementSet, compareRequirementViews, figureGuideMessages, screenFlowMissing, writeRequirementViews } from "./lib/requirements-views.mjs";
 import { answerScreenMessages, BEFORE_BRIEF_ONLY_NOTE, requirementsNextSteps, SET_WITHOUT_INTAKE_CODE, setWithoutIntakeLine, setWithoutIntakeStep, unownedPending } from "./lib/requirements-next-steps.mjs";
-import { approvalScopeErrors } from "./lib/requirements-approval.mjs";
+import { approvalScopeFindings } from "./lib/requirements-approval.mjs";
+import { duplicateIdProblems } from "./lib/requirements-duplicates.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
 import * as memory from "./lib/memory.mjs";
@@ -561,6 +562,13 @@ async function check({ exitOnFailure = false } = {}) {
     const documentWarning = renderDocumentWarnings(documents);
     if (documentWarning) console.log(documentWarning);
   } catch (error) { problems.push(`設計書の形を確かめられない: ${error.message}`); }
+  // 要件の番号の重なり（別々の枝で足した要求を合わせた時に起きる）と、番号の記録に残った合わせた時の印。番号の記録がある案件だけ見る
+  // （形 2 だけの案件・要件の組が無い案件・ハーネス本体は何も読まない）。読めない組は失敗にせず、stdout の警告 1 行にする。
+  {
+    const duplicates = await duplicateIdProblems(root);
+    problems.push(...duplicates.problems);
+    if (duplicates.warning) console.log(duplicates.warning);
+  }
   if (problems.length) {
     console.error("Harness check failed:\n" + problems.map((item) => `- ${item}`).join("\n"));
     if (exitOnFailure) throw new Error("Harness conformance failed.");
@@ -580,8 +588,8 @@ function commandVersion(command, args = ["--version"]) {
   return (result.stdout || result.stderr || `exit ${result.status}`).trim().split(/\r?\n/)[0];
 }
 
-function help() {
-  console.log(`Databricks Development Harness
+function helpText() {
+  return `Databricks Development Harness
 
 Commands:
   setup [--project-name NAME] [--profile NAME] [--host URL] [--auth]
@@ -635,6 +643,8 @@ Commands:
   requirements id --kind G|REQ|BR|NF|FN|UI|RP|BT|IF|DATA|EX|ISS|Q|AC [--count N]   # 形 3 の正本に行を足す時の採番（正本の組がある案件だけ。配った番号を docs/product/requirements/番号の記録.json に残す）
   requirements new --unit まとまり --title "要求の文"   # 要求の番号と受入条件の番号を採り（requirements id と同じ番号の記録）、雛形から要求の文書 docs/product/requirements/要求/REQ-NN-<題>.md を作る
   design new --id FN-NN|UI-NN|RP-NN|BT-NN|IF-NN --title "題" [--session S]   # 21 にある ID の設計の文書（docs/product/functions|ui|interfaces/<ID>-<題>.md）を雛形から作る。採番しない。承認済みで要確認でない作るものの決定の取り出しにある ID だけ（形 3 の正本の組がある案件だけ）。--session で作業記録の設計の文書の組（designs:）に足す（その作業記録の決定の取り出しにある ID だけ。既にある文書は作らずに足す）
+  requirements fill --file docs/product/intake/<依頼>/fill.json [--tier 2|3]   # 展開（intake expand）の直後の雛形の行を、1 つのファイル（表ごとに columns と rows。番号は仮の印 @名前）で渡して埋める。道具が番号を採り、表示を作り直し、点検の結果と次の手を 1 回で返す（誤りは 1 回で全部返し、文書を変えない。雛形の行だけを置き換える）
+  requirements renumber [--write] [--move <要求の文書>]   # 別々に足した要求を合わせて番号が重なった時に、共有の枝にまだ無い側の要求の文書の番号・ファイル名・文書の中の参照を振り直す。既定は見せるだけで、--write で書く。道具が決められない時は 2 つの文書を見せて止まり、--move で動かす側を選ぶ。ほかの場所に残る古い番号は一覧で出す
   requirements views --tier 2|3 [--write]   # 形 3 の正本から表示（docs/product/requirements/表示/）を作る。--write で書き、無ければ違いだけを出す（違えば終了 1）
   requirements check --tier 2|3   # 形 3 の正本の組の点検（表示との一致、回答の記録の取り込みの節の照合、承認した取り出しが承認の後に変わった要確認 approval-scope-changed を含む）。失敗が 1 件でもあれば終了 1
   requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]   # 回答の画面の書き出しを回答の記録に足す（版が違えば断る。同じ書き出しは 2 回足さない。経路は screen（file の控え）、--board-receipt がある時は screen（board）で受領と照らし合わせる。足した後に表示を作り直す）
@@ -687,7 +697,7 @@ Commands:
   approval page --session ID --gate brief --write   # 骨子の 1 枚（骨子の合意。intake create の段 2・3 の依頼だけ）。AI の整理（intake brief outline の整理した骨子）と根拠（骨子の台帳の人の言葉・資料）を分けて、道具が作る。人は頁の中で選び、「答えをまとめる」でできた文（改行の無い 1 行。項目の区切りは「 ｜ 」）を会話に貼る。○ の項目の直しの欄に書いた時は合意にならず、AI が反映して見せ直す。出力の path が頁の場所（相対パス）、tell が人にそのまま伝える文（頁の場所は絶対パス）、next がその後の手。目的・使う人と場面・範囲に人の言葉も資料の出どころも無い時と、整理した骨子が無い・足りない時は作らずに断る。記録は approval create --gate brief --via chat --from-reply か、board の「確かめて答える: 骨子の合意」。work/approvals/ID/brief.json を書く（作業記録の関門の欄は変えない）
   approval create --session ID --gate brief --via chat --from-reply   (人が骨子の 1 枚の答えを会話に貼った後に打つ。道具が今の会話の記録の人の発言から「骨子の確認の答え（」で始まる一番新しい文を読む（1 行の文も、項目ごとに行を分けた前の形も読む）。AI は ○× を書き写さない。版が違えば断る。全部 ○ で合意の行があれば合意を記録し、× か ？ か未回答・○ の項目の直しの文・人が足した文があれば合意にせず、項目と直しの文と次の手を出す。合意の後に同じ頁へ合意でない答えが貼られた時は、前の合意を取り消す（board の同じ頁で差し戻した時も取り消す。合意と同じ答えに文を足して貼り直しただけの時は取り消さない）)
   approval create --session ID --gate brief --via chat --quote "人の合意の言葉そのまま" --check S-01=ok --check B-02=ok ... --check A-01=ok --check C-01=2   (会話に文で答えた時。--check は頁の項目ごとに 1 つ: 確かめる項目（S・B・A）は ok、気になった点（C）は選んだ選択肢の番号（1 から。最後の番号が「分からない・ほかの人に聞く」）。項目の ID は intake brief outline --show の pageItems。人が頁の答えの文を会話に貼っている時は断るので、--from-reply を使う。今の頁へ貼られた一番新しい答えが合意でない間は、後の言葉でも断る)
-  approval page --session ID --gate requirement-scope --write   # 承認した範囲の確かめ（共有の正本の行だけの差で要確認の作るものの決定。完了した作業記録でも作る）。項目は差の行ごと。記録は approval create --gate requirement-scope --via chat --quote ... --check row-...=ok だけ（board のボタンは無い）。product-intent.json と作業記録は書き換えず work/approvals/ID/requirement-scope-時刻.json を書く
+  approval page --session ID --gate requirement-scope --write   # 承認した範囲の確かめ（共有の正本の行か、製品全体の決まりの行だけの差で要確認の作るものの決定。完了した作業記録でも作る）。項目は差の行ごと。記録は approval create --gate requirement-scope --via chat --quote ... --check row-...=ok だけ（board のボタンは無い）。product-intent.json と作業記録は書き換えず work/approvals/ID/requirement-scope-時刻.json を書く
   approval-scope record --id ID --session ID --request PATH --actor PERSON --evidence PATH --expires-at UTC
   approval-scope check --id ID --session ID --request PATH (read-only; not execution permission)
   approval-scope revoke --id ID --actor PERSON --evidence PATH
@@ -711,13 +721,64 @@ Commands:
                 --source PATH --applies-to SCOPE --confidence high|medium|low
                 [--kind fact|decision|pattern|pitfall] [--review-after YYYY-MM-DD]
                 [--verified-at YYYY-MM-DD]   # 出典を実際に確かめた日（省略時は未確認）
-`);
+`;
+}
+function help() {
+  console.log(helpText());
+}
+
+// コマンドに --help か -h が付いている時（例: intake --help、session checkpoint --help）。全体の説明のうち、そのコマンドの行だけを出す。
+// コマンドの本体は呼ばない（何も実行しない・ファイルを書かない）。旗（-- で始まる語）の直後の --help・-h は、説明の求めか旗の値かを
+// 見分けられないので、本体を動かさずに、説明と断りの文を stderr に出して終了 1 にする（--summary --help を成功と返さない・--write -h で本体を走らせない）。
+// 戻り値: "none"（説明の求めは無い）・"clear"（説明の求め）・"after-flag"（旗の直後にあり、説明か旗の値かを見分けられない）。
+function helpRequested(args) {
+  const asked = args.map((token, index) => (token === "--help" || token === "-h" ? index : -1)).filter((index) => index >= 0);
+  if (!asked.length) return "none";
+  return asked.some((index) => index > 0 && /^--[^=]+$/.test(args[index - 1]) && args[index - 1] !== "--help") ? "after-flag" : "clear";
+}
+// 全体の説明を、コマンドごとのまとまり（字下げ 2 つで始まる行と、それに続く深い字下げの行）に分ける。
+// 「check | doctor … | context」のように 1 行に並べた名前は、どの名前でも引けるようにする。
+function helpEntries() {
+  const entries = [];
+  let inCommands = false;
+  for (const line of helpText().split("\n")) {
+    if (/^Commands:\s*$/.test(line)) { inCommands = true; continue; }
+    if (!inCommands) continue;
+    if (/^ {2}\S/.test(line)) {
+      const words = line.trim().split(/\s+/);
+      const names = [words[0], ...words.flatMap((word, at) => (word === "|" && /^[a-z][a-z-]*$/.test(words[at + 1] ?? "") ? [words[at + 1]] : []))];
+      entries.push({ words, names, lines: [line] });
+    } else if (/^ {3,}\S/.test(line) && entries.length) entries.at(-1).lines.push(line);
+  }
+  return entries;
+}
+// 1 語目（分かれば 2 語目まで）が合う行を出して true。当たる行が無ければ、全体の説明と断りの文を出して false。
+function commandHelp(args, print = console.log) {
+  const first = args[0], second = args[1] && !args[1].startsWith("-") ? args[1] : undefined;
+  const named = helpEntries().filter((entry) => entry.names.includes(first));
+  const narrowed = second ? named.filter((entry) => entry.words[0] === first && entry.words[1] === second) : [];
+  const chosen = narrowed.length ? narrowed : named;
+  if (!chosen.length) {
+    print(helpText());
+    console.error(`Harness error: そのコマンドはありません: ${cleanInline(first ?? "").slice(0, 80) || "(無し)"}。上の Commands の一覧から選んでください。`);
+    return false;
+  }
+  print(`${narrowed.length ? `${first} ${second}` : first} の使い方（全体は node tools/harness.mjs --help）:\n${chosen.flatMap((entry) => entry.lines).join("\n")}`);
+  return true;
 }
 
 const [command = "help", subcommand, ...rest] = process.argv.slice(2);
 const options = parseOptions(rest);
+// どのコマンドでも、--help・-h が付いていたら説明だけを出す（下の分岐より先に見るので、コマンドの本体は走らない）。
+const wantsCommandHelp = ["help", "--help", "-h"].includes(command) ? "none" : helpRequested(process.argv.slice(3));
 try {
-  if (command === "setup") await setup(parseOptions(process.argv.slice(3)));
+  if (wantsCommandHelp === "clear") { if (!commandHelp(process.argv.slice(2))) process.exitCode = 1; }
+  else if (wantsCommandHelp === "after-flag") {
+    commandHelp(process.argv.slice(2), console.error);
+    console.error("Harness error: 旗の直後の --help・-h は値と区別できないので、何も実行していない。説明はコマンドのすぐ後に --help（例: node tools/harness.mjs intake --help）。");
+    process.exitCode = 1;
+  }
+  else if (command === "setup") await setup(parseOptions(process.argv.slice(3)));
   // 案件の board。読むことと、人の関門の答えを既存の CLI で記録することだけをする。待ち受けを続け、Ctrl+C で止める。
   // 番号の誤り・使用中など、待ち受けられない時は日本語の理由で終了 2。
   else if (command === "board") {
@@ -918,6 +979,26 @@ try {
       : await showPrototypeLinks(root);
     console.log(JSON.stringify(result, null, 2));
   }
+  else if (command === "requirements" && subcommand === "fill") {
+    if (options._.length || Object.keys(options).some((key) => !["_", "file", "tier"].includes(key))) throw new Error("requirements fill で指定できるのは --file と --tier だけです。");
+    if (options.tier !== undefined && !["2", "3"].includes(String(options.tier))) throw new Error("requirements fill の --tier は 2 か 3 です（省くと依頼の段）。");
+    if (typeof options.file !== "string" || options.file === "") throw new Error("requirements fill には --file <依頼の記録のフォルダーの JSON> を 1 つ指定してください。");
+    const { fillRequirements } = await import("./lib/requirements-fill.mjs");
+    const result = await fillRequirements(root, { file: resolve(process.cwd(), options.file), ...(options.tier !== undefined ? { tier: Number(options.tier) } : {}) });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.status === "already") console.error("同じ入力を前に入れています。文書も番号の記録も変えていません。");
+    if (result.check.errors) { console.error(`要件の正本の点検: 失敗 ${result.check.errors} 件（${result.check.codes.join("、")}）。${result.status === "already" ? "行は入れ直していません。" : "行は入れました。"}残りは next の手で直します。`); process.exitCode = 1; }
+  }
+  else if (command === "requirements" && subcommand === "renumber") {
+    if (options._.length || Object.keys(options).some((key) => !["_", "write", "move"].includes(key))) throw new Error("requirements renumber で指定できるのは --write と --move だけです。");
+    if (options.write !== undefined && options.write !== true) throw new Error("requirements renumber の --write は値を取りません。");
+    if (options.move !== undefined && (typeof options.move !== "string" || options.move === "")) throw new Error("requirements renumber の --move には、動かす側の要求の文書のパスを 1 つ指定してください。");
+    const { renumberRequirements, renumberSummary } = await import("./lib/requirements-renumber.mjs");
+    const result = await renumberRequirements(root, { write: Boolean(options.write), ...(options.move !== undefined ? { move: options.move } : {}) });
+    console.log(JSON.stringify(result, null, 2));
+    for (const line of renumberSummary(result, { write: Boolean(options.write) })) console.error(line);
+    if (result.undecided.length) process.exitCode = 1;
+  }
   else if (command === "requirements" && ["views", "check", "import"].includes(subcommand)) {
     const allowed = { views: ["tier", "write"], check: ["tier"], import: ["tier", "file", "board_receipt"] }[subcommand];
     if (options._.length || Object.keys(options).some((key) => !["_", ...allowed].includes(key))) throw new Error(`requirements ${subcommand} で指定できるのは ${allowed.map((key) => `--${key.replaceAll("_", "-")}`).join(" と ")} だけです。`);
@@ -975,7 +1056,8 @@ try {
       const briefOnly = brief.first && brief.errors.length > 0;
       const result = briefOnly ? { errors: [], notices: [] } : await checkRequirementSet(dir, { tier });
       // 承認の要確認（承認した取り出しが承認の後に変わった）。work/approvals を読むので、表示/ と 点検の結果.md には入れず、ここで足す。
-      if (!briefOnly) result.errors.push(...await approvalScopeErrors(root));
+      // 承認の後に製品全体の決まりの行が足されただけの時は、失敗にせず知らせ（notices）に出す。
+      if (!briefOnly) { const scope = await approvalScopeFindings(root); result.errors.push(...scope.errors); result.notices.push(...scope.notices); }
       result.errors.unshift(...brief.errors);
       // 出どころの分からない組（依頼の記録も承認も無い形 3 の文書が、骨子の段の依頼を作った時に既にあった）がある間: 知らせ（失敗ではない）を
       // notices の先頭に足し、stderr の先頭にその次の手を出す。雛形を埋める次の手は出さない（失敗の一覧と終了コードは今までどおり）。
@@ -1097,12 +1179,26 @@ try {
       // 骨子の 1 枚: tell は人にそのまま伝える文（頁の場所・答え方・かなり初期の「やることの確認」であることの 3 つ。手順の文書には同じ文を持たず、ここだけに置く）。
       // AI への決まり（tell だけを伝えて止まる・会話に ○× を書かせない）と、貼られた後の手は next に出す。
       // tell の頁の場所は、人がそのままブラウザーで開ける絶対パス（出力の path は、案件の根からの相対パスのまま）。
-      const briefNext = written.page.gate === "brief" ? { tell: [
+      // 骨子の合意が今の版で済んでいる時は、答えを求める文を出さない（頁の中身と版は同じ。合意は済んでいる事と、今の状態に合う次の段を言う）。
+      let briefAgreed = null;
+      if (written.page.gate === "brief") {
+        const { briefNextStep, briefStatus, intakeForSession, readBriefAgreement } = await import("./lib/intake-brief.mjs");
+        const manifest = await intakeForSession(root, written.page.session);
+        const agreement = manifest ? await readBriefAgreement(root, manifest) : null;
+        if (agreement?.state === "valid") {
+          briefAgreed = { tell: [
+            `この骨子は合意済みです（合意の記録: ${agreement.decidedAt ?? "日時なし"}）。合意した時と同じ中身の頁を作り直しました: ${resolve(root, written.path)}`,
+            "もう一度答えていただく必要はありません。",
+          ].join("\n"),
+            next: `骨子の合意は今の版で済んでいる（${agreement.path}）。人に答えを求め直さない（tell は、人が頁を見直したい時だけ伝える）。次の手: ${briefNextStep(manifest, briefStatus(manifest), agreement)}` };
+        }
+      }
+      const briefNext = briefAgreed ?? (written.page.gate !== "brief" ? {} : { tell: [
         `骨子の 1 枚を作りました。次のファイルをブラウザーで開いてください: ${resolve(root, written.path)}`,
         "頁の中で項目ごとに選び、一番下の「答えをまとめる」と「コピー」を押して、できた文（1 行）をそのままこの会話に貼ってください。",
         "これは、かなり初期の「やることの確認」です。合意の後に、細かい要件を、選んで答える画面で確かめます。",
       ].join("\n"),
-        next: `tell の文だけを人に伝えて止まる（文を足さない。会話に ○× を書かせない。頁の中身を会話に写さない）。人が答えを会話に貼ったら approval create --session ${written.page.session} --gate brief --via chat --from-reply（道具が人の発言から読む。AI は ○× を書き写さない）。` } : {};
+        next: `tell の文だけを人に伝えて止まる（文を足さない。会話に ○× を書かせない。頁の中身を会話に写さない）。人が答えを会話に貼ったら approval create --session ${written.page.session} --gate brief --via chat --from-reply（道具が人の発言から読む。AI は ○× を書き写さない）。` });
       console.log(JSON.stringify({ ...summary(written.page, written.path), spec: written.specPath, written: true, ...briefNext }, null, 2));
     } else {
       const page = await buildDecisionPage(root, pageOptions);
@@ -1151,7 +1247,7 @@ try {
   else if (command === "release" && subcommand === "normalize") await normalizeManagedText(root, options);
   else if (command === "update" && subcommand === "plan") await planUpdate(root, options);
   else if (command === "update" && subcommand === "apply") await applyUpdate(root, options);
-  else if (command === "help" || command === "--help") help();
+  else if (command === "help" || command === "--help" || command === "-h") help();
   else throw new Error(`Unknown command: ${command} ${subcommand ?? ""}. Run --help.`);
 } catch (error) {
   console.error(`Harness error: ${error.message}`);

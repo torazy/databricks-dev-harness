@@ -1,15 +1,15 @@
 import { join } from "node:path";
 import { readFile, readdir, unlink } from "node:fs/promises";
 import process from "node:process";
-import { cleanInline, compactTimestamp, exists, optionList, pathInside, readJson, sha256, timestamp, writeJson, parseFrontmatter, replaceFrontmatterField, atomicWrite, withFileLock, assertNoSecrets } from "./shared.mjs";
+import { cleanInline, compactTimestamp, exists, optionList, pathInside, readJson, sha256, timestamp, writeJson, parseFrontmatter, replaceFrontmatterField, atomicWrite, withFileLock, assertNoSecrets, SESSION_ID } from "./shared.mjs";
 import { fileHash } from "./evidence.mjs";
 import { ACCEPTED_QUOTE_KINDS, findHumanMessage, humanQuoteKind, verifyHumanQuote } from "./human-route.mjs";
-import { readGateBoardDecision, removeGateBoardDecision } from "./intake.mjs";
+import { isUnitRequirementFile, readGateBoardDecision, removeGateBoardDecision, requirementBlockedMessage } from "./intake.mjs";
 import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
 import { validateUiContract, validateUiApproval } from "./ui-contract.mjs";
 import { validateVerdictContract } from "./verdict.mjs";
 import { readGitState } from "./git-state.mjs";
-import { BRIEF_GATE, briefReceiptPath, intakeForSession } from "./intake-brief.mjs";
+import { BRIEF_GATE, briefReceiptPath, intakeById, intakeForSession, intakesForRequirement, unitRequirementPath } from "./intake-brief.mjs";
 import { BRIEF_AGREED_TELL, BRIEF_AGREED_TELL_STEP, briefAgreedLines } from "./requirements-next-steps.mjs";
 import { BRIEF_REPLY_HEAD, BRIEF_REPLY_VERSION_LENGTH, briefReplyVersions, judgeBriefReply, looksLikeBriefReply, parseBriefReply } from "./intake-brief-reply.mjs";
 
@@ -45,6 +45,81 @@ export function readGitHead(root, read = readGitState) {
   try { return gitHeadOf(read(root)); } catch { return null; }
 }
 
+// 要件の文書の front matter の intake: の欄（docs/product/intake/<依頼の ID>/intake.json）から依頼の ID を読む。読めなければ null。
+const INTAKE_FIELD = /^docs\/product\/intake\/([^/]+)\/intake\.json$/;
+
+/**
+ * 作るものの決定を approval create で承認してよい要件かを、依頼の記録から決める（断る時は理由の種類を返し、通す時は null）。
+ * approval create と board の振り分けが同じこの関数を使う。
+ * - unreadable: 読めない依頼の記録がある（この要件に結ぶかどうかを決められないので、通さない）。
+ * - 要件の文書の front matter に intake: の欄がある: 通さない。欄の依頼の承認が済んでいて、今の作業記録がその依頼の物でなければ approved-elsewhere、
+ *   欄が読めない形で結ぶ依頼の記録も無ければ unreadable-field、ほかは use-intake（intake approve へ）。
+ * - 欄が無い: 作業記録か要件の場所（実際の場所で比べる）に結ぶ依頼の記録が 1 つでも承認の前なら use-intake（欄を消しただけでは外れない）。
+ *   結ぶ依頼が無い・全部の承認が済んでいる（問いの台帳は依頼の承認の時に片付いている）時は null。
+ * @returns {Promise<null | { kind: "use-intake"|"approved-elsewhere"|"unreadable"|"unreadable-field", id?: string, sessionId?: string|null, active?: boolean, ids?: string[], field?: string|null }>}
+ *   active は approved-elsewhere の時だけ: 依頼の作業記録が進行中か。
+ */
+export async function productIntentIntake(root, { session, requirementPath, requirementFields }) {
+  const field = requirementFields?.intake ? String(requirementFields.intake) : null;
+  const { manifests, unreadable } = await intakesForRequirement(root, { session, requirementPath });
+  // 読めない依頼の記録は、ほかの理由で断る時（依頼の承認へ案内する時）は出さず、それが無ければ通る・欄の依頼そのものが読めない時に断る。
+  const broken = { kind: "unreadable", ids: unreadable };
+  const open = manifests.find((manifest) => manifest.status !== "accepted");
+  if (!field) return open ? { kind: "use-intake", id: open.id, field } : unreadable.length ? broken : null;
+  const named = INTAKE_FIELD.exec(field)?.[1] ?? null;
+  const fromField = named && SESSION_ID.test(named) ? named : null;
+  if (!fromField) return manifests.length ? { kind: "use-intake", id: (open ?? manifests[0]).id, field } : unreadable.length ? broken : { kind: "unreadable-field", field };
+  if (unreadable.includes(fromField)) return broken;
+  const manifest = await intakeById(root, fromField);
+  if (manifest?.id === fromField && manifest.status === "accepted" && manifest.sessionId !== session) {
+    const sessionId = typeof manifest.sessionId === "string" && SESSION_ID.test(manifest.sessionId) ? manifest.sessionId : null;
+    // 依頼の作業記録が進行中（status: active）の時だけ、そこで続ける案内を出す（終わっている・読めない時は出さない）。
+    let active = false;
+    if (sessionId) {
+      try { active = parseFrontmatter(await readFile(pathInside(root, `work/sessions/${sessionId}.md`), "utf8")).status === "active"; } catch { active = false; }
+    }
+    return { kind: "approved-elsewhere", id: fromField, sessionId, active, field };
+  }
+  return { kind: "use-intake", id: fromField, field };
+}
+
+// 承認が済んだ依頼の要件を別の作業記録で扱う時に、打てば進む行（依頼の作業記録が進行中ならそこの今の場所、ほかは新しい依頼）。
+const NEW_INTAKE_LINE = 'node tools/harness.mjs intake create --title "題" --summary "変える事"';
+export function approvedElsewhereCommand(intake) {
+  return intake.active && intake.sessionId ? `node tools/harness.mjs context --session ${intake.sessionId}` : NEW_INTAKE_LINE;
+}
+
+// 依頼の記録から approval create を断る時の文（次の手つき。次の手には、打てば進む行だけを書く）。
+export function productIntentIntakeMessage(intake, { session, requirementPath } = {}) {
+  if (intake.kind === "unreadable") {
+    const paths = intake.ids.map((id) => `docs/product/intake/${id}/intake.json`);
+    return `依頼の記録を読めません: ${paths.join("、")}。この要件が依頼から作った物かを確かめられないので、approval create では承認しません。`
+      + `\n次の手: 読めない依頼の記録を git で戻す: git checkout -- ${paths.join(" ")}（前の中身は git log -p -- ${paths[0]} で確かめる）。戻してから approval page で頁を作り直す。`
+      + "\n次の手: git に無い・戻せない時は、記録を消さずに、どの依頼の記録が読めないかを人に伝えて、直し方を決めてもらう。";
+  }
+  if (intake.kind === "unreadable-field") {
+    return `要件の文書（${requirementPath}）の front matter の intake: の欄を読めません（今の値: ${cleanInline(String(intake.field)).slice(0, 200)}）。欄は docs/product/intake/<依頼の ID>/intake.json の形で、依頼の ID は docs/product/intake/ のフォルダーの名前です。この欄がある要件は依頼の承認（intake approve）だけで承認するので、approval create では承認しません。`
+      + `\n次の手: 欄を git で前の値に戻す（前の値は git log -p -- ${requirementPath} で確かめる）。戻してから、依頼の承認（intake approve）で承認する。`;
+  }
+  if (intake.kind === "approved-elsewhere") {
+    const head = `この要件の依頼（${intake.id}）の承認は済んでいます。別の作業記録（${session}）からは承認しません（要件の文書の intake: の欄が、依頼の記録 docs/product/intake/${intake.id}/intake.json を指しています）。`;
+    // 依頼の作業記録が進行中の時だけ、そこで続ける行を出す。終わっている・読めない時は、新しい依頼の行だけ。
+    if (intake.active && intake.sessionId) {
+      return `${head}\n次の手: 続きは依頼の作業記録（${intake.sessionId}）で進める: ${approvedElsewhereCommand(intake)}。`
+        + `\n次の手: 中身を変える時は、新しい依頼にする: ${NEW_INTAKE_LINE}。`;
+    }
+    return `${head}\n次の手: 依頼の作業記録${intake.sessionId ? `（${intake.sessionId}）` : ""}は進行中でないので、続きも中身の変更も、新しい依頼にする: ${NEW_INTAKE_LINE}。`;
+  }
+  return `この要件は依頼（intake）から作った物なので、approval create では承認しません（依頼の記録 docs/product/intake/${intake.id}/intake.json。要件の文書の intake: の欄が無くても同じ）。`
+    + `\n次の手: 大事な問いの台帳と要件の止めを確かめる intake approve で承認する: node tools/harness.mjs intake approve --id ${intake.id} --via chat --quote "人の承認の言葉そのまま"（board では「作るものの決定を記録する」のボタン）。`;
+}
+
+// 要件の文書が受け入れ済み（status: accepted）でない時の断りの文（次の手つき）。
+export function requirementNotAcceptedMessage(path, status) {
+  return `要件の文書（${path}）の status が accepted になっていません（今は ${cleanInline(String(status ?? "")).slice(0, 40) || "未記入"}）。approval create --gate product-intent は、既にある受け入れ済みの要件と、人の判断の記録だけを承認します。`
+    + "\n次の手: 新しく作る要件は、依頼（intake create）から始めて intake approve で承認する。前からある受け入れ済みの要件を取り込んだ時は、人が中身を受け入れた事を確かめてから front matter の status を accepted にして、approval page で頁を作り直す（人に確かめずに status を書き換えない）。";
+}
+
 // 承認が固定する組のうち、証拠のファイル（--evidence）を除いた物を計算する。ファイルは書かない。
 // 判断の頁と createApproval が同じこの関数を使う（見せる物 = 固定する物）。証拠のファイルは頁を作った後にできるので含めない。
 // 返り値: { artifactHashes, requirementPath?, uiContract?, verdictContract? }。検査に通らない時は投げる（createApproval と同じ理由の文）。
@@ -57,8 +132,21 @@ export async function approvalTargets(root, options, sessionFields, { includeEvi
     const requirementBytes = await readFile(pathInside(root, fields.requirement));
     const requirementText = requirementBytes.toString("utf8");
     const requirement = parseFrontmatter(requirementText);
-    if (requirement.intake) throw new Error("Use intake approve to enforce the material question ledger.");
-    if (requirement.status !== "accepted") throw new Error("Existing product intent requires an accepted requirement and a human decision record.");
+    // 依頼から作った要件（front matter の intake: の欄か、作業記録・要件のパスに結ぶ依頼の記録がある）は、intake approve だけで承認する。
+    const intake = await productIntentIntake(root, { session: fields.id ?? options.session, requirementPath: fields.requirement, requirementFields: requirement });
+    if (intake) throw new Error(productIntentIntakeMessage(intake, { session: fields.id ?? options.session, requirementPath: fields.requirement }));
+    if (requirement.status !== "accepted") throw new Error(requirementNotAcceptedMessage(fields.requirement, requirement.status));
+    // 形 3 の組のまとまりの文書（依頼の記録の無い、手で置いた・取り込んだ組）は、依頼の承認と同じ点検で、承認を止める物が残っていれば断る。
+    // 通る時は、依頼の承認と同じ固定（共有の正本の行とまとまりの文書の行の取り出し。製品全体の決まりの行を含む）を受領証に書く。
+    // requirements-approval.mjs は表示の道具を読むので、形 3 の時だけ読む。
+    // 形 3 かは実際の場所で決め、点検と固定には、そろえた書き方のパス（docs/product/requirements/<名前>.md）を渡す。
+    if (await isUnitRequirementFile(root, fields.requirement)) {
+      const unitPath = unitRequirementPath(root, fields.requirement);
+      const requirementsApproval = await import("./requirements-approval.mjs");
+      const status = await requirementsApproval.requirementApprovalStatus(root, unitPath);
+      if (!status.canApprove) throw new Error(requirementBlockedMessage(status));
+      result.requirementScopes = [await requirementsApproval.readRequirementScopeDigest(root, unitPath)];
+    }
     // 受入条件は、まとまりの文書と結ぶ要求の文書を 1 つの読み手で読む。どちらにも無ければ今までどおり断る。
     // 結ぶ要求の文書は、受入条件を読んだ bytes の sha256 で固定の組に入れる（承認の後に書き換えると承認が古くなる）。
     const documentHashes = new Map();
@@ -356,8 +444,11 @@ export async function createApproval(root, options) {
       throw new Error("Approval requirement changed after validation; review the current requirement and retry.");
     }
     // 承認の直前に固定する組を計算し直し、人が見た頁の版と比べる（見た後に変わった物を承認しない）。
-    const current = pageVersion((await approvalTargets(root, options, fields)).artifactHashes);
+    const currentTargets = await approvalTargets(root, options, fields);
+    const current = pageVersion(currentTargets.artifactHashes);
     if (current !== shown || current !== version) throw changedAfterShown(options, input.via, shown, current);
+    // 形 3 の組のまとまりの文書: 承認の後に共有の正本の行が変わったら要確認にする固定を、受領証に書く（錠の中で読み直した物）。
+    if (currentTargets.requirementScopes) receipt.requirementScopes = currentTargets.requirementScopes;
     // 本番への反映: 承認の時の HEAD が、人が見た頁の時の HEAD と同じ（どちらも読めない時を含む）でなければ断る。受領証に残す。
     if (production) {
       const head = readGitHead(root);
@@ -618,7 +709,7 @@ export async function createBriefApproval(root, options) {
   const { buildDecisionPage } = await import("./decision-page.mjs");
   const built = await buildDecisionPage(root, pageOptions, { reverifyBrief: false });
   const version = built.version;
-  let route, shown, checks, page = null, reply = null, judged = null;
+  let route, shown, checks, page = null, reply = null, judged = null, pasted = null, evicted = [];
   if (input.via === "board") {
     const decision = await readGateBoardDecision(root, input.receipt, { gate: BRIEF_GATE, session });
     shown = decision.pageVersion;
@@ -632,6 +723,7 @@ export async function createBriefApproval(root, options) {
     // 見出しの字が欠けた貼り付け（見出しの無い、項目の行だけの貼り付けも）が一番新しい時は、それより前の貼り付けを読まずに、見出しを読めないとして断る。
     const found = await findHumanMessage(root, { test: looksLikeBriefReply, env: process.env });
     if (!found.ok) throw new Error(`approval create --from-reply で人の答えを読めません: ${found.reason}\n次の手: ${found.next}`);
+    pasted = found;
     reply = parseBriefReply(found.text, built.items);
     const again = `\n次の手: approval page --session ${session} --gate ${BRIEF_GATE} --write で骨子の 1 枚を作り直し、出力の tell の文を人に伝えて、頁で選び直して「答えをまとめる」でできた文を会話に貼り直してもらってください。`;
     if (!reply?.versionPrefix) throw new Error(`貼られた答えの先頭の見出し（骨子の確認の答え（題・版））を読めません。合意を記録しません。頁の「答えをまとめる」でできた文を、そのまま貼ってもらってください。${again}`);
@@ -697,11 +789,14 @@ export async function createBriefApproval(root, options) {
       const ledger = await readJson(intakePath);
       const brief = ledger.brief && typeof ledger.brief === "object" && !Array.isArray(ledger.brief) ? ledger.brief : (ledger.brief = {});
       const added = judged.added.slice(0, BRIEF_REPLY_ADDED_LIMIT).map((line) => ([...line].length > BRIEF_REPLY_ADDED_LENGTH ? `${[...line].slice(0, BRIEF_REPLY_ADDED_LENGTH).join("")}…` : line));
-      const record = { at: now, version: current.version, agreed: false, entryId: route.entryId, entryAt: route.entryAt, quoteSha256: route.quoteSha256, agreeLine: reply.agreeLine,
+      const record = { at: now, version: current.version, agreed: false, entryId: route.entryId, entryAt: route.entryAt, quoteSha256: route.quoteSha256,
+        ...(pasted?.transcriptSha256 ? { transcriptSha256: pasted.transcriptSha256 } : {}), agreeLine: reply.agreeLine,
         answers: reply.answers.map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) })), ...(added.length ? { otherLines: added } : {}) };
       // 同じ発言を読み直した時は、記録を重ねない。
       const previous = (Array.isArray(brief.replies) ? brief.replies : []).filter((entry) => !(entry?.entryId === record.entryId && entry?.version === record.version));
       brief.replies = [...previous, record].slice(-BRIEF_REPLY_RECORD_LIMIT);
+      // 上限で台帳から消える古い答え（合意でない答え。× の差し戻しの直しの文を含む）は、下で未整理の判断の候補に戻す。
+      evicted = [...previous, record].slice(0, -BRIEF_REPLY_RECORD_LIMIT);
       await writeJson(intakePath, ledger);
       const nameOf = (id) => current.items.find((item) => item.id === id)?.name ?? id;
       const fix = `整理した骨子を直す（JSON のファイルを直して intake brief outline --id ${manifest.id} --file <そのパス>。人の言葉が増えた時は intake brief set で根拠も記録する）→ approval page --session ${session} --gate ${BRIEF_GATE} --write で頁を作り直す → 出力の tell の文を人に伝えて止まる → 貼られたら approval create --session ${session} --gate ${BRIEF_GATE} --via chat --from-reply`;
@@ -782,6 +877,29 @@ export async function createBriefApproval(root, options) {
     }
   });
   if (result) {
+    // 貼られた答えを記録できた時（合意の受領証か、合意でない答えの記録）は、その発言に「記録済み」の印を付ける（会話の終わりの点検が、
+    // 同じ答えを判断の台帳へもう一度求めないため）。人が答えの前後に足した文に、会話で決まったことの印がある時は付けない。
+    if (pasted && judged) {
+      const { markRecordedAnswers, reopenRecordedAnswers } = await import("./decision-ledger.mjs");
+      const note = await markRecordedAnswers(root, [{ transcriptSha256: pasted.transcriptSha256, entryId: pasted.entryId, entryAt: pasted.entryAt, text: pasted.text,
+        leftover: judged.added, by: "approval" }]).catch(() => null);
+      if (note) result = { ...result, decisionNote: note };
+      // 合意でない答えの記録が上限で消えた時: その発言の印を外し、未整理の候補に戻す（合意の受領証に入った答えは、この記録に無いので対象外）。
+      const gone = evicted.filter((entry) => typeof entry?.entryId === "string" && typeof entry?.transcriptSha256 === "string");
+      if (gone.length) {
+        const reopened = await reopenRecordedAnswers(root, gone.map((entry) => ({ transcriptSha256: entry.transcriptSha256, entryId: entry.entryId, entryAt: entry.entryAt ?? null, gone: true })))
+          .catch(() => gone.map(() => ({ lost: true, candidate: null, decision: null, failed: true })));
+        // 候補に戻せなかった時は、記録は書いた後なので、出力で知らせて終了コードを 1 にする。
+        const stuck = gone.filter((entry, at) => reopened[at]?.failed).map((entry) => entry.entryId);
+        if (stuck.length) {
+          process.exitCode = 1;
+          result = { ...result, droppedRepliesFailed: `古い頁の答え（合意でない答え）の記録が上限で消えたが、候補に戻せなかった（発言 ${stuck.join(", ")}）。直しの文で、まだ反映していない物があれば decision add で残す。` };
+        }
+        const dropped = gone.map((entry, at) => ({ entryId: entry.entryId, candidate: reopened[at]?.candidate ?? null })).filter((entry) => entry.candidate);
+        if (dropped.length) result = { ...result, droppedReplies: dropped,
+          droppedRepliesNote: `古い頁の答え（合意でない答え）の記録が上限で消えた。判断の台帳に残す（decision add --candidate <番号>）か、残さない理由を書く（decision skip --candidate <番号> --reason "…"）。候補: ${dropped.map((entry) => entry.candidate).join(", ")}` };
+      }
+    }
     console.log(JSON.stringify(result, null, 2));
     return receipt ?? result;
   }

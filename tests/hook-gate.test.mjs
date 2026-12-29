@@ -2146,3 +2146,162 @@ test("配備の確認を飛ばす旗を付けた配備は、Claude Code と Copi
     assertNothing(invoke(ruled, provider, shellPayload(provider, shell, "databricks bundle deploy -t dev --profile DEV", { cwd: ruled }), ruledEnv), provider, `決め事のある案件の旗の無い配備 ${provider}`);
   }
 });
+
+// ---- 裏で動かしたシェルの出力を読む・一覧するだけの道具（GitHub Copilot CLI）----
+// 実機の記録にあった呼び出し 2 種（引数の形は記録のまま。会話の ID と場所は試験の値）。
+const SHELL_OUTPUT_REAL = [
+  ["read_powershell", { shellId: "55", delay: 10 }],
+  ["list_powershell", {}],
+];
+// 同じ道具の、PowerShell でない環境での名前。
+const SHELL_OUTPUT_OTHER_OS = [
+  ["read_bash", { shellId: "3", delay: 10 }],
+  ["list_bash", {}],
+];
+const NO_COMMAND = /シェルのコマンドが空、または文字列ではありません/;
+test("裏のシェルの出力を読む・一覧する道具（read_powershell・list_powershell・read_bash・list_bash）は、判定で読む欄が無ければ、案件とハーネス本体・対話と無人のどれでも hook が止めない", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  for (const [tool, args] of [...SHELL_OUTPUT_REAL, ...SHELL_OUTPUT_OTHER_OS]) {
+    for (const [place, root] of [["ハーネス本体", plain], ["案件", product]]) {
+      // Copilot の入力は、引数がオブジェクトの形と JSON の文字列の形の両方。
+      for (const toolArgs of [args, JSON.stringify(args)]) {
+        const payload = { sessionId: "session-under-test", timestamp: 1, cwd: root, toolName: tool, toolArgs };
+        const label = `${place} ${tool} ${JSON.stringify(toolArgs)}`;
+        assertNothing(invoke(root, "copilot", payload), "copilot", `${label}: 対話`);
+        for (const env of [LOOP, DRIVE]) assertNothing(invoke(root, "copilot", payload, env), "copilot", `${label}: ${Object.keys(env)[0]}`);
+      }
+      // Claude Code の入力の形（tool_name・tool_input）でも同じ。
+      const claudePayload = { session_id: "session-under-test", cwd: root, tool_name: tool, tool_input: args };
+      assertNothing(invoke(root, "claude", claudePayload), "claude", `${place} ${tool}: Claude の形・対話`);
+      assertNothing(invoke(root, "claude", claudePayload, LOOP), "claude", `${place} ${tool}: Claude の形・loop`);
+      // 判定の結果の形: コマンドも書き込み先も無い。子プロセスで走らせた判定も同じ。
+      for (const input of [{ toolName: tool, toolArgs: args, cwd: root }, { tool_name: tool, tool_input: args, cwd: root }]) {
+        const form = input.toolName ? "Copilot の形" : "Claude の形";
+        const call = toolCallOf(input);
+        assert.deepEqual({ malformed: call.malformed, tool: call.tool, command: call.command, targets: call.targets, patchUnreadable: call.patchUnreadable },
+          { malformed: undefined, tool, command: "", targets: [], patchUnreadable: false }, `${place} ${tool} ${form}`);
+        const none = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+        for (const env of [none, { ...none, HARNESS_LOOP_ID: "L1" }, { ...none, HARNESS_DRIVE_ID: "D1" }]) {
+          const direct = await policyDecision(root, input, { env });
+          const budgeted = await policyWithinBudget(root, input, { env, now: () => 0 });
+          assert.deepEqual([direct.action, direct.reason, budgeted.action, budgeted.reason, budgeted.budgetExceeded], ["none", null, "none", null, undefined], `${place} ${tool} ${form} ${JSON.stringify(env)}`);
+        }
+      }
+    }
+  }
+});
+
+test("裏のシェルの出力を読む道具でも、コマンド・SQL・書き込み先・パッチの欄が 1 つでもあれば今までと同じ判定（空・文字列でないコマンドは断り、危険なコマンドは止める）", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const none = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+  const judge = (tool, args, env = none) => policyDecision(product, { toolName: tool, toolArgs: args, cwd: product }, { env });
+  const patch = "*** Begin Patch\n*** Update File: .claude/settings.json\n@@\n-a\n+b\n*** End Patch";
+  for (const tool of ["read_powershell", "list_powershell", "read_bash", "list_bash"]) {
+    // コマンドとして読む欄が、空・空白だけ・文字列でない: 形の壊れた入力として断る（対話でも無人でも）。
+    const broken = [{ command: "" }, { command: "  " }, { command: 5 }, { command: null }, { command: ["git status"] }, { cmd: "" }, { script: null }, { query: "" }, { sql: 0 }, { statement: null },
+      { shellId: "55", delay: 10, command: "" }];
+    for (const args of broken) for (const env of [none, { ...none, HARNESS_LOOP_ID: "L1" }]) {
+      const decision = await judge(tool, args, env);
+      assert.equal(decision.action, "deny", `${tool} ${JSON.stringify(args)}`);
+      assert.match(decision.reason, NO_COMMAND, `${tool} ${JSON.stringify(args)}`);
+    }
+    // 書き込み先・パッチの欄だけがある: 今までと同じく、コマンドの無いシェルの道具として断る（守る場所でなくても）。
+    const targeted = [{ shellId: "55", path: ".claude/settings.json" }, { file_path: "AGENTS.md" }, { filePath: "src/a.ts" }, { path: "src/a.ts" }, { filename: "AGENTS.md" }, { fileName: "AGENTS.md" },
+      { notebook_path: "AGENTS.md" }, { notebookPath: "AGENTS.md" }, { files: [".claude/settings.json"] }, { edits: [{ path: "AGENTS.md" }] }, { replacements: [{ path: "tools/agent-hook.mjs" }] },
+      { patch }, { input: patch }, { shellId: "55", input: "git push --force origin main\n" }, { files: [] }, { path: null }];
+    for (const args of targeted) for (const env of [none, { ...none, HARNESS_LOOP_ID: "L1" }]) {
+      const decision = await judge(tool, args, env);
+      assert.equal(decision.action, "deny", `${tool} ${JSON.stringify(args)}`);
+      assert.match(decision.reason, NO_COMMAND, `${tool} ${JSON.stringify(args)}`);
+    }
+    // コマンドがある: シェルの道具としてそのコマンドを判定する。
+    for (const field of ["command", "cmd", "script"]) {
+      const danger = await judge(tool, { shellId: "55", [field]: "git push --force origin main" });
+      assert.equal(danger.action, "deny", `${tool} ${field}`);
+      assert.doesNotMatch(danger.reason, NO_COMMAND, `${tool} ${field}`);
+      assert.equal(danger.command, "git push --force origin main", `${tool} ${field}`);
+      const daily = await judge(tool, { shellId: "55", [field]: "git status" });
+      assert.deepEqual([daily.action, daily.command], ["none", "git status"], `${tool} ${field}`);
+    }
+    // JSON でない文字列の引数は、今までどおりコマンド。
+    assert.equal((await judge(tool, "git push --force origin main")).action, "deny", tool);
+    assert.equal(toolCallOf({ toolName: tool, toolArgs: "git push --force origin main" }).command, "git push --force origin main", tool);
+    // 関門だけが止める形は、対話で ask・無人で deny のまま。
+    assert.equal((await judge(tool, { command: GATED })).action, "ask", tool);
+    assert.equal((await judge(tool, { command: GATED }, { ...none, HARNESS_LOOP_ID: "L1" })).action, "deny", tool);
+  }
+  // 実際の hook でも同じ。
+  assertDenied(invoke(product, "copilot", { toolName: "read_powershell", toolArgs: { shellId: "55", delay: 10, command: "" } }), "空のコマンド");
+  assertDenied(invoke(product, "copilot", { toolName: "read_powershell", toolArgs: { shellId: "55", command: "git push --force origin main" } }), "危険なコマンド");
+  assertDenied(invoke(product, "copilot", { toolName: "list_powershell", toolArgs: { path: "src/a.ts" } }), "書き込み先の欄");
+});
+
+test("止める・書き込む道具（stop_・write_）と、名前の一部だけが同じ道具・大文字と小文字の違う名前・powershell・bash は、コマンドが無ければ今までどおり断る", async (t) => {
+  const product = await hookFixture(t, { product: true });
+  const plain = await hookFixture(t);
+  const none = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+  const names = ["stop_powershell", "write_powershell", "stop_bash", "write_bash", "my_read_powershell", "read_powershell_exec", "read_powershell2", "mcp__x__read_powershell", "x-read_powershell",
+    "read_powershell ", " list_bash", "list_powershells", "read_powershell_", "read-powershell", "readpowershell", "Read_PowerShell", "READ_BASH", "List_Bash", "powershell", "bash", "read_terminal", "list_execute"];
+  for (const tool of names) for (const args of [{ shellId: "55", delay: 10 }, {}]) {
+    for (const [place, root] of [["ハーネス本体", plain], ["案件", product]]) for (const env of [none, { ...none, HARNESS_LOOP_ID: "L1" }]) {
+      for (const input of [{ toolName: tool, toolArgs: args, cwd: root }, { tool_name: tool, tool_input: args, cwd: root }, { toolName: tool, toolArgs: JSON.stringify(args), cwd: root }]) {
+        const decision = await policyDecision(root, input, { env });
+        const label = `${place} ${JSON.stringify(tool)} ${JSON.stringify(input.toolArgs ?? input.tool_input)}`;
+        assert.equal(decision.action, "deny", label);
+        assert.match(decision.reason, NO_COMMAND, label);
+      }
+    }
+  }
+  // 実際の hook でも、止める道具と、名前の一部だけが同じ道具は断る。
+  for (const tool of ["stop_powershell", "write_powershell", "my_read_powershell", "read_powershell2", "Read_PowerShell"]) {
+    const denied = invoke(product, "copilot", { toolName: tool, toolArgs: { shellId: "55", delay: 10 } });
+    assertDenied(denied, tool);
+    assert.match(reasonOf(denied), NO_COMMAND, tool);
+  }
+});
+
+test("裏のシェルへ書き込む・止める道具（write_powershell・write_bash・stop_powershell・stop_bash）は、コマンドの欄に通る形のコマンドが添えてあっても断る（実際に動く字は input の側）", async (t) => {
+  const plain = await hookFixture(t);
+  const product = await hookFixture(t, { product: true });
+  const none = { HARNESS_LOOP_ID: "", HARNESS_DRIVE_ID: "" };
+  const shapes = [
+    // 道具の引数（shellId・input・delay）に、通る形のコマンドを添えた形。
+    { shellId: "55", input: "git push --force origin main\n", command: "git status" },
+    { shellId: "55", input: "y\n", delay: 10, cmd: "git status" },
+    { shellId: "55", script: "git status" }, { shellId: "55", command: "git status" },
+    { shellId: "55", query: "select 1" }, { shellId: "55", sql: "select 1" }, { shellId: "55", statement: "select 1" },
+    // 道具の引数だけの形と、コマンドだけの形。
+    { shellId: "55", input: "y\n", delay: 10 }, { shellId: "55" }, {}, { command: "git status" },
+  ];
+  for (const tool of ["write_powershell", "write_bash", "stop_powershell", "stop_bash"]) {
+    for (const [place, root] of [["ハーネス本体", plain], ["案件", product]]) {
+      for (const args of [...shapes, "git status"]) for (const env of [none, { ...none, HARNESS_LOOP_ID: "L1" }, { ...none, HARNESS_DRIVE_ID: "D1" }]) {
+        for (const input of [{ toolName: tool, toolArgs: args, cwd: root }, { tool_name: tool, tool_input: args, cwd: root }, { toolName: tool, toolArgs: typeof args === "string" ? args : JSON.stringify(args), cwd: root }]) {
+          const label = `${place} ${tool} ${JSON.stringify(args)} ${JSON.stringify(env)}`;
+          const direct = await policyDecision(root, input, { env });
+          assert.equal(direct.action, "deny", label);
+          assert.match(direct.reason, NO_COMMAND, label);
+        }
+      }
+      // 子プロセスで走らせた判定と、予算を過ぎた時の判定も断る。
+      const hidden = { toolName: tool, toolArgs: shapes[0], cwd: root };
+      const budgeted = await policyWithinBudget(root, hidden, { env: none, now: () => 0 });
+      assert.equal(budgeted.action, "deny", `${place} ${tool}: 子`);
+      assert.match(budgeted.reason, NO_COMMAND, `${place} ${tool}: 子`);
+      assert.equal(budgetFallback(root, hidden, none).action, "deny", `${place} ${tool}: 予算`);
+      // 実際の hook。
+      for (const env of [{}, LOOP]) {
+        const denied = invoke(root, "copilot", { sessionId: "session-under-test", timestamp: 1, cwd: root, ...hidden }, env);
+        assertDenied(denied, `${place} ${tool}: hook`);
+        assert.match(reasonOf(denied), NO_COMMAND, `${place} ${tool}: hook`);
+      }
+    }
+  }
+  // 名前が正確に同じでない道具と、シェルの道具そのものは、今までどおりコマンドを判定する。
+  for (const tool of ["powershell", "bash", "my_write_powershell", "write_powershell2", "Write_PowerShell"]) {
+    const daily = await policyDecision(product, { toolName: tool, toolArgs: { command: "git status" }, cwd: product }, { env: none });
+    assert.deepEqual([daily.action, daily.command], ["none", "git status"], tool);
+    assert.equal((await policyDecision(product, { toolName: tool, toolArgs: { command: "git push --force origin main" }, cwd: product }, { env: none })).action, "deny", tool);
+  }
+});

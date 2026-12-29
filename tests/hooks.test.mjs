@@ -1035,7 +1035,7 @@ test("Stop does not interfere with an unrelated task", async (t) => {
 });
 
 test("Stop permits a checkpoint written after the current iteration started", async (t) => {
-  const { root } = await stopFixture(t, { checkpoint: new Date(Date.now() + 1000).toISOString() });
+  const { root } = await stopFixture(t, { checkpoint: new Date(Date.now() + 60_000).toISOString() });
   assertAllowed(invoke(root, "claude", "stop", {}, { HARNESS_SESSION_ID: "session-one" }));
 });
 
@@ -1256,7 +1256,7 @@ test("intake create --tier 2 の直後（雛形のまま・表示がまだ無い
   // 雛形のままの組は、表示の無さ（views-differ）に加えて、雛形の行の残りと覆っていない非機能の観点でも点検に失敗する。
   assert.match(blocked.output.reason, /要件の正本の組（docs\/product\/requirements）がこの応答で変わり、点検に失敗が \d+ 件あります（template-row-left、non-functional-aspect-uncovered、views-differ）/);
   // 失敗が表示の無さだけでないので、案内は正本を直すことと、表示だけが古い時の作り直しの両方（requirements-stop.mjs の一般の文）。
-  assert.match(blocked.output.reason, /- template-row-left（00-製品\.md \d+ 行）/);
+  assert.match(blocked.output.reason, /- template-row-left（00-目的と範囲\.md \d+ 行）/);
   assert.match(blocked.output.reason, /表示だけが古い時は requirements views --tier 2 --write で作り直す/);
   assert.match(blocked.output.reason, /node tools\/harness\.mjs requirements check --tier 2/);
   // AI が埋める物の次の手（requirements check の stderr と同じ文）と「回答の画面はまだ渡さない」。
@@ -1343,7 +1343,7 @@ for (const provider of ["claude", "copilot"]) {
     const again = stopWith(root, provider);
     assert.equal(again.output.decision, "block", JSON.stringify(again.output));
     assert.match(again.output.reason, /- written-before-brief（10-在庫の照会\.md）/);
-    assert.doesNotMatch(again.output.reason, /written-before-brief（(?:00-製品|10-商品の管理)\.md）/);
+    assert.doesNotMatch(again.output.reason, /written-before-brief（(?:00-目的と範囲|00-製品|10-商品の管理)\.md）/);
     assert.ok(again.output.reason.includes(`- 依頼 ${second.id}「在庫の照会」: 依頼の言い直しと最初の問いを会話に出して止まる`), again.output.reason);
     assert.match(again.output.reason, /点検に失敗が \d+ 件あります（written-before-brief、[^）]*views-differ/);
     assertAllowed(stopWith(root, provider));
@@ -1370,7 +1370,7 @@ for (const provider of ["claude", "copilot"]) {
     // 前からある正本への編集かもしれないので、直し方（表示の作り直し）を但し書きつきで出し、締めの文は条件つきにする（無条件の「書き足さない」は出さない）。
     const viewsStep = blocked.output.reason.split("\n").find((line) => line.startsWith("次の手（views-differ）: "));
     assert.match(viewsStep ?? "", /^次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier \d --write で作り直す（表示を手で直さない）。/);
-    assert.ok(viewsStep.endsWith(`（表示を手で直さない）。${UNOWNED_LATER_NOTE}。`), viewsStep);
+    assert.ok(viewsStep.endsWith(`（表示を手で直さない）。ハーネスを更新した後にも出る（その時は作り直すだけでよく、承認は変わらない）。${UNOWNED_LATER_NOTE}。`), viewsStep);
     assert.match(blocked.output.reason, /前からある正本への編集は、今までどおり点検の失敗を直してかまいません（表示だけが古い時は node tools\/harness\.mjs requirements views --tier \d --write で作り直す。雛形の行を AI の案で埋めることは、骨子の合意の前にはしない）。この会話で人に聞く前に書いた文書には、書き足したり、雛形を埋めて点検を通そうとしたりしないでください。利用者にコマンドの実行を頼まないでください。$/);
     assert.ok(!blocked.output.reason.includes("要件の文書を書き足したり"), blocked.output.reason);
     assert.doesNotMatch(blocked.output.reason, /AI が雛形の「未確定」の行・節を中身で埋める/);
@@ -1380,7 +1380,7 @@ for (const provider of ["claude", "copilot"]) {
     const again = stopWith(root, provider);
     assert.equal(again.output.decision, "block", JSON.stringify(again.output));
     assert.match(again.output.reason, /- written-before-brief（10-在庫の照会\.md）/);
-    assert.doesNotMatch(again.output.reason, /written-before-brief（(?:00-製品|10-商品の管理)\.md）/);
+    assert.doesNotMatch(again.output.reason, /written-before-brief（(?:00-目的と範囲|00-製品|10-商品の管理)\.md）/);
     assert.match(again.output.reason, /点検に失敗が \d+ 件あります（written-before-brief、[^）]*views-differ/);
   });
 

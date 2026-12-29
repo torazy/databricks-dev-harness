@@ -255,6 +255,8 @@ test('？n の凡例は、答えの無い未決だけを指す', async () => {
 // ---- 画面・状態の移り変わりの図の形 ----
 // 図を SVG の座標から読み直して確かめる。箱は縁が #7aa2e3（画面・状態）か #b8c0cc（はじめ）の rect、
 // 矢印は marker-end を持つ path（M と L だけ）、番号の印は白地に縁 #4a5568 の rect と、その中の文字。
+// 行きと戻りを 1 本にまとめた矢印は、線の始まりの側にも矢じり（marker-end の無い、塗った三角の path）を持ち、
+// 番号の印は「↓2・3 ↑5」のように、向きごとの番号の前に、その番号で移る向き（箱の並びで見た上下か左右）を付ける。
 
 const HEAD = '| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |';
 // 21-機能と画面 の「画面の移り変わり」の表の行を、渡した行に置き換えた写し。
@@ -369,14 +371,26 @@ function readGraph(svg) {
   const inside = (rect, point) => point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height;
   const textIn = rect => texts.filter(text => inside(rect, text));
   const boxes = rects.filter(rect => rect.stroke === '#7aa2e3' || rect.stroke === '#b8c0cc').map(rect => ({ ...rect, lines: textIn(rect), label: squeeze(textIn(rect).map(text => text.text).join('')) }));
-  const badges = rects.filter(rect => rect.stroke === '#4a5568' && rect.fill === '#ffffff').map(rect => ({ ...rect, numbers: textIn(rect).map(text => text.text).join('').split('・').map(Number) }));
+  const badges = rects.filter(rect => rect.stroke === '#4a5568' && rect.fill === '#ffffff').map(rect => {
+    const label = textIn(rect).map(text => text.text).join('');
+    const parts = label.split(' ').map(part => { const match = /^([↓↑→←]?)(\d+(?:・\d+)*)$/.exec(part); assert.ok(match, `番号の印の文字が読めない: ${label}`); return { mark: match[1], numbers: match[2].split('・').map(Number) }; });
+    return { ...rect, label, parts, numbers: parts.flatMap(part => part.numbers) };
+  });
   const arrows = [...svg.matchAll(/<path\b[^>]*\smarker-end="[^"]*"[^>]*\/>/g)].map(match => {
     const d = attribute(match[0], 'd');
     assert.match(d, /^M-?\d+,-?\d+(?:L-?\d+,-?\d+)+$/, `矢印の d が M と L だけでない: ${d}`);
     return { points: [...d.matchAll(/(-?\d+),(-?\d+)/g)].map(point => ({ x: Number(point[1]), y: Number(point[2]) })) };
   });
+  // 戻りの矢じり（矢じりの印の定義より後ろにある、marker-end の無い塗った三角）。tip が先、base が根元の 2 点。
+  const heads = [...svg.slice(svg.indexOf('</defs>')).matchAll(/<path\b[^>]*\/>/g)].filter(match => !/\smarker-end=/.test(match[0])).map(match => {
+    const d = attribute(match[0], 'd');
+    const found = /^M(-?\d+),(-?\d+)L(-?\d+),(-?\d+)L(-?\d+),(-?\d+)z$/.exec(d);
+    assert.ok(found && attribute(match[0], 'fill') === '#4a5568', `矢印でも戻りの矢じりでもない path: ${match[0]}`);
+    const [tipX, tipY, ax, ay, bx, by] = found.slice(1).map(Number);
+    return { tip: { x: tipX, y: tipY }, base: [{ x: ax, y: ay }, { x: bx, y: by }] };
+  });
   const size = /<svg\b[^>]*\swidth="(\d+)"[^>]*\sheight="(\d+)"/.exec(svg);
-  return { boxes, badges, arrows, texts, width: Number(size[1]), height: Number(size[2]) };
+  return { boxes, badges, arrows, heads, texts, width: Number(size[1]), height: Number(size[2]) };
 }
 const overlaps = (a, b, gap = 0) => a.x - gap < b.x + b.width && a.x + a.width + gap > b.x && a.y - gap < b.y + b.height && a.y + a.height + gap > b.y;
 const onBorder = (rect, point) => point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height
@@ -391,8 +405,11 @@ const touches = (a, b) => a.x <= b.x + b.width && a.x + a.width >= b.x && a.y <=
  * (1) 箱が画面ごとに 1 つ (2) 箱が重ならない (3) 線が元と先でない箱の上を通らない (4) 番号の印が箱・ほかの番号と重ならない
  * (5) 矢印の両端が元と先の箱の縁に付く。あわせて、番号が表の行と合う事、違う矢印の線が同じ所を重なって走らない事を見る。
  * 番号の印の下を、ほかの矢印の線が通らない事も見る（crowded: 乱数で作った込み入った図では、自分の矢印の上にある事だけを見る）。
+ * merged: 行きと戻りを 1 本にまとめる図（画面の移り変わり）。同じ 2 つの箱の間に両方の向きがある組は、表で先に出た向きの 1 本だけがあり、
+ * その線の始まりの側にも矢じりがあり、番号の印は向きごとの番号に、箱の並びと合う向きの印を付ける。まとめない図（merged: false）と、
+ * 片方の向きだけの組の矢印には、戻りの矢じりも向きの印も無い。
  */
-function assertGraphShape(figure, edges, label, { crowded = false } = {}) {
+function assertGraphShape(figure, edges, label, { crowded = false, merged = false } = {}) {
   const graph = readGraph(figure.svg);
   const nodes = [...new Set(edges.flatMap(edge => [edge.from, edge.to]))].map(squeeze);
   // (1)
@@ -406,7 +423,14 @@ function assertGraphShape(figure, edges, label, { crowded = false } = {}) {
   // (5) と (3)
   const pairs = new Map();
   edges.forEach((edge, index) => { const key = `${squeeze(edge.from)}\n${squeeze(edge.to)}`; pairs.set(key, [...(pairs.get(key) ?? []), index + 1]); });
+  // 行きと戻りをまとめる図では、逆の向きの組（後に出た方）は、先に出た向きの矢印の戻り（back）になる。
+  const returns = new Map();
+  if (merged) for (const key of [...pairs.keys()]) {
+    const [from, to] = key.split('\n'), reverse = `${to}\n${from}`;
+    if (from !== to && pairs.has(key) && pairs.has(reverse)) { returns.set(key, pairs.get(reverse)); pairs.delete(reverse); }
+  }
   assert.equal(graph.arrows.length, pairs.size, `${label}: 矢印の数が、元と先の組の数と違う`);
+  assert.equal(graph.heads.length, returns.size, `${label}: 戻りの矢じりの数が、行きと戻りの両方がある組の数と違う`);
   const seen = new Set();
   for (const arrow of graph.arrows) {
     const first = arrow.points[0], last = arrow.points[arrow.points.length - 1];
@@ -418,6 +442,15 @@ function assertGraphShape(figure, edges, label, { crowded = false } = {}) {
     assert.ok(pairs.has(key) && !seen.has(key), `${label}: 表に無いか、2 本目の矢印 ${arrow.from.label} → ${arrow.to.label}`);
     seen.add(key);
     arrow.expected = pairs.get(key);
+    arrow.back = returns.get(key) ?? null;
+    // 戻りの矢じり: まとめた矢印だけが、線の始まり（元の箱の縁）に先を向けた三角を 1 つ持つ。根元は箱の外の、線の上にある。
+    const starts = graph.heads.filter(head => head.tip.x === first.x && Math.abs(head.tip.y - first.y) <= 1);
+    assert.equal(starts.length, arrow.back ? 1 : 0, `${label}: 矢印 ${arrow.from.label} → ${arrow.to.label} の始まりの矢じりの数`);
+    if (arrow.back) {
+      const [a, b] = starts[0].base, away = Math.sign(arrow.points[1].y - first.y);
+      assert.ok(arrow.points[1].x === first.x && away !== 0, `${label}: まとめた矢印の始まりの線が縦でない`);
+      assert.ok(a.y === b.y && Math.sign(a.y - first.y) === away && Math.abs(a.y - first.y) >= 6 && a.x < first.x && b.x > first.x, `${label}: 戻りの矢じりが元の箱「${arrow.from.label}」を向いていない`);
+    }
     arrow.segments = segmentsOf(arrow.points);
     for (const segment of arrow.segments) {
       assert.ok(segment.x1 === segment.x2 || segment.y1 === segment.y2, `${label}: 斜めの線がある`);
@@ -449,12 +482,18 @@ function assertGraphShape(figure, edges, label, { crowded = false } = {}) {
     // 印は自分の矢印の線の上にあり、ほかの矢印の線は印の下を通らない。
     const under = graph.arrows.filter(arrow => arrow.segments.some(segment => touches(segmentRect(segment), badge)));
     if (!crowded) assert.equal(under.length, 1, `${label}: 番号 ${badge.numbers.join('・')} の下を通る矢印が ${under.length} 本`);
-    const own = under.filter(arrow => JSON.stringify(arrow.expected) === JSON.stringify(badge.numbers));
-    assert.equal(own.length, 1, `${label}: 番号 ${badge.numbers.join('・')} が、その番号の矢印の線の上に無い`);
+    // 向きの印は、箱の並びから決まる（下の段へ ↓、上の段へ ↑、同じ段は左右）。まとめていない矢印の印には付かない。
+    const wanted = arrow => {
+      if (!arrow.back) return [{ mark: '', numbers: arrow.expected }];
+      const go = arrow.from.y < arrow.to.y ? '↓' : arrow.from.y > arrow.to.y ? '↑' : arrow.from.x < arrow.to.x ? '→' : '←';
+      return [{ mark: go, numbers: arrow.expected }, { mark: { '↓': '↑', '↑': '↓', '→': '←', '←': '→' }[go], numbers: arrow.back }];
+    };
+    const own = under.filter(arrow => JSON.stringify(wanted(arrow)) === JSON.stringify(badge.parts));
+    assert.equal(own.length, 1, `${label}: 番号「${badge.label}」が、その番号と向きの矢印の線の上に無い`);
     crossed += under.length - 1;
   });
   assert.deepEqual(graph.badges.flatMap(badge => badge.numbers).sort((a, b) => a - b), edges.map((edge, index) => index + 1), `${label}: 番号が表の行に 1 つずつでない`);
-  return { ...graph, crossed };
+  return { ...graph, crossed, returns: returns.size };
 }
 
 // 画面の材料の行から、箱に書く文字（名前と ID）を作る。
@@ -470,7 +509,7 @@ for (const [count, rows] of Object.entries(SCREEN_MATERIALS)) {
     assert.equal(screens.size, Number(count), '材料の画面の数');
     const figures = renderRequirementFigures(model);
     const figure = figures.find(entry => entry.kind === 'screen-flow');
-    assertGraphShape(figure, screenEdges(model, rows), `画面 ${count}`);
+    assertGraphShape(figure, screenEdges(model, rows), `画面 ${count}`, { merged: true });
     // (6) 正本の文（操作・条件・画面の名前）が全部ある。表の順に、番号・操作・どこから → どこへ・条件が並ぶ。
     assertNoTruncation([figure]);
     const drawn = svgText(figure.svg);
@@ -499,7 +538,7 @@ test('画面の移り変わりの図: どこからも行けない画面と、先
 
 test('材料の画面の移り変わり（画面 10）と状態の移り変わりの図も、同じ形の決まりを守る', async () => {
   const flow = baseFigures.find(figure => figure.kind === 'screen-flow');
-  assertGraphShape(flow, screenEdges(baseModel, baseModel.screenTransitions.map(row => [row.action, row.from, row.to])), '材料の画面');
+  assertGraphShape(flow, screenEdges(baseModel, baseModel.screenTransitions.map(row => [row.action, row.from, row.to])), '材料の画面', { merged: true });
   const state = baseFigures.find(figure => figure.name === '状態-注文の受付.svg');
   const rows = baseModel.stateTransitions.filter(row => row.unit === '注文の受付');
   assertGraphShape(state, rows.map(row => ({ from: row.from, to: row.to })), '材料の状態');
@@ -526,19 +565,26 @@ test('乱数で作った 150 枚の図（画面 1〜14、操作 1〜30）でも�
   const sources = await fixtureSources();
   let seed = 20261225;
   const random = limit => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 2147483648 * limit); };
-  let badges = 0, crossed = 0;
+  let badges = 0, crossed = 0, mergedBadges = 0, mergedCrossed = 0, returns = 0;
   for (let round = 0; round < 150; round += 1) {
     const screens = Array.from({ length: 1 + random(14) }, (_, index) => `画面${String.fromCharCode(65 + index)}`);
     const rows = [];
     if (random(4) > 0) rows.push(['開く', '（はじめ）', screens[0], '—', '—']);
     const count = 1 + random(Math.min(30, screens.length * 3));
     for (let index = 0; index < count; index += 1) rows.push([`操作 ${index + 1}`, screens[random(screens.length)], screens[random(screens.length)], '—', '—']);
-    const figure = renderRequirementFigures(parseRequirementSet(withScreenRows(sources, rows))).find(entry => entry.kind === 'screen-flow');
-    const graph = assertGraphShape(figure, rows.map(row => ({ from: row[1], to: row[2] })), `乱数 ${round}`, { crowded: true });
-    badges += graph.badges.length; crossed += graph.crossed;
+    const model = parseRequirementSet(withScreenRows(sources, rows));
+    const figure = renderRequirementFigures(model).find(entry => entry.kind === 'screen-flow');
+    const graph = assertGraphShape(figure, rows.map(row => ({ from: row[1], to: row[2] })), `乱数 ${round}`, { crowded: true, merged: true });
+    mergedBadges += graph.badges.length; mergedCrossed += graph.crossed; returns += graph.returns;
+    // 行きと戻りをまとめない描き方（状態の移り変わりの図と同じ）も、同じ入力で確かめる。
+    const plain = assertGraphShape(renderRequirementFigures(model, { mergeReturns: false }).find(entry => entry.kind === 'screen-flow'), rows.map(row => ({ from: row[1], to: row[2] })), `乱数 ${round}（まとめない）`, { crowded: true });
+    badges += plain.badges.length; crossed += plain.crossed;
+    assert.equal(graph.arrows.length, plain.arrows.length - graph.returns, `乱数 ${round}: まとめた図の線は、行きと戻りの両方がある組の数だけ少ない`);
   }
   // 込み入った図でも、番号の印の下をほかの線が通る所は 1% までに抑える（2026-12-25 の実測は 2,131 個のうち 1 本）。
   assert.ok(badges > 1500 && crossed <= badges * 0.01, `番号の印 ${badges} 個のうち、ほかの線が下を通る物が ${crossed} 本`);
+  // まとめた図でも同じ基準（行きと戻りの両方がある組が、乱数の図の中に十分ある事も見る）。
+  assert.ok(returns > 100 && mergedBadges > 1300 && mergedCrossed <= mergedBadges * 0.01, `まとめた図: 行きと戻りの組 ${returns}、番号の印 ${mergedBadges} 個のうち、ほかの線が下を通る物が ${mergedCrossed} 本`);
 });
 
 test('？n の番号は、前の描き方と同じ順（元の画面ごとにまとめ、（はじめ）からたどった順）で振る。回答用紙の md がこの順を写すので、図の下の一覧が表の順でも変えない', async () => {
@@ -557,13 +603,140 @@ test('？n の番号は、前の描き方と同じ順（元の画面ごとにま
   assert.ok(drawn.indexOf(squeeze('2.一覧へ戻る')) < drawn.indexOf(squeeze('3.行を選ぶ')));
 });
 
+// ---- 行きと戻りを 1 本にまとめる（画面の移り変わりの図だけ） ----
+
+const flowOf = async (rows, options) => renderRequirementFigures(parseRequirementSet(withScreenRows(await fixtureSources(), rows)), options).find(entry => entry.kind === 'screen-flow');
+const plainEdges = rows => rows.map(row => ({ from: row[1], to: row[2] }));
+const RETURN_NOTE = squeeze('両端に矢じりのある矢印: 2 つの画面の間の行きと戻りの操作を、1 本にまとめています。番号の前の矢印（↓ ↑ → ←）が、その番号の操作で移る向きです。');
+
+test('画面の移り変わりの図: 同じ 2 画面の間の行きと戻りは、両端に矢じりのある 1 本にまとめ、番号は向きの印を付けて両方出す。対が無い図・同じ向きだけの 2 つ・自分に戻る操作は、今までどおり', async () => {
+  const scenes = [
+    { name: '対が無い', lines: 3, plainLines: 3, returns: 0, labels: ['1', '2', '3'], rows: [
+      ['開く', '（はじめ）', '画面A', '—', '—'], ['進む', '画面A', '画面B', '—', '—'], ['進む', '画面B', '画面C', '—', '—'],
+    ] },
+    { name: '対がある', lines: 2, plainLines: 3, returns: 1, labels: ['1', '↓2 ↑3'], rows: [
+      ['開く', '（はじめ）', '画面A', '—', '—'], ['行を選ぶ', '画面A', '画面B', '—', '—'], ['一覧へ戻る', '画面B', '画面A', '—', '—'],
+    ] },
+    { name: '戻りが表で先', lines: 2, plainLines: 3, returns: 1, labels: ['1', '↑2 ↓3'], rows: [
+      ['開く', '（はじめ）', '画面A', '—', '—'], ['一覧へ戻る', '画面B', '画面A', '—', '—'], ['行を選ぶ', '画面A', '画面B', '—', '—'],
+    ] },
+    { name: '同じ向きに 2 つと戻り', lines: 2, plainLines: 3, returns: 1, labels: ['1', '↓2・3 ↑4・5'], rows: [
+      ['開く', '（はじめ）', '画面A', '—', '—'], ['「登録」を押す', '画面A', '画面B', '—', '—'], ['行の「変更」を押す', '画面A', '画面B', '—', '—'],
+      ['「保存」を押す', '画面B', '画面A', '—', '—'], ['「やめる」を押す', '画面B', '画面A', '—', '—'],
+    ] },
+    { name: '同じ向きに 2 つだけ', lines: 2, plainLines: 2, returns: 0, labels: ['1', '2・3'], rows: [
+      ['開く', '（はじめ）', '画面A', '—', '—'], ['「登録」を押す', '画面A', '画面B', '—', '—'], ['行の「変更」を押す', '画面A', '画面B', '—', '—'],
+    ] },
+    { name: '自分に戻る操作と対', lines: 4, plainLines: 5, returns: 1, labels: ['1', '2', '5', '↓3 ↑4'], rows: [
+      ['開く', '（はじめ）', '画面A', '—', '—'], ['並べ替える', '画面A', '画面A', '—', '—'], ['行を選ぶ', '画面A', '画面B', '—', '—'],
+      ['一覧へ戻る', '画面B', '画面A', '—', '—'], ['計算し直す', '画面B', '画面B', '—', '—'],
+    ] },
+    { name: '同じ段の 2 画面の対', lines: 3, plainLines: 4, returns: 1, labels: ['1', '2', '→3 ←4'], rows: [
+      ['一覧を開く', '（はじめ）', '画面A', '—', '—'], ['集計を開く', '（はじめ）', '画面B', '—', '—'], ['集計へ', '画面A', '画面B', '—', '—'], ['一覧へ', '画面B', '画面A', '—', '—'],
+    ] },
+  ];
+  for (const scene of scenes) {
+    const figure = await flowOf(scene.rows);
+    const graph = assertGraphShape(figure, plainEdges(scene.rows), scene.name, { merged: true });
+    assert.equal(graph.arrows.length, scene.lines, `${scene.name}: 線の本数`);
+    assert.equal(graph.returns, scene.returns, `${scene.name}: まとめた組の数`);
+    assert.deepEqual(graph.badges.map(badge => badge.label).sort(), [...scene.labels].sort(), `${scene.name}: 番号の印`);
+    const drawn = svgText(figure.svg);
+    assert.equal(drawn.includes(RETURN_NOTE), scene.returns > 0, `${scene.name}: 両端に矢じりのある矢印の説明は、まとめた矢印がある図にだけ出す`);
+    assert.equal(drawn.includes(squeeze('番号が 2 つ以上の矢印: 同じ画面から同じ画面へ移る操作を、1 本にまとめています。')), scene.labels.some(text => text.includes('・')), `${scene.name}: 同じ向きをまとめた説明`);
+    // 図の下の一覧は表の順のまま（全部の操作が、番号・操作・どこから → どこへ の形で 1 回ずつ）。
+    scene.rows.forEach((row, index) => {
+      const entry = squeeze(`${index + 1}.${row[0]}${row[1]}→${row[2]}`);
+      assert.equal(drawn.split(entry).length - 1, 1, `${scene.name}: 図の下の ${index + 1} 行目「${entry}」が 1 回でない`);
+    });
+    // まとめない描き方では、向きごとに 1 本（戻りの矢じりも、向きの印も、説明も無い）。
+    const plain = await flowOf(scene.rows, { mergeReturns: false });
+    const before = assertGraphShape(plain, plainEdges(scene.rows), `${scene.name}（まとめない）`);
+    assert.equal(before.arrows.length, scene.plainLines, `${scene.name}: まとめない時の線の本数`);
+    assert.ok(!svgText(plain.svg).includes(RETURN_NOTE) && before.badges.every(badge => badge.parts.every(part => part.mark === '')));
+  }
+});
+
+test('画面の移り変わりの図: 片方の向きだけに未決がある対をまとめても、？n は図の下の一覧のその行にだけ付き、？n の番号と凡例はまとめない時と同じ', async () => {
+  const rows = [
+    ['一覧を開く', '（はじめ）', 'UI-01', '—', '—'],
+    ['行を選ぶ', 'UI-01', 'UI-02', '—', '—'],
+    ['一覧へ戻る', 'UI-02', 'UI-01', '—', 'ISS-01'],
+  ];
+  const figure = await flowOf(rows), plain = await flowOf(rows, { mergeReturns: false });
+  const model = parseRequirementSet(withScreenRows(await fixtureSources(), rows));
+  const graph = assertGraphShape(figure, screenEdges(model, rows), '片方が未決', { merged: true });
+  assert.equal(graph.arrows.length, 2);
+  assert.deepEqual(graph.badges.map(badge => badge.label).sort(), ['1', '↓2 ↑3']);
+  assert.deepEqual(figure.issues, ['ISS-01']);
+  assert.deepEqual(figure.issues, plain.issues);
+  assert.deepEqual(figure.sourceTexts, plain.sourceTexts);
+  assert.deepEqual(figure.legendTexts, plain.legendTexts);
+  // ？1 の印は 1 つで、一覧の 3 行目（「3.」の行）の高さにある。2 行目には無い。
+  const marks = graph.texts.filter(text => text.text === '？1');
+  assert.equal(marks.length, 1);
+  const rowY = number => graph.texts.find(text => text.text === `${number}.`).y;
+  assert.ok(Math.abs(marks[0].y - rowY(3)) <= 3 && Math.abs(marks[0].y - rowY(2)) > 10, '？1 が一覧の 3 行目に無い');
+});
+
+// 画面 15・操作 40: 画面 15 の材料に、戻る操作と、同じ向きの 2 つ目の操作を足した物。
+const SCREEN_15_WITH_40 = [
+  ...SCREEN_MATERIALS[15],
+  ['「一覧へ」を押す', 'UI-08', 'UI-02', '—', '—'],
+  ['「一覧へ」を押す', 'UI-10', 'UI-03', '—', '—'],
+  ['「戻る」を押す', '設定', 'UI-05', '—', '—'],
+  ['「使い方」を押す', 'UI-01', '使い方', '—', '—'],
+  ['「メニューへ」を押す', '使い方', 'UI-01', '—', '—'],
+  ['「戻る」を押す', '使い方の明細', '使い方', '—', '—'],
+  ['「設定」を押す', 'UI-07', '設定', '管理者だけ', '—'],
+  ['「戻る」を押す', '設定', 'UI-07', '—', '—'],
+  ['「複製」を押す', 'UI-08', 'UI-09', '管理者だけ', 'ISS-43'],
+  ['「お知らせ」を押す', 'UI-02', 'UI-04', '—', '—'],
+  ['「注文へ」を押す', 'UI-04', 'UI-02', '—', '—'],
+  ['「メニューへ」を押す', 'UI-08', 'UI-01', '—', '—'],
+];
+
+test('画面の移り変わりの図の線の本数: 行きと戻りをまとめると、画面 3 は 6 → 5 本、材料の画面 10 は 19 → 15 本、画面 15 は 27 → 18 本、画面 15・操作 40 は 38 → 22 本になり、箱・線・番号の決まりは守る', async () => {
+  const cases = [
+    { name: '画面 3', rows: SCREEN_MATERIALS[3], operations: 8, before: 6, after: 5 },
+    { name: '画面 15', rows: SCREEN_MATERIALS[15], operations: 28, before: 27, after: 18 },
+    { name: '画面 15・操作 40', rows: SCREEN_15_WITH_40, operations: 40, before: 38, after: 22 },
+  ];
+  for (const entry of cases) {
+    assert.equal(entry.rows.length, entry.operations, `${entry.name}: 材料の操作の数`);
+    const model = parseRequirementSet(withScreenRows(await fixtureSources(), entry.rows));
+    const edges = screenEdges(model, entry.rows);
+    const after = assertGraphShape(renderRequirementFigures(model).find(figure => figure.kind === 'screen-flow'), edges, entry.name, { merged: true });
+    const before = assertGraphShape(renderRequirementFigures(model, { mergeReturns: false }).find(figure => figure.kind === 'screen-flow'), edges, `${entry.name}（まとめない）`);
+    assert.deepEqual([before.arrows.length, after.arrows.length], [entry.before, entry.after], `${entry.name}: 線の本数（まとめない時、まとめた時）`);
+    assert.equal(after.boxes.length, before.boxes.length);
+  }
+  const edges = screenEdges(baseModel, baseModel.screenTransitions.map(row => [row.action, row.from, row.to]));
+  const after = assertGraphShape(baseFigures.find(figure => figure.kind === 'screen-flow'), edges, '材料の画面 10', { merged: true });
+  const before = assertGraphShape(renderRequirementFigures(baseModel, { mergeReturns: false }).find(figure => figure.kind === 'screen-flow'), edges, '材料の画面 10（まとめない）');
+  assert.deepEqual([before.arrows.length, after.arrows.length], [19, 15]);
+});
+
+test('状態の移り変わりの図は、行きと戻りがあってもまとめない（向きごとに 1 本。戻りの矢じりも向きの印も無い）', async () => {
+  // 下書き → 受付済み と 受付済み → 下書き の両方がある。
+  const figure = renderRequirementFigures(parseRequirementSet(withStateRows(await fixtureSources(), STATE_ROWS))).find(entry => entry.name === '状態-注文の受付.svg');
+  const graph = assertGraphShape(figure, STATE_ROWS.map(row => ({ from: row[0], to: row[2] })), '状態 4');
+  assert.equal(graph.arrows.length, 7);
+  assert.equal(graph.heads.length, 0);
+  assert.ok(graph.badges.every(badge => badge.parts.length === 1 && badge.parts[0].mark === ''));
+  assert.ok(!svgText(figure.svg).includes(squeeze('両端に矢じりのある矢印')));
+});
+
 // ---- 図に写す文を替える口（redact）と、元か先の片方が空欄の印の行 ----
 
 test('redact を渡さない絵は、この口を足す前と同じ（材料の 13 枚の sha256 を固定）。何も替えない redact を渡した絵も同じ SVG', () => {
   const digest = figures => createHash('sha256').update(figures.map(figure => `${figure.name}\n${figure.svg}`).join('\n')).digest('hex');
   // 固定の値は、口を足す前の道具（e2b1f2f4）で同じ材料から作った値。
   assert.equal(baseFigures.length, 13);
-  assert.equal(digest(baseFigures), 'dcec54e62fa05adb1de332648614a75f4ca916d852ce3974c7a5e1bc05ea48fe');
+  // 画面の移り変わりの図は、その後、行きと戻りを 1 本にまとめる描き方に変わった。まとめない描き方（mergeReturns: false）は、今も同じ値。
+  assert.equal(digest(renderRequirementFigures(baseModel, { mergeReturns: false })), 'dcec54e62fa05adb1de332648614a75f4ca916d852ce3974c7a5e1bc05ea48fe');
+  const changed = baseFigures.filter((figure, index) => figure.svg !== renderRequirementFigures(baseModel, { mergeReturns: false })[index].svg).map(figure => figure.kind);
+  assert.deepEqual(changed, ['screen-flow'], 'まとめる描き方で変わるのは、画面の移り変わりの図だけ');
   for (const figure of baseFigures) assert.ok(!Object.hasOwn(figure, 'redactedTexts'), `${figure.name}: 渡さない時は redactedTexts を持たない`);
   const same = renderRequirementFigures(baseModel, { redact: text => text });
   assert.equal(digest(same), digest(baseFigures));

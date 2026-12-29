@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { CANDIDATES_FILE, SWEEP_STATE_FILE, SWEEP_TIMEOUT_MS, decisionStopReason, pendingCandidates, skipDecision, sweepPreviousConversations } from '../tools/lib/decision-ledger.mjs';
+import { CANDIDATES_FILE, RECORDED_DIRECTORY, RECORDED_NOTE, SWEEP_STATE_FILE, SWEEP_TIMEOUT_MS, addDecision, decisionStopReason, markRecordedAnswers, pendingCandidates, reopenRecordedAnswers, skipDecision, sweepPreviousConversations } from '../tools/lib/decision-ledger.mjs';
 import { ACKNOWLEDGEMENTS, detectMarkers, freshTranscript, readTurnEntries, turnHumans } from '../tools/lib/decision-markers.mjs';
 import { transcriptLines, writeConversationPointer, writeTranscript } from './helpers/human-route-fixture.mjs';
 
@@ -481,4 +481,223 @@ test('Stop の hook: 候補が 3 件たまると 1 回だけ block し、2 回�
     cwd: root, encoding: 'utf8', timeout: 20_000, input: JSON.stringify(input), env: { ...process.env, ...CLEAN_ENV, HARNESS_DRIVE_ID: 'd1' } });
   assert.equal(loop.status, 0, loop.stderr);
   assert.ok(!/未整理の判断の候補/.test(loop.stdout), '駆動役の環境では書き漏れの理由で止めない');
+});
+
+// ---- 別の正式な記録（骨子の台帳・関門の合意の記録）に入った人の発言 ----
+
+const pathSha = (path) => createHash('sha256').update(path).digest('hex');
+const transcriptOf = (input) => input.transcript_path ?? input.transcriptPath;
+const humansOf = async (input) => (await readTurnEntries(transcriptOf(input))).entries.filter((entry) => entry.kind === 'human');
+// 人の発言 1 つを、記録の道具が印を付ける時と同じ入口で「記録済み」にする（既定は最後の発言・記録に入らなかった文は無し）。
+async function markRecorded(root, input, { at = -1, leftover = [], by = 'brief', change = {} } = {}) {
+  const human = (await humansOf(input)).at(at);
+  return markRecordedAnswers(root, [{ transcriptSha256: pathSha(transcriptOf(input)), entryId: human.id, entryAt: human.at, text: human.text,
+    leftover, by, ...change }]);
+}
+const ASKED = [{ ai: '集計の単位は日次と月次のどちらにしますか？' }, { human: '月次にしてください。部門別に見ます。' }, { ai: '記録しました。' }];
+
+test('別の正式な記録に丸ごと入った人の発言は候補にしない（Claude Code と Copilot の記録の形の両方）。記録に入らなかった文が 1 つでもあれば、今までどおり候補にする', async (t) => {
+  for (const provider of ['claude', 'copilot']) {
+    // 比べる相手: 印が無ければ候補になる。
+    const plain = await project(t);
+    assert.equal(await stop(plain, await conversation(plain, provider).turn(ASKED)), null);
+    assert.equal((await pendingCandidates(plain)).length, 1, `${provider}: 記録していない答えは候補になる`);
+    // 発言の全部が記録に入った。
+    const root = await project(t);
+    const input = await conversation(root, provider).turn(ASKED);
+    assert.equal(await markRecorded(root, input), RECORDED_NOTE, `${provider}: 印を付けた時だけ、道具の出力に足す文が返る`);
+    assert.equal(RECORDED_NOTE, 'この答えは記録済み。判断の台帳（decision add）には要りません。');
+    const stats = {};
+    assert.equal(await decisionStopReason(root, input, { env: ENV, stats }), null);
+    assert.deepEqual([stats.created, stats.pending], [0, 0], `${provider}: 候補を作らない`);
+    assert.equal(await candidatesText(root), '', `${provider}: 候補のファイルも作らない`);
+    // 印は本文を持たない（識別子・時刻・本文の sha256・記録の種類・時刻だけ）。
+    const markText = await readFile(join(root, RECORDED_DIRECTORY, `${pathSha(transcriptOf(input))}.json`), 'utf8');
+    assert.ok(!markText.includes('月次') && !markText.includes('部門別'), '印に人の発言の本文が無い');
+    assert.deepEqual(Object.keys(JSON.parse(markText).entries[0]).sort(), ['by', 'entryAt', 'entryId', 'recordedAt', 'textSha256']);
+    // 記録に入らなかった文に、会話で決まったことの印がある: 印を付けず、今までどおり候補にする。
+    const mixed = await project(t);
+    const mixedInput = await conversation(mixed, provider).turn([ASKED[0], { human: '月次にしてください。あと、承認は部長も必要です。' }, ASKED[2]]);
+    assert.equal(await markRecorded(mixed, mixedInput, { leftover: ['あと、承認は部長も必要です。'] }), null, `${provider}: 記録していない決定が混ざる時は、文を返さない`);
+    assert.equal(existsSync(join(mixed, RECORDED_DIRECTORY)), false, `${provider}: 印を書かない`);
+    assert.equal(await stop(mixed, mixedInput), null);
+    assert.equal((await pendingCandidates(mixed)).length, 1, `${provider}: 今までどおり候補になる`);
+    // 記録に入らなかった文が、礼だけ・問いの形だけでも、印を付けない（残った文が決定かどうかを道具は見分けない。落とさない側）。
+    for (const [said, leftover] of [['月次で見ることにします。ありがとうございます。', 'ありがとうございます。'], ['月次にしてください。\n集計は粗利だけに絞ります。問題ありますか？', '集計は粗利だけに絞ります。問題ありますか？']]) {
+      const rest = await project(t);
+      const restInput = await conversation(rest, provider).turn([ASKED[0], { human: said }, ASKED[2]]);
+      assert.equal(await markRecorded(rest, restInput, { leftover: [leftover] }), null, `${provider}: ${leftover}`);
+      assert.equal(existsSync(join(rest, RECORDED_DIRECTORY)), false);
+      assert.equal(await stop(rest, restInput), null);
+      assert.equal((await pendingCandidates(rest)).length, 1, `${provider}: 引用に入らなかった文が 1 つでもあれば候補になる`);
+    }
+  }
+});
+
+test('記録済みの印は、その会話のその発言だけに効く: 別の発言・別の会話・本文の違う発言・壊れた印・形の違う印では候補が残る', async (t) => {
+  // 別の発言: 同じターンの 2 つ目の発言（記録していない訂正）は候補になる。
+  const root = await project(t);
+  const input = await conversation(root).turn([ASKED[0], ASKED[1], { human: '違います。粗利で集計してください。' }, ASKED[2]]);
+  assert.equal(await markRecorded(root, input, { at: 0 }), RECORDED_NOTE);
+  assert.equal(await stop(root, input), null);
+  const humans = await humansOf(input);
+  assert.deepEqual((await pendingCandidates(root)).map((item) => item.entryId), [humans[1].id], '印の無い方の発言だけが候補になる');
+  // 別の会話の印・本文の違う印・発言の違う印。
+  for (const [label, change] of [
+    ['別の会話', { transcriptSha256: pathSha('another-conversation.jsonl') }],
+    ['本文の違う発言', { text: '月次にしてください。' }],
+    ['別の発言', { entryId: 'another-entry', entryAt: '2026-01-01T00:00:00.000Z' }],
+  ]) {
+    const other = await project(t);
+    const otherInput = await conversation(other).turn(ASKED);
+    await markRecorded(other, otherInput, { change });
+    assert.equal(await stop(other, otherInput), null);
+    assert.equal((await pendingCandidates(other)).length, 1, `${label}の印では候補が残る`);
+  }
+  // 壊れた印・形の違う印は、無い物として扱う（候補が残る側）。
+  for (const [label, content] of [['壊れた印', '{ "schemaVersion": 1, "entries": [ {'], ['版の違う印', null], ['一覧でない印', null], ['sha256 でない印', null]]) {
+    const broken = await project(t);
+    const brokenInput = await conversation(broken).turn(ASKED);
+    const human = (await humansOf(brokenInput)).at(-1);
+    const entry = { entryId: human.id, entryAt: human.at, textSha256: createHash('sha256').update(human.text).digest('hex'), by: 'brief', recordedAt: new Date().toISOString() };
+    const value = label === '版の違う印' ? { schemaVersion: 2, entries: [entry] } : label === '一覧でない印' ? { schemaVersion: 1, entries: { [human.id]: entry } }
+      : { schemaVersion: 1, entries: [{ ...entry, textSha256: 'recorded' }] };
+    const file = join(broken, RECORDED_DIRECTORY, `${pathSha(transcriptOf(brokenInput))}.json`);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, content ?? JSON.stringify(value));
+    assert.equal(await stop(broken, brokenInput), null);
+    assert.equal((await pendingCandidates(broken)).length, 1, `${label}では候補が残る`);
+  }
+  // 形の足りない渡し方（会話の識別が無い）では印を書かない。
+  const none = await project(t);
+  assert.equal(await markRecordedAnswers(none, [{ entryId: 'e-1', text: '月次にしてください。', leftover: [] }]), null);
+  assert.equal(existsSync(join(none, RECORDED_DIRECTORY)), false);
+});
+
+test('既に候補になっている発言が、後から別の正式な記録に入った時は、次の点検で片付いた物とする', async (t) => {
+  const root = await project(t);
+  const talk = conversation(root);
+  const input = await talk.turn(ASKED);
+  assert.equal(await stop(root, input), null);
+  const [candidate] = await pendingCandidates(root);
+  assert.ok(candidate, '記録の前は候補');
+  assert.equal(await markRecorded(root, input, { by: 'approval' }), RECORDED_NOTE);
+  // 次のターン（印の無い発言）の点検で、前のターンの候補が片付く。
+  const next = await talk.turn([{ human: 'エラーが出ました' }, { ai: '確かめます。' }]);
+  assert.equal(await stop(root, next), null);
+  assert.deepEqual(await pendingCandidates(root), []);
+  const resolved = (await candidatesText(root)).split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((item) => item.id === candidate.id);
+  assert.deepEqual([resolved.resolved, resolved.resolvedBy], [true, 'recorded-approval']);
+});
+
+test('開始時の見直しも、別の正式な記録に入った発言を候補にしない', async (t) => {
+  for (const marked of [false, true]) {
+    const root = await project(t);
+    await sweepStarted(root);
+    const input = await conversation(root).turn(ASKED);
+    const pointer = await writeConversationPointer(root, input.transcript_path, { session: 'conv-claude', recordedAt: new Date(Date.now() - 15 * 60 * 1000) });
+    if (marked) assert.equal(await markRecorded(root, input), RECORDED_NOTE);
+    await idle(15, input.transcript_path, pointer);
+    assert.equal(await sweepPreviousConversations(root, { session_id: 'conv-next' }, { env: ENV }), marked ? 0 : 1, marked ? '記録済みは候補にしない' : '印が無ければ候補にする');
+    assert.equal((await pendingCandidates(root)).length, marked ? 0 : 1);
+  }
+});
+
+test('id の無い Copilot の行: 記録の道具が見た識別子（行の番号）と、点検が見る識別子（時刻から作る物）が違っても、時刻と本文で同じ発言と分かる', async (t) => {
+  const at = '2026-12-05T01:00:00.000Z';
+  const lines = [{ type: 'assistant.message', id: 'a-1', timestamp: '2026-12-05T00:59:00.000Z', data: { content: ASKED[0].ai } },
+    { type: 'user.message', timestamp: at, data: { content: ASKED[1].human } }, { type: 'assistant.message', id: 'a-2', timestamp: '2026-12-05T01:01:00.000Z', data: { content: '記録しました。' } }];
+  for (const [label, entryAt, pending] of [['同じ時刻', at, 0], ['違う時刻', '2026-12-05T02:00:00.000Z', 1]]) {
+    const root = await project(t);
+    const path = await writeTranscript(root, lines, { name: 'conv-copilot/events.jsonl' });
+    const input = { sessionId: 'conv-copilot', transcriptPath: path, cwd: root };
+    assert.equal((await humansOf(input))[0].id, `at-${at}`, '点検は時刻から識別子を作る');
+    await markRecordedAnswers(root, [{ transcriptSha256: pathSha(path), entryId: 'line-2', entryAt, text: ASKED[1].human, leftover: [], by: 'brief' }]);
+    assert.equal(await stop(root, input), null);
+    assert.equal((await pendingCandidates(root)).length, pending, label);
+  }
+});
+
+// 記録の道具が、行を消した・置き換えた時と同じ入口で、人の発言を「記録から消えた」にする。
+async function reopen(root, input, change = {}) {
+  const human = (await humansOf(input)).at(-1);
+  await writeConversationPointer(root, transcriptOf(input), { session: 'conv-pointer', provider: input.transcript_path ? 'claude' : 'copilot' });
+  return reopenRecordedAnswers(root, [{ transcriptSha256: pathSha(transcriptOf(input)), entryId: human.id, entryAt: human.at, kept: [], dropped: [human.text], ...change }]);
+}
+const marksOf = async (root, input) => JSON.parse(await readFile(join(root, RECORDED_DIRECTORY, `${pathSha(transcriptOf(input))}.json`), 'utf8')).entries;
+
+test('正式な記録から人の言葉が消えた時は、印を外して、その場で未整理の候補に戻す（同じターンでも、後のターンでも。Claude Code と Copilot）', async (t) => {
+  for (const provider of ['claude', 'copilot']) {
+    // 同じターン: 記録 → 消す → 点検。
+    const root = await project(t);
+    const talk = conversation(root, provider);
+    const input = await talk.turn(ASKED);
+    assert.equal(await markRecorded(root, input), RECORDED_NOTE);
+    const [result] = await reopen(root, input);
+    assert.equal(result.lost, true);
+    assert.match(result.candidate, /^C-\d{8}-[0-9a-f]{6}$/);
+    assert.deepEqual(await marksOf(root, input), [], `${provider}: 印を外す`);
+    const [candidate] = await pendingCandidates(root);
+    assert.deepEqual([candidate.id, candidate.reopened, candidate.entryId], [result.candidate, true, (await humansOf(input)).at(-1).id], `${provider}: 点検を待たずに候補がある`);
+    assert.ok(!JSON.stringify(candidate).includes('月次'), '候補に本文を入れない');
+    assert.equal(await stop(root, input), null);
+    assert.equal((await pendingCandidates(root)).length, 1, `${provider}: 点検の後も候補は 1 件（重ねて作らない・片付けない）`);
+    // 後のターン: 記録 → 点検（候補なし）→ 次のターンで消す → 点検。
+    const later = await project(t);
+    const laterTalk = conversation(later, provider);
+    const first = await laterTalk.turn(ASKED);
+    assert.equal(await markRecorded(later, first), RECORDED_NOTE);
+    assert.equal(await stop(later, first), null);
+    assert.deepEqual(await pendingCandidates(later), []);
+    const next = await laterTalk.turn([{ human: 'エラーが出ました' }, { ai: '確かめます。' }]);
+    const firstHuman = (await humansOf(next)).at(0);
+    await writeConversationPointer(later, transcriptOf(next), { session: 'conv-pointer', provider });
+    const [again] = await reopenRecordedAnswers(later, [{ transcriptSha256: pathSha(transcriptOf(next)), entryId: firstHuman.id, entryAt: firstHuman.at, kept: [], dropped: [firstHuman.text] }]);
+    assert.equal(again.lost, true);
+    assert.equal(await stop(later, next), null);
+    assert.deepEqual((await pendingCandidates(later)).map((item) => item.entryId), [firstHuman.id], `${provider}: 今のターンの外の発言でも候補に戻る`);
+    // 候補は、今までどおり decision add で片付けられる。
+    const record = await addDecision(later, { kind: 'answer', summary: '月次で集計する。', quote: '月次にしてください。', candidate: again.candidate }, { env: ENV });
+    assert.deepEqual(record.candidates, [again.candidate]);
+    assert.deepEqual(await pendingCandidates(later), []);
+  }
+});
+
+test('残った引用が消えた引用の文をまだ覆っている時は、印も候補も変えない。記録が丸ごと消えた時・会話の記録を読めない時・判断の台帳に既にある時の扱い', async (t) => {
+  // 同じ文を引いた行が残っている: 何も変えない。
+  const root = await project(t);
+  const input = await conversation(root).turn(ASKED);
+  await markRecorded(root, input);
+  assert.deepEqual(await reopen(root, input, { kept: ['月次にしてください。', '部門別に見ます。'], dropped: ['月次にしてください。'] }), [{ lost: false, candidate: null, decision: null }]);
+  assert.equal((await marksOf(root, input)).length, 1);
+  assert.deepEqual(await pendingCandidates(root), []);
+  // 2 文のうち 1 文の行だけが消えた: 候補に戻す。
+  assert.equal((await reopen(root, input, { kept: ['部門別に見ます。'], dropped: ['月次にしてください。'] }))[0].lost, true);
+  assert.equal((await pendingCandidates(root)).length, 1);
+  // もう一度呼んでも、同じ候補を返す（重ねて作らない）。
+  const [twice] = await reopen(root, input, { kept: [], dropped: ['部門別に見ます。'] });
+  assert.equal(twice.candidate, (await pendingCandidates(root))[0].id);
+  assert.equal((await pendingCandidates(root)).length, 1);
+  // 記録が丸ごと消えた（引用を持たない記録）: 候補に戻す。
+  const gone = await project(t);
+  const goneInput = await conversation(gone).turn(ASKED);
+  await markRecorded(gone, goneInput, { by: 'approval' });
+  assert.equal((await reopen(gone, goneInput, { kept: [], dropped: [], gone: true }))[0].lost, true);
+  assert.equal((await pendingCandidates(gone)).length, 1);
+  // 会話の記録の場所が分からない: 覆いを確かめられないので、候補に戻す（落とさない側）。
+  const unknown = await project(t);
+  const [blind] = await reopenRecordedAnswers(unknown, [{ transcriptSha256: pathSha('nowhere.jsonl'), entryId: 'e-1', entryAt: null, kept: ['月次にしてください。'], dropped: ['月次にしてください。'] }]);
+  assert.equal(blind.lost, true);
+  assert.deepEqual((await pendingCandidates(unknown)).map((item) => [item.entryId, item.transcriptPath, item.kinds]), [['e-1', null, ['answer']]]);
+  // 判断の台帳にその発言が既にある: 候補は作らず、判断の番号を返す。
+  const decided = await project(t);
+  const decidedInput = await conversation(decided).turn(ASKED);
+  await writeConversationPointer(decided, decidedInput.transcript_path, { session: 'conv-claude' });
+  const record = await addDecision(decided, { kind: 'answer', summary: '月次で集計する。', quote: '月次にしてください。' }, { env: ENV });
+  await markRecorded(decided, decidedInput);
+  const [kept] = await reopen(decided, decidedInput);
+  assert.deepEqual([kept.lost, kept.candidate, kept.decision], [true, null, record.id]);
+  assert.deepEqual(await pendingCandidates(decided), []);
+  // 形の足りない渡し方は何もしない。
+  assert.deepEqual(await reopenRecordedAnswers(decided, [{ entryId: 'e-1' }]), [{ lost: false, candidate: null, decision: null }]);
 });

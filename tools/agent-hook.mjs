@@ -114,6 +114,17 @@ async function readPhase() {
   return { phase: phase?.result?.active ? phase : null, timedOut };
 }
 
+// 要件の番号の重なり（tools/lib/requirements-duplicates.mjs）。番号の記録がある案件で、重なりがある時だけ開始時の文に 1 行足す
+// （人が画面で合わせた後の最初の会話で気づくため）。番号の記録が無い案件では何も読まない。時間切れ・失敗の時は何も足さない。
+const DUPLICATE_TIMEOUT_MS = 1500;
+async function readDuplicateNotice() {
+  let timer;
+  return Promise.race([
+    import("./lib/requirements-duplicates.mjs").then((module) => module.duplicateIdNotice(root)),
+    new Promise((done) => { timer = setTimeout(() => done(null), DUPLICATE_TIMEOUT_MS); }),
+  ]).catch(() => null).finally(() => clearTimeout(timer));
+}
+
 // 最初の応答の型（tools/lib/first-response.mjs）。案件が空で、会話の最初の依頼の時に、依頼の時の文へ型を渡す
 // （振り分けが新しい製品かつ define と読んだ時は文を型に替え、ほかは今の文の後ろに条件つきで足す）。
 // 読み込めない・案件が空かを読めない・上限の時間を過ぎた時は null（何も変えない）。読みは readdir と stat だけ。
@@ -187,6 +198,7 @@ function assembleContext(head, work, ledger, tail) {
 async function contextMessage() {
   // 案件の工程は作業の状況と並べて読む（上限 PHASE_TIMEOUT_MS。時間切れ・失敗の時は塊を足さない）。
   const phasing = readPhase();
+  const duplicating = readDuplicateNotice();
   // Copilot の控え: 依頼の時の文がモデルに届かない版のため、案件が空の時だけ決まりの文に 1 行足す（ほかの provider と、空でない案件・案件でない根には足さない）。
   const firsting = provider === "copilot" ? readFirstResponse() : null;
   // additionalContextには上限があるため、状況表示は件数と文字数を絞る。
@@ -210,6 +222,7 @@ async function contextMessage() {
     firstTimedOut = late;
     if (first && first.module.projectIsEmpty(first.state)) fallback = first.module.copilotFallbackLine(first.state.materials.length);
   } catch { fallback = ""; }
+  const duplicateNotice = await duplicating;
   const message = assembleContext([
     "Databricks開発ハーネス:",
     responseLanguage,
@@ -220,6 +233,7 @@ async function contextMessage() {
     ...(fallback ? [fallback] : []),
     await platformStatusLine(root).catch(() => "基盤の決め事: 確認できません"),
     ...(phaseBlock ? [phaseBlock] : []),
+    ...(duplicateNotice ? [duplicateNotice] : []),
   ], renderWorkState(state), decisions.ledger, decisions.tail);
   return { message, phaseTimedOut: timedOut || firstTimedOut };
 }

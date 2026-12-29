@@ -45,7 +45,7 @@ function replaced(sources, path, from, to) {
 }
 const ids = references => references.map(reference => reference.id);
 
-test('材料: まとまりは 00-製品 の「まとまりと順番」の順に 5 つ並び、名前はまとまりの文書の題', async () => {
+test('材料: まとまりは 00-目的と範囲 の「まとまりと順番」の順に 5 つ並び、名前はまとまりの文書の題', async () => {
   const model = await readRequirementSet(FIXTURES);
   assert.deepEqual(model.units.map(unit => unit.name), UNIT_ORDER);
   assert.deepEqual(model.units.map(unit => unit.order), [0, 1, 2, 3, 4]);
@@ -244,12 +244,12 @@ test('warnings: 期待した表が無い時は黙って空にせず、文書と�
   const renamed = replaced(sources, '10-発送の登録.md', '# 発送の登録\n', '# 発送\n');
   model = parseRequirementSet(renamed);
   assert.deepEqual(model.warnings.map(warning => [warning.document, warning.code]), [
-    ['00-製品.md', 'unit-document-missing'], ['10-発送の登録.md', 'unit-not-ordered'],
+    ['00-目的と範囲.md', 'unit-document-missing'], ['10-発送の登録.md', 'unit-not-ordered'],
   ]);
   assert.deepEqual(model.units.map(unit => [unit.name, unit.order]), [['商品の管理', 0], ['注文の受付', 1], ['発送の登録', 2], ['月次の売上一覧', 3], ['安全と運用', 4], ['発送', null]]);
   assert.equal(model.units[2].path, null);
   // 製品の文書が無い。
-  model = parseRequirementSet(sources.filter(source => source.path !== '00-製品.md'));
+  model = parseRequirementSet(sources.filter(source => source.path !== '00-目的と範囲.md'));
   assert.ok(model.warnings.some(warning => warning.document === null && warning.code === 'product-missing'));
 });
 

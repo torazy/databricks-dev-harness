@@ -490,3 +490,53 @@ test('AC-6: compact の印は会話の ID ごとに書かれ、その会話の�
   const bySource = hook(root, 'context', { hook_event_name: 'SessionStart', session_id: 'conv-9', source: 'compact' }).output.additionalContext;
   assert.match(bySource, /compact（要約）の後です/, 'source: compact でも出す');
 });
+
+test('add --candidate: 引こうとした文が 200 字を超えていて求める形では残せない時は、1 回で「長すぎて引用できない。別の文か skip」と分かる（字数の上限と照合の決まりは変えない）', async (t) => {
+  const root = await project(t);
+  // 頁でまとめた答えの形（文の区切りが最後にしか無い、長い 1 行）と、長い文と短い文が並ぶ発言。
+  const items = Array.from({ length: 12 }, (_, at) => `B-${String(at + 1).padStart(2, '0')} 確かめる項目の名前その ${at + 1}: ○`);
+  const pasted = `確認の答え（地域別の売り上げ分析・版 0123456789ab） ｜ ${items.join(' ｜ ')} ｜ この内容で合意します。`;
+  assert.ok(Array.from(pasted).length > 250, '1 行が 250 字を超える');
+  const long = `集計の単位は${'部門と地域と商品の分類と担当者と'.repeat(14)}月ごとにまとめてください。`;
+  assert.ok(Array.from(long).length > 200);
+  const talk = await setupHumanConversation(root, [{ ai: '頁で選んで貼ってください。' }, { human: pasted }, { ai: '集計はどうしますか？' }, { human: `${long}締め日は月末にしてください。` }]);
+  await writeCandidates(root, [
+    { id: 'C-20261207-b00001', entryId: talk.lines[1].uuid, transcriptPath: talk.transcriptPath, conversation: 'conv-long', entryAt: talk.lines[1].timestamp },
+    { id: 'C-20261207-b00002', entryId: talk.lines[3].uuid, transcriptPath: talk.transcriptPath, conversation: 'conv-long', entryAt: talk.lines[3].timestamp },
+  ]);
+  // 全体を引く: 字数の上限で断る（上限は変えない）。断りの文に、残せない事と skip の手がある。
+  await assert.rejects(add(root, { kind: 'answer', summary: '頁の答え。', quote: pasted, candidate: 'C-20261207-b00001' }), (error) => {
+    assert.match(error.message, /--quote は 200 字以内です/);
+    assert.match(error.message, /長すぎて引用できません/);
+    assert.match(error.message, /decision skip --candidate C-20261207-b00001 --reason/);
+    return true;
+  });
+  // 文の一部を引く: 照合で断る（決まりは変えない）。発言に 200 字以内で引ける文が無いので、skip だけを案内する。
+  await assert.rejects(add(root, { kind: 'answer', summary: '頁の答え。', quote: 'B-01 確かめる項目の名前その 1: ○', candidate: 'C-20261207-b00001' }), (error) => {
+    assert.match(error.message, /一部だけです/);
+    assert.match(error.message, /この発言は長すぎて引用できません/);
+    assert.match(error.message, /この発言には 200 字以内で引ける文がありません。decision skip --candidate C-20261207-b00001 --reason/);
+    assert.doesNotMatch(error.message, /decision pending でその発言を見て/, '引き直しを案内しない（どう引いても残せない）');
+    assert.match(error.message, /台帳は変えていません/);
+    return true;
+  });
+  // 長い文と短い文が並ぶ発言: 長い文の一部は断り、別の文か skip を案内する。短い文は今までどおり残せる。
+  await assert.rejects(add(root, { kind: 'answer', summary: '月ごと。', quote: '月ごとにまとめてください。', candidate: 'C-20261207-b00002' }), (error) => {
+    assert.match(error.message, /この発言は長すぎて引用できません/);
+    assert.match(error.message, /発言の中の別の文（200 字以内の 1 行か文 1 つ全体）を選ぶか、decision skip --candidate C-20261207-b00002 --reason/);
+    return true;
+  });
+  assert.equal(await ledgerText(root), '', 'ここまで台帳は変わらない');
+  // 200 字以内の文の一部だけの引用は、今までどおりの案内（引き直す）。
+  await assert.rejects(add(root, { kind: 'answer', summary: '締め日。', quote: '締め日は月末', candidate: 'C-20261207-b00002' }), (error) => {
+    assert.match(error.message, /一部だけです/);
+    assert.match(error.message, /decision pending でその発言を見て/);
+    assert.doesNotMatch(error.message, /長すぎて引用できません/);
+    return true;
+  });
+  const record = await add(root, { kind: 'answer', summary: '締め日は月末。', quote: '締め日は月末にしてください。', candidate: 'C-20261207-b00002' });
+  assert.deepEqual(record.candidates, ['C-20261207-b00002']);
+  // skip で片付けられる（行き止まりにならない）。
+  await skipDecision(root, { reason: '頁の答えは合意の記録にある', candidate: 'C-20261207-b00001' });
+  assert.deepEqual(await pendingCandidates(root), []);
+});

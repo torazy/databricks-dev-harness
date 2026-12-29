@@ -1,6 +1,8 @@
 * text=auto eol=lf
 # Verification logs are immutable byte evidence, including original line endings.
 work/evidence/**/*.log -text
+# The requirement ID record is one line per kind. Keep both sides on merge; the reader takes the larger number.
+docs/product/requirements/番号の記録.json merge=union
 *.sh text eol=lf
 *.ps1 text eol=lf
 *.png binary

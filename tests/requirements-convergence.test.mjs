@@ -34,7 +34,7 @@ const ASPECT_TABLE = `| 決めること | 非機能ID | 観点 | 値 | 答える
 function baseFiles({ issues = [LIGHT_ISSUE, deferredIssue()], unitExtra = '' } = {}) {
   return {
     '02-全体に関わること.md': `${front('全体')}# 全体に関わること\n\n## 非機能\n\n${ASPECT_TABLE}`,
-    '00-製品.md': `${front('製品')}# 試験の製品 — 製品\n\n## 答える人\n\n| 呼び名 | 誰か | 主に読むまとまり |\n|---|---|---|\n| 依頼者 | 社長 | 在庫 |\n| 受注担当 | 注文を受ける人 | 在庫、出荷 |\n\n## まとまりと順番\n\n| 順番 | まとまり | 先に要るもの | 担当 | 未決 |\n|---|---|---|---|---|\n| 1 | 在庫 | — | 受注担当 | — |\n| 2 | 出荷 | 在庫 | 受注担当 | — |\n`,
+    '00-製品.md': `${front('製品')}# 試験の製品 — 製品\n\n## 答える人\n\n| 呼び名 | 誰か | 主に読むまとまり |\n|---|---|---|\n| 依頼者 | 社長 | 在庫 |\n| 受注担当 | 注文を受ける人 | 在庫、出荷 |\n\n## まとまりと順番\n\n| 順番 | まとまり | 先に要るもの | 担当 | 未決 |\n|---|---|---|---|---|\n| 1 | 在庫 | — | 受注担当 | — |\n| 2 | 出荷 | 在庫 | 受注担当 | — |\n\n## 目標と測り方\n\n| 目標 | 目標ID | 測り方 | 出どころ | 状態 |\n|---|---|---|---|---|\n| 在庫の引き当ての誤りを無くす | G-01 | 誤りの月の件数 | 依頼 | 合意 |\n`,
     '01-回答の記録.md': `${front('回答の記録')}# 回答の記録\n\n## 答えの原文\n\n| 質問 | ID | 答え（原文） | 答えた人 | 未決 |\n|---|---|---|---|---|\n| 何を作るか | Q-01 | 在庫の引き当て | 依頼者 | — |\n`,
     '10-在庫.md': `${front('まとまり')}# 在庫\n\n## 要求\n\n| 要求 | 要求ID | 種類 | 優先度 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|---|\n| 在庫を引き当てる | REQ-01 | 機能 | 必須 | 合意 | 依頼 | — |\n${unitExtra}\n## 業務の決まり\n\n| 決まり | 決まりID | 要求 | 出どころ | 状態 | 未決 |\n|---|---|---|---|---|---|\n| 在庫が足りなければ受け付けない | BR-01 | REQ-01 | 依頼 | 合意 | — |\n\n## 受入条件\n\n- AC-01: 在庫が足りない注文を断る（要求: REQ-01）（決まり: BR-01）\n`,
     '10-出荷.md': `${front('まとまり')}# 出荷\n\n## 要求\n\n| 要求 | 要求ID | 種類 | 優先度 | 状態 | 出どころ | 未決 |\n|---|---|---|---|---|---|---|\n| 出荷を登録する | REQ-02 | 機能 | 必須 | 合意 | 依頼 | — |\n\n## 受入条件\n\n- AC-02: 出荷を登録できる（要求: REQ-02）\n`,
@@ -226,7 +226,7 @@ test('AC-12: requirements check の結果に、まとまりごとの承認を止
   assert.deepEqual(stock.laterUnconfirmed, ['ISS-02']);
   assert.deepEqual(stock.lightStopping, ['ISS-01']);
   assert.equal(stock.canApprove, false);
-  assert.deepEqual(Object.keys(stock), ['unit', 'canApprove', 'stopping', 'unreadable', 'heavyWithoutScreen', 'unmarkedHeavy', 'laterUnconfirmed', 'importIntegrity', 'lightUnconfirmed', 'lightStopping', 'screenTransitionsMissing']);
+  assert.deepEqual(Object.keys(stock), ['unit', 'canApprove', 'stopping', 'unreadable', 'heavyWithoutScreen', 'unmarkedHeavy', 'laterUnconfirmed', 'importIntegrity', 'lightUnconfirmed', 'lightStopping', 'screenTransitionsMissing', 'emptyScope']);
   // screenTransitionsMissing: 画面があるのに画面の移り変わりの行が 0 の時の画面の ID。この材料に画面は無いので空。
   assert.deepEqual(stock.screenTransitionsMissing, []);
   assert.ok(!JSON.stringify(result.approval).match(/[0-9a-f]{64}/), '指紋を出さない');

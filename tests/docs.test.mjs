@@ -86,12 +86,11 @@ test("README の冒頭に、取得・案件の作成・更新の 3 段と置き�
   assert.ok(clone.includes("git clone <配布用のリポジトリの URL> <ハーネスを置くフォルダー>"), "① clone の URL は置き換えの記号で示す");
   assert.ok(create.includes("node <ハーネスを置くフォルダー>/tools/new-project.mjs --target <案件を作るフォルダー>"), "② new-project の 1 行");
   assert.ok(update.includes("git pull"), "③ ハーネスを置くフォルダーで git pull");
-  assert.ok(update.includes("node tools/update-harness.mjs plan --source <ハーネスを置くフォルダー>"), "③ 案件で plan");
-  assert.ok(update.includes("node tools/update-harness.mjs apply --plan .harness/updates/<計画のファイル名>.json --yes"), "③ 案件で apply");
-  // 例外: 0.15.0 以前の案件は、取得したハーネスの実行器を --target で案件に向ける（0.16.0 で管理対象の試験が増えたため。版を出すたびに、README の例外の版と合わせてここを直す）。
-  assert.match(update, /0\.15\.0以前/);
-  assert.ok(update.includes("node <ハーネスを置くフォルダー>/tools/update-harness.mjs plan --source <ハーネスを置くフォルダー> --target <案件のフォルダー>"), "③ 例外の plan");
-  assert.ok(update.includes("node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --plan .harness/updates/<計画のファイル名>.json --yes --target <案件のフォルダー>"), "③ 例外の apply");
+  // 更新は、どの版の案件でも、取得したハーネスの実行器を --target で案件に向ける 1 通りだけを示す（案件の中の実行器は、管理対象が増えた版へ上げる時に計画で止まる）。
+  assert.doesNotMatch(update, /^node tools\/update-harness\.mjs/m);
+  assert.match(update, /更新には取得したハーネスの道具を使います/);
+  assert.ok(update.includes("node <ハーネスを置くフォルダー>/tools/update-harness.mjs plan --source <ハーネスを置くフォルダー> --target <案件のフォルダー>"), "③ 取得したハーネスの実行器で plan");
+  assert.ok(update.includes("node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --plan .harness/updates/<計画のファイル名>.json --yes --target <案件のフォルダー>"), "③ 取得したハーネスの実行器で apply");
   assert.ok(update.includes("](docs/harness/operations/SAFE_LOCAL_UPDATE.md#エージェントが実行するコマンド)"), "③ 安全な更新手順の該当の節へのリンク");
   // 基本コマンドは案件のフォルダーで打つ。
   assert.match(readme.split(/^## 基本コマンド$/m)[1] ?? "", /^どれも\*\*案件のフォルダーで\*\*打ちます/m);
@@ -1446,7 +1445,7 @@ test("define-work・orchestrate-work・AGENTS.md・Copilot の入口・hook の�
   assert.ok(lineOf("- 工程 1 依頼と骨子:").includes("新しい製品・新しいまとまりの依頼は、上の「骨子の段」で骨子を人と決めてから工程 2 へ進む。"), "工程 1");
   assert.ok(lineOf("- 工程 2 候補の全体:").startsWith("- 工程 2 候補の全体: 骨子の合意の後に、展開した正本の組へ、目標・要求・業務の決まり・非機能・機能・画面・データ・例・未決の候補を表の行に全部書き出す（広さは AI が出す。目的・範囲・利用者は合意した骨子の文のままにする）。"), "工程 2");
   assert.ok(lineOf("- 工程 3 聞き取り:").startsWith("- 工程 3 聞き取り: 展開の後の問いを聞く（目的・範囲・利用者は骨子の合意で決まっているので聞き直さない）。"), "工程 3");
-  assert.ok(lineOf("- 工程 7 承認:").includes("`00-製品` の「背景と目的」「範囲」「利用者と関係者」は合意した骨子の文が入る所で、AI が想像で埋めない（空の時は骨子の段に戻って聞く）。骨子の段を通る依頼は、骨子の合意が無いと承認できない。"), "工程 7");
+  assert.ok(lineOf("- 工程 7 承認:").includes("この 3 節は合意した骨子の文が入る所で、AI が想像で埋めない（空の時は骨子の段に戻って聞く）。骨子の段を通る依頼は、骨子の合意が無いと承認できない。"), "工程 7");
   assert.ok(lineOf("- 新しい製品・機能:").includes("段 2・3 の `intake create` が作るのは依頼の記録と作業記録だけで、要件の正本の組は骨子の合意の後に `intake expand --id <依頼>` が作る"), "コマンドの節");
   // hook の案内（3 つの文）と調査の索引の文。処理は変えず、文字列だけ。
   const hook = await read("tools/agent-hook.mjs");
@@ -1519,12 +1518,12 @@ test("README と配布用の README に、作れる範囲の 3 段の表・確�
     const stages = wait[1].trimEnd().split("\n").map(row => row.split("|")[1].trim());
     for (const [index, pattern] of [/最初の質問/, /骨子の 1 枚/, /合意[^\n]*回答の画面/].entries()) assert.match(stages[index], pattern, `${path}: 待ち時間の ${index + 1} 段目`);
     for (const row of wait[1].trimEnd().split("\n")) for (const cell of row.split("|").slice(2, 4)) assert.match(cell, /約 ?\d/, `${path}: 道具ごとの値がある: ${row}`);
-    // 測った日・道具・モデル・回数と、今の既定のモデルで測り直していないこと、考える量で変わることを添える。
+    // 測った日・道具・モデル・回数と、測り直していない道具、資料を置くと長くなること、考える量で変わることを、道具ごとに添える。
     for (const [pattern, label] of [
-      [/2026-12-10[^\n]*12-15/, "測った日"], [/Sonnet 5\.5/, "Claude Code のモデル"], [/GitHub Copilot[^\n]*自動/, "Copilot のモデル"], [/\d 回/, "回数"],
-      [/今の既定のモデルでは測り直していません/, "測り直していない"], [/考える量[^\n]*2 倍から数倍/, "考える量で変わる"],
-      // 測った版と、その後の版で直した遅さの原因を添える（値は測り直すまで古い版のもの）。
-      [/0\.24\.0 を作っている途中の版で[^\n]*測った/, "測った版"], [/GitHub Copilot が遅かった原因の一部[^\n]*0\.24\.0 で直しました/, "測った後に直した原因"],
+      [/Claude Code の値は、2026-12-29 /, "Claude Code を測った日"], [/Sonnet 5\.6/, "Claude Code のモデル"], [/0\.26\.0 で \d 回[^\n]*0\.27\.0 を作っている途中の版で \d 回/, "Claude Code の版と回数"],
+      [/資料を置いた時は、[^\n]*長くなります/, "資料を置いた時"], [/考える量[^\n]*2 倍から数倍/, "考える量で変わる"],
+      // GitHub Copilot の値は測り直すまで古い版のもの。測った日・版・回数と、その後の版で直した遅さの原因を添える。
+      [/GitHub Copilot の値は、2026-12-10 と 12-15 に 0\.24\.0 を作っている途中の版で[^\n]*\d 回測った/, "Copilot を測った日・版・回数"], [/モデルは自動選択/, "Copilot のモデル"], [/今の版では測り直していません/, "測り直していない"], [/GitHub Copilot が遅かった原因の一部[^\n]*0\.24\.0 で直しました/, "測った後に直した原因"],
     ]) assert.match(after.split(/^### /m)[0], pattern, `${path}: 待ち時間の条件: ${label}`);
     assert.doesNotMatch(text, /HM-\d{4}|ADR-\d{4}/, `${path}: 配る案内に保守の項目の番号を書かない`);
     blocks[path] = { scope: scope[0], wait: wait[0] };
@@ -1735,9 +1734,9 @@ test("人の答えの記録の案内は答えのファイルの形が主の例�
     const line = intake.split("\n").find(entry => entry.startsWith(`const ${name} = `)) ?? "";
     fileFirst(line, name);
   }
-  // 次の手の文（人に聞く問い・聞き直す問い・確かめ直す問い・台帳から消えた問い・骨子の行の照らし直し・intake show の指示）は、
+  // 次の手の文（人に聞く問い・開いたままの問い・聞き直す問い・確かめ直す問い・台帳から消えた問い・骨子の行の照らし直し・intake show の指示）は、
   // 記録の仕方を 2 つの定数から取る。定数は答えのファイルの形が主の例で、旗の形は控えの 1 つだけ。
-  for (const [name, uses] of [["answerFileNext", 5], ["briefFileNext", 1]]) {
+  for (const [name, uses] of [["answerFileNext", 6], ["briefFileNext", 1]]) {
     const line = intake.split("\n").find(entry => entry.startsWith(`const ${name} = `)) ?? "";
     fileFirst(line, name);
     assert.ok(line.includes("何件でも 1 回"), `${name}: 何件でも 1 回で記録できると書く`);
@@ -1745,7 +1744,7 @@ test("人の答えの記録の案内は答えのファイルの形が主の例�
   }
   for (const [phrase, name] of [["人に聞かずに AI が埋めないでください。", "answerFileNext"], ["前の答えをまとめて案として人に見せ、人の 1 回の了承をもらって、", "answerFileNext"],
     ["取り直せない時（展開の後に台帳を変えた時など）は、", "answerFileNext"], ["台帳から消えた問いを人に聞いて記録し直してください", "answerFileNext"],
-    ["人が会話で答えた言葉は、", "answerFileNext"], ["骨子の 1 枚を作り直してください。", "briefFileNext"]]) {
+    ["人が会話で答えた言葉は、", "answerFileNext"], ["会話で人に聞いて止まり、人の言葉をもらってから、その原文を", "answerFileNext"], ["骨子の 1 枚を作り直してください。", "briefFileNext"]]) {
     const line = intake.split("\n").find(entry => entry.includes(phrase)) ?? "";
     assert.ok(line.includes(`\${${name}(`) && !line.includes(FLAG), `次の手の文は定数 ${name} を使い、旗の形を自分では持たない: ${phrase}`);
   }

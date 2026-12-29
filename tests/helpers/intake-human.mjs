@@ -153,7 +153,8 @@ export async function expandBriefIntake(root, manifest, { answers = BRIEF_ANSWER
 // ---- 形 3 の雛形を AI が埋めた形にする（雛形の「未確定」の行が残る組は承認しない） ----
 // intake create（段 2・3）が作った正本の組の「未確定」の行を、試験の材料として埋める。承認の止めを外すのは雛形の残り・
 // 非機能の観点・答える人の無い未決だけで、ほかの止め（未決・重い行・画面の答え）は呼ぶ側の試験のまま。
-// - 00-製品: 背景と目的・利用者と関係者・範囲を書き、答える人の表に「依頼した人」を置く（雛形が「依頼した人」の行を持つ時はそのまま）
+// - 00-製品: 背景と目的・利用者と関係者・範囲を書き、答える人の表に「依頼した人」を置く（雛形が「依頼した人」の行を持つ時はそのまま）。
+//   目標と測り方の雛形の行は、目標 1 件にする（目標が 0 件の製品は承認しない。番号の記録の G を進める）
 // - 02-全体に関わること: 非機能の観点の行を「該当なし（合成の試験の材料）」・人の答え（依頼・合意）で埋め、番号の記録の NF を進める
 // - まとまりの文書: 要求の行（REQ）の名前を入れる
 // - そのほか、先頭の列が「未確定」の行（全部の列が未確定の雛形の行と、雛形の未決の行）は消す
@@ -185,11 +186,23 @@ export async function fillRequirementTemplate(root, { tier = 2, keepIntakeIssues
     .flatMap(text => [...text.matchAll(/(?<![A-Za-z])NF-(\d+)/g)].map(match => Number(match[1]))));
   let nf = record ? record.highest?.NF ?? 0 : await used();
   const firstNf = nf;
+  // 目標の番号（番号の記録の続き。記録の無い組は、組の中の G の最大の次）。
+  const usedGoal = async () => Math.max(0, ...(await Promise.all((await readdir(dir)).filter(entry => entry.endsWith('.md')).map(entry => readFile(join(dir, entry), 'utf8'))))
+    .flatMap(text => [...text.matchAll(/(?<![A-Za-z])G-(\d+)/g)].map(match => Number(match[1]))));
+  let goal = record ? record.highest?.G ?? 0 : await usedGoal();
+  const firstGoal = goal;
   for (const name of (await readdir(dir)).filter(entry => entry.endsWith('.md')).sort()) {
     const path = join(dir, name);
     const before = (await readFile(path, 'utf8')).replace(/\r\n/g, '\n');
     let text = /^part: 未決$/m.test(before) && !keepIntakeIssues ? withoutIntakeIssueRows(before) : before;
     for (const [from, to] of PRODUCT_FILLS) text = text.replace(from, to);
+    // 目標と測り方の雛形の行（先頭の列が「未確定」）を、目標 1 件にする（列は見出しの行に合わせる）。
+    text = text.replace(/^(## 目標と測り方\n(?:(?!\||## )[^\n]*\n)*)(\|[^\n]*\|)\n(\|[-| ]+\|)\n\| 未確定 \|[^\n]*$/m, (_, head, header, rule) => {
+      goal += 1;
+      const cells = header.slice(1, -1).split('|').map(cell => cell.trim()).map(name => (name === '目標' ? '依頼の業務を画面で行えるようにする'
+        : /ID$/.test(name) ? `G-${String(goal).padStart(2, '0')}` : name === '測り方' ? '依頼した人が画面で確かめる' : name === '出どころ' ? '依頼' : name === '状態' ? '合意' : '—'));
+      return `${head}${header}\n${rule}\n| ${cells.join(' | ')} |`;
+    });
     // 観点の行は 2 通り: 雛形のまま（ID の列が「未確定」。前の版で展開した組）と、展開が番号・答える人・出どころ・状態を置いた行
     // （決めることの欄が観点の名前のまま、ID が NF-NN、値が「未確定」か空）。置かれた番号はそのまま使い、採り直さない。
     const aspects = NON_FUNCTIONAL_ASPECTS.join('|');
@@ -232,6 +245,6 @@ export async function fillRequirementTemplate(root, { tier = 2, keepIntakeIssues
       .replace(/^(- AC-\d+: )未確定（要求:/gm, `$1${title}ができる（要求:`);
     if (text !== before) await writeFile(path, text);
   }
-  if (record && nf !== firstNf) await writeFile(recordPath,`${JSON.stringify({ ...record, highest: { ...record.highest, NF: nf } }, null, 2)}\n`);
+  if (record && (nf !== firstNf || goal !== firstGoal)) await writeFile(recordPath,`${JSON.stringify({ ...record, highest: { ...record.highest, ...(goal !== firstGoal ? { G: goal } : {}), NF: nf } }, null, 2)}\n`);
   await refreshRequirementViews(root, { tier });
 }

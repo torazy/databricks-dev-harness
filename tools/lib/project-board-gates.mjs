@@ -12,7 +12,7 @@ import process from "node:process";
 import { assertNoSecrets, atomicWrite, cleanInline, exists, parseFrontmatter, pathInside, readJson, redact, SESSION_ID } from "./shared.mjs";
 import { validateUiContract } from "./ui-contract.mjs";
 import { BOARD_DECISIONS_DIRECTORY, writeBoardDecision } from "./intake.mjs";
-import { BRIEF_GATE, DECISION_GATES, GIT_HEAD, revokeBriefAgreementByReturn } from "./approval.mjs";
+import { approvedElsewhereCommand, BRIEF_GATE, DECISION_GATES, GIT_HEAD, productIntentIntake, productIntentIntakeMessage, requirementNotAcceptedMessage, revokeBriefAgreementByReturn } from "./approval.mjs";
 import { BRIEF_OUTLINE_MISSING_CODE, hasBriefLedger, intakeForSession } from "./intake-brief.mjs";
 import { buildDecisionPage, GATE_LABELS, readLatestDecisionSpec } from "./decision-page.mjs";
 
@@ -32,7 +32,6 @@ const ANSWER_LABEL = Object.freeze({ ok: "○（確かめた）", ng: "×（違�
 const DECISIONS = Object.freeze(["approve", "return"]);
 const VERSION = /^[a-f0-9]{64}$/;
 const CLI_TIMEOUT = 120_000;
-const INTAKE_REF = /^docs\/product\/intake\/([^/]+)\/intake\.json$/;
 const ACTOR_PLACEHOLDER = '"<名前>"';
 const EVIDENCE_PLACEHOLDER = "<判断を書いた証拠のファイル>";
 const QUOTE_PLACEHOLDER = '"<人の承認の言葉そのまま>"';
@@ -81,19 +80,22 @@ async function humanGates(root) {
   return DEFAULT_HUMAN_GATES;
 }
 
-// 作るものの決定の経路。要件の frontmatter に intake があれば intake approve（質問台帳を検査する）、無ければ判断の頁（approval create）。
+// 作るものの決定の経路。依頼から作った要件（要件の frontmatter に intake があるか、作業記録・要件のパスに結ぶ依頼の記録がある）は
+// intake approve（質問台帳を検査する）、ほかは判断の頁（approval create）。振り分けは approval create と同じ関数（productIntentIntake）で決める。
 async function productIntentRoute(root, fields) {
   const requirement = fields.requirement;
   if (!requirement || requirement === "unassigned") return { kind: "approval", reason: "作業記録に要件が結び付いていません。" };
   let requirementFields;
   try { requirementFields = parseFrontmatter(await readFile(pathInside(root, requirement, "requirement"), "utf8")); }
   catch { return { kind: "approval", reason: `要件のファイルを読めません: ${requirement}` }; }
-  if (requirementFields.intake) {
-    const match = String(requirementFields.intake).match(INTAKE_REF);
-    if (!match || !SESSION_ID.test(match[1])) return { kind: "intake", id: null, reason: `要件の intake の欄を読めません: ${requirementFields.intake}` };
-    return { kind: "intake", id: match[1] };
+  const intake = await productIntentIntake(root, { session: fields.id, requirementPath: requirement, requirementFields });
+  if (intake?.kind === "use-intake") return { kind: "intake", id: intake.id };
+  // 依頼の承認のボタンでは進めない断り（読めない依頼の記録・読めない欄・承認が済んだ依頼の要件を別の作業記録で扱う）は、理由と次の手を出して、頁も開かない。
+  if (intake) {
+    const command = intake.kind === "approved-elsewhere" ? approvedElsewhereCommand(intake) : null;
+    return { kind: "approval", reason: productIntentIntakeMessage(intake, { session: fields.id, requirementPath: requirement }), ...(command ? { command } : {}) };
   }
-  if (requirementFields.status !== "accepted") return { kind: "approval", reason: `要件が accepted になっていません（今は ${requirementFields.status || "未記入"}）。` };
+  if (requirementFields.status !== "accepted") return { kind: "approval", reason: requirementNotAcceptedMessage(requirement, requirementFields.status) };
   return { kind: "approval" };
 }
 
@@ -161,10 +163,14 @@ const KNOWN_REASONS = [
   [/requires an active session/i, "作業記録が進行中（active）ではありません。"],
   [/Session state changed before approval/i, "承認の途中で作業記録の状態が変わりました。確かめてからやり直してください。"],
   [/requires a linked requirement/i, "作業記録に要件が結び付いていません。"],
-  [/requires an accepted requirement/i, "要件が accepted になっていません。"],
-  [/Use intake approve/i, "この要件は依頼（intake）から作られているので、intake approve で承認します。"],
+  [/status が accepted になっていません/, "要件が accepted になっていません。"],
+  [/依頼（intake）から作った物なので/, "この要件は依頼（intake）から作られているので、intake approve で承認します。"],
+  [/の承認は済んでいます。別の作業記録/, "この要件の依頼の承認は済んでいます。別の作業記録からは承認しません。"],
+  [/依頼の記録を読めません/, "読めない依頼の記録があります。git で戻してから頁を開き直してください。"],
+  [/intake: の欄を読めません/, "要件の文書の intake: の欄を読めません。git で前の値に戻してください。"],
+  [/承認を止める物が残っています/, "要件のまとまりに、承認を止める物（未決・雛形の残り・要求や受入条件の不足など）が残っています。片付けてから頁を開き直してください。"],
   [/Resolve the existing gate first/i, "別の関門が判断待ちです。先にその関門を解いてください。"],
-  [/material questions are open/i, "依頼の重要な質問に未回答のものがあります。"],
+  [/大事な問いが \d+ 件、答えの無いまま開いています/, "依頼の重要な質問に未回答のものがあります。"],
   [/人に聞く問い:/, "人の判断の問いに、人が会話で答えた記録がありません。問いを人に見せ、人の言葉で記録してから押してください。"],
   [/人に聞き直す問い:/, "記録した人の答えを、答えを記録した会話の記録で照らし直せません（会話の記録が消えた・別の PC など）。前の答えを人に見せ、人の了承で記録し直してから押してください。"],
   [/人に確かめ直す問い:/, "骨子の合意で閉じた目的・範囲の問いを、骨子の合意の受領証と版で確かめられません。骨子の合意を取り直すか、その問いを人の言葉で記録し直してから押してください。"],
@@ -190,7 +196,7 @@ function pageFailure(error) {
 
 // 頁を開けるか（開ける時は頁も返す）。作業記録の状態 → 経路 → 見せる物 → 頁の順に確かめる。ファイルは書かない。
 // 返り値: { ok: true, page, artifact, uiContract? } か { ok: false, error, next? }。
-async function openPage(root, session, gate, fields, { listing = false } = {}) {
+async function openPage(root, session, gate, fields, { listing = false, productRoute = null } = {}) {
   if (fields.status !== "active") return { ok: false, error: inactiveReason(fields) };
   // 骨子の合意: 見せる物は道具が骨子の台帳から決める。作業記録の関門の欄（作るものの決定の判断待ち）は見ない。
   // 台帳の人の言葉の行の照らし直し（会話の記録を読む）は、人が頁を開く時と答える時に行う。欄の一覧（listing。board が状態を描くたびに呼ぶ）では省く。
@@ -205,7 +211,8 @@ async function openPage(root, session, gate, fields, { listing = false } = {}) {
   }
   if (pendingOther(fields, gate)) return { ok: false, error: pendingReason(fields) };
   if (gate === "product-intent") {
-    const route = await productIntentRoute(root, fields);
+    // 欄の一覧（gateActions）は、先に決めた経路を渡す（依頼の記録を 2 度読まない）。
+    const route = productRoute ?? await productIntentRoute(root, fields);
     if (route.kind === "intake") return { ok: false, error: "この要件は依頼（intake）から作られているので、判断の頁ではなく board の「作るものの決定を記録する」のボタン（intake approve）で答えます。" };
     if (route.reason) return { ok: false, error: route.reason };
   }
@@ -225,20 +232,22 @@ export async function gateActions(root, session) {
   const buttons = [];
   for (const gate of BUTTON_GATES) {
     const note = gate === "production-deploy" ? `${label(gate)}の承認は${DEPLOY_NOTE}。配備は別の手順で人が行う。` : undefined;
+    let product = null;
     if (gate === "product-intent") {
-      const product = await productIntentRoute(root, fields);
+      product = await productIntentRoute(root, fields);
       if (product.kind === "intake") {
         const blocked = fields.status !== "active" ? inactiveReason(fields) : pendingOther(fields, gate) ? pendingReason(fields) : product.reason ?? null;
         buttons.push({ gate, label: label(gate), route: "intake approve", available: !blocked, reason: blocked, command: commandLine({ session, gate, intakeId: product.id }) });
         continue;
       }
     }
-    const opened = await openPage(root, session, gate, fields);
+    const opened = await openPage(root, session, gate, fields, { productRoute: product });
     let artifacts = opened.artifact, uiContract = opened.uiContract;
     if (!opened.ok && gate === "ui-mock") ({ artifacts, uiContract } = await uiMockTarget(root, session));
     buttons.push({ gate, label: label(gate), route: "decision page", available: opened.ok, reason: opened.ok ? null : opened.error,
       ...(opened.ok ? { version: opened.page.version } : opened.next ? { next: opened.next } : {}),
-      command: commandLine({ session, gate, artifacts, uiContract }), ...(note ? { note } : {}) });
+      // 承認の行を打っても進めない断り（承認が済んだ依頼の要件を別の作業記録で扱う）は、打てば進む行に替える。
+      command: product?.command ?? commandLine({ session, gate, artifacts, uiContract }), ...(note ? { note } : {}) });
   }
   // 骨子の段を通る依頼の作業記録には、骨子の合意の「確かめて答える」を先頭に足す。
   if (await briefIntake(root, session)) {

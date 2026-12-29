@@ -7,7 +7,7 @@
 export const AI_FILL_CODES = Object.freeze(['template-row-left', 'non-functional-aspect-uncovered', 'heavy-aspect-provisional', 'unknown-answerer']);
 
 // 雛形の残りを埋める手（承認の断りの NEXT_STEPS.template の正本）。
-export const AI_FILL_STEP = 'AI が雛形の「未確定」の行・節を中身で埋めるか消し、非機能の 12 の観点の行を値・「該当なし（理由）」・未決の ID のどれかで埋め（重い観点は値を空にして未決にする）、未決の答える人を 00-製品 の答える人の表の人にしてから、回答の画面を作り直す（requirements views --tier 2|3 --write）';
+export const AI_FILL_STEP = 'AI が雛形の「未確定」の行・節を中身で埋めるか消し、非機能の 12 の観点の行を値・「該当なし（理由）」・未決の ID のどれかで埋め（重い観点は値を空にして未決にする）、未決の答える人を目的と範囲の文書の答える人の表の人にしてから、回答の画面を作り直す（requirements views --tier 2|3 --write）';
 
 // AI が埋める物が残る間の注意（回答の画面を人に渡さない。人に聞く重い問いの承認の止めは残ってよい）。
 export const SCREEN_NOT_YET = '回答の画面はまだ人に渡さない（AI が埋める物が残るまとまりの問いは、回答の画面に出ない）。承認を止める重い問い（人に聞く問い）は残ってよく、回答の画面で人に聞く';
@@ -48,8 +48,8 @@ export const unownedPending = unowned => Boolean(unowned) && unowned.count > 0;
 export const setWithoutIntakeLine = unowned => `${unownedPending(unowned) ? '次の手' : '知らせ'}（${SET_WITHOUT_INTAKE_CODE}）: ${setWithoutIntakeStep(unowned.count)}。`;
 // 出どころの分からない文書が残る間、組の点検の直し方（表示の作り直し・正本の行の直し）に付ける但し書き。
 export const UNOWNED_LATER_NOTE = '前からある正本を直した時だけ今行い、この会話で人に聞く前に書いた文書なら、骨子の合意と展開（intake expand）の後に行う';
-// 展開の時に、前からある 00-製品 を上書きしなかった時の次の手（出どころの分からない組の印がある依頼だけ。intake expand の next の先頭）。
-export const PRODUCT_KEPT_STEP = '00-製品 の「背景と目的」「範囲」「利用者と関係者」は前からある文のままです（展開は既にある 00-製品 を上書きしない）。合意した骨子と違う時は、骨子の文に合わせて直す';
+// 展開の時に、前からある 目的と範囲の文書を上書きしなかった時の次の手（出どころの分からない組の印がある依頼だけ。intake expand の next の先頭）。
+export const PRODUCT_KEPT_STEP = '目的と範囲の文書の「背景と目的」「範囲」「利用者と関係者」は前からある文のままです（展開は既にある文書を上書きしない）。合意した骨子と違う時は、骨子の文に合わせて直す';
 
 /**
  * 骨子の合意の前の依頼の次の手（行の配列）。依頼ごとの文は、骨子の台帳が空なら「依頼の言い直しと最初の問い…を会話に出して止まる」、
@@ -66,24 +66,28 @@ export function beforeBriefNextSteps(intakes = [], { written = false } = {}) {
 }
 
 // intake expand（骨子の合意の後の展開）と、内部の作成（形 3）の後の順。骨子の合意の前の順は intake-brief.mjs の BRIEF_STEPS。
-export const INTAKE_NEXT_STEP =`要件の正本の組の雛形の行を AI の案で埋める → requirements views --tier <段> --write → requirements check --tier <段> の AI が埋める物（${AI_FILL_CODES.join('・')}）を 0 件にする → 回答の画面を人に渡して止まる`;
+// 行は requirements fill で 1 回で渡す（道具が表示と点検まで回す）。requirements views・requirements check を打つのは、残りを手で直した後。
+export const INTAKE_NEXT_STEP = `要件の正本の組の雛形の行を requirements fill --file <依頼の記録のフォルダーの JSON> --tier <段> で 1 回で埋める（道具が番号・表示・点検まで行う）→ 出力の check に残りがあれば、その行だけを編集して requirements views --tier <段> --write → requirements check --tier <段> で、AI が埋める物（${AI_FILL_CODES.join('・')}）を 0 件にする → 出力の tell のとおり、回答の画面を人に渡して止まる`;
 
 const withTier = (text, tier) => (tier === 2 || tier === 3 ? text.replaceAll('2|3', String(tier)).replaceAll('<段>', String(tier)) : text);
 
 // ---- 展開の出力の最後に出す 3 つの欄（AI が点検を先に打って埋める所を探す・要らない物を読む・番号を何度も採る、を無くす） ----
 // 文は、前の版で展開した組（観点の行の ID が「未確定」のまま）でも事実と違わない形にする（「置いてある」と言い切らず、行の形で分ける）。
 // fill: AI が埋める所（文書・表・列）と書き方の形。
-export const INTAKE_FILL = Object.freeze([
-  '00-製品: 目標と測り方・まとまりと順番・作らない文書と理由（背景と目的・範囲・利用者と関係者は合意した骨子の文のまま）',
+// 目的と範囲の文書は、案件に実際にあるファイルの名前で言う（前の版までに作った案件は名前が違う。無い文書を言わない）。
+// INTAKE_FILL は新しく作る案件の名前の時の一覧。展開の出力は、その案件の名前を intakeFillGuide に渡す。
+const NEW_PRODUCT_DOCUMENT = '00-目的と範囲';
+const intakeFill = product => Object.freeze([
+  `${product}: 目標と測り方・まとまりと順番・作らない文書と理由（背景と目的・範囲・利用者と関係者は合意した骨子の文のまま）`,
   '02-全体に関わること の業務の決まり: 製品全体に効く決まりだけ（決まりは 02 かまとまりの文書のどちらか 1 か所に書く。同じ ID を 2 か所に書かない）',
   '02-全体に関わること の非機能: ID が NF-NN で値が「未確定」の行（軽い 6 観点）は、値の欄だけを置き換える（行を丸ごと書き直さない。決めることの欄は書き換えてよい）。値が空で状態が「未決」の行（重い 6 観点）は触らない。ID が「未確定」のままの行（前の版で展開した組）は、全部の列を書く',
   'まとまりの文書: 業務の決まり・状態の移り変わり',
   '要求の文書（要求/）: front matter の 目標・優先度・機能、業務での使われ方、受入条件（決まりを確かめる条件は文末に「（決まり: BR-NN）」。どの決まりにも、確かめる受入条件が 1 つ要る）',
   '20-業務フロー・21-機能と画面（画面の移り変わりを含む）・22-データ（「機能とデータの対応」を含む）・23-用語・24-確かめる例',
-  '22-データ の「機能とデータの対応」: 見出しは「| 機能 | DATA-NN 名前 | …」、行の先頭は「機能の名前（FN-NN）」、欄は 作・読・直・消（空欄は触らない）。どのデータにも「作」が 1 つ要る',
+  '22-データ の「機能とデータの対応」: この製品で作るデータには「作」が 1 つ要る。既にあるテーブルなど、この製品で作らないデータは、「データの一覧」の置き場所に「既存（名前）」と書き（例: 既存（sales.daily_sales））、「作」を書かずに、使う機能の行に「読」か「直」を書く（作る機能を足さない）',
   'AI が足した行は出どころ「AI の提案」・状態「提案」にする。人の言葉から来た行は、出どころの括弧の外に依頼・問いの ID を書く',
   '表の先頭の列は名前か文にする（ID で始めない）。「確認中」「未定」などの語を書く行は、未決の列に開いている未決の ID を書く（開いている未決の ID は 30-未決 で見る）',
-  '30-未決: 道具が書いた行は直さない。AI が見つけた未決（人に聞かないと決まらない事）は、値を書いて済ませず、ここに行を足す（番号は requirements id --kinds の ISS で採る）',
+  '30-未決: 道具が書いた行は直さない。AI が見つけた未決（人に聞かないと決まらない事）は、値を書いて済ませず、ここに行を足す（requirements fill で渡す時は "add": true と仮の印。後から 1 行ずつ足す時の番号は requirements id --kinds の ISS で採る）',
   '使わない表の雛形の行（先頭が「未確定」の行）は消す（例: 状態を持たないまとまりの「状態の移り変わり」、まとまりだけの決まりが無い時の「業務の決まり」）。データを持たない製品では、22-データ の「機能とデータの対応」の表を、見出しの行（「| 機能 | 未確定 |」）と区切りの行ごと消す。画面の無い製品では、21-機能と画面 の「画面の移り変わり」の行の操作に「該当なし（理由）」と書き、元の画面と行き先の画面を「—」にする',
 ]);
 // skip: この段（展開の後、回答の画面を渡すまで）で読まない物。
@@ -94,9 +98,90 @@ export const INTAKE_SKIP = Object.freeze([
   'tools/ のソース（書き方の形は、雛形の表の上の文と、点検の失敗の文にある）',
 ]);
 // ids: 番号の採り方（1 回で採る）。
-export const INTAKE_IDS = '番号は requirements id --kinds G=1,BR=2,FN=3,UI=2,DATA=2,EX=3,AC=4 の形で、要る種類と数を 1 回で採る（NF は観点の行に置いてあれば採らない。道具が立てた未決の ISS は採り直さない。AI が見つけた未決を 30-未決 に足す時は、ISS=数 も一緒に採る。手で振らない）';
-/** 展開の出力の最後に足す欄（fill・skip・ids）。 */
-export const intakeFillGuide = () => ({ fill: [...INTAKE_FILL], skip: [...INTAKE_SKIP], ids: INTAKE_IDS });
+export const INTAKE_IDS = 'requirements fill で渡す行の番号は、仮の印（@名前）で書く（道具が採る。先に採らない）。後の直しで行を 1 つずつ足す時だけ、番号は requirements id --kinds G=1,BR=2,FN=3,UI=2,DATA=2,EX=3,AC=4 の形で、要る種類と数を 1 回で採る（NF は観点の行に置いてあれば採らない。道具が立てた未決の ISS は採り直さない。AI が見つけた未決を 30-未決 に足す時は、ISS=数 も一緒に採る。手で振らない）';
+export const INTAKE_FILL = intakeFill(NEW_PRODUCT_DOCUMENT);
+// fillWith: 埋め方（行は 1 つのファイルで渡す）。fillExample: 入力の見本（この案件の文書の名前つき。AI が書く表の名前と列が全部出る）。
+// 見本は展開の出力に入れる（見本を出すコマンドを別に持たない。AI が読む字は同じで、呼び出しが 1 回減る）。
+export const INTAKE_FILL_WITH = '行は 1 つのファイル（fillExample の file）に書いて requirements fill --file で渡す（通った後に views と check を打ち直さない）。埋めるプログラムは書かない。1 つずつの編集は、後の直しだけ。'
+  + '文書を読み直さなくてよい（表の名前と列は fillExample にある。骨子の中身は会話にある）。'
+  + 'fillExample は書き方と観点。行の数は見本に合わせず、中身の数だけ書く。どの機能にも受入条件を 1 つ以上。括弧の見本の字は中身に書き替え、当てはまらない行は消す（残すと断る）。'
+  + '番号は仮の印 @名前 で書き、ほかの行からも同じ印で指す（字の @ は @@）。出どころの @依頼 は、依頼か骨子に人の言葉がある行だけ。無ければ空のまま（人の印を待つ）。書かなかった列と空の欄は道具が入れる（出力の defaults）。状態は 提案・合意待ち だけ。'
+  + '使わない表は "rows": [] と書く（道具が雛形の行を消す。書き忘れた表は点検が言う。目標と測り方・機能・受入条件の 3 つは 0 件にできない）。誤りは 1 回で全部返り、その時は文書を変えない';
+const LIGHT_ASPECTS = ['量', '利用者の数', '応答', '鮮度', '可用性', '運用と障害の知らせ'];
+/**
+ * 展開の出力に出す、入力の見本（何を書き出すかの一覧。AI が書く表の名前と列が全部出る）。見本の字（words に入る文）は、中身に書き替えるか、行ごと消す。
+ * @param {{ intakeId: string, documents?: string[], unitTitle?: string, shared?: 'new'|'existing' }} options  documents はこの案件の要件の文書の名前（目的と範囲の文書・まとまりの文書を、
+ *   実際の名前で指すため）。shared が existing の時（2 件目からの依頼。全体の文書に前の行がある）は、全体の文書の表に "add": true を付け、製品に 1 回だけ書く所を出さない。
+ *   unitTitle はまとまりの文書の題（未決の止める先・点検が使う名前。文書の名前とは違う事がある）。無ければ文書の名前から作る。
+ * @returns {{ file: string, content: object, words: Set<string> }}  words は見本の字（出力には出さない。入口が、残っている見本の字を探すのに使う）
+ */
+export function intakeFillExample({ intakeId, documents = [], unitTitle = '', shared = 'new' }) {
+  const named = (pattern, fallback) => String(documents.map(name => String(name).split('/').pop()).find(name => pattern.test(name)) ?? fallback).replace(/\.md$/i, '');
+  const product = named(/^00-/, NEW_PRODUCT_DOCUMENT), unit = named(/^1\d-/, 'まとまり'), unitName = unitTitle || unit.replace(/^1\d-/, '');
+  const words = new Set();
+  const p = text => { words.add(text); return text; };
+  const fresh = shared !== 'existing';
+  const add = fresh ? {} : { add: true };
+  const candidates = p('A: （候補） B: （候補）');
+  const tables = [
+    { doc: product, table: '目標と測り方', ...add, columns: ['目標', '印', '測り方'], rows: [[p('（何ができるようになるか）'), '@目標', p('（どう測るか）')]] },
+    { doc: product, table: 'まとまりと順番', ...add, columns: ['まとまり', '文書', '順番', '段階'], rows: [[unitName, `${unit}.md`, p('（作る順番。1 から）'), '要件定義']] },
+    ...(fresh ? [
+      { doc: product, table: '作らない文書と理由', columns: ['文書', '理由'], rows: [[p('（作らない文書の名前）'), p('（作らない理由）')]] },
+      { doc: '02-全体に関わること', table: '業務の決まり', columns: ['決まり', '印'], rows: [[p('（製品の全部に効く決まり）'), '@全体']] },
+      { doc: '02-全体に関わること', table: '非機能', columns: ['観点', '値'], rows: LIGHT_ASPECTS.map((aspect, at) => [aspect, at ? p('（同じ）') : p('（測れる値か、該当なし（理由））')]) },
+    ] : []),
+    { doc: unit, table: '業務の決まり', columns: ['決まり', '印', '出どころ', '状態'], rows: [
+      [p('（人の言葉から来た決まり）'), '@決まり1', '@依頼', '合意待ち'],
+      [p('（誰ができて、誰ができないか）'), '@決まり2', '', ''],
+      [p('（AI が足した決まり。出どころと状態は空のまま）'), '@決まり3', '', '']] },
+    { doc: unit, table: '状態の移り変わり', columns: ['今の状態', '操作', '次の状態', '決まり'], rows: [[p('（今の状態）'), p('（誰が何をすると）'), p('（次の状態）'), '@決まり1']] },
+    { doc: '要求', table: '業務での使われ方', columns: ['場面', '誰が', '何をする'], rows: [[p('（いつ・どんな時）'), p('（誰が）'), p('（何をする）')]] },
+    { doc: '要求', table: '受入条件', columns: ['受入条件', '決まり'], rows: [
+      [p('（ふつうの流れ: 誰が何をすると、何が起きるか）'), '@決まり1'],
+      [p('（権限の無い人が試した時: できない事と、表示される物）'), '@決まり2'],
+      [p('（入力が抜けている・誤っている時: 何が表示されるか）'), fresh ? '@全体' : ''],
+      [p('（途中の状態の時: 承認の前・差し戻しなどで、数字や表示がどうなるか）'), '@決まり3'],
+      [p('（一覧や集計で見える物: 何が、どの切り口で見えるか）'), '']] },
+    { doc: '20-業務フロー', table: '今とこれからの違い', ...add, columns: ['業務', '今', 'これから', '理由'], rows: [[p('（業務の名前）'), p('（今のやり方）'), p('（これからのやり方）'), p('（変える理由）')]] },
+    { doc: '20-業務フロー', table: 'これからの業務の流れ', ...add, columns: ['手順', '誰が', '何をする', '使う機能'], rows: [['1', p('（誰が）'), p('（何をする）'), p('（機能の名前）（@機能）')]] },
+    { doc: '21-機能と画面', table: '機能', ...add, columns: ['機能', '印'], rows: [[p('（機能の名前）'), '@機能']] },
+    { doc: '21-機能と画面', table: '画面', ...add, columns: ['画面', '印', '機能', '誰が使う'], rows: [[p('（画面の名前）'), '@画面', '@機能', p('（使う人）')]] },
+    { doc: '21-機能と画面', table: '画面の移り変わり', ...add, columns: ['操作', '元の画面', '行き先の画面', '条件'], rows: [[p('（誰がアプリを開く）'), '（はじめ）', '@画面', '']] },
+    { doc: '22-データ', table: 'データの一覧', ...add, columns: ['データ', '印', '中身', '機能', '置き場所'], rows: [
+      [p('（この製品で作るデータ）'), '@データ', p('（持つ項目）'), '@機能', p('（置き場所。未定なら「設計で決める」）')],
+      [p('（既にあるデータ）'), '@既存', p('（読む項目）'), '@機能', p('既存（テーブルの名前）')]] },
+    { doc: '22-データ', table: '機能とデータの対応', ...add, columns: ['機能', p('@データ （作るデータの名前）'), p('@既存 （既にあるデータの名前）')], rows: [[p('（機能の名前）（@機能）'), '作 読', '読']] },
+    { doc: '22-データ', table: 'データの例', ...add, columns: ['データ', '例'], rows: [[p('（データの名前）'), p('架空: （架空の 1 行）')]] },
+    { doc: '23-用語', table: '用語の一覧', ...add, columns: ['言葉', '意味', '使う所'], rows: [[p('（言葉）'), p('（意味）'), p('（使う所）')]] },
+    { doc: '24-確かめる例', table: '例の一覧', ...add, columns: ['場面（数字の入った例）', '印', '種類', '起きることの候補', '決まり', '未決'], rows: [[p('（解釈が分かれる場面を、数字を入れて）'), '@例', p('（通常 か 境界）'), candidates, '@決まり1', '@未決']] },
+    { doc: '30-未決', table: '未決の一覧', add: true, columns: ['決めること', '印', '承認', '戻せるか', '困ること', '候補', '影響'], rows: [[p('（人に聞かないと決まらない事）'), '@未決', p('（止める（まとまりの名前） か 止めない）'), p('（戻せる か 戻せない）'), p('（決まらないと何が困るか）'), candidates, '@決まり1']] },
+  ];
+  const content = { tables, ...(fresh ? { texts: [{ doc: product, section: '受け入れの方法', text: p('（どう確かめて、誰が受け入れを判断するか）') }] } : {}), fields: [{ doc: '要求', 目標: '@目標', 優先度: p('（高・中・低）') }] };
+  const example = { file: `docs/product/intake/${intakeId}/fill.json`, content };
+  Object.defineProperty(example, 'words', { value: words, enumerable: false });
+  return example;
+}
+/** 見本の字の全部（新しい組と、前の行がある組の両方の見本）。 */
+export const intakeFillExampleWords = () => new Set(['new', 'existing'].flatMap(shared => [...intakeFillExample({ intakeId: 'x', shared }).words]));
+/**
+ * 展開の出力の文（JSON）。見本（fillExample.content）だけは字下げをやめ、表を 1 行ずつに詰める（読む字を減らす。JSON としては同じ）。
+ * @param {object} output
+ */
+export function expandOutputText(output) {
+  const content = output?.fillExample?.content;
+  if (!content) return JSON.stringify(output, null, 2);
+  const token = '__FILL_EXAMPLE_CONTENT__';
+  const compact = `{${Object.entries(content).map(([key, value]) => `${JSON.stringify(key)}:${key === 'tables' ? `[\n${value.map(table => JSON.stringify(table)).join(',\n')}]` : JSON.stringify(value)}`).join(',\n')}}`;
+  return JSON.stringify({ ...output, fillExample: { ...output.fillExample, content: token } }, null, 2).replace(`"${token}"`, () => compact);
+}
+/**
+ * 展開の出力の最後に足す欄（fill・skip・ids）。
+ * @param {string} [productPath]  この案件の目的と範囲の文書のパス（省くと新しく作る案件の名前）
+ */
+export const intakeFillGuide = (productPath) => ({
+  fill: [...(productPath ? intakeFill(String(productPath).split('/').pop().replace(/\.md$/i, '')) : INTAKE_FILL)], skip: [...INTAKE_SKIP], ids: INTAKE_IDS,
+});
 
 // ---- 人に伝える 1 文 ----
 // 骨子の合意を記録した時（待つ前に伝える。秒や分の幅は言い切らない）。
@@ -137,7 +222,7 @@ export function answerScreenMessages(guide, absolute) {
 // ---- 点検の失敗の code ごとの、次に書く物の形（ソースを読んで形を推し量らせない） ----
 export const WRITING_FORMS = Object.freeze({
   'template-row-left': '残った雛形の行を中身で埋める。使わない表なら、その雛形の行を消す',
-  'data-without-function': '22-データ の「機能とデータの対応」の表で、そのデータを作る機能の行に「作」を書く（見出し「| 機能 | DATA-NN 名前 | …」、行の先頭「機能の名前（FN-NN）」、欄は 作・読・直・消）',
+  'data-without-function': '22-データ の「機能とデータの対応」の表で、そのデータを作る機能の行に「作」を書く（見出し「| 機能 | DATA-NN 名前 | …」、行の先頭「機能の名前（FN-NN）」、欄は 作・読・直・消）。既にあるテーブルなど、この製品で作らないデータは、作る機能を足さずに、「データの一覧」の置き場所に「既存（名前）」と書き（例: 既存（sales.daily_sales））、「作」を消して、使う機能の行に「読」か「直」を書く。置き場所の欄には「既存（名前）」だけを書く（後ろに字や印を付けない。名前に「未確定」などの仮置きの語を書かない）',
   'form3-grammar': '表の先頭の列は名前か文にし、ID は 2 列目以降か、名前の後ろの括弧に書く（例: 機能の名前（FN-NN））',
   'rule-without-acceptance': 'その決まりを確かめる受入条件（要求の文書）の文末に「（決まり: BR-NN）」を足す',
   'ai-proposal-agreed': 'AI が足した行は状態を「提案」にする。人の言葉から来た行は、出どころの括弧の外に依頼・問いの ID を書く',
@@ -174,6 +259,9 @@ function writingFormLines(set, errors = []) {
 /** intake create の出力の next（段を入れた文）。 */
 export const intakeNextStep = tier => withTier(INTAKE_NEXT_STEP, Number(tier));
 
+// 表示の違いは、ハーネスを更新して表示の中身が変わった時にも出る（正本も表示も触っていなくても）。作り直しは正本を変えないので、承認はそのまま。
+export const VIEWS_AFTER_UPDATE_NOTE = 'ハーネスを更新した後にも出る（その時は作り直すだけでよく、承認は変わらない）';
+
 /**
  * 点検の失敗の code のまとまりごとの次の手（行の配列。requirements check の stderr と Stop hook の文が使う）。
  * AI が埋める物が残る時は、雛形を埋める手と「回答の画面はまだ渡さない」を先に書く。
@@ -197,7 +285,7 @@ export function requirementsNextSteps(codes, tier, { brief = [], unowned = null,
     lines.push(`次の手（${aiFill.join('・')}）: ${withTier(AI_FILL_STEP, tier)}。`);
     lines.push(`${SCREEN_NOT_YET}。`);
   }
-  if (set.has('views-differ')) lines.push(`次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier ${tier ?? '2|3'} --write で作り直す（表示を手で直さない）。${later}`);
+  if (set.has('views-differ')) lines.push(`次の手（views-differ）: 表示は正本から道具が作る物なので、requirements views --tier ${tier ?? '2|3'} --write で作り直す（表示を手で直さない）。${VIEWS_AFTER_UPDATE_NOTE}。${later}`);
   const imports = [...set].filter(code => code.startsWith('answer-import-'));
   if (imports.length) lines.push(`次の手（${imports.join('・')}）: 回答の記録の「画面からの取り込み」の節か取り込みの記録（取り込みの記録.json）の書き換えを git で戻す。`);
   const others = [...set].filter(code => !AI_FILL_CODES.includes(code) && code !== BEFORE_BRIEF_CODE && code !== 'views-differ' && !code.startsWith('answer-import-'));

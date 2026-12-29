@@ -118,7 +118,7 @@ test('計画（旧形式）: 写し・台帳・対応表・ID の対応の表・
   assert.equal((await read(root, `${PLAN}/before/${STOCK}`)), await read(root, STOCK), '要件定義の写し');
   assert.equal((await read(root, `${PLAN}/before/${STOCK_FN}`)), await read(root, STOCK_FN), '設計書の写し');
   assert.equal(inventory.set.exists, false);
-  assert.ok(inventory.set.create.includes(`${SET}/00-製品.md`), '形 3 の組が無ければ雛形から作る物を一覧にする');
+  assert.ok(inventory.set.create.includes(`${SET}/00-目的と範囲.md`), '形 3 の組が無ければ雛形から作る物を一覧にする');
   // 受入条件（複数行の物は空白をまとめた本文）と、設計書の機能の ID が台帳にある。
   const acceptance = inventory.documents[0].items.filter(item => item.kind === 'acceptance').map(item => [item.key, item.text]);
   assert.deepEqual(acceptance, [['AC-01', '在庫が足りない注文を断る'], ['AC-02', '在庫の一覧で 商品ごとの残りの数を確かめられる']]);
@@ -335,17 +335,17 @@ test('計画: 形 3 の組が無ければ、計画のフォルダーに雛形の
   assert.deepEqual(changedPaths(before, await snapshot(root, 'docs/product')), [], 'docs/product/ は変えない');
   const draft = `${PLAN}/${DRAFT_DIRECTORY}/${SET}`;
   assert.equal(report.draft, draft);
-  const names = ['00-製品.md', '01-回答の記録.md', '02-全体に関わること.md', '20-業務フロー.md', '21-機能と画面.md', '22-データ.md', '23-用語.md', '24-確かめる例.md', '30-未決.md'];
+  const names = ['00-目的と範囲.md', '01-回答の記録.md', '02-全体に関わること.md', '20-業務フロー.md', '21-機能と画面.md', '22-データ.md', '23-用語.md', '24-確かめる例.md', '30-未決.md'];
   for (const name of names) {
     const text = await read(root, `${draft}/${name}`);
     assert.doesNotMatch(text, /\{\{/, `${name}: 雛形の置き換えが済んでいる`);
     assert.match(text, /^doc_format: 3$/m);
     assert.match(text, new RegExp(`^created: ${NOW.toISOString().replace(/\.\d{3}Z$/, 'Z')}$`, 'm'), `${name}: 作った時刻は計画の時刻`);
   }
-  const product = await read(root, `${draft}/00-製品.md`);
+  const product = await read(root, `${draft}/00-目的と範囲.md`);
   // 題は「<製品名> — 目的と範囲」（雛形の題を変えた。見ている中身は今までどおり、製品の名前が題に入ること）。
   assert.match(product, /^# 在庫 — 目的と範囲$/m, '製品の名前（product.config.json が無ければ移す依頼の題）');
-  // 「答える人」の表は、読み取りがまとまりを読める列（材料の書き直し済みの 00-製品 と同じ列）。
+  // 「答える人」の表は、読み取りがまとまりを読める列（材料の書き直し済みの 00-目的と範囲 と同じ列）。
   assert.match(product, /## 答える人\n\n\| 呼び名 \| 誰か \| 主に読むまとまり \|\n\|---\|---\|---\|/);
   assert.doesNotMatch(product, /\| 答える範囲 \| 答え方 \|/);
   // 番号の記録は、製品の文書に書かれた番号を使用済みとして載せる（要求 REQ-01・02、受入条件 AC-01〜04、機能 FN-01・02）。
@@ -643,7 +643,8 @@ test('確定の後（子のプロセス）: verdict init と approval create --g
   await put(root, 'work/evidence/human.md', '人の判断の記録（試験）。\n');
   const intent = run('approval', 'create', '--session', session, '--gate', 'product-intent', '--actor', 'owner', '--evidence', 'work/evidence/human.md', ...await boardRouteArgs(root, { session, gate: 'product-intent' }));
   assert.notEqual(intent.status, 0, intent.stdout);
-  assert.match(intent.stderr, /Use intake approve/);
+  assert.match(intent.stderr, /依頼（intake）から作った物なので、approval create では承認しません/);
+  assert.match(intent.stderr, /次の手: [^\n]*intake approve --id /);
   assert.equal(existsSync(join(root, `work/approvals/${session}/product-intent.json`)), false);
 
   // 人の判断の問いを会話で記録し直す（保守の人の 1 回の了承に当たる合成の会話）。

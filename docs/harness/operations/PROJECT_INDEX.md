@@ -98,7 +98,7 @@ node tools/harness.mjs project impact --id DATA-01 --id FN-01
 - 関係は、正本の表の下流の側の行に 1 回だけ書きます（受入条件は要求を、機能は要求を、画面は機能を指す）。同じ関係を `work/project.json` の `relations` に写しません（2 か所に書くと食い違うため）。
 - 要求一覧・追跡表（要求 → 機能 → 画面 → 受入条件 → テスト）・まとまりごとの取り出しは、`node tools/harness.mjs requirements views --tier 2|3 --write` が正本から `docs/product/requirements/表示/` に作ります。手で書きません。`node tools/harness.mjs requirements check --tier 2|3` が、表示が正本と一致するかと、追跡の抜け（段 3 は全部、段 2 は重要・高リスク・データ・権限に結ぶ要求から）を確かめます。
 - この索引は形 3 でも任意のままです。`project check`・`project impact` は `<!-- harness:item ... -->` の印のある定義だけを数え、形 3 の正本の表は読みません。形 3 の影響の範囲は、索引の `impact` ではなく表示の取り出しと追跡表で見ます。
-- 要件の承認の後に、承認した取り出しが変わったかは点検が見ます。変わっていれば `requirements check` が `approval-scope-changed`（要確認）で失敗し、設計・審判へ進む前に止まります。
+- 要件の承認の後に、承認した取り出しが変わったかは点検が見ます。変わっていれば `requirements check` が `approval-scope-changed`（要確認）で失敗し、設計・審判へ進む前に止まります。後の依頼が `22-データ.md` の「機能とデータの対応」に新しいデータの列を足しただけ（承認した機能の行は空欄のまま）なら、要確認になりません。
 - 形 2 の要件定義（`doc_format: 2`）と、それを登録した索引の扱いは変わりません。
 
 ## 費用・互換性・未実装

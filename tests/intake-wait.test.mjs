@@ -19,6 +19,7 @@ import { AI_FILL_CODES, ANSWER_PAGE_SAVE_LABEL, ANSWER_PAGE_SAVE_SECTION, BRIEF_
 import { VIEW_RECORD_NAME, checkRequirementSet, renderRequirementViews, writeRequirementViews } from '../tools/lib/requirements-views.mjs';
 import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS } from '../tools/lib/requirements-weight.mjs';
 import { createThroughBrief, fillRequirementTemplate } from './helpers/intake-human.mjs';
+import { createIntake } from '../tools/lib/intake.mjs';
 import { repository, installWorkloadCatalog } from './helpers/workloads.mjs';
 
 const SET = 'docs/product/requirements';
@@ -80,12 +81,12 @@ async function fillContent(root, ids, { lightValue = aspect => LIGHT_VALUES[aspe
   const unit = await unitName(root);
   const requirement = await requirementName(root);
   const REQ = /REQ-\d+/.exec(requirement)[0];
-  let text = await read(root, '00-製品.md');
+  let text = await read(root, '00-目的と範囲.md');
   text = fillRow(text, '目標と測り方', `| 営業会議の前に、前の年より落ちている支社を見落とさず見つけられる | ${G} | 会議前の確認で、落ちている支社が 1 画面で全部分かる（見落とし 0 件） | AI の提案 | 提案 |`);
   text = fillRow(text, 'まとまりと順番', `| ${TITLE} | [${unit.replace(/\.md$/, '')}](${unit}) | 1 | 要件定義 |`);
   text = fillRow(text, '作らない文書と理由', '| 外部インターフェース設計 | 外部へ公開する API や連携を作らない（画面で見るだけ） |');
   text = text.replace('## 受け入れの方法\n\n未確定', '## 受け入れの方法\n\n営業責任者が、架空の売上データで作った画面を見て、前の年より落ちている支社が分かることを確かめる。');
-  await write(root, '00-製品.md', text);
+  await write(root, '00-目的と範囲.md', text);
   // 02: 製品全体の決まりは無いので雛形の行を消す。軽い 6 行は値の欄だけを置き換える。重い 6 行は触らない。
   text = fillRow(await read(root, '02-全体に関わること.md'), '業務の決まり', null);
   for (const aspect of LIGHT) {
@@ -308,11 +309,11 @@ test('AC-1: データを持たない製品では、「機能とデータの対�
   assert.ok(requirementsNextSteps(errors.map(entry => entry.code), 2, { errors }).some(line => line.startsWith(`書き方（undefined-reference）: ${WRITING_FORMS['undefined-reference']}`)));
 });
 
-test('AC-3: 展開の出力の最後に、埋める所（fill）・この段で読まない物（skip）・番号の採り方（ids）が出る。今までの next の文は変わらない', async t => {
+test('AC-3: 展開の出力の最後に、埋める所（fill）・この段で読まない物（skip）・番号の採り方（ids）が出る。next は、行を requirements fill で 1 回で渡す順を言う', async t => {
   const root = await project(t);
   const output = await expanded(root);
   assert.deepEqual(Object.keys(output).slice(-4), ['next', 'fill', 'skip', 'ids'], '出力の最後（tail で切っても読める所）に置く');
-  assert.match(output.next, /^要件の正本の組の雛形の行を AI の案で埋める → requirements views --tier 2 --write → requirements check --tier 2 の AI が埋める物（[^）]*）を 0 件にする → 回答の画面を人に渡して止まる$/);
+  assert.match(output.next, /^要件の正本の組の雛形の行を requirements fill --file <依頼の記録のフォルダーの JSON> --tier 2 で 1 回で埋める（道具が番号・表示・点検まで行う）→ 出力の check に残りがあれば、その行だけを編集して requirements views --tier 2 --write → requirements check --tier 2 で、AI が埋める物（[^）]*）を 0 件にする → 出力の tell のとおり、回答の画面を人に渡して止まる$/);
   assert.deepEqual(output.fill, [...INTAKE_FILL]);
   assert.deepEqual(output.skip, [...INTAKE_SKIP]);
   assert.equal(output.ids, INTAKE_IDS);
@@ -320,7 +321,7 @@ test('AC-3: 展開の出力の最後に、埋める所（fill）・この段で�
   for (const word of ['まとまりの文書', '要求の文書', '値の欄だけを置き換える', '行を丸ごと書き直さない', '触らない', '雛形の行（先頭が「未確定」の行）は消す']) assert.ok(fill.includes(word), `fill に「${word}」`);
   // 文書の名前は、展開が実際に作る組の名前（REQUIREMENTS_SET）と同じ。AI が埋める 8 本は fill に、道具が書く 01-回答の記録 は skip にある。
   const setNames = REQUIREMENTS_SET_FILES.map(path => path.split('/').at(-1).replace(/\.md$/, ''));
-  assert.deepEqual(setNames, ['00-製品', '01-回答の記録', '02-全体に関わること', '20-業務フロー', '21-機能と画面', '22-データ', '23-用語', '24-確かめる例', '30-未決']);
+  assert.deepEqual(setNames, ['00-目的と範囲', '01-回答の記録', '02-全体に関わること', '20-業務フロー', '21-機能と画面', '22-データ', '23-用語', '24-確かめる例', '30-未決']);
   for (const name of setNames.filter(name => name !== '01-回答の記録')) assert.ok(fill.includes(name), `fill に「${name}」`);
   // fill・skip・ids に出る「NN-名前」の形の語は、どれも実在する文書の名前で始まる（無い文書を言わない）。
   const mentioned = [...output.fill, ...output.skip, output.ids].flatMap(line => line.match(/(?<![A-Z\d-])\d{2}-[^\s・:（）「」、。]+/g) ?? []);
@@ -329,7 +330,7 @@ test('AC-3: 展開の出力の最後に、埋める所（fill）・この段で�
   for (const wrong of ['20-業務の流れ', '23-例', '24-用語', 'docs/product/design/']) assert.ok(![...output.fill, ...output.skip].join('\n').includes(wrong), `実物に無い名前「${wrong}」を言わない`);
   // 未決: 30-未決 は読まない物に入れない。開いている未決の ID を見る所で、AI が見つけた未決は行を足す（値を書いて済ませない）。
   assert.ok(fill.includes('開いている未決の ID は 30-未決 で見る'));
-  assert.ok(output.fill.includes('30-未決: 道具が書いた行は直さない。AI が見つけた未決（人に聞かないと決まらない事）は、値を書いて済ませず、ここに行を足す（番号は requirements id --kinds の ISS で採る）'));
+  assert.ok(output.fill.includes('30-未決: 道具が書いた行は直さない。AI が見つけた未決（人に聞かないと決まらない事）は、値を書いて済ませず、ここに行を足す（requirements fill で渡す時は "add": true と仮の印。後から 1 行ずつ足す時の番号は requirements id --kinds の ISS で採る）'));
   assert.match(output.ids, /道具が立てた未決の ISS は採り直さない。AI が見つけた未決を 30-未決 に足す時は、ISS=数 も一緒に採る/);
   // 前の版で展開した組（観点の行の ID が「未確定」のまま）でも事実と違わない: 行の形で分けて言い、「置いてある」と言い切らない。
   assert.ok(fill.includes('ID が「未確定」のままの行（前の版で展開した組）は、全部の列を書く'));
@@ -427,11 +428,11 @@ test('AC-3・AC-4: 人が答える物が残っていない組（未決が全部�
   const root = await project(t);
   await expanded(root);
   const filled = await fillContent(root, await takeIds(root));
-  // 答える人がまとまりを読む製品の形にする（00-製品 の答える人の表に「主に読むまとまり」の列。その人の頁に「絵で確かめること」の絵が出る）。
-  const product = await read(root, '00-製品.md');
+  // 答える人がまとまりを読む製品の形にする（00-目的と範囲 の答える人の表に「主に読むまとまり」の列。その人の頁に「絵で確かめること」の絵が出る）。
+  const product = await read(root, '00-目的と範囲.md');
   const answererRow = /^\| 依頼した人 \|.*\| 回答の画面 \|$/m.exec(product)?.[0];
   assert.ok(answererRow && product.includes('| 呼び名 | 答える範囲 | 答え方 |\n|---|---|---|\n'), '答える人の表がある');
-  await write(root, '00-製品.md', product.replace('| 呼び名 | 答える範囲 | 答え方 |\n|---|---|---|\n', '| 呼び名 | 答える範囲 | 答え方 | 主に読むまとまり |\n|---|---|---|---|\n').replace(answererRow, `${answererRow} ${filled.unit.replace(/^10-|\.md$/g, '')} |`));
+  await write(root, '00-目的と範囲.md', product.replace('| 呼び名 | 答える範囲 | 答え方 |\n|---|---|---|\n', '| 呼び名 | 答える範囲 | 答え方 | 主に読むまとまり |\n|---|---|---|---|\n').replace(answererRow, `${answererRow} ${filled.unit.replace(/^10-|\.md$/g, '')} |`));
   const absolute = path => join(root, SET, '表示', path);
   const open = await writeRequirementViews(join(root, SET), { tier: 2 });
   assert.deepEqual(open.guide.answerPages.map(page => [page.asks, page.open, page.preparing]), [[true, true, false]]);
@@ -593,4 +594,95 @@ test('AC-5: 手順書 define-work は 63,338 バイト以下で、番号を 1 �
   const text = bytes.toString('utf8');
   assert.match(text, /requirements id --kinds /);
   assert.match(text, /AI は board を起動しない/);
+});
+
+// ---- 道具が立てた承認を止める未決は、「止めるにした軽い未決」に数えない ----
+// 展開が立てる承認を止める未決（重い非機能の観点・骨子の未決・重い依頼の問い）は、道具が重いと決めて止めにした問いで、AI は行を直さない。
+// 知らせ（light-issue-stopping）と承認の 1 枚の「承認を止めるにした軽い未決」は、AI が自分で止めるにした軽い未決だけを数える。
+const lightStopOf = async root => {
+  const result = await checkRequirementSet(join(root, SET), { tier: 2 });
+  const views = renderRequirementViews(await readRequirementSources(join(root, SET)), { tier: 2 });
+  const sheetName = [...views.keys()].find(name => /^承認の1枚-.*\.md$/.test(name));
+  return {
+    notices: result.notices.filter(entry => entry.code === 'light-issue-stopping').map(entry => entry.id),
+    lightStopping: result.approval.flatMap(entry => entry.lightStopping),
+    stopping: result.approval.flatMap(entry => entry.stopping),
+    line: views.get(sheetName).split('\n').find(line => line.includes('承認を止めるにした軽い未決')) ?? null,
+  };
+};
+const issueIdOf = (text, pattern) => new RegExp(`^\\| ${pattern}[^|\\n]* \\| (ISS-\\d+) \\|`, 'm').exec(text)?.[1];
+const BRIEF_UNKNOWNS = { answers: { 'B-01': '営業責任者が地域別の売上の落ち込みに早く気づけるようにする', 'B-02': '営業責任者 3 人が毎週月曜の会議の前に使う', 'B-03': '今回は売上を見るだけにする' }, extra: [{ item: 'データ', answer: '分からない', ask: '情報システムの担当' }] };
+
+test('展開の直後の組: 道具が立てた承認を止める未決（重い観点 6 件・骨子の未決）は、知らせ light-issue-stopping と承認の 1 枚の「承認を止めるにした軽い未決」に出ない。承認を止める事は変わらない', async t => {
+  const root = await project(t);
+  await createThroughBrief(root, { title: TITLE, summary: `${TITLE}のアプリを作りたい。`, workload: ['api'], tier: '2' }, BRIEF_UNKNOWNS);
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  const issues = await read(root, '30-未決.md');
+  const overall = await read(root, '02-全体に関わること.md');
+  const aspectIssues = HEAVY_NON_FUNCTIONAL_ASPECTS.map(aspect => new RegExp(`^\\| ${aspect} \\| NF-\\d+ \\|.*\\| (ISS-\\d+) \\|$`, 'm').exec(overall)[1]);
+  const briefIssues = [...issues.matchAll(/^\| [^|\n]*（骨子の未決） \| (ISS-\d+) \| 止める（/gm)].map(match => match[1]);
+  assert.equal(aspectIssues.length, 6);
+  assert.ok(briefIssues.length >= 1, '骨子の未決の行が立っている（空振りでない）');
+  const found = await lightStopOf(root);
+  assert.deepEqual(found.notices, [], `知らせ light-issue-stopping は 0 件（出た物: ${found.notices.join('、')}）`);
+  assert.deepEqual(found.lightStopping, [], `lightStopping は 0 件（出た物: ${found.lightStopping.join('、')}）`);
+  assert.equal(found.line, null, `承認の 1 枚に行が出ない（${found.line}）`);
+  // 止める事は変わらない: 道具が立てた未決は全部、承認を止める物に残る。
+  for (const id of [...aspectIssues, ...briefIssues]) assert.ok(found.stopping.includes(id), `${id} は承認を止める物に残る`);
+});
+
+test('骨子を通らずに作った組の、重い依頼の問い（目的・範囲）の未決も、「承認を止めるにした軽い未決」に出ない', async t => {
+  const root = await project(t);
+  await createIntake(root, { title: TITLE, summary: `${TITLE}のアプリを作りたい。`, workload: ['api'], tier: '2' });
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  const issues = await read(root, '30-未決.md');
+  const heavyQuestions = [issueIdOf(issues, '依頼の目的: '), issueIdOf(issues, '依頼の範囲: ')];
+  assert.ok(heavyQuestions.every(Boolean), '目的と範囲の未決の行が立っている（空振りでない）');
+  const found = await lightStopOf(root);
+  assert.deepEqual(found.notices, [], `知らせは 0 件（出た物: ${found.notices.join('、')}）`);
+  assert.deepEqual(found.lightStopping, []);
+  assert.equal(found.line, null);
+  for (const id of heavyQuestions) assert.ok(found.stopping.includes(id), `${id} は承認を止める物に残る`);
+  // 道具が「止めない」で立てた軽い依頼の問いを、AI が「止める」に変えた時は出る（依頼の問いの印だけでは外さない）。
+  const light = /^\| [^|\n]*（依頼の問い） \| (ISS-\d+) \| 止めない \|/m.exec(issues);
+  assert.ok(light, '軽い依頼の問いの行がある');
+  await write(root, '30-未決.md', issues.replace(light[0], light[0].replace('| 止めない |', `| 止める（${TITLE}） |`)));
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  assert.deepEqual((await lightStopOf(root)).notices, [light[1]]);
+});
+
+test('AI が足した軽い未決を「止める（まとまり）」にした時は、今までどおり 1 件と出る。重い観点の行の「未決」の指し先を外した未決と、道具の印の無い行も、軽いなら出る', async t => {
+  const root = await project(t);
+  await createThroughBrief(root, { title: TITLE, summary: `${TITLE}のアプリを作りたい。`, workload: ['api'], tier: '2' }, BRIEF_UNKNOWNS);
+  const issues = await read(root, '30-未決.md');
+  const { ids } = await allocateRequirementIds(root, { kinds: 'ISS=1' });
+  const [added] = ids.ISS;
+  await write(root, '30-未決.md', issues.replace(/(\n\| [^\n]*（骨子の未決）[^\n]*\n)/, `$1| 一覧の並びの順 | ${added} | 止める（${TITLE}） | 戻せる | ${ASKER} | 作る前 | 探しにくい | A: 古い順 B: 新しい順 | ${ASKER} | A。いつもの順 | 作る前 | — | 未決 |\n`));
+  assert.ok((await read(root, '30-未決.md')).includes(`| ${added} | 止める（${TITLE}） |`), '軽い未決の行を足せている');
+  // 足した未決を、軽い観点「量」の行の「未決」の列から指す（軽い観点の行が指しても、道具の重い問いにはならない）。
+  const before = await read(root, '02-全体に関わること.md');
+  const volume = /^\| 量 \| NF-\d+ \| 量 \|.*\| — \|$/m.exec(before);
+  await write(root, '02-全体に関わること.md', before.replace(volume[0], volume[0].replace(/\| — \|$/, `| ${added} |`)));
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  const one = await lightStopOf(root);
+  assert.deepEqual(one.notices, [added]);
+  assert.deepEqual(one.lightStopping, [added]);
+  assert.ok(one.line?.startsWith(`- 承認を止めるにした軽い未決: 1 件（${added}。`) || one.line?.includes(`承認を止めるにした軽い未決: 1 件（${added}。`), one.line);
+  // 重い観点「権限」の行の「未決」の指し先を外すと、その未決は道具の重い観点に結ばない軽い未決になり、知らせに出る。
+  const overall = await read(root, '02-全体に関わること.md');
+  const permission = /^\| 権限 \| NF-\d+ \|.*\| (ISS-\d+) \|$/m.exec(overall);
+  // 外した ID を値の欄に書いても（「未決」の列でない所から指しても）、道具の重い問いには戻らない。
+  await write(root, '02-全体に関わること.md', overall.replace(permission[0], permission[0].replace(/\| ISS-\d+ \|$/, '| — |').replace('| 権限 |  |', `| 権限 | ${permission[1]} の答えで決める |`)));
+  assert.ok((await read(root, '02-全体に関わること.md')).includes(`| 権限 | ${permission[1]} の答えで決める |`));
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  const two = await lightStopOf(root);
+  assert.deepEqual(two.notices, [permission[1], added].sort(), '指し先を外した未決が増える');
+  assert.deepEqual(two.lightStopping, [permission[1], added].sort());
+  // 骨子の未決の行から道具の印を外した行（AI が書き換えた形）も、軽いなら出る。
+  const marked = await read(root, '30-未決.md');
+  const brief = /^\| [^|\n]*（骨子の未決） \| (ISS-\d+) \|/m.exec(marked);
+  await write(root, '30-未決.md', marked.replace(brief[0], brief[0].replace('（骨子の未決）', '')));
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  const three = await lightStopOf(root);
+  assert.ok(three.notices.includes(brief[1]) && three.notices.length === 3, three.notices.join('、'));
 });

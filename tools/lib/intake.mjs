@@ -3,17 +3,18 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, extname, join, posix } from "node:path";
 import { resolveWorkloads } from "./workloads.mjs";
 import { verifyHumanQuote, verifyHumanQuotes, reverifyHumanQuote, unquotedSentences } from "./human-route.mjs";
+import { markRecordedAnswers, reopenRecordedAnswers } from "./decision-ledger.mjs";
 import { ANSWER_JSON_HINT, parseAnswerRows, readIntakeJsonFile, removeAnswerFile } from "./answer-input.mjs";
 import { collectAcceptance, linkedRequirementDocuments, readRequirementAcceptance } from "./requirement-acceptance.mjs";
-import { firstRequirementDocument, productDocuments, productDocumentLayout, allocateIds, needsInterfaces, requirementsSetDocuments, QUESTION_ID_FLOOR, manifestDesignPath, PER_ID_LAYOUT, REQUIREMENTS_DIRECTORY, unitDocumentPath } from "./product-documents.mjs";
+import { firstRequirementDocument, productDocuments, productDocumentLayout, allocateIds, needsInterfaces, productDocumentPath, requirementsSetDocuments, QUESTION_ID_FLOOR, manifestDesignPath, PER_ID_LAYOUT, unitDocumentPath } from "./product-documents.mjs";
 import { localizeNewSession } from "./session-state.mjs";
 import { approvedVerdictContract } from "./verdict.mjs";
 import { documentFormat, frontMatterValue } from "./document-format.mjs";
 import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
-import { intakeFillGuide, intakeNextStep, PRODUCT_KEPT_STEP, setWithoutIntakeStep } from "./requirements-next-steps.mjs";
+import { expandOutputText, INTAKE_FILL_WITH, intakeFillExample, intakeFillGuide, intakeNextStep, PRODUCT_KEPT_STEP, setWithoutIntakeStep } from "./requirements-next-steps.mjs";
 // 依頼を作る時だけ Git を読む（会話の終わりの点検が読む intake-brief.mjs には Git の読み取りを置かない）。
 import { uncommittedAtCreate } from "./intake-brief-git.mjs";
-import { BRIEF_GATE, BRIEF_ITEMS, BRIEF_STEPS, briefCreateNextStep, briefExpanded, briefItem, briefNextStep, briefOutlineState, briefRows, briefSheet, briefStatus, briefVersion, emptyBrief, existingDocumentsAtCreate, hasBriefLedger, isUnknownAnswer, outlineOpenProblems, readBriefAgreement, rowProvenance, unownedRequirementCount, unrestatedUnknowns } from "./intake-brief.mjs";
+import { BRIEF_GATE, BRIEF_ITEMS, BRIEF_STEPS, briefCreateNextStep, briefExpanded, briefItem, briefNextStep, briefOutlineState, briefRows, briefSheet, briefStatus, briefVersion, emptyBrief, existingDocumentsAtCreate, hasBriefLedger, UNIT_REQUIREMENT_DIRECTORY, unitRequirementPath, isUnknownAnswer, outlineOpenProblems, readBriefAgreement, rowProvenance, unownedRequirementCount, unrestatedUnknowns } from "./intake-brief.mjs";
 import { normalizeOutline, OUTLINE_FILE_EXAMPLE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS, OUTLINE_LIMITS, OUTLINE_USAGE, unsafeCharacter } from "./intake-brief-outline.mjs";
 import {
   cleanInline,
@@ -364,7 +365,7 @@ ${sessionBlockerLine(briefStage)}
 
 async function resolveIntake(root, id) {
   const cleaned = cleanInline(id);
-  if (!cleaned) throw new Error("Specify --id.");
+  if (!cleaned) throw new Error("依頼の ID を --id で指定してください（依頼の ID は docs/product/intake/ の下のフォルダーの名前です）。");
   const path = pathInside(root, join("docs", "product", "intake", cleaned, "intake.json"), "intake manifest");
   if (!(await exists(path))) throw new Error(`Intake not found: ${cleaned}`);
   return { path, manifest: await readJson(path) };
@@ -405,7 +406,7 @@ export async function createIntake(root, options) {
   assertNoSecrets(JSON.stringify(options));
   const title = cleanInline(options.title || options._?.join(" "));
   const summary = cleanInline(options.summary);
-  if (!title || !summary) throw new Error("intake create requires --title and --summary.");
+  if (!title || !summary) throw new Error("intake create には --title（題）と --summary（依頼の文）が要ります（例: intake create --title \"受注の照会\" --summary \"依頼の文\"）。");
   const rawName = String(options.name ?? title).normalize('NFKC');
   // 明示した --name はそのままファイル名に使うため、path区切りを含めない。題名の「/」などは区切りの記号に置き換える。
   if (options.name !== undefined && /[\\/\x00-\x1f\x7f]/.test(rawName)) throw new Error('Document name: --name には path区切り（/ \\）や制御文字を含めず、短い対象名を指定してください。');
@@ -522,6 +523,7 @@ async function createIntakeLocked(root, options, { title, summary, name, legacyN
     const unownedCount = unownedRequirementCount(manifest.briefStage.existing);
     console.log(JSON.stringify({ intake: `docs/product/intake/${id}/intake.json`, session: sessionPath, created: [], stage: "brief",
       briefItems: BRIEF_ITEMS.map((item) => ({ id: item.id, label: item.label, required: item.required })),
+      briefRows: BRIEF_ROWS_NOTE,
       next: unownedCount !== null ? `${setWithoutIntakeStep(unownedCount)}。その後の順: ${briefCreateNextStep(manifest)}` : briefCreateNextStep(manifest) }, null, 2));
     return manifest;
   }
@@ -551,7 +553,7 @@ function layoutNotes(layout) {
  * intake create（内部の既定と形 2）と、骨子の合意の後の intake expand が同じこの関数を使う（作る物は同じ）。作業記録と依頼の記録は呼ぶ側が書く。
  * - newSession: 作業記録を新しく作る時（同じ名前の作業記録があれば断る）。展開では false。
  * - sourceList: 資料を取り込む時の一覧（展開では null。資料は骨子の段の作成で取り込み済み）。
- * - brief: 展開の時の、合意した骨子（briefExpansion の結果）。00-製品 の 3 節と最初の要求の文書の説明に骨子の文を入れ、
+ * - brief: 展開の時の、合意した骨子（briefExpansion の結果）。目的と範囲の文書の 3 節と最初の要求の文書の説明に骨子の文を入れ、
  *   骨子の合意で閉じた問いの未決の行を立てず、「分からない」の項目を未決の行にする。
  */
 async function writeIntakeDocuments(root, manifest, { name, legacyNames, format, sessionPath, newSession, sourceList = null, brief = null }) {
@@ -587,9 +589,10 @@ async function writeIntakeDocuments(root, manifest, { name, legacyNames, format,
   if (firstRequirement && brief) firstRequirement = { ...firstRequirement, text: withBriefDescription(firstRequirement.text, brief) };
   if (firstRequirement) manifest.createdDocuments.push(firstRequirement.path);
   collectAcceptance({ path: paths.requirementPath, text: documents.requirement }, firstRequirement ? [firstRequirement] : []);
-  // 共有の正本は無い物だけを作る（既にある正本は上書きしない）。
+  // 共有の正本は無い物だけを作る（既にある正本は上書きしない）。目的と範囲の文書は、今回作る時だけ骨子の文を入れる。
+  const productPath = (layout.requirementsSet ?? []).find(entry => entry.template === "product")?.path ?? null;
   for (const [path, content] of Object.entries(await requirementsSetDocuments(manifest, layout, { product }))) {
-    await atomicWrite(join(root, path), brief && path === PRODUCT_DOCUMENT_PATH ? withBriefProduct(content, brief) : content);
+    await atomicWrite(join(root, path), brief && path === productPath ? withBriefProduct(content, brief) : content);
   }
   if (format === 3) {
     await (await import("./intake-issues.mjs")).writeIntakeIssues(root, manifest, intakeWork(manifest).humanDecisionTopics,
@@ -639,6 +642,8 @@ function answerInput(options) {
 
 // --file と一緒には書けない旗（答えの旗）。
 const ANSWER_FLAG_KEYS = ["item", "question", "answer", "quote", "key", "ask", "source", "via", "actor"];
+// 答えのファイルを書く前に読む所（intake create の出力）に出す、行の数の決まり。
+const BRIEF_ROWS_NOTE = `答えのファイルは 1 項目 1 行（${BRIEF_ITEMS.filter((item) => !item.multiple).map((item) => item.id).join("・")}。同じ項目を 2 行書くと断る）。範囲のやること・やらないことは同じ行に書く。人の言葉が別々の行に分かれている時は、片方を引用にし、もう片方は行を複数持てる項目（${BRIEF_ITEMS.filter((item) => item.multiple).map((item) => `${item.id} ${item.label}`).join("・")}。key で分ける）の行に引く。`;
 const BRIEF_FILE_FIELDS = ["item", "quote", "answer", "key", "ask", "via", "source", "actor"];
 const ANSWER_FILE_FIELDS = ["question", "answer", "quote", "via", "actor"];
 
@@ -698,7 +703,7 @@ async function answerIntakeFromFile(root, options) {
   const command = "intake answer";
   assertFileAlone(options, command);
   const { manifest } = await resolveIntake(root, options.id);
-  assertBriefExpanded(manifest, command);
+  await assertBriefExpanded(root, manifest, command);
   const { read, rows } = await readAnswerRows(root, manifest, options, { command, fields: ANSWER_FILE_FIELDS, required: ["question", "answer"],
     destination: (row) => cleanInline(row.question).toUpperCase() });
   const failures = [], entries = [];
@@ -707,7 +712,7 @@ async function answerIntakeFromFile(root, options) {
     try {
       const input = answerInput(rowAsOptions(row));
       const asked = (manifest.questions ?? []).find((item) => String(item.id).toUpperCase() === input.questionId);
-      if (!asked) throw new Error(`問いが台帳にありません: ${input.questionId}`);
+      if (!asked) throw new Error(`問いが台帳にありません: ${input.questionId}。台帳は変えていません。次の手: intake show --id ${manifest.id} で台帳の問いの ID を確かめて、指定し直してください。`);
       entries.push({ number, target, input, asked, verified: null });
     } catch (error) { failures.push({ number, target, reason: error.message }); }
   });
@@ -735,9 +740,9 @@ export async function answerIntake(root, options) {
   if (input.via === "chat") {
     // AI の案の行の照合に、問いの ID と問いの文を使う（lock の外で台帳を読む）。台帳に無い問いは照合の前に断る（lock の中でも確かめ直す）。
     const { manifest } = await resolveIntake(root, options.id);
-    assertBriefExpanded(manifest, "intake answer");
+    await assertBriefExpanded(root, manifest, "intake answer");
     const asked = (manifest.questions ?? []).find((item) => String(item.id).toUpperCase() === input.questionId);
-    if (!asked) throw new Error(`Question not found: ${input.questionId}`);
+    if (!asked) throw new Error(`問いが台帳にありません: ${input.questionId}。台帳は変えていません。次の手: intake show --id ${manifest.id} で台帳の問いの ID を確かめて、指定し直してください。`);
     verified = await verifyHumanQuote(root, {
       quote: input.quote, answer: input.answer, questionId: asked.id,
       questionText: typeof asked?.question === "string" ? asked.question : undefined, env: process.env,
@@ -750,10 +755,10 @@ export async function answerIntake(root, options) {
 // entries: [{ input, verified, number? }]（旗の形は 1 件、答えのファイルは行の数だけ）。全部の行を確かめてから、台帳を 1 回だけ書く。
 // file は答えのファイルの読み取りの結果（旗の形は null）。記録の後に道具が消す。
 async function answerIntakeLocked(root, entries, { path, manifest }, file = null) {
-  assertBriefExpanded(manifest, "intake answer");
+  await assertBriefExpanded(root, manifest, "intake answer");
   const found = entries.map(({ input }) => {
     const question = manifest.questions.find((item) => item.id.toUpperCase() === input.questionId);
-    if (!question) throw new Error(`Question not found: ${input.questionId}`);
+    if (!question) throw new Error(`問いが台帳にありません: ${input.questionId}。台帳は変えていません。次の手: intake show --id ${manifest.id} で台帳の問いの ID を確かめて、指定し直してください。`);
     return question;
   });
   // 審判（verdict-contract）が承認済みなら、回答の変更は審判が凍結した要件を変える。何も書かずに止める。
@@ -847,7 +852,7 @@ export async function addIntakeQuestion(root, options = {}) {
 }
 
 async function addIntakeQuestionLocked(root, input, { path, manifest }) {
-  assertBriefExpanded(manifest, "intake question add");
+  await assertBriefExpanded(root, manifest, "intake question add");
   if (await approvedVerdictContract(root, manifest.sessionId)) {
     throw new Error(`審判（verdict-contract）が承認済みのため、問いを足せません（問いを足すと審判が凍結した要件定義が変わります）。${verdictReviseHint(manifest)}`);
   }
@@ -979,6 +984,35 @@ function humanQuestionsError(questions) {
   ].join("\n"));
 }
 
+// 大事な問いが開いたままの承認の断り。どの問いが開いているか（ID と題。多ければ先頭の数件と残りの件数）と、問いの種類ごとの次の手を言う。
+// - 人の判断の問いで、形 3 の依頼の作成で道具が未決の行に結んだ物: 回答の画面で人が答え、requirements import で取り込む。
+// - ほかの人の判断の問い: 会話で人に聞いて、intake answer で記録する。
+// - AI が調べる問い: 資料を調べて、intake answer --via agent で記録する。
+const OPEN_QUESTION_SHOWN = 5;
+const OPEN_QUESTION_TITLE_LENGTH = 40;
+function openQuestionsError(manifest, open, rule) {
+  const title = (item) => {
+    const text = [...cleanInline(String(item.question ?? ""))];
+    return text.length ? `「${text.length > OPEN_QUESTION_TITLE_LENGTH ? `${text.slice(0, OPEN_QUESTION_TITLE_LENGTH).join("")}…` : text.join("")}」` : "";
+  };
+  const shown = open.slice(0, OPEN_QUESTION_SHOWN).map((item) => `${item.id}${title(item)}`).join("、");
+  const rest = open.length > OPEN_QUESTION_SHOWN ? ` ほか ${open.length - OPEN_QUESTION_SHOWN} 件` : "";
+  const form3 = manifest.tier === 2 || manifest.tier === 3;
+  const linked = (item) => form3 && Array.isArray(manifest.questionIssues?.[item.id]) && manifest.questionIssues[item.id].length > 0;
+  const ids = (list) => list.map((item) => item.id).join(", ");
+  const human = open.filter((item) => rule(item).humanDecision);
+  const onScreen = human.filter(linked), inChat = human.filter((item) => !linked(item)), agent = open.filter((item) => !rule(item).humanDecision);
+  const steps = [];
+  if (onScreen.length) steps.push(`次の手（回答の画面で人が答える問い: ${ids(onScreen)}）: 回答の画面で人に答えてもらう（まだ渡していなければ、要件の雛形の行を埋めた後に requirements views --tier ${manifest.tier} --write で作り、出力の tell の文を人に伝えて止まる。渡してあれば返事を待つ）。人が保存したファイルの場所を伝えたら requirements import --tier ${manifest.tier} --file <そのパス> で取り込む（intake answer は要らない）。`);
+  if (inChat.length) steps.push(`次の手（会話で人に聞く問い: ${ids(inChat)}）: 会話で人に聞いて止まり、人の言葉をもらってから、その原文を${answerFileNext(manifest.id, "記録する")}。`);
+  if (agent.length) steps.push(`次の手（AI が調べる問い: ${ids(agent)}）: 資料を調べ、intake answer --id ${manifest.id} --question <問い> --answer "調べた答え" --via agent で記録する。`);
+  return new Error([
+    `intake approve を記録できません: 大事な問いが ${open.length} 件、答えの無いまま開いています: ${shown}${rest}。承認は記録していません。`,
+    ...steps,
+    "開いた問いに答えを記録した後で、承認を取り直してください。人の判断の問いを、人に聞かずに AI が埋めないでください。",
+  ].join("\n"));
+}
+
 function reaskError(failures) {
   const ids = [...new Set(failures.map(({ question }) => question.id))].join(", ");
   const first = failures[0].result;
@@ -1019,15 +1053,25 @@ export async function approveIntake(root, options) {
 }
 
 // 要件の文書が形 3 のまとまりの文書か（docs/product/requirements/ の直下で、front matter が doc_format: 3 かつ part: まとまり）。
-// 読めない・案件の外のパスは形 3 でないと見る。
-const UNIT_REQUIREMENT_DIRECTORY = "docs/product/requirements/";
-async function isUnitRequirementFile(root, requirementPath) {
-  const path = String(requirementPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
-  if (!path.startsWith(UNIT_REQUIREMENT_DIRECTORY) || path.slice(UNIT_REQUIREMENT_DIRECTORY.length).includes("/") || !/\.md$/i.test(path)) return false;
+// 読めない・案件の外のパスは形 3 でないと見る。直下かどうかは、書き方でなく実際の場所で比べる（unitRequirementPath。.. を挟む・区切りを重ねる・
+// 大文字と小文字を変える書き方で外れない）。
+export async function isUnitRequirementFile(root, requirementPath) {
+  const path = unitRequirementPath(root, requirementPath);
+  if (!path) return false;
   try {
     const text = await readFile(pathInside(root, path), "utf8");
     return documentFormat(text) === 3 && frontMatterValue(text, "part") === "まとまり";
   } catch { return false; }
+}
+
+// まとまりの承認を止める物が残っている時の断りの文（requirementApprovalStatus の結果から作る）。依頼の承認（intake approve）と、
+// 依頼の記録の無い形 3 の組の承認（approval create --gate product-intent）が同じ文を使う。
+export function requirementBlockedMessage(status) {
+  return [
+    `要件のまとまり「${status.unit}」に、承認を止める物が残っています: ${status.reasons.join("。")}。`,
+    ...status.nextSteps.map((step) => `次の手: ${step}。`),
+    "承認の 1 枚（docs/product/requirements/表示/承認の1枚-*.md）に中身があります。",
+  ].join("\n");
 }
 
 // 段 2・3 の依頼（要件がまとまりの文書）の時だけ、要件の承認のモジュールを読んで返す（形 2 は null）。
@@ -1081,7 +1125,7 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   const screen = await (await import("./intake-issues.mjs")).screenAnsweredQuestions(root, manifest);
   const onScreen = (item) => rule(item).humanDecision && item.status !== "answered" && screen.has(item.id);
   const open = manifest.questions.filter((item) => rule(item).material && item.status !== "answered" && !onScreen(item));
-  if (open.length) throw new Error(`Cannot approve while material questions are open: ${open.map((item) => item.id).join(", ")}`);
+  if (open.length) throw openQuestionsError(manifest, open, rule);
   // 人の判断の問いは、人の経路（chat か画面の取り込みか、受領証と版で確かめた骨子の合意）の答えでなければ承認しない。
   // AI の案（agent）と経路の無い答え（0.19.0 まで）は人に聞く。
   const unrouted = manifest.questions.filter((item) => rule(item).material && rule(item).humanDecision && item.answeredVia !== "chat" && !onScreen(item) && !byBrief(item));
@@ -1091,13 +1135,7 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   const requirementsApproval = await formThreeApproval(root, manifest);
   if (requirementsApproval) {
     const status = await requirementsApproval.requirementApprovalStatus(root, manifest.artifacts.requirementPath);
-    if (!status.canApprove) {
-      throw new Error([
-        `要件のまとまり「${status.unit}」に、承認を止める物が残っています: ${status.reasons.join("。")}。`,
-        ...status.nextSteps.map((step) => `次の手: ${step}。`),
-        "承認の 1 枚（docs/product/requirements/表示/承認の1枚-*.md）に中身があります。",
-      ].join("\n"));
-    }
+    if (!status.canApprove) throw new Error(requirementBlockedMessage(status));
     // 人が見る承認の 1 枚が無いか、今の正本から作った物と違えば断る（人が古い 1 枚を見て承認しない。黙って作り直して通さない）。
     const freshness = await requirementsApproval.approvalSheetFreshness(root, manifest.artifacts.requirementPath, { tier: manifest.tier });
     if (freshness.state !== "same") {
@@ -1275,7 +1313,6 @@ export async function showIntake(root, options) {
 // ---- 骨子の段（要件定義は骨子を人と決めてから文書にする） ----
 // 台帳の定数・状態の判定は intake-brief.mjs。ここは台帳を書く CLI（intake brief set / remove / show）と、合意の後の展開（intake expand）。
 
-const PRODUCT_DOCUMENT_PATH = `${REQUIREMENTS_DIRECTORY}/00-製品.md`;
 const BRIEF_ITEM_LIST = BRIEF_ITEMS.map((item) => `${item.id} ${item.label}`).join("、");
 // 主の例は答えのファイルの形（人の答えの文をコマンドの行に載せない）。旗の形は「1 件だけの時」の控えとして 1 つだけ残す。
 const BRIEF_SET_USAGE = `使い方: 答えを docs/product/intake/<依頼>/answers.json に JSON（{ "rows": [ { "item": "B-04", "quote": "人の言葉そのまま" } ] }）で書き、intake brief set --id <依頼> --file <そのパス> で記録します（何件でも 1 回。行の欄は item・quote・answer・key・ask・via・source。quote のある行は人の言葉で、answer を省くと答えは引用の文。資料から読んだ行は "via": "agent" と answer と source、AI の補いの行は "via": "agent" と answer）。1 件だけの時は intake brief set --id <依頼> --item <項目> --via chat --quote "人の言葉そのまま" でも記録できます（--answer "…" を付けると、その文が人の発言の中にあるか、AI が見せた案への了承かを照合します。資料から読んだ時は --answer "…" --via agent --source <資料のパス>、AI の補いは --answer "…" --via agent）。台帳の行は根拠（人の言葉・資料）の記録で、AI が整理した文は intake brief outline で記録します。項目は ${BRIEF_ITEM_LIST}（ID か名前）。言葉の意味・仮定と未決は --key "<語・題>" で行を分けます。「分からない」は --answer 分からない [--ask "聞く相手"]。`;
@@ -1389,11 +1426,12 @@ export async function assertBriefRowsVerified(root, manifest) {
 }
 
 // 骨子の段を通る依頼で、展開の前には使えないコマンド（要件の文書がまだ無い）。骨子の台帳の無い前の依頼には当てない。
-function assertBriefExpanded(manifest, command) {
+async function assertBriefExpanded(root, manifest, command) {
   if (!hasBriefLedger(manifest) || briefExpanded(manifest)) return;
   throw new Error([
     `${command} は、骨子の合意と展開（intake expand）の後に使います（この依頼は骨子の段で、要件の文書がまだありません）。骨子の項目の答えは intake brief set で記録します。`,
-    `次の手: ${briefNextStep(manifest)}`,
+    // 合意の状態と、今の版の骨子の 1 枚が作ってあるかを渡す（合意の後は展開の手、頁を渡した後は返事を待つ手を先頭にする）。
+    `次の手: ${briefNextStep(manifest, briefStatus(manifest), await readBriefAgreement(root, manifest))}`,
   ].join("\n"));
 }
 
@@ -1497,12 +1535,13 @@ export async function setIntakeBrief(root, options) {
   }
   return withLockedIntake(root, options.id, async ({ path, manifest }) => {
     assertBriefLedger(manifest, "intake brief set");
-    const [row] = writeBriefRows(manifest, [{ input, verified, sourceRecord }]);
+    const dropped = [];
+    const [row] = writeBriefRows(manifest, [{ input, verified, sourceRecord }], dropped);
     await writeJson(path, manifest);
     const agreement = await readBriefAgreement(root, manifest);
     console.log(JSON.stringify({ id: manifest.id, item: input.item.id, label: input.item.label, ...(input.key ? { key: input.key } : {}), via: input.via,
       provenance: rowProvenance(row), unknown: input.unknown, ...(row.quoteKind ? { quoteKind: row.quoteKind } : {}), ...briefNotQuoted(manifest, messages, [row]),
-      ...briefSummary(manifest, agreement) }, null, 2));
+      ...await briefRecordedNote(root, manifest, messages, [row]), ...await briefLostWords(root, manifest, dropped), ...briefSummary(manifest, agreement) }, null, 2));
     return manifest;
   });
 }
@@ -1519,7 +1558,8 @@ const briefQuoteItem = (input) => ({ quote: input.quote, answer: input.answer, q
 const briefRowName = (itemId, key) => `${itemId}${key ? `「${cleanInline(key)}」` : ""}`;
 
 // 骨子の台帳に行を書く（lock の中で読み直した台帳に、確かめの済んだ行を順に入れる。ファイルへは呼ぶ側が 1 回だけ書く）。書いた行を返す。
-function writeBriefRows(manifest, entries) {
+// dropped を渡すと、置き換えで台帳から消えた行を { item, row, by（置き換えた行） } で足す。
+function writeBriefRows(manifest, entries, dropped = []) {
   const now = timestamp();
   const brief = manifest.brief && typeof manifest.brief === "object" && !Array.isArray(manifest.brief) ? manifest.brief : emptyBrief(now);
   if (!brief.items || typeof brief.items !== "object" || Array.isArray(brief.items)) brief.items = {};
@@ -1531,7 +1571,9 @@ function writeBriefRows(manifest, entries) {
         transcriptSha256: verified.transcriptSha256, answerSource: verified.answerSource, quoteKind: verified.quoteKind, verifiedAt: now } : {}),
     };
     const rows = Array.isArray(brief.items[input.item.id]) ? brief.items[input.item.id] : [];
-    brief.items[input.item.id] = input.item.multiple ? [...rows.filter((entry) => !sameKey(entry?.key, input.key)), row] : [row];
+    const stay = input.item.multiple ? rows.filter((entry) => !sameKey(entry?.key, input.key)) : [];
+    for (const old of rows) if (!stay.includes(old)) dropped.push({ item: input.item, row: old, by: row });
+    brief.items[input.item.id] = [...stay, row];
     return row;
   });
   brief.updatedAt = now;
@@ -1561,6 +1603,61 @@ function briefNotQuoted(manifest, messages, written) {
   }
   const total = notQuoted.reduce((sum, entry) => sum + entry.count, 0);
   return { notQuoted, ...(total ? { notQuotedNote: `人の発言のうち、どの行にも引いていない文が ${total} 個あります。落とした答えが無いか確かめ、あれば記録し直してください（あいさつや頼みの文なら、そのままでよい）。` } : {}) };
+}
+
+// 人の発言が骨子の台帳に丸ごと入った時の印を付け、出力に足す欄を返す（会話の終わりの点検が、同じ答えを判断の台帳へもう一度求めないため）。
+// 見るのは、今回の行が指した人の発言ごとに、その発言を指す台帳の人の言葉の行の引用（照合の通った物）だけ。引用に入らなかった文が
+// 1 つでもある発言には印を付けない（今までどおり、会話の終わりの点検の候補になる）。台帳を書いた後に呼ぶ。
+async function briefRecordedNote(root, manifest, messages, written) {
+  const ledger = BRIEF_ITEMS.flatMap((item) => briefRows(manifest, item.id)).filter((row) => rowProvenance(row) === "human");
+  const answers = [], seen = new Set();
+  for (const row of written) {
+    if (rowProvenance(row) !== "human" || seen.has(row.humanEntryId) || !messages.has(row.humanEntryId)) continue;
+    seen.add(row.humanEntryId);
+    const text = messages.get(row.humanEntryId);
+    const quotes = ledger.filter((entry) => entry.humanEntryId === row.humanEntryId && entry.transcriptSha256 === row.transcriptSha256).map((entry) => entry.quote);
+    answers.push({ transcriptSha256: row.transcriptSha256, entryId: row.humanEntryId, entryAt: row.humanEntryAt, text,
+      leftover: unquotedSentences(text, quotes).uncovered, by: "brief" });
+  }
+  if (!answers.length) return {};
+  const note = await markRecordedAnswers(root, answers);
+  return note ? { decisionNote: note } : {};
+}
+
+// 台帳から消えた行（remove・置き換え）の人の言葉の扱い。出力に足す欄を返す。台帳を書いた後に呼ぶ。
+// remove と置き換え（AI の補い・資料・同じ発言の別の文・人の別の発言のどれで置き換えても同じ）で、消えた引用の文が、残った行の引用でもう
+// 覆われていなければ、記録済みの印を外して、その発言を未整理の候補に戻し、消えた言葉と候補の番号を出す。
+// 人の別の発言での置き換えが、言い直しか別の決定かを道具は見分けない（落とさない側に倒し、言い直しなら skip の 1 回で片付けられるようにする）。
+// 候補に戻せなかった時は、台帳は書いた後なので、消えた言葉を出力に出して終了コードを 1 にする。
+const LOST_WORDS_NOTE = "人の言葉が台帳から消えた。判断の台帳に残す（別の決定なら decision add --kind <種類> --summary \"…\" --quote \"人の言葉\" --candidate <番号>）か、残さない理由を書く（言い直しなら decision skip --candidate <番号> --reason \"言い直し\"）。";
+const lostWordsFailedNote = (words) => `人の言葉が台帳から消えたが、候補に戻せなかった。言葉は ${words.map((word) => `「${word}」`).join("、")}。decision add --kind <種類> --summary "…" --quote "人の言葉" で残す（言い直しで要らない時は decision skip --reason "言い直し"）。`;
+async function briefLostWords(root, manifest, dropped) {
+  const human = dropped.filter(({ row }) => rowProvenance(row) === "human" && typeof row.transcriptSha256 === "string");
+  if (!human.length) return {};
+  const sameEntry = (a, b) => a.humanEntryId === b.humanEntryId && a.transcriptSha256 === b.transcriptSha256;
+  const groups = [];
+  for (const { item, row } of human) {
+    const group = groups.find((entry) => sameEntry(entry.row, row)) ?? groups[groups.push({ row, rows: [], quotes: [] }) - 1];
+    group.rows.push(briefRowName(item.id, row.key));
+    group.quotes.push(row.quote);
+  }
+  const ledger = BRIEF_ITEMS.flatMap((item) => briefRows(manifest, item.id)).filter((row) => rowProvenance(row) === "human");
+  let reopened;
+  try {
+    reopened = await reopenRecordedAnswers(root, groups.map(({ row, quotes }) => ({ transcriptSha256: row.transcriptSha256, entryId: row.humanEntryId, entryAt: row.humanEntryAt,
+      kept: ledger.filter((entry) => sameEntry(entry, row)).map((entry) => entry.quote), dropped: quotes })));
+  } catch {
+    // 覆いも確かめられなかった時は、消えた行の全部を「戻せなかった」として出す（落とさない側）。
+    reopened = groups.map(() => ({ lost: true, candidate: null, decision: null, failed: true }));
+  }
+  const lost = groups.flatMap((group, at) => (reopened[at]?.lost ? [{ rows: group.rows, words: group.quotes, candidate: reopened[at].candidate,
+    ...(reopened[at].decision ? { decision: reopened[at].decision } : {}) }] : []));
+  const open = lost.filter((entry) => entry.candidate);
+  const failed = groups.flatMap((group, at) => (reopened[at]?.failed ? group.quotes : []));
+  if (failed.length) process.exitCode = 1;
+  return { ...(lost.length ? { lostHumanWords: lost } : {}),
+    ...(open.length ? { lostHumanWordsNote: `${LOST_WORDS_NOTE}候補: ${open.map((entry) => entry.candidate).join(", ")}` } : {}),
+    ...(failed.length ? { lostHumanWordsFailed: lostWordsFailedNote(failed) } : {}) };
 }
 
 // 答えのファイルで、骨子の台帳に何件でも 1 回で記録する（intake brief set --id <依頼> --file <JSON のパス>）。
@@ -1595,14 +1692,15 @@ async function setIntakeBriefFromFile(root, options) {
   if (failures.length) throw rowsRefused(command, read, failures, BRIEF_SET_USAGE);
   return withLockedIntake(root, options.id, async ({ path, manifest }) => {
     assertBriefLedger(manifest, command);
-    const written = writeBriefRows(manifest, entries);
+    const dropped = [];
+    const written = writeBriefRows(manifest, entries, dropped);
     await writeJson(path, manifest);
     const agreement = await readBriefAgreement(root, manifest);
     // 出力は短い 1 つの JSON（行の本文を繰り返さない）。記録できたので、道具が答えのファイルを消す。
     console.log(JSON.stringify({ id: manifest.id,
       recorded: entries.map(({ number, input }, at) => ({ row: number, item: input.item.id, label: input.item.label, ...(input.key ? { key: input.key } : {}), via: input.via,
         provenance: rowProvenance(written[at]), ...(written[at].quoteKind ? { quoteKind: written[at].quoteKind } : {}) })),
-      ...briefNotQuoted(manifest, messages, written), file: await removeAnswerFile(read), ...briefSummary(manifest, agreement) }, null, 2));
+      ...briefNotQuoted(manifest, messages, written), ...await briefRecordedNote(root, manifest, messages, written), ...await briefLostWords(root, manifest, dropped), file: await removeAnswerFile(read), ...briefSummary(manifest, agreement) }, null, 2));
     return manifest;
   });
 }
@@ -1625,7 +1723,8 @@ export async function removeIntakeBrief(root, options) {
     manifest.updatedAt = now;
     await writeJson(path, manifest);
     const agreement = await readBriefAgreement(root, manifest);
-    console.log(JSON.stringify({ id: manifest.id, removed: item.id, ...(key ? { key } : {}), ...briefSummary(manifest, agreement) }, null, 2));
+    const lost = await briefLostWords(root, manifest, rows.filter((entry) => !kept.includes(entry)).map((row) => ({ item, row, by: null })));
+    console.log(JSON.stringify({ id: manifest.id, removed: item.id, ...(key ? { key } : {}), ...lost, ...briefSummary(manifest, agreement) }, null, 2));
     return manifest;
   });
 }
@@ -1770,13 +1869,13 @@ function briefEvidenceNote(rows) {
 const briefSheetSource = (brief, rows) => `骨子の合意 ${brief.agreedDate} で確かめた文（根拠: ${briefEvidenceNote(rows)}）`;
 const flowText = (flow) => OUTLINE_FLOW_KEYS.map((key) => `${OUTLINE_FLOW_LABELS[key]} ${String(flow[key]).replaceAll("\n", "・")}`).join("／");
 
-// 00-製品 の「背景と目的」「範囲」「利用者と関係者」に、合意した骨子の文を入れる（雛形の「未確定」を置き換える）。
+// 目的と範囲の文書の「背景と目的」「範囲」「利用者と関係者」に、合意した骨子の文を入れる（雛形の「未確定」を置き換える）。
 // 整理した骨子（outline）のある合意では、人が骨子の 1 枚で確かめた整理の文（ひとこと・目的・使われ方・やること・やらないこと）を入れ、根拠の人の言葉を添える。
 // 整理した骨子の無い合意（この形の前の版で記録した合意）では、台帳の行の文を入れる。
 function withBriefProduct(content, brief) {
   let text = String(content).replace(/\r\n/g, "\n");
   const replace = (from, to, what) => {
-    if (!text.includes(from)) throw new Error(`00-製品 の雛形の「${what}」の節の形が変わっていて、骨子の文を入れられません。雛形（harness/templates/requirements-v3/product.md）を確かめてください。`);
+    if (!text.includes(from)) throw new Error(`目的と範囲の文書の雛形の「${what}」の節の形が変わっていて、骨子の文を入れられません。雛形（harness/templates/requirements-v3/product.md）を確かめてください。`);
     text = text.replace(from, () => to);
   };
   const sheet = brief.sheet;
@@ -1860,7 +1959,7 @@ function agreedBriefSheet(manifest, status, agreement) {
 /**
  * 骨子の合意の後に、要件の正本の組（と実行計画）を作る（intake expand）。今の台帳への有効な骨子の合意が無い・古い時は、何も作らずに断る。
  * - 作る物は、内部の createIntake（段 2・3）が作る物と同じ（2 件目からの依頼は新しいまとまりの文書を足す）。
- * - 00-製品 の「背景と目的」「範囲」「利用者と関係者」と最初の要求の文書の説明に、合意した骨子の文を入れる（00-製品 を新しく作る時だけ。既にある正本は上書きしない）。
+ * - 目的と範囲の文書の「背景と目的」「範囲」「利用者と関係者」と最初の要求の文書の説明に、合意した骨子の文を入れる（目的と範囲の文書を新しく作る時だけ。既にある正本は上書きしない）。
  * - 依頼の台帳の目的と範囲の問い（Q-01・Q-02）は、骨子の合意で閉じ、未決の行を立てない。骨子の項目が人の言葉（chat の照合済みで、答えが人の発言の
  *   字面にある）の時は、その照合の記録（経路 chat）で閉じる。そうでない時（資料の出どころ・AI が見せた案への了承）は、人が骨子の 1 枚でその項目に
  *   ○ を付けた合意の受領証を経路（brief）にして閉じ、受領証の場所と固定した版を残す。承認（intake approve）の時に、受領証と版を照らす。
@@ -1941,13 +2040,17 @@ async function expandIntakeLocked(root, { path, manifest }) {
   await updateArtifacts(root, manifest, false);
   await writeJson(path, manifest);
   const notes = layoutNotes(layout);
-  // 出どころの分からない組の印がある依頼で、前からある 00-製品 を上書きしなかった時: 3 節は骨子の文になっていないので、次の手の先頭に出す（自動では書き換えない）。
-  const productKept = manifest.briefStage?.existing?.unowned === true && !manifest.createdDocuments.includes(PRODUCT_DOCUMENT_PATH) && await existsIgnoringCase(root, PRODUCT_DOCUMENT_PATH);
-  console.log(JSON.stringify({ id: manifest.id, stage: "expanded", intake: `docs/product/intake/${manifest.id}/intake.json`, session: sessionPath, ...manifest.artifacts,
+  // 出どころの分からない組の印がある依頼で、前からある 目的と範囲の文書を上書きしなかった時: 3 節は骨子の文になっていないので、次の手の先頭に出す（自動では書き換えない）。
+  const productPath = await productDocumentPath(root);
+  const productKept = manifest.briefStage?.existing?.unowned === true && !manifest.createdDocuments.includes(productPath) && await existsIgnoringCase(root, productPath);
+  console.log(expandOutputText({ id: manifest.id, stage: "expanded", intake: `docs/product/intake/${manifest.id}/intake.json`, session: sessionPath, ...manifest.artifacts,
     created: manifest.createdDocuments, closedQuestions, closedVia, briefIssues: manifest.briefIssues ?? [],
-    ...(sheet ? { fromBrief: { text: "合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を 00-製品 と最初の要求の文書の説明に入れた", confirmedAssumptions: sheet.assumptions.length, chosen: sheet.chosen.length, unknowns: sheet.unknowns.length } } : {}),
-    ...(notes.length ? { notes } : {}), next: productKept ? `${PRODUCT_KEPT_STEP} → ${intakeNextStep(manifest.tier)}` : intakeNextStep(manifest.tier),
+    ...(sheet ? { fromBrief: { text: `合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を ${productPath} と最初の要求の文書の説明に入れた`, confirmedAssumptions: sheet.assumptions.length, chosen: sheet.chosen.length, unknowns: sheet.unknowns.length } } : {}),
+    ...(notes.length ? { notes } : {}),
+    // 埋め方（行は 1 つのファイルで requirements fill に渡す）と、そのまま使える入力の見本（この案件の文書の名前つき）。
+    fillWith: INTAKE_FILL_WITH, fillExample: intakeFillExample({ intakeId: manifest.id, documents: [productPath, manifest.artifacts?.requirementPath ?? ""], unitTitle: manifest.title, shared: manifest.createdDocuments.includes(productPath) ? "new" : "existing" }),
+    next: productKept ? `${PRODUCT_KEPT_STEP} → ${intakeNextStep(manifest.tier)}` : intakeNextStep(manifest.tier),
     // 埋める所・この段で読まない物・番号の採り方（出力の最後。next の近く）。
-    ...intakeFillGuide() }, null, 2));
+    ...intakeFillGuide(productPath) }));
   return manifest;
 }

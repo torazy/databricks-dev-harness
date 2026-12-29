@@ -18,7 +18,7 @@ export { isOpenIssue };
  * @property {string} name  表示の `図/` の下に置くファイル名（.svg）。正本の ID とまとまりの名前から決まる。
  * @property {FigureKind} kind
  * @property {string} title  絵の題（画面の見出しなどに使う）。
- * @property {string[]} units  この絵が関わるまとまり（00-製品 の「まとまりと順番」の順）。
+ * @property {string[]} units  この絵が関わるまとまり（目的と範囲の文書の「まとまりと順番」の順）。
  * @property {string[]} screens  この絵が関わる画面の ID（ID の順）。
  * @property {string[]} issues  絵の中の「？n」が指す答えの無い未決の ID。n 番目（1 から）が issues[n-1]。
  * @property {string} svg
@@ -314,6 +314,7 @@ function drawBusinessFlow(context) {
 // ---- 状態・画面の移り変わり ----
 // 普通の遷移図にする: 箱は画面（状態）ごとに 1 つ、操作（出来事）は番号つきの矢印、番号の中身は図の下の一覧。
 // 箱は（はじめ）からの近さで上から下へ段に並べ、1 段に GRAPH_PER_ROW 個を超える分は次の行へ送る。
+// 画面の移り変わりの図では、同じ 2 画面の間の行きと戻りを、両端に矢じりのある 1 本にまとめる（番号の前に、移る向きを付ける）。
 // 線は縦と横だけ。行の間の通り道と、左右の外側だけを通る（箱の上を通らない）。同じ所を 2 本の線が重なって走らない:
 //   箱の下の縁の口は 16 の倍数、上の縁の口は 16 の倍数 + 8 に置き（通り道の中の縦の線が重ならない）、
 //   通り道の中の横の線と外側の縦の線は、重なる物どうしを別の筋に分ける。
@@ -347,8 +348,9 @@ function outward(middle, lo, hi, step) {
  * 図の配置を決める（座標は左上を 0,0 とした整数）。
  * @param {{ from: string, to: string }[]} edges  表の順。n 番目（1 から）が番号 n。
  * @param {(node: string) => string} labelOf  箱に書く文字。
+ * @param {{ mergeReturns?: boolean }} [options]  mergeReturns: 同じ 2 つの箱の間の行きと戻りを、両端に矢じりのある 1 本にまとめる（既定はまとめない）。
  */
-function planGraph(edges, labelOf) {
+function planGraph(edges, labelOf, { mergeReturns = false } = {}) {
   const names = [];
   for (const edge of edges) for (const node of [edge.from, edge.to]) if (!names.includes(node)) names.push(node);
   // 段: はじめ（無ければ表の最初の行の元）からの近さ。そこからたどれない物は、その下にまとめる。
@@ -383,6 +385,11 @@ function planGraph(edges, labelOf) {
     if (!byPair.has(key)) { byPair.set(key, { from: edge.from, to: edge.to, numbers: [], self: edge.from === edge.to, order: groups.length }); groups.push(byPair.get(key)); }
     byPair.get(key).numbers.push(index + 1);
   });
+  // 行きと戻りをまとめる時: 表で先に出た向きの矢印に、逆の向きの番号（back）を持たせ、逆の向きの矢印は描かない。
+  if (mergeReturns) for (const group of groups.slice()) {
+    const back = group.self || !groups.includes(group) ? null : byPair.get(JSON.stringify([group.to, group.from]));
+    if (back) { group.back = back.numbers; groups.splice(groups.indexOf(back), 1); }
+  }
   for (const group of groups) { group.label = group.numbers.join('・'); group.badgeWidth = Math.round(12 + textUnits(group.label) * 12); }
   const links = groups.filter(group => !group.self), loops = new Map(groups.filter(group => group.self).map(group => [group.from, group]));
 
@@ -415,6 +422,13 @@ function planGraph(edges, labelOf) {
     rowHeight.push(Math.max(row.some(node => loops.has(node)) ? 44 : 32, ...row.map(node => boxes.get(node).lines.length * lineHeight(13) + 14)));
   });
   const center = node => boxes.get(node).x + boxes.get(node).width / 2;
+  // 行きと戻りをまとめた矢印の番号には、その番号で移る向き（箱の並びで見た上下か左右）を前に付ける。
+  for (const link of links) if (link.back) {
+    const a = rowOf.get(link.from), b = rowOf.get(link.to);
+    const [go, come] = a < b ? ['↓', '↑'] : a > b ? ['↑', '↓'] : center(link.from) < center(link.to) ? ['→', '←'] : ['←', '→'];
+    link.label = `${go}${link.numbers.join('・')} ${come}${link.back.join('・')}`;
+    link.badgeWidth = Math.round(12 + textUnits(link.label) * 12);
+  }
 
   // 同じ画面の中の操作の輪と番号は、箱の右の脇に置く。
   const loopReach = node => (loops.has(node) ? 8 + loops.get(node).badgeWidth + 6 : 0);
@@ -527,7 +541,7 @@ function planGraph(edges, labelOf) {
   }
   const segmentsOf = group => group.points.slice(1).map((point, index) => {
     const [x1, y1] = group.points[index], [x2, y2] = point;
-    return { x: Math.min(x1, x2), y: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1), flat: y1 === y2, tip: index === group.points.length - 2 ? (y2 > y1 ? 'bottom' : 'top') : null };
+    return { x: Math.min(x1, x2), y: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1), flat: y1 === y2, tip: index === group.points.length - 2 ? (y2 > y1 ? 'bottom' : 'top') : null, start: index === 0 && group.back ? (y2 > y1 ? 'top' : 'bottom') : null };
   });
   for (const group of groups) group.segments = segmentsOf(group);
 
@@ -542,7 +556,7 @@ function planGraph(edges, labelOf) {
     search: for (const segment of ordered) {
       const spots = segment.flat
         ? outward(Math.round(segment.x + segment.width / 2), Math.ceil(segment.x + width / 2 + 4), Math.floor(segment.x + segment.width - width / 2 - 4), 8).map(x => ({ x: Math.round(x - width / 2), y: segment.y - GRAPH_BADGE / 2 }))
-        : outward(Math.round(segment.y + segment.height / 2), segment.y + 12 + (segment.tip === 'top' ? 10 : 0), segment.y + segment.height - 12 - (segment.tip === 'bottom' ? 10 : 0), 6).flatMap(at => [Math.round(segment.x - width / 2), segment.x + 6 - width, segment.x - 6].map(x => ({ x, y: at - GRAPH_BADGE / 2 })));
+        : outward(Math.round(segment.y + segment.height / 2), segment.y + 12 + (segment.tip === 'top' || segment.start === 'top' ? 10 : 0), segment.y + segment.height - 12 - (segment.tip === 'bottom' || segment.start === 'bottom' ? 10 : 0), 6).flatMap(at => [Math.round(segment.x - width / 2), segment.x + 6 - width, segment.x - 6].map(x => ({ x, y: at - GRAPH_BADGE / 2 })));
       for (const spot of spots.slice(0, 240)) {
         const badge = { ...spot, width, height: GRAPH_BADGE };
         if (badge.x < left + 2 || badge.x + width > right - 2 || boxList.some(box => hitsRect(badge, box, 4)) || placed.some(other => hitsRect(badge, other, 4))) continue;
@@ -560,16 +574,18 @@ function planGraph(edges, labelOf) {
   return {
     width: right - left, height, start, reached,
     boxes: boxList.map(box => ({ ...box, x: box.x - left })),
-    arrows: groups.map(group => ({ label: group.label, points: group.points.map(shift), badge: { ...group.badge, x: group.badge.x - left } })),
+    arrows: groups.map(group => ({ label: group.label, both: Boolean(group.back), points: group.points.map(shift), badge: { ...group.badge, x: group.badge.x - left } })),
   };
 }
 
 // openEdges は、元か先の片方がまだ決まっていない行（{ label, note, issues, fromLabel, toLabel }）。箱と矢印にはせず、図の下の一覧の終わりに出す。
 // markEdges は、？n の番号を振る順を決める行（{ from, to, issues }。openEdges の行を表の順で混ぜた物。渡さなければ edges）。
-function drawGraph(context, { title, kindName, eventName, noteName, edges, nodeLabel, openEdges = [], markEdges = edges, openTitle = '' }) {
+// mergeReturns は、同じ 2 つの箱の間の行きと戻りを、両端に矢じりのある 1 本にまとめるか（既定はまとめない。向きが意味を持つ図では渡さない）。
+// まとめるのは線だけで、図の下の一覧と ？n の番号は変わらない。
+function drawGraph(context, { title, kindName, eventName, noteName, edges, nodeLabel, openEdges = [], markEdges = edges, openTitle = '', mergeReturns = false }) {
   const { recorder, issueById } = context;
   const sheet = createSheet(context.marker);
-  const plan = edges.length ? planGraph(edges, nodeLabel) : { boxes: [], arrows: [], width: 0, height: 0, start: INITIAL, reached: new Set() };
+  const plan = edges.length ? planGraph(edges, nodeLabel, { mergeReturns }) : { boxes: [], arrows: [], width: 0, height: 0, start: INITIAL, reached: new Set() };
   const real = plan.boxes.filter(box => box.node !== INITIAL).map(box => box.node);
   const names = list => list.map(node => nodeLabel(node)).join('・');
   // ？n の番号は、前の描き方と同じ順で振る（元ごとにまとめる。（はじめ）→ そこから表の順にたどった順 → 残りは表に出た順）。
@@ -588,6 +604,11 @@ function drawGraph(context, { title, kindName, eventName, noteName, edges, nodeL
   const ox = 16 + Math.max(0, Math.floor((GRAPH_PAGE - plan.width) / 2)), oy = y;
   for (const arrow of plan.arrows) {
     sheet.items.push(`<path${attributes({ d: arrow.points.map((point, index) => `${index ? 'L' : 'M'}${ox + point[0]},${oy + point[1]}`).join(''), fill: 'none', stroke: '#4a5568', 'stroke-width': 1.4, 'marker-end': sheet.arrow })}/>`);
+    // 戻りの矢じり（線の始まりの側。始まりの線は箱の上か下の縁から縦に出る）。終わりの矢じりの印と同じ大きさの三角を描く。
+    if (arrow.both) {
+      const x = ox + arrow.points[0][0], edge = oy + arrow.points[0][1], away = Math.sign(arrow.points[1][1] - arrow.points[0][1]);
+      sheet.items.push(`<path${attributes({ d: `M${x},${edge - away}L${x - 5},${edge + away * 9}L${x + 5},${edge + away * 9}z`, fill: '#4a5568' })}/>`);
+    }
   }
   for (const box of plan.boxes) {
     sheet.rect(ox + box.x, oy + box.y, box.width, box.height, { rx: box.initial ? 16 : 6, fill: box.initial ? '#f1f3f6' : '#e8f0fc', stroke: box.initial ? '#b8c0cc' : '#7aa2e3', 'stroke-dasharray': box.detached ? '4 3' : undefined });
@@ -652,6 +673,7 @@ function drawGraph(context, { title, kindName, eventName, noteName, edges, nodeL
   if (detached.length) says(`${names(detached)}は、${nodeLabel(plan.start)}からたどっても行けません（点線の箱）。`);
   if (edges.some(edge => edge.from === edge.to)) says(`箱の脇の輪の矢印: 移った後も同じ${kindName}のまま（${kindName}は変わりません）。`);
   if (plan.arrows.some(arrow => arrow.label.includes('・'))) says(`番号が 2 つ以上の矢印: 同じ${kindName}から同じ${kindName}へ移る${eventName}を、1 本にまとめています。`);
+  if (plan.arrows.some(arrow => arrow.both)) says(`両端に矢じりのある矢印: 2 つの${kindName}の間の行きと戻りの${eventName}を、1 本にまとめています。番号の前の矢印（↓ ↑ → ←）が、その番号の${eventName}で移る向きです。`);
   y += sheet.lines(16, y + 4, ['この絵に無い移り変わりは、正本の表に書かれていない物です（無いと決めたのではありません）。'], { size: 12, fill: '#718096' }) + 4;
   drawLegend(sheet, recorder, issueById, 16, y, 66);
   return sheet;
@@ -900,7 +922,9 @@ export function assertSafeFigures(figures) {
 /**
  * 正本のモデルから絵を作る（純粋な関数）。並びは 今とこれから → 状態（まとまりの順）→ 画面の移り変わり → 画面（ID の順）。
  * @param {import('./requirements-model.mjs').RequirementModel} model
- * @param {{ transform?: (svg: string, figure: Omit<RequirementFigure, 'svg'>) => string, redact?: (text: string) => string, redactWhole?: (text: string) => string }} [options]
+ * @param {{ transform?: (svg: string, figure: Omit<RequirementFigure, 'svg'>) => string, redact?: (text: string) => string, redactWhole?: (text: string) => string, mergeReturns?: boolean }} [options]
+ *   mergeReturns: false を渡すと、画面の移り変わりの図で行きと戻りを 1 本にまとめない（まとめる前の描き方と見比べる時の口。
+ *   渡さなければまとめる。状態の移り変わりの図は、向きが意味を持つので、どちらでもまとめない）。
  *   transform: 描いた SVG に表示の側で手を加える時の関数（安全の検査はその後に当てる）。
  *   redact: 図に写す文（正本のセルの文字）を受け取って、図に書く文を返す関数。凡例の未決の題には当てない。渡した時だけ、絵に
  *   redactedTexts（替えた元の文）が付く。渡さない時の絵は、この口が無い時と同じ（docs/product の下に書く図のファイルは渡さない側）。
@@ -990,6 +1014,7 @@ export function renderRequirementFigures(model, options = {}) {
         note: row.condition === null ? null : context.recorder.copy(row.condition),
       })),
       nodeLabel: node => screenLabel(context, node),
+      mergeReturns: options.mergeReturns !== false,
       markEdges: allRows.map(row => ({ ...nodesOf(row), issues: row.issues })),
       openTitle: '行き先（または元の画面）がまだ決まっていない操作',
       openEdges: openRows.map(row => {

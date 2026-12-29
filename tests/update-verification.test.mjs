@@ -13,7 +13,7 @@ import { freshTemplateFixture } from "./helpers/initialization.mjs";
 import { createRelease } from "../tools/lib/distribution.mjs";
 import { createProject } from "../tools/lib/project-creation.mjs";
 import { exists, readJson, sha256, writeJson } from "../tools/lib/shared.mjs";
-import { verifyUpdate, writeUpdateReport, renderUpdateReport, failedVerification, REPORT_DIRECTORY } from "../tools/lib/update-verification.mjs";
+import { verifyUpdate, writeUpdateReport, renderUpdateReport, failedVerification, FORMAT3_VIEWS_STEP, REPORT_DIRECTORY } from "../tools/lib/update-verification.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const cli = join(repo, "tools/update-harness.mjs");
@@ -313,6 +313,29 @@ test("(c) 設計書の形: 旧形式の要件定義には形 3 へ移す道も�
   assert.ok((await readFile(join(current, paths.reportPath), "utf8")).includes("知らせ: 形 2 の要件定義が 1 件ある"));
   // 検査は要件定義を変えない。
   assert.equal(await readFile(join(current, "docs/product/requirements/受注-要件定義.md"), "utf8"), currentDocument("REQ-01"));
+});
+
+test("(c) 設計書の形: 形 3 の要件の正本の組がある案件にだけ、表示を作り直す手を「開発者がすべきこと」に 1 行出す（検査の状態は変えない）", async (t) => {
+  const format3 = "---\ndoc_format: 3\npart: 製品\nupdated: 2026-10-22\n---\n\n# 目的と範囲\n";
+  // 組がある: 1 行だけ出す。表示のフォルダーの下は数えない。更新の後にも出る事と、承認が変わらない事を言う。
+  const withSet = await root(t);
+  await put(withSet, "docs/product/requirements/00-目的と範囲.md", format3);
+  await put(withSet, "docs/product/requirements/表示/要求一覧.md", "# 要求一覧\n");
+  let v = await verifyUpdate(withSet, { plan: plan(), result: applied });
+  const item = check(v, "product-documents");
+  assert.equal(item.status, "pass", JSON.stringify(item));
+  assert.deepEqual(item.details.format3Requirements, ["docs/product/requirements/00-目的と範囲.md"]);
+  assert.equal(v.nextSteps.filter((text) => text === FORMAT3_VIEWS_STEP).length, 1, v.nextSteps.join("\n"));
+  assert.match(FORMAT3_VIEWS_STEP, /node tools\/harness\.mjs requirements views --tier 2\|3 --write で表示を作り直す[^\n]*views-differ[^\n]*承認はそのまま/);
+  assert.ok((await readFile(join(withSet, (await writeUpdateReport(withSet, v)).reportPath), "utf8")).includes(FORMAT3_VIEWS_STEP));
+  // 組が無い（形 2 の要件定義だけ・設計書だけ・何も無い）: 出さない。
+  for (const [path, text] of [["docs/product/requirements/受注-要件定義.md", currentDocument("REQ-01")], ["docs/product/functions/受注-機能設計.md", currentDocument("FN-01")], [null, null]]) {
+    const without = await root(t);
+    if (path) await put(without, path, text);
+    v = await verifyUpdate(without, { plan: plan(), result: applied });
+    assert.deepEqual(check(v, "product-documents").details.format3Requirements, [], String(path));
+    assert.ok(!v.nextSteps.some((step) => step.includes("requirements views")), `${path}: ${v.nextSteps.join("\n")}`);
+  }
 });
 
 test("(b) 設計書の形: 形 2 の端の形（引用符の食い違い・次の行の値）は今までどおり新しい形に数え、同じ形の 3 は旧形式に数える", async (t) => {

@@ -66,7 +66,7 @@ function cleanEnv(extra = {}) {
   return { ...env, ...extra };
 }
 function git(cwd, args, date) {
-  const result = spawnSync("git", args, { cwd, shell: false, encoding: "utf8", timeout: 15000,
+  const result = spawnSync("git", args, { cwd, shell: false, encoding: "utf8", timeout: 60000,
     env: cleanEnv(date ? { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : {}) });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
