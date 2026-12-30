@@ -11,7 +11,7 @@ import { atomicWrite, exists, pathInside, redact } from './shared.mjs';
 import { FORMAT3_DIRECTORY } from './document-shape.mjs';
 import { isFormat3Document } from './document-format.mjs';
 import { readRequirementSources } from './requirements-model.mjs';
-import { listAnswerPages, listApprovalSheets, readAnswerImportRecordText, renderAnswerPageData } from './requirements-views.mjs';
+import { listAnswerPages, listApprovalSheets, readAnswerImportRecordText, readBriefAmendStops, renderAnswerPageData } from './requirements-views.mjs';
 import { runCli } from './project-board-gates.mjs';
 import { latestRequirementTier } from './requirements-stop.mjs';
 import { prototypeScreens, readPrototypeLinks } from './requirements-prototype.mjs';
@@ -103,8 +103,10 @@ export function createRequirementAnswers(root) {
     if (!files.some(file => isFormat3Document(file.text))) return null;
     const tier = await requirementTier(root);
     const answerImportRecord = await readAnswerImportRecordText(dir);
-    const key = sha256(JSON.stringify([tier, answerImportRecord, files.map(file => [file.path, sha256(file.text)])]));
-    if (!cache || cache.key !== key) cache = { key, tier, files, options: { tier, answerImportRecord }, pages: new Map(), list: null, approvals: null };
+    // 骨子の直しの残り（承認の 1 枚・まとまりの承認の判定と同じ理由。あれば「承認できる」と言わない）。
+    const briefAmendStops = await readBriefAmendStops(dir);
+    const key = sha256(JSON.stringify([tier, answerImportRecord, briefAmendStops, files.map(file => [file.path, sha256(file.text)])]));
+    if (!cache || cache.key !== key) cache = { key, tier, files, options: { tier, answerImportRecord, briefAmendStops }, pages: new Map(), list: null, approvals: null };
     return cache;
   }
   async function requireContext() {
@@ -133,7 +135,7 @@ export function createRequirementAnswers(root) {
     return {
       available: true, tier: found.tier, hiddenRows,
       people: found.list.map(({ person, version, questions, heavyQuestions, figures, hidden, preparing }) => ({ person, version, questions, heavyQuestions, figures, hidden, preparing })),
-      approvals: found.approvals.map(({ unit, md, canApprove, screenAnswers }) => ({ unit, md: `${VIEW_DIRECTORY}/${md}`, canApprove, screenAnswers })),
+      approvals: found.approvals.map(({ unit, md, canApprove, screenAnswers, screenPeople }) => ({ unit, md: `${VIEW_DIRECTORY}/${md}`, canApprove, screenAnswers, screenPeople })),
     };
   }
 

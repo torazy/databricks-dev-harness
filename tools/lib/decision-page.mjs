@@ -8,9 +8,10 @@ import { createHash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
 import { approvalTargets, decisionPagePath, DECISION_PAGE_DIRECTORY, GIT_HEAD, gitHeadOf, PAGE_GATES, pageVersion, REQUIREMENT_SCOPE_GATE, RUNBOOK_PATH } from "./approval.mjs";
-import { BRIEF_GATE, BRIEF_GATE_LABEL, briefPagePlan } from "./intake-brief.mjs";
-import { OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS } from "./intake-brief-outline.mjs";
-import { BRIEF_REPLY_AGREE, BRIEF_REPLY_BAR_REPLACEMENT, BRIEF_REPLY_ITEM_BAR, BRIEF_REPLY_ITEM_SEPARATOR, BRIEF_REPLY_MARKS, BRIEF_REPLY_NOTE_SEPARATOR, BRIEF_REPLY_UNANSWERED, briefReplyChoice, briefReplyName } from "./intake-brief-reply.mjs";
+import { BRIEF_GATE, BRIEF_GATE_LABEL, BRIEF_SUCCESS_LIMIT, briefItemFingerprint, briefPagePlan } from "./intake-brief.mjs";
+import { reverifyHumanQuote } from "./human-route.mjs";
+import { normalizeOutline, outlineDifferences, outlineFieldsOfItem, OUTLINE_ASK_LABELS, OUTLINE_WRITES_LABEL, OUTLINE_WRITES_NONE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS } from "./intake-brief-outline.mjs";
+import { BRIEF_REPLY_AGREE, BRIEF_REPLY_BAR_REPLACEMENT, BRIEF_REPLY_ITEM_BAR, BRIEF_REPLY_ITEM_SEPARATOR, BRIEF_REPLY_MARKS, BRIEF_REPLY_NAMELESS, BRIEF_REPLY_NOTE_SEPARATOR, BRIEF_REPLY_PROCEED, BRIEF_REPLY_UNANSWERED, BRIEF_REPLY_VERSION_LENGTH, briefReplyChoice, briefReplyName, parseBriefReply } from "./intake-brief-reply.mjs";
 import { assertBriefRowsVerified } from "./intake.mjs";
 import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
 import { readGitState } from "./git-state.mjs";
@@ -296,7 +297,10 @@ export async function buildDecisionPage(root, options, deps = {}) {
     const plan = await briefPagePlan(root, options.session, { verify: deps.reverifyBrief !== false ? (manifest) => assertBriefRowsVerified(root, manifest) : null });
     return { session: options.session, gate: options.gate, label: GATE_LABELS[options.gate], version: plan.version, files: [], items: plan.items,
       note: "あなたの答えから、AI が「こう受け取りました」をまとめた 1 枚です。「AI の整理」「AI の受け取り」は AI の文で、「根拠」があなたの言葉と資料です。合意は、この頁の版（骨子の台帳と整理した骨子の中身）を固定して記録します。頁を作った後に中身が変わると、合意は断られます。× か ？ の項目があれば合意にならず、AI が直して見せ直します。合意の後に、要件の文書（要件の正本の組）を作ります。",
-      gitHead: null, brief: { intakeId: plan.intakeId, request: plan.request, replyHead: plan.replyHead, sheet: plan.sheet, ledger: plan.ledger } };
+      gitHead: null, brief: { intakeId: plan.intakeId, request: plan.request, replyHead: plan.replyHead, sheet: plan.sheet, ledger: plan.ledger,
+        // 見せ直す時に前の答えを引き継ぐ項目（会話の記録と照らせた前の答えだけ。下見の時は照らさないので空）と、項目ごとの中身の指紋。
+        ...(deps.reverifyBrief !== false ? await briefKept(root, plan).catch(() => ({ carried: [] })) : { carried: [] }),
+        itemFingerprints: Object.fromEntries(plan.items.map((item) => [item.id, briefItemFingerprint(item)])) } };
   }
   const input = { session: options.session, gate: options.gate, artifact: optionList(options.artifact), ...(options.ui_contract ? { ui_contract: options.ui_contract } : {}) };
   const fields = parseFrontmatter(await readFile(pathInside(root, `work/sessions/${options.session}.md`), "utf8"));
@@ -361,17 +365,71 @@ export function renderDecisionPageHtml(page) {
   ].join("\n");
 }
 
+/**
+ * 見せ直す骨子の 1 枚で、前の答えを先に選んでおく項目（書かない）。
+ * - 元は、依頼の記録に残した、前の版の頁への合意でない答えのうち一番新しい物（approval create --from-reply が、人の発言から読んで残した物。
+ *   発言の全文と、その時の項目ごとの中身の指紋を持つ）。
+ * - 記録の発言の全文を、答えを読んだ会話の記録の同じ発言と照らし直す。全文が合わない・発言が無い時は、何も引き継がない
+ *   （依頼の記録は手で書き換えられるので、記録の答えの欄は使わず、照らせた人の発言の文から答えを読み直す）。
+ * - 引き継ぐのは、中身の指紋が前と同じ項目のうち、前の答えが 文の無い ○ の確かめる項目と、選んだ答えのある選ぶ項目（補足も）。
+ * 先に選ぶだけで、答えにはしない（答えになるのは、人が頁でまとめて会話に貼った文だけ。その文には全部の項目が出る）。
+ * あわせて、同じ照らし直しの通った前の答えの文から、次の 2 つも返す（どちらも頁に出すだけで、答えにはしない）。
+ * - keptSuccess: 前に人が書いた成功の姿の文（今の頁にも成功の姿の欄がある時。欄に先に入れる）。
+ * - previous: 引き継がない確かめる項目に、前に人が付けた答え（× ？ と直しの文、○ と直しの文）。記録に、その時の整理した骨子の写しがある時は、
+ *   その項目の欄で、直した骨子に足した物・消した物も付ける（写しの無い前の記録では、直しの文だけ）。
+ * @returns {Promise<{ carried: { id: string, answer: string, note?: string }[], keptSuccess?: string, previous?: { id: string, mark: string, note: string|null, changes: string[] }[] }>}
+ */
+async function briefKept(root, plan) {
+  const none = { carried: [] };
+  const replies = Array.isArray(plan.manifest?.brief?.replies) ? plan.manifest.brief.replies : [];
+  const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const record = replies.filter((entry) => isObject(entry) && entry.agreed === false && typeof entry.version === "string" && entry.version !== plan.version
+    && typeof entry.entryId === "string" && entry.entryId && typeof entry.text === "string" && entry.text && isObject(entry.fingerprints)).at(-1);
+  if (!record) return none;
+  const same = plan.items.filter((item) => record.fingerprints[item.id] === briefItemFingerprint(item));
+  const verified = await reverifyHumanQuote(root, { entryId: record.entryId, quote: record.text, transcriptSha256: record.transcriptSha256 ?? undefined, env: process.env });
+  if (!verified.ok || verified.quoteKind !== "full") return none;
+  const success = plan.sheet?.success ?? null;
+  // 中身の変わった項目も、名前が同じなら前の答えの行を読める（先に選ぶのには使わず、前に書いた直しを見せるのにだけ使う）。
+  const reply = parseBriefReply(record.text, [...plan.items, ...(success ? [success] : [])]);
+  if (!reply || reply.versionPrefix !== record.version.slice(0, BRIEF_REPLY_VERSION_LENGTH)) return none;
+  const byId = new Map(reply.answers.map((entry) => [entry.id, entry]));
+  const carried = same.flatMap((item) => {
+    const answer = byId.get(item.id);
+    if (!answer || answer.answer === null) return [];
+    if (item.kind === "choice") return [{ id: item.id, answer: answer.answer, ...(answer.note ? { note: answer.note } : {}) }];
+    return answer.answer === "ok" && !answer.note ? [{ id: item.id, answer: "ok" }] : [];
+  });
+  const keptSuccess = success && byId.get(success.id)?.answer === "text" ? String(byId.get(success.id).note ?? "") : "";
+  const copy = isObject(record.outline) ? normalizeOutline(record.outline).outline : null;
+  const differences = copy && plan.sheet?.outline ? outlineDifferences(copy, plan.sheet.outline).differences : [];
+  const previous = plan.items.filter((item) => item.kind !== "choice" && !carried.some((entry) => entry.id === item.id)).flatMap((item) => {
+    const answer = byId.get(item.id);
+    if (!answer || answer.answer === null || (answer.answer === "ok" && !answer.note)) return [];
+    const fields = outlineFieldsOfItem(item.id);
+    const changes = differences.filter((entry) => fields.includes(entry.field)).flatMap((entry) => [
+      ...(entry.added.length ? [`${entry.label}に足した: ${entry.added.join("、")}`] : []), ...(entry.removed.length ? [`${entry.label}から消した: ${entry.removed.join("、")}`] : [])]);
+    return [{ id: item.id, mark: BRIEF_REPLY_MARKS[answer.answer], note: answer.note ?? null, changes }];
+  });
+  return { carried, ...(keptSuccess ? { keptSuccess } : {}), ...(previous.length ? { previous } : {}) };
+}
+
 // ---- 骨子の 1 枚（骨子の合意の頁。頁の中で選んで答える） ----
 // AI の整理（ひとこと・使われ方・あら絵・範囲・項目ごとの受け取り）と、その根拠（あなたの言葉・資料）を見た目で分けて出す（整理した文が主、根拠は小さく引用）。
 // AI が置いた仮定と気になった点は、人の言葉の根拠とは別の節に出す。人は頁の中で ○・×・？ と選択肢を選び、「答えをまとめる」でできた文を会話に 1 回貼る。
 // 頁は 1 ファイルで開ける（サーバー不要・外のリソース無し）。script は下の決まった 1 つだけで、Content-Security-Policy にその sha256 を書いて、ほかの script を通さない。
 // 人の言葉・AI の文は必ず escape して要素と data 属性に置き、script の中へは埋め込まない（script は DOM から読む）。
 // script が作る文の形は intake-brief-reply.mjs（読み取りと同じ定数）。
+// ○ を選んで直しの欄に文を書いた時に、その項目で人が選ぶ 2 つ（値と、頁に出す文）。
+const BRIEF_HOW = Object.freeze({ go: "go", again: "again" });
+const BRIEF_HOW_LABELS = Object.freeze({ lead: "○ で直しも書いた時は、どちらかを選んでください", go: "この直しを入れて進める", again: "直した物をもう一度見る" });
 const BRIEF_PAGE_SCRIPT = [
   "(function () {",
   "  'use strict';",
   `  var MARK_NG = ${JSON.stringify(BRIEF_REPLY_MARKS.ng)}, MARK_UNKNOWN = ${JSON.stringify(BRIEF_REPLY_MARKS.unknown)}, UNANSWERED = ${JSON.stringify(BRIEF_REPLY_UNANSWERED)};`,
-  `  var SEPARATOR = ${JSON.stringify(BRIEF_REPLY_NOTE_SEPARATOR)}, AGREE = ${JSON.stringify(BRIEF_REPLY_AGREE)};`,
+  `  var SEPARATOR = ${JSON.stringify(BRIEF_REPLY_NOTE_SEPARATOR)}, AGREE = ${JSON.stringify(BRIEF_REPLY_AGREE)}, NAMELESS = ${JSON.stringify(BRIEF_REPLY_NAMELESS)};`,
+  // ○ の項目に直しの文がある時に、人が選ぶ 2 つ（この直しを入れて進める = go・直した物をもう一度見る = again）と、進める時の印。
+  `  var MARK_OK = ${JSON.stringify(BRIEF_REPLY_MARKS.ok)}, PROCEED = ${JSON.stringify(BRIEF_REPLY_PROCEED)}, HOW_GO = ${JSON.stringify(BRIEF_HOW.go)};`,
   // 項目の区切り（全角の縦棒と前後の空白）と、区切りに読まれない置き換えの字（半角の縦棒）。
   `  var BAR = ${JSON.stringify(BRIEF_REPLY_ITEM_BAR)}, ITEM = ${JSON.stringify(BRIEF_REPLY_ITEM_SEPARATOR)}, PLAIN_BAR = ${JSON.stringify(BRIEF_REPLY_BAR_REPLACEMENT)};`,
   "  var root = document.getElementById('brief');",
@@ -380,17 +438,36 @@ const BRIEF_PAGE_SCRIPT = [
   // 人が書いた文（直し・補足）を 1 行の文に入れられる形にする: 項目の区切りの字を置き換え、改行と続く空白を 1 つの空白にする。
   "  function flat(text) { return String(text == null ? '' : text).split(BAR).join(PLAIN_BAR).replace(/\\s+/g, ' ').trim(); }",
   "  function build() {",
-  "    var parts = [flat(root.getAttribute('data-head'))], open = [], bad = 0, fixed = 0;",
+  "    var parts = [flat(root.getAttribute('data-head'))], open = [], ask = [], bad = 0, fixed = 0, go = 0;",
   "    root.querySelectorAll('[data-b]').forEach(function (b) {",
   "      var picked = b.querySelector('input[type=radio]:checked');",
   "      var fix = b.querySelector('input.fix');",
   "      var note = fix ? flat(fix.value) : '';",
   "      var name = b.getAttribute('data-b');",
-  "      if (!picked) open.push(name);",
+  // 書いて答える欄（成功の姿）: 書いた時だけ 1 行にする。空でも合意を止めない。
+  "      if (b.hasAttribute('data-text')) { if (note) parts.push(name + ': ' + note); return; }",
+  "      var mark = picked ? picked.value : UNANSWERED;",
+  "      var box = b.querySelector('span.how');",
+  "      var needs = Boolean(picked) && !b.hasAttribute('data-choice') && picked.value === MARK_OK && Boolean(note);",
+  "      var how = needs ? b.querySelector('input.how:checked') : null;",
+  "      if (box) box.className = needs && !how ? 'how need' : 'how';",
+  // 名前を書いて答える選択肢（data-other の値。「ほかの人（名前を書く）」）は、名前が空の間は未回答。
+  "      var other = b.getAttribute('data-other');",
+  "      var nameless = Boolean(picked) && Boolean(other) && picked.value === other && !note;",
+  "      if (nameless) note = NAMELESS;",
+  "      if (!picked || nameless) open.push(name);",
   "      else if (!b.hasAttribute('data-choice') && (picked.value === MARK_NG || picked.value === MARK_UNKNOWN)) bad += 1;",
-  "      else if (!b.hasAttribute('data-choice') && note) fixed += 1;",
-  "      parts.push(name + ': ' + (picked ? picked.value : UNANSWERED) + (note ? SEPARATOR + note : ''));",
+  "      else if (needs && !how) ask.push(name);",
+  "      else if (needs && how.value === HOW_GO) { go += 1; mark = PROCEED; }",
+  "      else if (needs) fixed += 1;",
+  "      parts.push(name + ': ' + mark + (note ? SEPARATOR + note : ''));",
   "    });",
+  "    if (ask.length) {",
+  "      out.value = '';",
+  "      state.className = 'missing';",
+  "      state.textContent = '直しを書いた項目で、「この直しを入れて進める」か「直した物をもう一度見る」のどちらかを選んでください: ' + ask.join('、');",
+  "      return;",
+  "    }",
   "    if (!open.length && !bad && !fixed) parts.push(AGREE);",
   // できる文は、改行の無い 1 行（端末によっては、貼った文の最初の改行で送信され、1 行目しか届かないため）。
   "    out.value = parts.join(ITEM);",
@@ -398,14 +475,27 @@ const BRIEF_PAGE_SCRIPT = [
   "    state.textContent = open.length ? '未回答: ' + open.join('、')",
   "      : bad ? '× か ？ が ' + bad + ' 件あります。AI が直して見せ直します。'",
   "      : fixed ? '直しを書いた項目が ' + fixed + ' 件あるので、AI が反映して見せ直します（○ のままでよければ、直しの欄を空にしてください）。'",
+  "      : go ? '全部 ○ です。直しを書いた ' + go + ' 件は、AI が直しを入れて進めます（直した所は、次の画面で前と後を並べて確かめます）。合意の文を足しました。'",
   "      : '全部 ○ です。合意の文を足しました。';",
   "  }",
   "  function copy() {",
   "    if (!out.value) build();",
+  "    if (!out.value) return;",
   "    var done = function () { state.className = 'small'; state.textContent = 'コピーしました。できた文（1 行）を、そのまま会話に貼って送ってください。'; };",
   "    var fallback = function () { out.select(); document.execCommand('copy'); done(); };",
   "    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(out.value).then(done, fallback); else fallback();",
   "  }",
+  // 気になった点の「ほかの人に聞く」: 名前を押すと、その選択肢を選び、補足の欄に「（名前）に聞いてほしい」と入れる。
+  "  root.querySelectorAll('button[data-ask-name]').forEach(function (btn) {",
+  "    btn.addEventListener('click', function () {",
+  "      var b = btn.parentNode ? btn.parentNode.parentNode : null;",
+  "      if (!b) return;",
+  "      var radios = b.querySelectorAll('input[type=radio]');",
+  "      var fix = b.querySelector('input.fix');",
+  "      if (radios.length) radios[radios.length - 1].checked = true;",
+  "      if (fix) fix.value = btn.getAttribute('data-ask-name') + 'に聞いてほしい';",
+  "    });",
+  "  });",
   "  document.getElementById('briefBuild').addEventListener('click', build);",
   "  document.getElementById('briefCopy').addEventListener('click', copy);",
   "})();",
@@ -451,7 +541,26 @@ const BRIEF_PAGE_STYLE = [
   ".pick label.x:has(input:checked){background:var(--ngbg);border-color:var(--ng);color:var(--ng)}",
   ".pick label.u:has(input:checked){background:var(--warnbg);border-color:var(--warn);color:var(--warn)}",
   "input.fix{width:100%;font:inherit;font-size:13px;padding:4px 6px;border:1px solid var(--line);border-radius:4px;margin-top:4px}",
+  // ○ を選んで直しの欄に字がある時だけ、2 つの選択を出す（「答えをまとめる」で選んでいない事が分かった時は script が need を付けて出す）。
+  // 見せ直しの頁: 先頭の「今回見てほしい所」と、前の答えを引き継いで畳んだ項目。
+  ".again{border:2px solid var(--acc);border-radius:8px;padding:8px 14px;margin:10px 0;background:var(--accbg)}",
+  ".again ul{margin:4px 0;padding-left:20px}",
+  "details.same{border:1px dashed #9aa5b1;border-radius:6px;padding:4px 10px;margin:6px 0;background:#fbfcfd}",
+  "details.same>summary{cursor:pointer;color:var(--sub);font-size:13px}",
+  ".how{display:none;margin-top:4px;font-size:13px}",
+  ".how label{display:block;border:1px solid var(--line);border-radius:6px;padding:4px 10px;margin:3px 0;cursor:pointer;background:#fff}",
+  ".how label:has(input:checked){border-color:var(--acc);background:var(--accbg);font-weight:700}",
+  ".how input{margin-right:6px}",
+  ".pick:has(label.o input:checked)~input.fix:not(:placeholder-shown)~.how,.how.need{display:block}",
+  ".how.need{border-left:4px solid var(--ng);padding-left:8px}",
   ".q{border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:8px 0;background:#fcfdfe}",
+  ".prev{display:block;margin:4px 0;padding:4px 8px;border-left:3px solid var(--warn);background:var(--warnbg);font-size:13px;overflow-wrap:anywhere}",
+  ".who{border-top:1px solid var(--line);padding:8px 0}",
+  ".who b{display:block}",
+  ".who label{display:inline-block;margin:2px 14px 2px 0;cursor:pointer}",
+  ".who label:has(input:checked){color:var(--acc);font-weight:bold}",
+  ".who input.fix{display:none}",
+  ".who:has(label.other input:checked) input.fix{display:block}",
   ".opt{display:block;border:1px solid var(--line);border-radius:6px;padding:8px 12px;margin:6px 0;cursor:pointer;background:#fff}",
   ".opt:hover{border-color:var(--acc)}",
   ".opt:has(input:checked){border-color:var(--acc);background:var(--accbg)}",
@@ -469,9 +578,18 @@ const BRIEF_PAGE_STYLE = [
 
 // 直しの欄の置き文字。書くとどうなるかを言う（○ を選んでも、直しの欄に書くと合意にならず、AI が反映して見せ直す）。
 // 気になった点の補足は合意を止めず、選んだ答えと一緒に記録する。
-const BRIEF_FIX_HINT = "（書くと、AI が反映して見せ直します）";
-const BRIEF_FIX_SHORT = "直し（書くと、見せ直します）";
+const BRIEF_FIX_HINT = "（書くと、AI が直しに入れます）";
+const BRIEF_FIX_SHORT = `直し${BRIEF_FIX_HINT}`;
 const BRIEF_NOTE_HINT = "補足（任意。選んだ答えと一緒に記録します）";
+// 気になった点で「分からない・ほかの人に聞く」を選んだ時にどうなるか（選択肢の横に出す）と、聞く相手を押して選ぶ所の文。
+const BRIEF_CONCERN_ASK_HINT = "これを選んでも、骨子の合意は進みます。この点は、合意の後に、回答の画面で決めます（誰に聞くかを下に書くと、その人に聞きます）";
+const BRIEF_CONCERN_ASK_PICK = "ほかの人に聞く時は、名前を押すと下の欄に入ります（書いても構いません）:";
+const BRIEF_OPEN_NOTE = "ここで答える事はありません。聞く相手があなたの物は、合意の後に、回答の画面であなたに聞きます。ほかの人が聞く相手の物は、その人に聞きます。";
+// 成功の姿をまだ聞いていない時の、書いて答える欄の文。
+const BRIEF_SUCCESS = Object.freeze({ title: "成功の姿（まだ聞いていません）", lead: "このアプリができて、どうなっていれば「うまくいった」と言えますか。書くと、そのまま要件に入ります。空のまま進めると、要件の回答の画面でもう一度聞きます。", hint: "例: 会議の前に、落ちた支社が先に分かっている" });
+// 「誰に確かめるか」の節の文（行ごとに長い説明を付けない）。
+const BRIEF_ASK = Object.freeze({ title: "誰に確かめるか", named: "次の事は、下の人に確かめます。違う所だけ変えてください。", you: "次の事は、あなたに確かめます。ほかの人に聞く方がよい事だけ変えてください。",
+  name: `その人の名前（「${OUTLINE_ASK_LABELS.other}」を選んだ時）`, same: "前と同じ（前に選んだ人のまま）。開くと、見直して変えられます" });
 const BRIEF_CHECK_LABELS = Object.freeze({ long: ["○ 合っている", "× 違う", "？ まだ決められない"], sketch: ["○ こういう物", "× 思っていた物と違う", "？ まだ決められない"], short: ["○", "×", "？"] });
 // 見てよい範囲をこの頁の「気になった点」で聞く時（印 aspect: 権限）は、後で聞く物の例に「見てよい人の範囲」を入れない（同じ事を 2 回聞くように読める）。
 const BRIEF_AFTER_STEPS = (ui, permissionAsked) => [
@@ -489,82 +607,143 @@ function renderBriefPageHtml(page) {
   const sheet = brief.sheet ?? {};
   const e = escapeHtml;
   const itemById = new Map(page.items.map((item, index) => [item.id, { item, index }]));
+  // 見せ直しの頁で、前の答えを引き継ぐ項目（頁に今ある項目だけ）。引き継いだ項目は畳み、開いている項目の名前を先頭に並べる。
+  const carried = new Map((brief.carried ?? []).filter((entry) => itemById.has(entry.id)).map((entry) => [entry.id, entry]));
+  const previous = new Map((brief.previous ?? []).filter((entry) => itemById.has(entry.id) && !carried.has(entry.id)).map((entry) => [entry.id, entry]));
+  const BRIEF_SAME = (answer) => `前と同じ（前の答え: ${answer}）。開くと、見直して変えられます`;
+  const fold = (id, html, answer = BRIEF_REPLY_MARKS.ok) => (carried.has(id) ? `<details class="same"><summary>${e(BRIEF_SAME(answer))}</summary>${html}</details>` : html);
+  // 表の行を、開いている行（表のまま）と、引き継いだ行（畳んだ表）に分ける。
+  const foldRows = (entries, head, row) => {
+    const table = (list) => `<table><thead>${head}</thead><tbody>${list.map(row).join("")}</tbody></table>`;
+    const open = entries.filter((entry) => !carried.has(entry.id)), same = entries.filter((entry) => carried.has(entry.id));
+    return `${open.length ? table(open) : ""}${same.length ? `<details class="same"><summary>${e(`${BRIEF_SAME(BRIEF_REPLY_MARKS.ok)}（${same.length} 件）`)}</summary>${table(same)}</details>` : ""}`;
+  };
   // ○・×・？ の答えの欄（tag は div か td）。値は答えの文の印そのもの（script は値をそのまま文にする）。
   const check = (id, labels, placeholder, tag = "div") => {
     const { item, index } = itemById.get(id);
     const marks = [BRIEF_REPLY_MARKS.ok, BRIEF_REPLY_MARKS.ng, BRIEF_REPLY_MARKS.unknown];
     const classes = ["o", "x", "u"];
-    return `<${tag} data-b="${e(briefReplyName(item))}" class="ans"><span class="pick">${marks.map((mark, at) => `<label class="${classes[at]}"><input type="radio" name="b${index}" value="${e(mark)}">${e(labels[at])}</label>`).join("")}</span>`
-      + `<input class="fix" type="text" placeholder="${e(placeholder)}" aria-label="${e(`${item.name}: ${placeholder}`)}"></${tag}>`;
+    // 前の答えを引き継ぐ項目は、○ を先に選んでおく。
+    const kept = carried.has(id);
+    // 見せ直しの頁の開いた項目: 前に人が書いた答えと直し、直した骨子に足した物・消した物（何を頼んで、何が変わったか）。
+    const before = previous.get(id) ?? null;
+    const told = before ? `<span class="prev">${e(`前の答え: ${before.mark}${before.note ? ` 「${before.note}」` : ""}`)}${before.changes.map((line) => `<br>${e(line)}`).join("")}</span>` : "";
+    return `<${tag} data-b="${e(briefReplyName(item))}" class="ans">${told}<span class="pick">${marks.map((mark, at) => `<label class="${classes[at]}"><input type="radio" name="b${index}" value="${e(mark)}"${kept && at === 0 ? " checked" : ""}>${e(labels[at])}</label>`).join("")}</span>`
+      + `<input class="fix" type="text" placeholder="${e(placeholder)}" aria-label="${e(`${item.name}: ${placeholder}`)}">`
+      + `<span class="how" role="group" aria-label="${e(`${item.name}: ${BRIEF_HOW_LABELS.lead}`)}">${e(BRIEF_HOW_LABELS.lead)}`
+      + [BRIEF_HOW.go, BRIEF_HOW.again].map((value) => `<label><input class="how" type="radio" name="h${index}" value="${value}">${e(BRIEF_HOW_LABELS[value])}</label>`).join("") + `</span></${tag}>`;
   };
   // 根拠の見出し（資料の根拠がある時だけ「・資料」を足す）。
   const evidenceTitle = (list) => ((list ?? []).some((entry) => entry.kind !== "human") ? "根拠（あなたの言葉・資料）" : "根拠（あなたの言葉）");
   const evidence = (list) => (list ?? []).map((entry) => `<div class="src ${entry.kind === "human" ? "h" : "s"}">${e(entry.text)}</div>`).join("");
   const body = [];
   body.push(`<h1>${e(`骨子の確認: ${sheet.title ?? ""}`)}</h1>`);
-  body.push(`<p class="small">${e("あなたの答えから、AI が「こう受け取りました」をまとめた 1 枚です。合っていれば ○、違えば × と直し、まだ決められなければ ？ を選んでください。全部選んだら、一番下の「答えをまとめる」を押します。目安 3 分。")}</p>`);
+  body.push(`<p class="small">${e("あなたの答えから、AI が「こう受け取りました」をまとめた 1 枚です。合っていれば ○、違えば × と直し、まだ決められなければ ？ を選んでください。全部選んだら、一番下の「答えをまとめる」を押します。")}${e(carried.size && page.items.filter((item) => !carried.has(item.id)).length <= 3 ? "目安 1 分。" : "目安 3 分。")}</p>`);
+
+  if (carried.size) {
+    const names = { "S-01": "ひとことで言うと", "B-02": "使われ方", "S-02": "画面のあら絵", "B-03": "今回やること・やらないこと" };
+    const nameOf = (item) => names[item.id] ?? (sheet.received ?? []).filter((entry) => entry.id === item.id).map((entry) => `${entry.label}の AI の受け取り`)[0]
+      ?? (sheet.assumptions ?? []).filter((entry) => entry.id === item.id).map((entry) => `AI が置いた仮定: ${entry.text}`)[0]
+      ?? (sheet.concerns ?? []).filter((entry) => entry.id === item.id).map((entry) => `AI が気になった点: ${entry.question}`)[0]
+      ?? (sheet.ask ?? []).filter((entry) => entry.id === item.id).map((entry) => `誰に確かめるか: ${entry.name}`)[0] ?? item.name;
+    const open = page.items.filter((item) => !carried.has(item.id));
+    body.push(`<div class="again"><b>${e("今回見てほしい所")}</b><p class="small">${e(`前に見てもらった時から変わっていない ${carried.size} 項目は、前の答えを先に選んで畳んであります（開いて変えられます）。変わった所と、前に ○ でなかった所だけ、開いてあります。`)}</p>`
+      + (open.length ? `<ul>${open.map((item) => `<li>${e(nameOf(item))}</li>`).join("")}</ul>` : `<p class="small">${e("開いている所はありません。前の答えのままでよければ、一番下の「答えをまとめる」を押してください。")}</p>`) + "</div>");
+  }
 
   body.push("<h2>ひとことで言うと</h2>");
-  body.push(`<div class="lead">${e(sheet.headline)}</div>`);
-  body.push(check("S-01", BRIEF_CHECK_LABELS.long, `違う所・足したい事${BRIEF_FIX_HINT}`));
+  body.push(fold("S-01", `<div class="lead">${e(sheet.headline)}</div>` + check("S-01", BRIEF_CHECK_LABELS.long, `違う所・足したい事${BRIEF_FIX_HINT}`)));
 
   body.push("<h2>使われ方</h2>");
-  body.push(`<div class="flow">${OUTLINE_FLOW_KEYS.map((key) => `<div><b>${e(OUTLINE_FLOW_LABELS[key])}</b><br>${String(sheet.flow?.[key] ?? "").split("\n").map(e).join("<br>")}</div>`).join('<span class="arrow">→</span>')}</div>`);
-  if ((sheet.flowEvidence ?? []).length) body.push(`<p class="small">${e(evidenceTitle(sheet.flowEvidence))}</p>${evidence(sheet.flowEvidence)}`);
-  body.push(check("B-02", BRIEF_CHECK_LABELS.long, `違う所${BRIEF_FIX_HINT}`));
+  body.push(fold("B-02", `<div class="flow">${OUTLINE_FLOW_KEYS.map((key) => `<div><b>${e(OUTLINE_FLOW_LABELS[key])}</b><br>${String(sheet.flow?.[key] ?? "").split("\n").map(e).join("<br>")}</div>`).join('<span class="arrow">→</span>')}</div>`
+    + ((sheet.flowEvidence ?? []).length ? `<p class="small">${e(evidenceTitle(sheet.flowEvidence))}</p>${evidence(sheet.flowEvidence)}` : "")
+    + check("B-02", BRIEF_CHECK_LABELS.long, `違う所${BRIEF_FIX_HINT}`)));
 
   if (sheet.sketch) {
     body.push(`<h2>${e("画面のあら絵（話を合わせるための絵で、画面の設計ではありません）")}</h2>`);
     const cell = (value) => `<td${String(value).startsWith("▼") ? ' class="down"' : ""}>${e(value)}</td>`;
-    body.push(`<div class="wire"><div class="small">${e(`${sheet.sketch.caption ? `${sheet.sketch.caption}　` : ""}※数字は架空`)}</div><table><thead><tr>${sheet.sketch.columns.map((name) => `<th>${e(name)}</th>`).join("")}</tr></thead><tbody>`
-      + `${sheet.sketch.rows.map((row) => `<tr>${row.map(cell).join("")}</tr>`).join("")}${sheet.sketch.note ? `<tr><td colspan="${sheet.sketch.columns.length}" class="small">${e(sheet.sketch.note)}</td></tr>` : ""}</tbody></table></div>`);
-    body.push(check("S-02", BRIEF_CHECK_LABELS.sketch, `違う所（例: グラフで見たい、月の推移も見たい。${BRIEF_FIX_HINT.slice(1)}`));
+    body.push(fold("S-02", `<div class="wire"><div class="small">${e(`${sheet.sketch.caption ? `${sheet.sketch.caption}　` : ""}※数字は架空`)}</div><table><thead><tr>${sheet.sketch.columns.map((name) => `<th>${e(name)}</th>`).join("")}</tr></thead><tbody>`
+      + `${sheet.sketch.rows.map((row) => `<tr>${row.map(cell).join("")}</tr>`).join("")}${sheet.sketch.note ? `<tr><td colspan="${sheet.sketch.columns.length}" class="small">${e(sheet.sketch.note)}</td></tr>` : ""}</tbody></table></div>`
+      + check("S-02", BRIEF_CHECK_LABELS.sketch, `違う所（例: グラフで見たい、月の推移も見たい。${BRIEF_FIX_HINT.slice(1)}`)));
   }
 
   body.push(`<h2>${e("今回やること・やらないこと")}</h2>`);
   const bullets = (list) => ((list ?? []).length ? `<ul>${list.map((entry) => `<li>${e(entry)}</li>`).join("")}</ul>` : `<p class="small">${e("（書かれていません）")}</p>`);
-  body.push(`<div class="two"><div><b>${e("やること")}</b>${bullets(sheet.scope?.in)}</div><div><b>${e("やらないこと")}</b>${bullets(sheet.scope?.out)}</div></div>`);
-  if ((sheet.scopeEvidence ?? []).length) body.push(`<p class="small">${e(evidenceTitle(sheet.scopeEvidence))}</p>${evidence(sheet.scopeEvidence)}`);
-  body.push(check("B-03", BRIEF_CHECK_LABELS.long, `足す物・外す物${BRIEF_FIX_HINT}`));
+  body.push(fold("B-03", `<div class="two"><div><b>${e("やること")}</b>${bullets(sheet.scope?.in)}</div><div><b>${e("やらないこと")}</b>${bullets(sheet.scope?.out)}</div></div>`
+    + (Array.isArray(sheet.writes) ? `<div><b>${e(OUTLINE_WRITES_LABEL)}</b>${sheet.writes.length ? bullets(sheet.writes) : `<p class="small">${e(OUTLINE_WRITES_NONE)}</p>`}</div>` : "")
+    + ((sheet.scopeEvidence ?? []).length ? `<p class="small">${e(evidenceTitle(sheet.scopeEvidence))}</p>${evidence(sheet.scopeEvidence)}` : "")
+    + check("B-03", BRIEF_CHECK_LABELS.long, `足す物・外す物${BRIEF_FIX_HINT}`)));
 
   body.push(`<h2>${e("AI の受け取りと、その根拠")}</h2>`);
   if ((sheet.received ?? []).length) {
-    body.push(`<table><thead><tr><th style="width:13%">${e("項目")}</th><th>${e("AI の受け取り（整理した文）")}</th><th style="width:32%">${e(evidenceTitle(sheet.received.flatMap((entry) => entry.evidence)))}</th><th style="width:22%">${e("答え")}</th></tr></thead><tbody>`
-      + sheet.received.map((entry) => `<tr><td>${e(entry.label)}</td><td>${e(entry.text)}</td><td>${evidence(entry.evidence)}</td>${check(entry.id, BRIEF_CHECK_LABELS.short, BRIEF_FIX_SHORT, "td")}</tr>`).join("")
-      + "</tbody></table>");
+    body.push(foldRows(sheet.received, `<tr><th style="width:13%">${e("項目")}</th><th>${e("AI の受け取り（整理した文）")}</th><th style="width:32%">${e(evidenceTitle(sheet.received.flatMap((entry) => entry.evidence)))}</th><th style="width:22%">${e("答え")}</th></tr>`,
+      (entry) => `<tr><td>${e(entry.label)}</td><td>${e(entry.text)}</td><td>${evidence(entry.evidence)}</td>${check(entry.id, BRIEF_CHECK_LABELS.short, BRIEF_FIX_SHORT, "td")}</tr>`));
   } else body.push(`<p class="small">${e("ここに出す項目はありません（目的・成功の姿・言葉の意味・データの根拠が、まだ記録されていません）。")}</p>`);
+
+  // 成功の姿を空のまま進めた時に聞く相手（下の一覧からこの行を外すので、ここに出す）。
+  const successOpen = sheet.success ? (sheet.open ?? []).find((entry) => entry.item === sheet.success.id && !entry.key) : null;
+  const successAsk = successOpen?.ask && successOpen.ask !== "未定" ? `聞く相手は「${successOpen.ask}」です。` : "";
+  if (sheet.success) {
+    body.push(`<div class="q" data-b="${e(briefReplyName(sheet.success))}" data-text="1"><b>${e(BRIEF_SUCCESS.title)}</b><p class="small">${e(BRIEF_SUCCESS.lead + successAsk)}</p>`
+      + `<input class="fix" type="text"${brief.keptSuccess ? ` value="${e(brief.keptSuccess)}"` : ""} maxlength="${BRIEF_SUCCESS_LIMIT}" placeholder="${e(BRIEF_SUCCESS.hint)}" aria-label="${e(BRIEF_SUCCESS.title)}"></div>`);
+  }
 
   body.push(`<h2>${e("AI が置いた仮定（あなたは言っていません。違えば × を）")}</h2>`);
   if ((sheet.assumptions ?? []).length) {
-    body.push(`<table><thead><tr><th>${e("仮定")}</th><th style="width:38%">${e("なぜ置いたか")}</th><th style="width:22%">${e("答え")}</th></tr></thead><tbody>`
-      + sheet.assumptions.map((entry) => `<tr><td><span class="tag ai">${e("AI の仮定")}</span>${e(entry.text)}</td><td class="small">${e(entry.why)}</td>${check(entry.id, BRIEF_CHECK_LABELS.short, BRIEF_FIX_SHORT, "td")}</tr>`).join("")
-      + "</tbody></table>");
+    body.push(foldRows(sheet.assumptions, `<tr><th>${e("仮定")}</th><th style="width:38%">${e("なぜ置いたか")}</th><th style="width:22%">${e("答え")}</th></tr>`,
+      (entry) => `<tr><td><span class="tag ai">${e("AI の仮定")}</span>${e(entry.text)}</td><td class="small">${e(entry.why)}</td>${check(entry.id, BRIEF_CHECK_LABELS.short, BRIEF_FIX_SHORT, "td")}</tr>`));
   } else body.push(`<p class="small">${e("AI が置いた仮定はありません。")}</p>`);
 
   body.push(`<h2>${e("AI が気になった点（ここを決めると、作る物が変わります）")}</h2>`);
+  // 「分からない・ほかの人に聞く」の時に押して選べる名前（「誰に確かめるか」に出している人）。
+  const askNames = [...new Set((sheet.ask ?? []).flatMap((entry) => entry.choices.filter((choice) => choice.who === "named").map((choice) => choice.label)))];
   if ((sheet.concerns ?? []).length) {
     for (const entry of sheet.concerns) {
       const { item, index } = itemById.get(entry.id);
-      body.push(`<div class="q" data-b="${e(briefReplyName(item))}" data-choice="1"><b>${e(entry.question)}</b>${entry.note ? `<p class="small">${e(entry.note)}</p>` : ""}`
-        + entry.choices.map((choice) => `<label class="opt"><input type="radio" name="b${index}" value="${e(briefReplyChoice(choice))}">${e(choice.label)}${choice.effect ? `<span class="why">${e(choice.effect)}</span>` : ""}</label>`).join("")
-        + `<input class="fix" type="text" placeholder="${e(BRIEF_NOTE_HINT)}" aria-label="${e(`${item.name}: ${BRIEF_NOTE_HINT}`)}"></div>`);
+      // 前の答えを引き継ぐ点は、選んだ答えを先に選び、補足も入れておく。
+      const kept = carried.get(entry.id) ?? null;
+      const keptChoice = kept ? entry.choices.find((choice) => choice.value === kept.answer) ?? null : null;
+      body.push(fold(entry.id, `<div class="q" data-b="${e(briefReplyName(item))}" data-choice="1"><b>${e(entry.question)}</b>${entry.note ? `<p class="small">${e(entry.note)}</p>` : ""}`
+        + entry.choices.map((choice) => `<label class="opt"><input type="radio" name="b${index}" value="${e(briefReplyChoice(choice))}"${choice === keptChoice ? " checked" : ""}>${e(choice.label)}${choice.effect ? `<span class="why">${e(choice.effect)}</span>` : choice.ask === true ? `<span class="why">${e(BRIEF_CONCERN_ASK_HINT)}</span>` : ""}</label>`).join("")
+        + (askNames.length ? `<p class="small askwho">${e(BRIEF_CONCERN_ASK_PICK)}${askNames.map((name) => ` <button type="button" class="sub" data-ask-name="${e(name)}">${e(name)}</button>`).join("")}</p>` : "")
+        + `<input class="fix" type="text"${keptChoice && kept.note ? ` value="${e(kept.note)}"` : ""} placeholder="${e(BRIEF_NOTE_HINT)}" aria-label="${e(`${item.name}: ${BRIEF_NOTE_HINT}`)}"></div>`, keptChoice?.label ?? ""));
     }
   } else body.push(`<p class="small">${e("AI が気になった点はありません。")}</p>`);
 
+  // 誰に確かめるか: 4 つの事を 1 つの節にまとめ、1 つの事につき 1 行。仮の割り当て（見せ直しの時は前の答え）を先に選んでおく。
+  if ((sheet.ask ?? []).length) {
+    body.push(`<h2>${e(BRIEF_ASK.title)}</h2>`);
+    const named = sheet.ask.some((entry) => entry.choices.some((choice) => choice.who === "named"));
+    const rows = sheet.ask.map((entry) => {
+      const { item, index } = itemById.get(entry.id);
+      const kept = carried.get(entry.id) ?? null;
+      const chosen = (kept ? entry.choices.find((choice) => choice.value === kept.answer) : null) ?? entry.choices.find((choice) => choice.value === entry.preset);
+      const other = entry.choices.find((choice) => choice.other === true);
+      return `<div class="who" data-b="${e(briefReplyName(item))}" data-choice="1" data-other="${e(briefReplyChoice(other))}"><b>${e(entry.name)}</b>`
+        + entry.choices.map((choice) => `<label${choice === other ? ' class="other"' : ""}><input type="radio" name="b${index}" value="${e(briefReplyChoice(choice))}"${choice === chosen ? " checked" : ""}>${e(choice.label)}</label>`).join("")
+        + `<input class="fix" type="text"${kept && chosen === other && kept.note ? ` value="${e(kept.note)}"` : ""} placeholder="${e(BRIEF_ASK.name)}" aria-label="${e(`${item.name}: ${BRIEF_ASK.name}`)}"></div>`;
+    }).join("");
+    const lead = `<p class="small">${e(named ? BRIEF_ASK.named : BRIEF_ASK.you)}</p>`;
+    body.push(sheet.ask.every((entry) => carried.has(entry.id)) ? `<details class="same"><summary>${e(BRIEF_ASK.same)}</summary>${lead}${rows}</details>` : `${lead}${rows}`);
+  }
+
   body.push(`<h2>${e("まだ決まっていないこと（合意しても、これが決まるまで承認は止まります）")}</h2>`);
-  if ((sheet.open ?? []).length) {
+  // 成功の姿を書く欄がある時は、その行をここに出さない（欄に書いた人にも「承認は止まります」と読める。空のまま進めた時にどうなるかは、欄の説明に書いてある）。
+  const openShown = (sheet.open ?? []).filter((entry) => !(sheet.success && entry.item === sheet.success.id && !entry.key));
+  if (openShown.length) {
     body.push(`<table><thead><tr><th>${e("決まっていないこと")}</th><th style="width:26%">${e("誰に聞くか")}</th></tr></thead><tbody>`
-      + sheet.open.map((entry) => `<tr><td>${e(entry.text)}</td><td>${e(entry.ask ?? "未定")}</td></tr>`).join("") + "</tbody></table>");
+      + openShown.map((entry) => `<tr><td>${e(entry.text)}</td><td>${e(entry.ask ?? "未定")}</td></tr>`).join("") + "</tbody></table>");
+    body.push(`<p class="small">${e(BRIEF_OPEN_NOTE)}</p>`);
   } else body.push(`<p class="small">${e("まだ決まっていないことはありません。")}</p>`);
 
   body.push(`<h2>${e("合意の後に起きること")}</h2>`);
   body.push(`<ol class="steps">${BRIEF_AFTER_STEPS(sheet.ui !== false, (sheet.concerns ?? []).some((entry) => entry.aspect === "権限")).map((step) => `<li>${e(step)}</li>`).join("")}</ol>`);
 
   body.push(`<h2>${e("答えを渡す")}</h2>`);
-  body.push(`<p class="small">${e("× か ？ が 1 つでもあれば合意にはならず、AI が直してもう一度見せます。全部 ○（と選んだ答え）なら、この骨子で進みます。")}${e("○ を選んでも、直しの欄に何か書くと合意にはならず、AI が反映してもう一度見せます（○ のままでよければ、直しの欄を空にしてください）。気になった点の補足は、選んだ答えと一緒に記録します。")}</p>`);
+  body.push(`<p class="small">${e("× か ？ が 1 つでもあれば合意にはならず、AI が直してもう一度見せます。全部 ○（と選んだ答え）なら、この骨子で進みます。")}${e("○ を選んで直しの欄に何か書いた時は、その下で「この直しを入れて進める」か「直した物をもう一度見る」を選びます。「この直しを入れて進める」なら、AI が直しを入れて先へ進み、直した所は次の画面で前と後を並べて確かめます。「直した物をもう一度見る」なら、合意にはならず、AI が反映してもう一度見せます（○ のままでよければ、直しの欄を空にしてください）。気になった点の補足は、選んだ答えと一緒に記録します。")}</p>`);
   body.push(`<p><button type="button" id="briefBuild">${e("答えをまとめる")}</button> <button type="button" class="sub" id="briefCopy">${e("コピー")}</button> <span id="briefState" class="small" role="status"></span></p>`);
   body.push(`<textarea id="briefOut" readonly wrap="soft" aria-label="${e("まとめた答えの文（1 行）")}"></textarea>`);
-  body.push(`<p class="small">${e("できた文（改行の無い 1 行）を、書き換えずにそのまま AI との会話に貼って送ります（board を開いている時は、board の同じ頁でそのまま送れます）。")}</p>`);
+  body.push(`<p class="small">${e("できた文（改行の無い 1 行）を、書き換えずにそのまま AI との会話に貼って送ります（案件の画面を開いている人は、同じ頁からそのまま送れます）。")}</p>`);
   body.push(`<p class="small meta">${e(`依頼の文: ${brief.request?.summary ?? ""}`)}<br>${e(`作業記録: ${page.session}`)}<br>${e("頁の版: ")}<code>${e(page.version)}</code></p>`);
   const title = `骨子の確認: ${sheet.title ?? ""}`;
   return [

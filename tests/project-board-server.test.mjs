@@ -811,6 +811,8 @@ test('回答の頁: 書き出しを受けると受領と書き出しを置き場
   // 承認の 1 枚の一覧に board の答えの数が出る。
   const state = (await api(b, '/api/state')).json;
   assert.ok(state.requirements.approvals.some(entry => entry.screenAnswers.board > 0), JSON.stringify(state.requirements.approvals));
+  // 画面の行は、承認の 1 枚と同じ数え方（人の数）で出す。
+  assert.ok(state.requirements.approvals.some(entry => entry.screenPeople?.board === 1 && entry.screenPeople.all === 1), JSON.stringify(state.requirements.approvals));
 });
 
 test('試作のリンク: /api/requirements/prototypes は合言葉・Host・Origin の守りの中で、規則に合う行だけを正本の画面の名前と記録した時刻と一緒に返し、手で書き換えた規則の外の行は返さずに数を返す', async t => {

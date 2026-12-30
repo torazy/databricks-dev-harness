@@ -383,7 +383,7 @@ test('AC-3: 人に伝える文。合意の後の 1 文は時間を言い切ら�
   const told = answerScreenMessages(guide, absolute);
   assert.deepEqual(told.tell.split('\n'), [
     '回答の画面ができました。次のファイルをブラウザーで開いてください: /案件/docs/product/requirements/表示/回答-依頼した人.html',
-    '答え終えたら、画面の「書き出す」の所で「答えを file に保存する」を押し、保存したファイルの場所をこの会話で伝えてください。',
+    '答え終えたら、画面の「書き出す」の所で「答えをファイルに保存する」を押し、保存したファイルの場所をこの会話で伝えてください。',
     'board を開いている時は、board の「要件の回答」から開くと、書き出したファイルの受け渡しが要りません。',
   ]);
   // 文が言う所の名前とボタンの文字は、ファイルで開いた回答の画面の実物と同じ（区切りの名前・見出し・押すボタンの文字）。
@@ -513,7 +513,10 @@ test('AC-4: 埋め終えた既存の組（fixture）は、直す前の道具と�
   for (const tier of [2, 3]) {
     const views = renderRequirementViews(await readRequirementSources(dir), { tier });
     const sheets = JSON.parse(views.get(VIEW_RECORD_NAME)).answerSheets.map(sheet => [sheet.answerer, sheet.version]);
-    assert.deepEqual(sheets, FIXTURE_SHEET_VERSIONS_BEFORE[`tier${tier}`].sheets, `段 ${tier} の回答用紙の版`);
+    // 重い観点（配備先と実行の権限）の非機能に結ぶ未決（ISS-09・ISS-58）を重い問いとして聞くようになったので、この 2 件を持つ IT の用紙だけ
+    // 版が変わる。ほかの 4 人の用紙の版は、直す前の値のまま。
+    const expectedSheets = FIXTURE_SHEET_VERSIONS_BEFORE[`tier${tier}`].sheets.map(([answerer, version]) => [answerer, answerer === 'IT' ? 'a9b094cde3d2' : version]);
+    assert.deepEqual(sheets, expectedSheets, `段 ${tier} の回答用紙の版`);
     const result = await checkRequirementSet(dir, { tier });
     // 材料には表示のファイルが無いので、作る表示の数だけ views-differ が出る。その数は図と頁の作りで変わるので比べず、ほかの失敗が無い事を見る。
     const { 'views-differ': missingViews, ...otherErrors } = countBy(result.errors);
@@ -671,9 +674,14 @@ test('AI が足した軽い未決を「止める（まとまり）」にした�
   // 重い観点「権限」の行の「未決」の指し先を外すと、その未決は道具の重い観点に結ばない軽い未決になり、知らせに出る。
   const overall = await read(root, '02-全体に関わること.md');
   const permission = /^\| 権限 \| NF-\d+ \|.*\| (ISS-\d+) \|$/m.exec(overall);
-  // 外した ID を値の欄に書いても（「未決」の列でない所から指しても）、道具の重い問いには戻らない。
+  // 外した ID を値の欄に書くと、重い観点の行に 1 段で結ぶ未決のままなので重く（permission-privacy）、軽い未決には数えない。
   await write(root, '02-全体に関わること.md', overall.replace(permission[0], permission[0].replace(/\| ISS-\d+ \|$/, '| — |').replace('| 権限 |  |', `| 権限 | ${permission[1]} の答えで決める |`)));
   assert.ok((await read(root, '02-全体に関わること.md')).includes(`| 権限 | ${permission[1]} の答えで決める |`));
+  await writeRequirementViews(join(root, SET), { tier: 2 });
+  assert.deepEqual((await lightStopOf(root)).notices, [added], '値の欄から指す未決は、重い観点に結ぶので軽いと数えない');
+  // 値の欄からも指さない時（どこからも重い観点の行に結ばない時）は、軽い未決になる。
+  await write(root, '02-全体に関わること.md', overall.replace(permission[0], permission[0].replace(/\| ISS-\d+ \|$/, '| — |').replace('| 権限 |  |', '| 権限 | 答えで決める |')));
+  assert.ok((await read(root, '02-全体に関わること.md')).includes('| 権限 | 答えで決める |'));
   await writeRequirementViews(join(root, SET), { tier: 2 });
   const two = await lightStopOf(root);
   assert.deepEqual(two.notices, [permission[1], added].sort(), '指し先を外した未決が増える');

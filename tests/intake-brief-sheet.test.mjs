@@ -261,7 +261,7 @@ test('AC-15: 骨子の 1 枚は、AI の整理（ひとこと・使われ方・�
   const { written, html } = await shownSheet(root, options);
   // 節の並び（見本と同じ）。
   assert.deepEqual([...html.matchAll(/<h2>([^<]*)<\/h2>/g)].map(match => match[1]), ['ひとことで言うと', '使われ方', '画面のあら絵（話を合わせるための絵で、画面の設計ではありません）', '今回やること・やらないこと',
-    'AI の受け取りと、その根拠', 'AI が置いた仮定（あなたは言っていません。違えば × を）', 'AI が気になった点（ここを決めると、作る物が変わります）', 'まだ決まっていないこと（合意しても、これが決まるまで承認は止まります）', '合意の後に起きること', '答えを渡す']);
+    'AI の受け取りと、その根拠', 'AI が置いた仮定（あなたは言っていません。違えば × を）', 'AI が気になった点（ここを決めると、作る物が変わります）', '誰に確かめるか', 'まだ決まっていないこと（合意しても、これが決まるまで承認は止まります）', '合意の後に起きること', '答えを渡す']);
   assert.ok(html.includes('<h1>骨子の確認: 地域別売上の異常を見つける分析アプリ</h1>'));
   assert.ok(html.includes('<p class="small">あなたの答えから、AI が「こう受け取りました」をまとめた 1 枚です。合っていれば ○、違えば × と直し、まだ決められなければ ？ を選んでください。全部選んだら、一番下の「答えをまとめる」を押します。目安 3 分。</p>'));
   // ひとこと: AI の整理した文が主（人の言葉の写しではない）。
@@ -296,9 +296,10 @@ test('AC-15: 骨子の 1 枚は、AI の整理（ひとこと・使われ方・�
   assert.ok(section(html, '合意の後に起きること').includes('<ol class="steps"><li>AI が、この骨子から要件の文書を作ります（数分）。</li><li>残りの細かい決め事（見てよい人の範囲、データの持ち出し、費用、使う環境など 10 問ほど）を、同じように選んで答える画面で聞きます。</li><li>その後、架空のデータで動く画面の試作を見せます。実データにつなぐのは、あなたの承認の後です。</li></ol>'));
   const hand = section(html, '答えを渡す');
   assert.ok(hand.includes('× か ？ が 1 つでもあれば合意にはならず、AI が直してもう一度見せます。全部 ○（と選んだ答え）なら、この骨子で進みます。'));
-  assert.ok(hand.includes('○ を選んでも、直しの欄に何か書くと合意にはならず、AI が反映してもう一度見せます（○ のままでよければ、直しの欄を空にしてください）。気になった点の補足は、選んだ答えと一緒に記録します。'), '直しの欄に書くとどうなるかを、答えを渡す節で言う');
+  assert.ok(hand.includes('○ を選んで直しの欄に何か書いた時は、その下で「この直しを入れて進める」か「直した物をもう一度見る」を選びます。「この直しを入れて進める」なら、AI が直しを入れて先へ進み、直した所は次の画面で前と後を並べて確かめます。「直した物をもう一度見る」なら、合意にはならず、AI が反映してもう一度見せます（○ のままでよければ、直しの欄を空にしてください）。気になった点の補足は、選んだ答えと一緒に記録します。'), '直しの欄に書くとどうなるかを、答えを渡す節で言う');
   assert.ok(hand.includes('<button type="button" id="briefBuild">答えをまとめる</button> <button type="button" class="sub" id="briefCopy">コピー</button>'));
-  assert.ok(hand.includes('できた文（改行の無い 1 行）を、書き換えずにそのまま AI との会話に貼って送ります（board を開いている時は、board の同じ頁でそのまま送れます）。'));
+  assert.ok(hand.includes('できた文（改行の無い 1 行）を、書き換えずにそのまま AI との会話に貼って送ります（案件の画面を開いている人は、同じ頁からそのまま送れます）。'));
+  assert.ok(!html.includes('board を開いている時'), '道具の名前だけの言い方をしない');
   // できた文は 1 行の長い文なので、欄の幅で折り返して全部見える。
   assert.ok(hand.includes('<textarea id="briefOut" readonly wrap="soft" aria-label="まとめた答えの文（1 行）"></textarea>'));
   assert.match(html, /textarea\{[^}]*white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all[^}]*\}/);
@@ -319,6 +320,10 @@ test('AC-16: AI が置いた仮定と気になった点は、人の言葉の根�
   const { written, html } = await shownSheet(root, options);
   const assumptions = section(html, 'AI が置いた仮定');
   const concerns = section(html, 'AI が気になった点');
+  // 「分からない・ほかの人に聞く」を選んだ時にどうなるかを、その選択肢の横に書く。まだ決まっていないことには、ここで答える事は無いと書く。
+  assert.ok(concerns.includes('これを選んでも、骨子の合意は進みます。この点は、合意の後に、回答の画面で決めます（誰に聞くかを下に書くと、その人に聞きます）'), '分からない・ほかの人に聞く の行き先');
+  assert.equal(concerns.includes('data-ask-name='), /<div class="who"[^>]*>[\s\S]*?<label><input/.test(html) && concerns.includes('名前を押すと下の欄に入ります'), '押して選べる名前は、聞く人がいる時だけ');
+  assert.ok(html.includes('ここで答える事はありません。聞く相手があなたの物は、合意の後に、回答の画面であなたに聞きます。ほかの人が聞く相手の物は、その人に聞きます。') || html.includes('まだ決まっていないことはありません。'), 'まだ決まっていないことの案内');
   const received = section(html, 'AI の受け取りと、その根拠');
   // 仮定の節: outline の仮定（置いた理由つき）と、台帳の AI の補いの行。人の言葉の引用は無い。
   for (const entry of SAMPLE_OUTLINE.assumptions) assert.ok(assumptions.includes(`<td><span class="tag ai">AI の仮定</span>${entry.text}</td><td class="small">${entry.why}</td>`), entry.text);
@@ -338,7 +343,7 @@ test('AC-16: AI が置いた仮定と気になった点は、人の言葉の根�
   assert.ok(concerns.includes('月の途中の売上も見たい<span class="why">日ごとか週ごとのデータが別に要ります。田中さんへの確認に足します</span>'));
   // 項目の ID: 仮定は A-01 から（outline の仮定の後に台帳の AI の補い）、気になった点は C-01 から。
   const ids = written.page.items.map(item => item.id);
-  assert.deepEqual(ids, ['S-01', 'B-02', 'S-02', 'B-03', 'B-01', 'B-05', 'B-06', 'B-04', 'B-07', 'A-01', 'A-02', 'A-03', 'A-04', 'C-01', 'C-02']);
+  assert.deepEqual(ids, ['S-01', 'B-02', 'S-02', 'B-03', 'B-01', 'B-05', 'B-06', 'B-04', 'B-07', 'A-01', 'A-02', 'A-03', 'A-04', 'C-01', 'C-02', 'W-01', 'W-02', 'W-03', 'W-04']);
   assert.equal(written.page.items.find(item => item.id === 'A-04').label, 'AI が置いた仮定（あなたは言っていません）: 仮定と未決「更新の頻度」: 月に 1 回の更新で足りる');
   assert.equal(written.page.items.find(item => item.id === 'C-01').kind, 'choice');
   // 整理した骨子の文は人の言葉として数えない（出どころは台帳の行だけで決まる）。
@@ -389,7 +394,7 @@ test('骨子の 1 枚の script は道具の決まった 1 つだけで、CSP �
   assert.equal(concern.name, 'C-01 問い </script> "引用"');
   assert.ok(html.includes('&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt; &quot;引用&quot; &lt;img src=x onerror=alert(2)&gt; &#39;単引用&#39; &amp; 終わり'));
   // その頁で選んだ答えの文を、読み取りが読める（引用符・札を含む名前と選択肢でも）。
-  const built = answerSheet(dom, { choices: { 'C-01': 0 }, notes: { 'B-03': '直し </script> "x" / y' } });
+  const built = answerSheet(dom, { choices: { 'C-01': 0 }, notes: { 'B-03': '直し </script> "x" / y' }, how: { 'B-03': 'again' } });
   const reply = parseBriefReply(built.text, written.page.items);
   assert.deepEqual(reply.problems, []);
   assert.deepEqual(reply.answers.find(entry => entry.id === 'C-01'), { id: 'C-01', answer: '1' });
@@ -406,19 +411,21 @@ test('AC-17: 頁の中に全部の項目の答えの欄（○ × ？・選択肢
   assert.deepEqual(dom.blocks.map(block => block.name), items.map(item => `${item.id} ${item.name}`));
   assert.deepEqual(dom.blocks.map(block => block.name), ['S-01 ひとこと', 'B-02 使われ方', 'S-02 あら絵', 'B-03 範囲', 'B-01 目的', 'B-05 成功の姿', 'B-06 言葉の意味', 'B-04 データ',
     'A-01 比べる相手は「前の年の同じ月」だけ（予算や目標とは比べない）', 'A-02 見るのは落ち込みだけ（急に伸びた支社には目印を付けない）', 'A-03 4 人とも全支社を同じように見られる（人ごとに見える支社を分…',
-    'C-01 「週に 1 回の確認」では、何を見たいですか', 'C-02 落ち込みの幅（何 % から目印か）が佐藤さんから返るまで、ど…'], '項目の名前は道具が決める（長い文は 30 字で切る）');
+    'C-01 「週に 1 回の確認」では、何を見たいですか', 'C-02 落ち込みの幅（何 % から目印か）が佐藤さんから返るまで、ど…',
+    'W-01 細かい業務の決まり', 'W-02 記録を何年残すかと、守る社内の決まり', 'W-03 データの中身と、アプリを動かす場所', 'W-04 費用と、外に出してはいけない情報'], '項目の名前は道具が決める（長い文は 30 字で切る）');
   for (const block of dom.blocks) {
     assert.equal(block.hasFix, true, `${block.name}: 直し・補足の欄`);
     if (!block.choice) assert.deepEqual(block.values, ['○', '×', '？'], block.name);
   }
-  assert.deepEqual(dom.blocks.filter(block => block.choice).map(block => block.values.length), [3, 3]);
+  // 選ぶ欄: 気になった点の 2 つと、誰に確かめるかの 4 つ（依頼した人・ほかの人・分からない）。
+  assert.deepEqual(dom.blocks.filter(block => block.choice).map(block => block.values.length), [3, 3, 3, 3, 3, 3]);
   assert.ok(html.includes('<label class="o"><input type="radio" name="b0" value="○">○ 合っている</label><label class="x"><input type="radio" name="b0" value="×">× 違う</label><label class="u"><input type="radio" name="b0" value="？">？ まだ決められない</label>'));
   assert.ok(html.includes('○ こういう物</label>') && html.includes('× 思っていた物と違う</label>'));
-  // 直しの欄の置き文字は、書くとどうなるか（AI が反映して見せ直す）を言う。気になった点の補足は、選んだ答えと一緒に記録すると言う。
-  for (const placeholder of ['違う所・足したい事（書くと、AI が反映して見せ直します）', '違う所（書くと、AI が反映して見せ直します）', '違う所（例: グラフで見たい、月の推移も見たい。書くと、AI が反映して見せ直します）',
-    '足す物・外す物（書くと、AI が反映して見せ直します）', '直し（書くと、見せ直します）', '補足（任意。選んだ答えと一緒に記録します）']) assert.ok(html.includes(`placeholder="${placeholder}"`), placeholder);
+  // 直しの欄の置き文字は、書くとどうなるか（AI が直しに入れる）を言う。気になった点の補足は、選んだ答えと一緒に記録すると言う。
+  for (const placeholder of ['違う所・足したい事（書くと、AI が直しに入れます）', '違う所（書くと、AI が直しに入れます）', '違う所（例: グラフで見たい、月の推移も見たい。書くと、AI が直しに入れます）',
+    '足す物・外す物（書くと、AI が直しに入れます）', '直し（書くと、AI が直しに入れます）', '補足（任意。選んだ答えと一緒に記録します）']) assert.ok(html.includes(`placeholder="${placeholder}"`), placeholder);
   assert.equal((html.match(/placeholder="[^"]*（任意）"/g) ?? []).length, 0, '「任意」とだけ書いた直しの欄は残さない（書くと合意にならない事が分からないため）');
-  assert.equal((html.match(/placeholder="直し（書くと、見せ直します）"/g) ?? []).length, 7, '項目ごとの受け取り 4 件と仮定 3 件の直しの欄');
+  assert.equal((html.match(/placeholder="直し（書くと、AI が直しに入れます）"/g) ?? []).length, 7, '項目ごとの受け取り 4 件と仮定 3 件の直しの欄');
   // 全部 ○・全部選んだ: 文の形（改行の無い 1 行。先頭が見出し、項目、最後に合意の句。区切りは「 ｜ 」= 全角の縦棒 U+FF5C の前後に半角の空白）。
   const all = answerSheet(dom, { choices: { 'C-01': 0, 'C-02': 2 }, notes: { 'C-01': '月の初めに見ます' } });
   const version = written.page.version.slice(0, 12);
@@ -428,6 +435,7 @@ test('AC-17: 頁の中に全部の項目の答えの欄（○ × ？・選択肢
     `骨子の確認の答え（地域別売上の異常を見つける分析アプリ・版 ${version}）`, 'S-01 ひとこと: ○', 'B-02 使われ方: ○', 'S-02 あら絵: ○', 'B-03 範囲: ○', 'B-01 目的: ○', 'B-05 成功の姿: ○', 'B-06 言葉の意味: ○', 'B-04 データ: ○',
     'A-01 比べる相手は「前の年の同じ月」だけ（予算や目標とは比べない）: ○', 'A-02 見るのは落ち込みだけ（急に伸びた支社には目印を付けない）: ○', 'A-03 4 人とも全支社を同じように見られる（人ごとに見える支社を分…: ○',
     'C-01 「週に 1 回の確認」では、何を見たいですか: 月の数字が入った後に見られれば足りる / 月の初めに見ます', `C-02 落ち込みの幅（何 % から目印か）が佐藤さんから返るまで、ど…: ${OUTLINE_ASK_LABEL}`,
+    'W-01 細かい業務の決まり: 依頼した人（あなた）', 'W-02 記録を何年残すかと、守る社内の決まり: 依頼した人（あなた）', 'W-03 データの中身と、アプリを動かす場所: 依頼した人（あなた）', 'W-04 費用と、外に出してはいけない情報: 依頼した人（あなた）',
     'この骨子で合意します。']);
   assert.equal(all.state, '全部 ○ です。合意の文を足しました。');
   const reply = parseBriefReply(all.text, items);
@@ -547,7 +555,7 @@ test('AC-17: 人がまとめた文を会話に 1 回貼ると、道具（--from-
   assert.deepEqual(receipt.route, { via: 'chat', fromReply: true, quote: asLines(text), entryId: pasted.entryId, entryAt: receipt.route.entryAt, quoteSha256: createHash('sha256').update(asLines(text)).digest('hex'), verifiedAt: receipt.route.verifiedAt });
   // 項目ごとの答えは、人が貼った文から道具が読んだ物（S・B・A・C）。
   assert.deepEqual(receipt.checks.map(check => check.id), [...SAMPLE_ITEM_IDS]);
-  assert.deepEqual(receipt.checks.filter(check => !check.id.startsWith('C-')), SAMPLE_ITEM_IDS.filter(id => !id.startsWith('C-')).map(id => ({ id, answer: 'ok' })), '確かめる項目は、直しの文の無い ○ だけ');
+  assert.deepEqual(receipt.checks.filter(check => !/^[CW]-/.test(check.id)), SAMPLE_ITEM_IDS.filter(id => !/^[CW]-/.test(id)).map(id => ({ id, answer: 'ok' })), '確かめる項目は、直しの文の無い ○ だけ');
   assert.deepEqual([output.notes, output.otherLines], [undefined, undefined], '合意の出力に、行き場の無い文（○ の直し・足された文）の欄は無い');
   assert.deepEqual(receipt.checks.filter(check => check.id.startsWith('C-')), [{ id: 'C-01', answer: '1', note: '月の初めに見ます' }, { id: 'C-02', answer: '3' }]);
   // ○ の仮定は「人が骨子で確かめた」、気になった点の答えは「人が選んだ」。
@@ -760,7 +768,8 @@ test('define-work の整理した骨子の形の例は、成功の姿をまだ�
   assert.deepEqual([lastLog().gaps, lastLog().restate], [[], []]);
   const shown = await shownSheet(root, options);
   assert.deepEqual([...section(shown.html, 'まだ決まっていないこと').matchAll(/<tr><td>([^<]*)<\/td><td>([^<]*)<\/td><\/tr>/g)].map(match => [match[1], match[2]]),
-    [['何ができたら、この一覧が役に立ったと言えるか', '倉庫の責任者'], ['何個の差から目印を付けるか', '倉庫の責任者']]);
+    [['何個の差から目印を付けるか', '倉庫の責任者']], '成功の姿は、書く欄があるので、この一覧には出さない');
+  assert.ok(shown.html.includes('空のまま進めると、要件の回答の画面でもう一度聞きます。聞く相手は「倉庫の責任者」です。'), '聞く相手は、書く欄の説明に出す');
   // 例から言い直しを抜くと、足りない物に出て、頁を作れない。
   await recordOutline(root, created.id, { ...example, open: example.open.filter(entry => !entry.item) });
   assert.match(lastLog().gaps.join('\n'), /^未決の行「成功の姿（まだ聞いていない）」を、整理した骨子の open で言い直していません。open に \{ "item": "B-05", "text": "何が決まっていないか", "ask": "誰に聞くか" \} を足してください/);
@@ -782,7 +791,8 @@ test('define-work と CLI_REFERENCE の「会話に文で答えた時」の --ch
     open: [{ text: '売上のデータがどこにあり、誰が管理しているか', item: 'B-04' }, { text: '何がどう変われば、使えると言えるか', item: 'B-05' }] } });
   const shown = await showIntakeBriefOutline(root, { id: created.id });
   assert.deepEqual(shown.gaps, []);
-  assert.deepEqual(checks.map(value => value.split('=')[0]), shown.pageItems.map(item => item.id), '例の項目は、--show の pageItems の項目と同じ並び');
+  // 「誰に確かめるか」の 4 つ（W）は、会話の言葉の道では省ける（AI の仮の割り当てが無い骨子。省いた事は、依頼した人に確かめる）ので、例に無い。
+  assert.deepEqual(checks.map(value => value.split('=')[0]), shown.pageItems.map(item => item.id).filter(id => !id.startsWith('W-')), '例の項目は、--show の pageItems の項目（誰に確かめるかの 4 つを除く）と同じ並び');
   assert.ok(checks.every(value => (value.startsWith('C-') ? /^C-\d{2}=\d+$/.test(value) : value.endsWith('=ok'))), '確かめる項目は ok、気になった点は選択肢の番号');
   await shownSheet(root, options);
   const quote = '全部合っています。週 1 回の件は月の途中の売上も見たいです。この骨子で合意します。';
@@ -813,7 +823,8 @@ test('AC-17: board の「確かめて答える: 骨子の合意」も同じ項�
   assert.deepEqual(data.items.map(item => item.id), [...SAMPLE_ITEM_IDS]);
   assert.deepEqual(data.items.find(item => item.id === 'C-01').choices.map(choice => [choice.value, choice.label]), [['1', '月の数字が入った後に見られれば足りる'], ['2', '月の途中の売上も見たい'], ['3', OUTLINE_ASK_LABEL]]);
   assert.deepEqual(data.brief, { intakeId: created.id, request: { title: SAMPLE_REQUEST.title, summary: SAMPLE_REQUEST.summary } });
-  const checks = data.items.map(item => ({ id: item.id, answer: item.kind === 'choice' ? '2' : 'ok' }));
+  // 誰に確かめるかの 4 つ（W）は、1 番（依頼した人）を選ぶ（2 番は、この骨子では「ほかの人（名前を書く）」で、名前が要る）。
+  const checks = data.items.map(item => ({ id: item.id, answer: item.kind !== 'choice' ? 'ok' : item.id.startsWith('W-') ? '1' : '2' }));
   const refused = await answerGate(root, { session: created.sessionId, gate: BRIEF_GATE, actor: '営業部長', version: data.version, checks: checks.map(check => (check.id === 'A-01' ? { ...check, answer: 'ng' } : check)), decision: 'approve' });
   assert.equal(refused.ok, false);
   assert.match(refused.error, /○ でない項目があります: A-01/);
@@ -837,7 +848,7 @@ test('AC-19: 合意した整理の文・○ の仮定・気になった点の答
   const output = lastLog();
   // unknowns は、「分からない・ほかの人に聞く」を選んだ点 1 件と、整理した骨子のまだ決まっていないこと 2 件（台帳の「分からない」の行の言い直し 1 件と、AI が足した 1 件）。
   assert.deepEqual(output.fromBrief, { text: '合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を docs/product/requirements/00-目的と範囲.md と最初の要求の文書の説明に入れた', confirmedAssumptions: 3, chosen: 1, unknowns: 3 });
-  assert.deepEqual(output.closedQuestions, ['Q-01', 'Q-02']);
+  assert.deepEqual(output.closedQuestions, ['Q-01', 'Q-02', 'Q-04']);
   // 00-目的と範囲: 人の言葉の写しでなく、人が確かめた整理の文。出どころは「骨子の合意で確かめた文」で、根拠の人の言葉を添える。
   const product = await readFile(join(root, SET, '00-目的と範囲.md'), 'utf8');
   const part = heading => product.slice(product.indexOf(`## ${heading}\n`), product.indexOf('\n## ', product.indexOf(`## ${heading}\n`) + 1));
@@ -864,9 +875,9 @@ test('AC-19: 合意した整理の文・○ の仮定・気になった点の答
   const model = parseRequirementSet(await readRequirementSources(join(root, SET)));
   const briefIssues = model.issues.filter(issue => issue.title.includes('（骨子の未決）'));
   assert.deepEqual(briefIssues.map(issue => issue.title), [
-    `骨子で気になった点「落ち込みの幅（何 % から目印か）が佐藤さんから返るまで、どう進めますか。」: 骨子の合意で「${OUTLINE_ASK_LABEL}」を選んだ（聞く相手: 未定）（骨子の未決）`,
-    '骨子でまだ決まっていないこと「どれだけ落ちたら「異常」として目印を付けるか」（聞く相手: 営業企画の佐藤さん）（骨子の未決）',
-    '骨子でまだ決まっていないこと「テーブルの列・何年分あるか・いつ最新の月が入るか」（聞く相手: 情報システムの田中さん）（骨子の未決）',
+    '落ち込みの幅（何 % から目印か）が佐藤さんから返るまで、どう進めますか（骨子の未決）',
+    'どれだけ落ちたら「異常」として目印を付けるか（骨子の未決）',
+    'テーブルの列・何年分あるか・いつ最新の月が入るか（骨子の未決）',
   ]);
   assert.equal(briefIssues.filter(issue => issue.title.includes('異常')).length, 1, '「異常」の未決は 1 件だけ');
   assert.deepEqual(briefIssues.map(issue => issue.id), expanded.briefIssues);
@@ -882,7 +893,7 @@ test('AC-19: 合意した整理の文・○ の仮定・気になった点の答
   const data = /<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(sheet)[1];
   const shownText = JSON.stringify(JSON.parse(data));
   for (const text of confirmed) assert.ok(!shownText.includes(text), `回答の画面で聞き直さない: ${text}`);
-  assert.ok(shownText.includes('骨子でまだ決まっていないこと「テーブルの列・何年分あるか・いつ最新の月が入るか」'), '未決にした物は回答の画面で聞く');
+  assert.ok(shownText.includes('テーブルの列・何年分あるか・いつ最新の月が入るか'), '未決にした物は回答の画面で聞く');
   // 骨子で権限を聞かなかった依頼（印の付いた点が無い）では、展開の後の回答の画面に「権限」の問いが、候補つきで 1 回出る。
   const permissionIssues = model.issues.filter(issue => issue.title.includes('非機能の観点「権限」'));
   assert.equal(permissionIssues.length, 1, '権限の観点の未決は 1 件');
@@ -961,7 +972,8 @@ test('気になった点の印（aspect: 権限）: 人が骨子の 1 枚で選�
   const recordPath = join(root, SET, '取り込みの記録.json');
   const record = JSON.parse(await readFile(recordPath, 'utf8'));
   const entry = { id: row.id, aspect: '権限', value: chosen, intake: created.id, concern: 'C-03', briefVersion: manifest.brief.expandedVersion, receipt: `work/approvals/${manifest.sessionId}/brief.json` };
-  assert.deepEqual(record, { schemaVersion: 1, sections: [], briefAgreements: [entry] });
+  // expandedBy は、道具が展開した組の印の 2 つ目の置き場（展開が依頼の ID を書く）。
+  assert.deepEqual(record, { schemaVersion: 1, sections: [], briefAgreements: [entry], expandedBy: [created.id] });
   assert.deepEqual(expanded.briefAspects, [{ id: row.id, aspect: '権限', value: chosen, concern: 'C-03', briefVersion: manifest.brief.expandedVersion }]);
   assert.deepEqual(lastLog().briefAspects, [{ id: row.id, aspect: '権限', value: chosen }]);
   // 展開の出力の知らせ: 埋めた行を書き直さず、聞き直さない、と 1 行出る。
@@ -973,7 +985,7 @@ test('気になった点の印（aspect: 権限）: 人が骨子の 1 枚で選�
   const shown = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(sheet)[1]);
   assert.ok(!shown.qs.some(question => /使う人によって違いますか|支社長は、ほかの支社/.test(JSON.stringify(question))), '回答の画面に同じ問いが出ない');
   assert.ok(!shown.ai.some(entry => entry.id === row.id), '印を付ける行（AI が足したこと）にも出ない');
-  assert.ok(shown.qs.some(question => JSON.stringify(question).includes('機密の区分')), 'ほかの重い観点は問いに出る');
+  assert.ok(shown.qs.some(question => JSON.stringify(question).includes('関係のない人に見られると困りますか')), 'ほかの重い観点は問いに出る');
   // 承認の止め（要件の点検）: 値を書き換えた行・記録の無い行・出どころにそう書いただけの行は heavy-aspect-provisional で止まる。
   const overallPath = join(root, SET, '02-全体に関わること.md');
   const overall = await readFile(overallPath, 'utf8');
@@ -1023,7 +1035,9 @@ test('気になった点の印（aspect: 権限）: 骨子の 1 枚で「分か�
   const model = parseRequirementSet(await readRequirementSources(join(root, SET)));
   assert.deepEqual(permissionIssuesOf(model), [], '権限の観点の未決を別に立てない');
   const asked = model.issues.filter(issue => issue.title.includes('支社長は、ほかの支社'));
-  assert.deepEqual(asked.map(issue => issue.title), [`骨子で気になった点「${PERMISSION_CONCERN.question}」: 骨子の合意で「${OUTLINE_ASK_LABEL}」を選んだ（聞く相手: 未定）（骨子の未決）`], '未決は 1 件だけ');
+  assert.deepEqual(asked.map(issue => issue.title), [`${PERMISSION_CONCERN.question.replace(/。$/, '')}（骨子の未決）`], '未決は 1 件だけ');
+  // 経緯（骨子で何と答えたか・聞く相手）は、題でなく困ることに残る。
+  assert.ok(asked[0].trouble.includes(`依頼した人は、骨子の 1 枚のこの点に『${OUTLINE_ASK_LABEL}』と答えました（聞く相手: 未定）`), asked[0].trouble);
   assert.equal(asked[0].approval.stops, true, '承認を止める');
   assert.deepEqual(asked[0].candidates.choices.map(choice => choice.text), PERMISSION_CONCERN.options.map(option => option.label), '回答の画面で、骨子の 1 枚の選択肢から選べる');
   const row = await aspectRowOf(root, '権限');
@@ -1031,7 +1045,8 @@ test('気になった点の印（aspect: 権限）: 骨子の 1 枚で「分か�
   assert.ok(expanded.briefIssues.includes(asked[0].id));
   assert.ok(expanded.questionIssues['Q-03'].includes(asked[0].id), '依頼の問い（Q-03）に結ぶ');
   assert.equal(expanded.briefAspects, undefined, '答えで埋めた行は無い');
-  assert.equal(existsSync(join(root, SET, '取り込みの記録.json')), false, '骨子の合意の記録は作らない');
+  // 取り込みの記録には、展開の印（expandedBy）だけがあり、骨子の合意の記録は無い。
+  assert.deepEqual(JSON.parse(await readFile(join(root, SET, '取り込みの記録.json'), 'utf8')), { schemaVersion: 1, sections: [], expandedBy: [created.id] }, '骨子の合意の記録は作らない');
 });
 
 test('気になった点の印（aspect: 権限）: 人が選択肢を選んで補足も書いた時は、02 の行の値が「選んだ文（補足: 人の言葉）」になり、記録・点検・承認の照合も同じ形。補足の縦棒・改行で表が壊れない。補足に未定の語がある時は行を埋めず、今までどおり未決を立てる', async t => {
@@ -1522,8 +1537,8 @@ test('○ を選んだ項目に直しの文がある答え・答えの前後や�
   const { root, created, options } = await sampleIntake(t);
   const { written, dom } = await shownSheet(root, options);
   const items = written.page.items;
-  // 頁: ○ の項目に直しを書くと、合意の行を付けず、状態の文で「反映して見せ直す」と言う。
-  const fixed = answerSheet(dom, { notes: { 'B-03': '先月の例は消してよい', 'A-02': '隔週かもしれない', 'C-01': '月の初めに見ます' } });
+  // 頁: ○ の項目に直しを書いて「直した物をもう一度見る」を選ぶと、合意の行を付けず、状態の文で「反映して見せ直す」と言う。
+  const fixed = answerSheet(dom, { notes: { 'B-03': '先月の例は消してよい', 'A-02': '隔週かもしれない', 'C-01': '月の初めに見ます' }, how: { 'B-03': 'again', 'A-02': 'again' } });
   assert.ok(!fixed.text.includes(BRIEF_REPLY_AGREE), '○ の項目に直しがある時は、頁が合意の行を付けない');
   assert.equal(fixed.state, '直しを書いた項目が 2 件あるので、AI が反映して見せ直します（○ のままでよければ、直しの欄を空にしてください）。');
   assert.ok(fixed.text.includes(`${SEP}B-03 範囲: ○ / 先月の例は消してよい${SEP}`));
@@ -1562,7 +1577,7 @@ test('○ を選んだ項目に直しの文がある答え・答えの前後や�
   assert.equal(existsSync(receiptPath(root, created)), false);
   await assert.rejects(expandIntake(root, { id: created.id }), /骨子の合意/);
   // × と、○ の直しと、足した文が一緒の時の次の手。
-  await paste(root, `${answerSheet(dom, { marks: { 'S-02': '×' }, notes: { 'S-02': 'グラフで見たい', 'B-01': '先月の例は書かなくてよい' } }).text}\n急ぎません。`);
+  await paste(root, `${answerSheet(dom, { marks: { 'S-02': '×' }, notes: { 'S-02': 'グラフで見たい', 'B-01': '先月の例は書かなくてよい' }, how: { 'B-01': 'again' } }).text}\n急ぎません。`);
   output = await fromReply(root, options);
   assert.deepEqual(output.revise.map(entry => [entry.id, entry.answer]), [['S-02', '×'], ['B-01', '○']]);
   assert.deepEqual(output.otherLines, ['急ぎません。']);
@@ -1640,7 +1655,7 @@ test('会話の言葉の道（--quote・--check）は、照合した発言か、
   const clean = answerSheet(dom).text;
   for (const [label, text] of [
     ['未回答', answerSheet(dom, { skip: ['C-01'] }).text],
-    ['○ の項目に直しの文', answerSheet(dom, { notes: { 'B-03': '先月の例は消してよい' } }).text],
+    ['○ の項目に直しの文', answerSheet(dom, { notes: { 'B-03': '先月の例は消してよい' }, how: { 'B-03': 'again' } }).text],
     ['足した文', `${clean}\nあと、スマホでも見たいです。`],
     ['合意の行なし', clean.replace(`${SEP}${BRIEF_REPLY_AGREE}`, '')],
     ['読めない行', clean.replace('B-03 範囲: ○', 'B-03 範囲: だいたい ○')],
@@ -1775,7 +1790,7 @@ test('合意の後に、合意と同じ答え（全部 ○・合意の行つき�
     ['×', () => `${answerSheet(dom, { marks: { 'B-03': '×' } }).text}\nお願いします。`],
     ['？', () => `${answerSheet(dom, { marks: { 'A-02': '？' } }).text}\nお願いします。`],
     ['未回答', () => `${answerSheet(dom, { skip: ['C-02'] }).text}\nお願いします。`],
-    ['○ の項目の直し', () => `${answerSheet(dom, { notes: { 'B-03': '先月の例は消してよい' } }).text}\nお願いします。`],
+    ['○ の項目の直し', () => `${answerSheet(dom, { notes: { 'B-03': '先月の例は消してよい' }, how: { 'B-03': 'again' } }).text}\nお願いします。`],
     ['合意の行なし', () => `${clean.replace(`${SEP}${BRIEF_REPLY_AGREE}`, '')}\nお願いします。`],
   ]) {
     await paste(root, clean);
@@ -1996,9 +2011,9 @@ test('まだ決まっていないこと: 道具が出す未決の行（台帳の
   const titles = model.issues.filter(issue => issue.title.includes('（骨子の未決）')).map(issue => issue.title);
   assert.equal(titles.length, expanded.briefIssues.length);
   assert.deepEqual(titles.filter(title => !title.startsWith('骨子で気になった点')), [
-    '骨子でまだ決まっていないこと「売上のデータがどこにあり、誰が管理しているか」（聞く相手: 情報システムの部長）（骨子の未決）',
-    '骨子でまだ決まっていないこと「何 % 以上落ちたら「異常」として目印を付けるか」（聞く相手: 営業企画の佐藤さん）（骨子の未決）',
-    '骨子でまだ決まっていないこと「テーブルの列・何年分あるか・いつ最新の月が入るか」（聞く相手: 情報システムの田中さん）（骨子の未決）',
+    '売上のデータがどこにあり、誰が管理しているか（骨子の未決）',
+    '何 % 以上落ちたら「異常」として目印を付けるか（骨子の未決）',
+    'テーブルの列・何年分あるか・いつ最新の月が入るか（骨子の未決）',
   ]);
   assert.equal(titles.filter(title => title.includes('異常')).length, 1, '「異常」の未決は 1 件だけ');
 });
@@ -2024,9 +2039,9 @@ test('まだ聞いていない項目（記録の無い成功の姿）: AI が it
   const shown = await shownSheet(root, options);
   const open = section(shown.html, 'まだ決まっていないこと');
   assert.deepEqual([...open.matchAll(/<tr><td>([^<]*)<\/td><td>([^<]*)<\/td><\/tr>/g)].map(match => [match[1], match[2]]), [
-    ['成功の姿（何がどう変われば使えると言えるか）', '営業責任者'],
     ['どれだけ落ちたら「異常」として目印を付けるか', '営業企画の佐藤さん'],
-  ]);
+  ], '成功の姿は、書く欄があるので、この一覧には出さない（同じ事を 2 か所に出さない）');
+  assert.ok(shown.html.includes('空のまま進めると、要件の回答の画面でもう一度聞きます。聞く相手は「営業責任者」です。'), '聞く相手は、書く欄の説明に出す');
   assert.ok(!shown.html.includes('まだ聞いていない') && !shown.html.includes('あなたの答え: 分からない'), '道具の未決の行の文は頁に出ない');
   // 展開の後の未決（30-未決）も、その事について 1 件。聞いていない項目を「分からない」とした、と書かない。
   await paste(root, answerSheet(shown.dom).text);
@@ -2036,11 +2051,11 @@ test('まだ聞いていない項目（記録の無い成功の姿）: AI が it
   const titles = model.issues.filter(issue => issue.title.includes('（骨子の未決）')).map(issue => issue.title);
   assert.equal(titles.length, expanded.briefIssues.length);
   assert.deepEqual(titles, [
-    '骨子でまだ決まっていないこと「成功の姿（何がどう変われば使えると言えるか）」（聞く相手: 営業責任者）（骨子の未決）',
-    '骨子でまだ決まっていないこと「どれだけ落ちたら「異常」として目印を付けるか」（聞く相手: 営業企画の佐藤さん）（骨子の未決）',
+    'どうなったら『使える』と言えますか（例: 月末の締めまでに、訂正が全部済んでいる。骨子では、まだ決まっていない。聞く相手: 営業責任者）（骨子の未決）',
+    'どれだけ落ちたら「異常」として目印を付けるか（骨子の未決）',
   ]);
   const issuesText = await readFile(join(root, SET, '30-未決.md'), 'utf8');
-  assert.equal(issuesText.split('\n').filter(line => line.includes('成功の姿')).length, 1, '成功の姿の未決は 1 件だけ');
+  assert.equal(issuesText.split('\n').filter(line => /成功の姿|『使える』と言えますか/.test(line)).length, 1, '成功の姿の未決は 1 件だけ');
   assert.ok(!issuesText.includes('「分からない」とした'), '聞いていない項目を、人が「分からない」とした、と書かない');
 });
 

@@ -34,6 +34,8 @@ const DESIGN_DIRECTORIES = ['docs/product/architecture', 'docs/product/functions
 const temporaryBase = await realpath(tmpdir());
 // 必須の 3 項目だけを人の言葉で記録し、既定の整理（outline）を置いた時の、骨子の 1 枚の項目（ひとこと・使われ方・範囲・目的の受け取り）。
 const SHEET_IDS = ['S-01', 'B-02', 'B-03', 'B-01'];
+// 頁の項目は、上の確かめる項目と、「誰に確かめるか」の 4 つ（選ぶ項目。会話の言葉の道では省ける）。
+const SHEET_PAGE_IDS = [...SHEET_IDS, 'W-01', 'W-02', 'W-03', 'W-04'];
 const ALL_OK = SHEET_IDS.map(id => `${id}=ok`);
 const approvalSchema = JSON.parse(await readFile(new URL('../harness/schemas/approval.schema.json', import.meta.url), 'utf8'));
 
@@ -154,7 +156,7 @@ test('AC-02: 項目の一覧は道具の定数 1 つ（7 項目。目的・使�
   await setRequired(root, created.id);
   // 骨子の 1 枚の項目は、ひとこと（S-01）と、台帳の項目のうち整理した文のある物（使われ方・範囲・根拠のある項目の受け取り）。台帳の項目の ID は同じ一覧の物。
   const pageIds = (await buildDecisionPage(root, { session: created.sessionId, gate: BRIEF_GATE })).items.map(item => item.id);
-  assert.deepEqual(pageIds, SHEET_IDS, '骨子の 1 枚の項目');
+  assert.deepEqual(pageIds, SHEET_PAGE_IDS, '骨子の 1 枚の項目');
   assert.ok(pageIds.filter(id => id.startsWith('B-')).every(id => ids.includes(id)), '頁の B の項目は台帳の項目の一覧の物');
   assert.ok(PAGE_GATES.includes(BRIEF_GATE) && !BUTTON_GATES.includes(BRIEF_GATE));
 });
@@ -296,7 +298,7 @@ test('AC-03: データ・成功の姿・言葉の意味が「分からない」�
   const written = await writeDecisionPage(root, { session: created.sessionId, gate: BRIEF_GATE });
   // 「分からない」の項目は答える項目にせず、「まだ決まっていないこと」に出す（聞く相手つき）。出る文は、整理した骨子の open が言い直した文
   // （道具の行の文「…（あなたの答え: 分からない）」は、言い直しが要る行として intake brief outline --show に出て、頁には出ない）。
-  assert.deepEqual(written.page.items.map(item => item.id), SHEET_IDS);
+  assert.deepEqual(written.page.items.map(item => item.id), SHEET_PAGE_IDS);
   assert.deepEqual(written.page.brief.sheet.open.map(entry => [entry.text, entry.ask]), [['データの場所と持ち主がまだ決まっていない', '情報システムの担当'], ['成功の姿がまだ決まっていない', null], ['「異常」の意味がまだ決まっていない', null]]);
   assert.deepEqual(unrestatedUnknowns({ ...(await manifestOf(root, created.id)).brief.outline, open: [] }, briefStatus(await manifestOf(root, created.id))).map(entry => [entry.toolText, entry.ask]),
     [['データの場所と持ち主（あなたの答え: 分からない）', '情報システムの担当'], ['成功の姿（あなたの答え: 分からない）', null], ['「異常」の意味（あなたの答え: 分からない）', null]], '道具の行の文（言い直す前）');
@@ -335,7 +337,7 @@ test('AC-04: 骨子の 1 枚は道具が台帳と整理した骨子から作り�
   assert.ok(html.includes('全部選んだら、一番下の「答えをまとめる」を押します。'));
   // board の頁のデータも同じ項目（項目の事実に、AI の整理と根拠）。
   const page = written.page;
-  assert.deepEqual(page.items.map(item => item.id), ['S-01', 'B-02', 'B-03', 'B-01', 'B-04', 'A-01']);
+  assert.deepEqual(page.items.map(item => item.id), ['S-01', 'B-02', 'B-03', 'B-01', 'B-04', 'A-01', 'W-01', 'W-02', 'W-03', 'W-04']);
   assert.deepEqual(page.items.find(item => item.id === 'A-01').facts, ['なぜ置いたか: 置いた理由の記録なし（骨子の台帳に AI の補いとして記録された行）']);
   assert.match(page.items.find(item => item.id === 'A-01').label, /^AI が置いた仮定（あなたは言っていません）: 仮定と未決「比べる期間」: 前の年の同じ月と比べる <b>仮<\/b>$/);
   assert.deepEqual(page.items.find(item => item.id === 'B-04').facts, ['AI の受け取り: データの整理: 売上は販売管理の表にある', '根拠（資料）: 資料 docs/product/intake/データの資料.md（売上は販売管理の表にある）']);
@@ -438,7 +440,8 @@ test('AC-04: board の道。AI が打つ approval create --via board（受領な
   await assert.rejects(createApproval(root, { ...options, via: 'board', board_receipt: 'a'.repeat(32), evidence }), /board の受領を使えません: 受領が見つからないか読めません/);
   await assert.rejects(createApproval(root, { ...options, via: 'board', board_receipt: 'a'.repeat(32), evidence, check: ALL_OK }), /--check は会話の道（--via chat）だけが使います/);
   const page = await buildDecisionPage(root, options);
-  const ok = page.items.map(item => ({ id: item.id, answer: 'ok' }));
+  // 誰に確かめるかの 4 つ（選ぶ項目）は、1 番（依頼した人）。
+  const ok = page.items.map(item => ({ id: item.id, answer: item.kind === 'choice' ? '1' : 'ok' }));
   // ほかの関門・ほかの作業記録の受領、× のある受領、古い版の受領は使えない。
   const other = await writeBoardDecision(root, { gate: 'ui-mock', session: created.sessionId, pageVersion: page.version, checks: ok });
   await assert.rejects(createApproval(root, { ...options, via: 'board', board_receipt: other, evidence }), /受領がこの作業記録（.*）の関門（brief）の物ではありません/);
@@ -474,8 +477,8 @@ test('AC-04: board の画面の道。骨子の段を通る依頼の作業記録�
   const data = await decisionPageData(root, created.sessionId, BRIEF_GATE);
   assert.equal(data.ok, true);
   assert.equal(data.version, button.version);
-  assert.deepEqual(data.items.map(item => item.id), SHEET_IDS);
-  const checks = data.items.map(item => ({ id: item.id, answer: 'ok' }));
+  assert.deepEqual(data.items.map(item => item.id), SHEET_PAGE_IDS);
+  const checks = data.items.map(item => ({ id: item.id, answer: item.kind === 'choice' ? '1' : 'ok' }));
   const refused = await answerGate(root, { session: created.sessionId, gate: BRIEF_GATE, actor: '営業部長', version: data.version, checks: checks.map(check => (check.id === 'B-01' ? { ...check, answer: 'unknown' } : check)), decision: 'approve' });
   assert.equal(refused.ok, false);
   assert.match(refused.error, /○ でない項目があります: B-01/);
@@ -563,9 +566,9 @@ test('AC-05: 有効な骨子の合意があれば、要件の正本の組を作�
   assert.deepEqual(model.issues.filter(issue => /依頼の目的|依頼の範囲/.test(issue.title)), []);
   const briefIssues = model.issues.filter(issue => issue.title.includes('（骨子の未決）'));
   assert.deepEqual(briefIssues.map(issue => issue.title), [
-    '骨子でまだ決まっていないこと「データの場所と持ち主がまだ決まっていない」（聞く相手: 情報システムの担当）（骨子の未決）',
-    '骨子でまだ決まっていないこと「成功の姿がまだ決まっていない」（聞く相手: 未定）（骨子の未決）',
-    '骨子でまだ決まっていないこと「「異常」の意味がまだ決まっていない」（聞く相手: 未定）（骨子の未決）',
+    'データの場所と持ち主がまだ決まっていない（骨子の未決）',
+    'どうなったら『使える』と言えますか（例: 月末の締めまでに、訂正が全部済んでいる。骨子では、まだ決まっていない）（骨子の未決）',
+    '「異常」の意味がまだ決まっていない（骨子の未決）',
   ]);
   assert.deepEqual(briefIssues.map(issue => issue.id), expanded.briefIssues);
   const issuesText = await readFile(join(root, SET, '30-未決.md'), 'utf8');
@@ -615,8 +618,8 @@ test('AC-05: 目的が資料の出どころ・範囲が AI の見せた案への
   const agreed = await agreeBriefAsHuman(root, first);
   const expanded = await expandIntake(root, { id: first.id });
   const output = lastLog(t);
-  assert.deepEqual(output.closedQuestions, ['Q-01', 'Q-02']);
-  assert.deepEqual(output.closedVia, { 'Q-01': 'brief', 'Q-02': 'brief' });
+  assert.deepEqual(output.closedQuestions, ['Q-01', 'Q-02', 'Q-04']);
+  assert.deepEqual(output.closedVia, { 'Q-01': 'brief', 'Q-02': 'brief', 'Q-04': 'chat' });
   assert.equal(output.notClosed, undefined);
   for (const [id, itemId, answer] of [['Q-01', 'B-01', SOURCE_PURPOSE], ['Q-02', 'B-03', SHOWN_SCOPE]]) {
     const question = expanded.questions.find(item => item.id === id);
@@ -657,8 +660,13 @@ test('AC-05: 目的が資料の出どころ・範囲が AI の見せた案への
   const issuesAfter = await readFile(join(root, SET, '30-未決.md'), 'utf8');
   assert.equal(second.briefIssues.length, 1);
   const added = issuesAfter.split('\n').find(line => line.includes(`| ${second.briefIssues[0]} |`));
-  assert.match(added, /^\| 骨子でまだ決まっていないこと「データの場所と持ち主がまだ決まっていない」（聞く相手: 倉庫の管理者）（骨子の未決） \| ISS-\d+ \| 止める（在庫の照会） \|/);
-  assert.equal(issuesAfter.replace(`${added}\n`, ''), issuesBefore, '前からある行はそのまま');
+  assert.match(added, /^\| データの場所と持ち主がまだ決まっていない（骨子の未決） \| ISS-\d+ \| 止める（在庫の照会） \|/);
+  // 2 件目からの依頼は、骨子の未決のほかに、依頼の問いの未決も表の終わりに足す。前からある行は変えない。
+  const oldLines = new Set(issuesBefore.split('\n'));
+  const addedLines = issuesAfter.split('\n').filter(line => !oldLines.has(line));
+  assert.ok(addedLines.includes(added) && addedLines.every(line => /^\| [^|]+（(?:依頼の問い|骨子の未決)） \| ISS-\d+ \|/.test(line)), addedLines.join('\n'));
+  assert.equal(issuesAfter.split('\n').filter(line => oldLines.has(line)).join('\n'), issuesBefore, '前からある行はそのまま');
+  assert.ok(issuesAfter.indexOf(addedLines[0]) > issuesAfter.lastIndexOf(issuesBefore.trimEnd().split('\n').at(-1)), '足した行は表の終わり');
   const requirementPath = second.createdDocuments.find(path => /要求\/REQ-\d+/.test(path));
   assert.match(await readFile(join(root, requirementPath), 'utf8'), /- 目的: 目的の整理: 倉庫の担当が欠品に早く気づく（根拠: 依頼した人の言葉「倉庫の担当が欠品に早く気づく（骨子の答え \d+）」）/);
   assert.deepEqual((await briefIntakes(root)).map(entry => [entry.title, entry.state.expanded]), [[TITLE, true], ['在庫の照会', true]]);
@@ -715,8 +723,8 @@ test('展開の後は今の順のまま進み、残りの問いに答えて雛�
   // 大事な問いが開いたままの承認の断り: どの問いが開いているかと、問いの種類ごとの次の手を言う（英語の 1 文だけにしない）。
   await appendHumanTurn(root, { quote: 'この内容で承認します。' });
   const refused = await approveIntake(root, { id: expanded.id, via: 'chat', quote: 'この内容で承認します。' }).then(() => null, error => error.message);
-  assert.match(refused, /^intake approve を記録できません: 大事な問いが 6 件、答えの無いまま開いています: Q-03「機密区分、利用者、必要権限、監査要件は何ですか。」、Q-04「[^」]+」、Q-05「[^」]+」、Q-06「[^」]+…」、Q-07「[^」]+」 ほか 1 件。承認は記録していません。$/m, '開いた問いの ID と題（先頭の 5 件と残りの件数）');
-  assert.match(refused, /^次の手（回答の画面で人が答える問い: Q-03, Q-04, Q-05, Q-07）: 回答の画面で人に答えてもらう（.*requirements views --tier 2 --write .*）。人が保存したファイルの場所を伝えたら requirements import --tier 2 --file <そのパス> で取り込む（intake answer は要らない）。$/m);
+  assert.match(refused, /^intake approve を記録できません: 大事な問いが 5 件、答えの無いまま開いています: Q-03「機密区分、利用者、必要権限、監査要件は何ですか。」、Q-05「[^」]+」、Q-06「[^」]+…」、Q-07「[^」]+」、Q-40「[^」]+」。承認は記録していません。$/m, '開いた問いの ID と題');
+  assert.match(refused, /^次の手（回答の画面で人が答える問い: Q-03, Q-05, Q-07）: 回答の画面で人に答えてもらう（.*requirements views --tier 2 --write .*）。人が保存したファイルの場所を伝えたら requirements import --tier 2 --file <そのパス> で取り込む（intake answer は要らない）。$/m);
   assert.match(refused, new RegExp(`^次の手（AI が調べる問い: Q-06, Q-40）: 資料を調べ、intake answer --id ${expanded.id} --question <問い> --answer "調べた答え" --via agent で記録する。$`, 'm'));
   assert.ok(!/Cannot approve|material questions/.test(refused), '英語だけの断りにしない');
   assert.equal(existsSync(join(root, 'work/approvals', expanded.sessionId, 'product-intent.json')), false, '止める判定は変えない（承認は記録しない）');
@@ -902,10 +910,10 @@ test('骨子の 1 枚を作る時と合意を記録する時に、台帳の人�
   await editJson(manifestPath, manifest => { manifest.brief.items['B-02'][0].transcriptSha256 = 'f'.repeat(64); });
   assert.equal(briefVersion(await manifestOf(root, created.id)), written.page.version, '頁の版は変わらない（照らし直しだけで止まることを確かめる）');
   const checks = briefChecks(written.page);
-  assert.deepEqual(written.page.items.map(item => item.id), ['S-01', 'B-02', 'B-03', 'B-01', 'B-05', 'A-01']);
+  assert.deepEqual(written.page.items.map(item => item.id), ['S-01', 'B-02', 'B-03', 'B-01', 'B-05', 'A-01', 'W-01', 'W-02', 'W-03', 'W-04']);
   await assert.rejects(createApproval(root, { ...options, via: 'chat', quote, check: checks }), /照らし直せません: B-02 使う人と場面。/);
   await writeFile(join(root, 'work/evidence/board-brief.md'), 'board の骨子の 1 枚で人が全項目を確かめて合意した（合成）。\n');
-  const pressed = await writeBoardDecision(root, { gate: BRIEF_GATE, session: created.sessionId, pageVersion: written.page.version, checks: written.page.items.map(item => ({ id: item.id, answer: 'ok' })) });
+  const pressed = await writeBoardDecision(root, { gate: BRIEF_GATE, session: created.sessionId, pageVersion: written.page.version, checks: written.page.items.map(item => ({ id: item.id, answer: item.kind === 'choice' ? '1' : 'ok' })) });
   await assert.rejects(createApproval(root, { ...options, via: 'board', board_receipt: pressed, evidence: 'work/evidence/board-brief.md' }), /照らし直せません: B-02 使う人と場面。/);
   assert.equal(existsSync(receiptPath(root, created)), false, '断った時は合意の受領証を書かない');
   await writeFile(manifestPath, good);

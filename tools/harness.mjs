@@ -21,9 +21,9 @@ import { createIntake, answerIntake, approveIntake, showIntake, addIntakeQuestio
 import { allocateRequirementIds, createRequirementDocument } from "./lib/product-documents.mjs";
 import { documentFormat } from "./lib/document-format.mjs";
 import { REQUIREMENTS_SET_DIRECTORY, importAnswerExport } from "./lib/requirements-import.mjs";
-import { answerHoldNotice, checkRequirementSet, compareRequirementViews, figureGuideMessages, screenFlowMissing, writeRequirementViews } from "./lib/requirements-views.mjs";
-import { answerScreenMessages, BEFORE_BRIEF_ONLY_NOTE, requirementsNextSteps, SET_WITHOUT_INTAKE_CODE, setWithoutIntakeLine, setWithoutIntakeStep, unownedPending } from "./lib/requirements-next-steps.mjs";
-import { approvalScopeFindings } from "./lib/requirements-approval.mjs";
+import { answerHoldNotice, checkRequirementSet, compareRequirementViews, figureGuideMessages, figureKindsText, screenFlowMissing, writeRequirementViews } from "./lib/requirements-views.mjs";
+import { answerScreenMessages, approvalRequestMessages, BEFORE_BRIEF_ONLY_NOTE, requirementsNextSteps, SET_WITHOUT_INTAKE_CODE, setWithoutIntakeLine, setWithoutIntakeStep, unownedPending } from "./lib/requirements-next-steps.mjs";
+import { approvalScopeFindings, approvedUnitPaths } from "./lib/requirements-approval.mjs";
 import { duplicateIdProblems } from "./lib/requirements-duplicates.mjs";
 import { initLoop, showLoop, setLoopGate, approveLoopGate, recordLoop, runLoopIteration, stopLoop } from "./lib/loop.mjs";
 import { planScaffold, applyScaffold } from "./lib/scaffold.mjs";
@@ -647,6 +647,7 @@ Commands:
   requirements renumber [--write] [--move <要求の文書>]   # 別々に足した要求を合わせて番号が重なった時に、共有の枝にまだ無い側の要求の文書の番号・ファイル名・文書の中の参照を振り直す。既定は見せるだけで、--write で書く。道具が決められない時は 2 つの文書を見せて止まり、--move で動かす側を選ぶ。ほかの場所に残る古い番号は一覧で出す
   requirements views --tier 2|3 [--write]   # 形 3 の正本から表示（docs/product/requirements/表示/）を作る。--write で書き、無ければ違いだけを出す（違えば終了 1）
   requirements check --tier 2|3   # 形 3 の正本の組の点検（表示との一致、回答の記録の取り込みの節の照合、承認した取り出しが承認の後に変わった要確認 approval-scope-changed を含む）。失敗が 1 件でもあれば終了 1
+  requirements reflect --tier 2|3   # 取り込み済みで、まだ正本に写していない答えの案内を、もう一度出す（読むだけ。出力は取り込みの reflect と同じ形の JSON。会話が切れた後・道具を更新した後に、画面を作り直す前に使う）
   requirements import --tier 2|3 --file 書き出し.json [--board-receipt 受領.json]   # 回答の画面の書き出しを回答の記録に足す（版が違えば断る。同じ書き出しは 2 回足さない。経路は screen（file の控え）、--board-receipt がある時は screen（board）で受領と照らし合わせる。足した後に表示を作り直す）
   requirements prototype set --screen UI-NN --url http://localhost:PORT/PATH | clear | show   # 試作の画面の URL を画面ごとに記録（.harness/runtime/prototype-links.json。Git の外。board の回答の頁の「試作の画面を開く」に出る）。許すのは http・https で host が localhost・127.0.0.1・[::1] の URL だけ（利用者名・?・#・2,048 字超は断る）。形 3 の正本の組がある案件だけ
   intake show --id ID
@@ -1000,8 +1001,8 @@ try {
     for (const line of renumberSummary(result, { write: Boolean(options.write) })) console.error(line);
     if (result.undecided.length) process.exitCode = 1;
   }
-  else if (command === "requirements" && ["views", "check", "import"].includes(subcommand)) {
-    const allowed = { views: ["tier", "write"], check: ["tier"], import: ["tier", "file", "board_receipt"] }[subcommand];
+  else if (command === "requirements" && ["views", "check", "import", "reflect"].includes(subcommand)) {
+    const allowed = { views: ["tier", "write"], check: ["tier"], import: ["tier", "file", "board_receipt"], reflect: ["tier"] }[subcommand];
     if (options._.length || Object.keys(options).some((key) => !["_", ...allowed].includes(key))) throw new Error(`requirements ${subcommand} で指定できるのは ${allowed.map((key) => `--${key.replaceAll("_", "-")}`).join(" と ")} だけです。`);
     if (!["2", "3"].includes(String(options.tier))) throw new Error(`requirements ${subcommand} には --tier 2 か --tier 3 を 1 つだけ指定してください（依頼の段。点検の結果の表示も段で変わる）。`);
     const tier = Number(options.tier);
@@ -1023,17 +1024,34 @@ try {
     if (beforeSet) { /* 上で骨子の段の次の手を出した（組がまだ無いので、組の点検はしない） */ }
     else if (subcommand !== "import" && !(await exists(dir))) throw new Error(`要件の正本の組（${REQUIREMENTS_SET_DIRECTORY}）がありません。requirements ${subcommand} は形 3 の正本の組がある案件だけで使えます。`);
     if (subcommand === "views" && options.write !== undefined && options.write !== true) throw new Error("requirements views の --write は値を取りません。");
+    // 取り込み済みで、まだ正本に写していない答え（件数。数えられない時は 0。知らせの失敗では止めない）。
+    const unreflectedCount = async () => { try { return (await (await import("./lib/requirements-reflect.mjs")).pendingReflect(root, { tier })).length; } catch { return 0; } };
+    const unreflectedNotice = async (count) => { const line = (await import("./lib/requirements-reflect.mjs")).pendingReflectNotice(count, tier); if (line) console.error(line); };
     if (beforeSet) { /* 済み */ }
+    else if (subcommand === "reflect") {
+      // 読むだけ。取り込みの出力の reflect と同じ形で、まだ写していない物だけを出す。
+      const { pendingReflect, NOTHING_TO_REFLECT_TEXT } = await import("./lib/requirements-reflect.mjs");
+      const reflect = await pendingReflect(root, { tier });
+      console.log(JSON.stringify({ count: reflect.length, reflect }, null, 2));
+      if (!reflect.length) console.error(NOTHING_TO_REFLECT_TEXT);
+    }
     else if (subcommand === "views" && options.write) {
       const result = await writeRequirementViews(dir, { tier });
       // tell は人にそのまま伝える文（図のある頁の絶対パス。回答の画面の「図で全体を見る」を指す）、next は AI への決まり（文は表示の道具が持つ）。
       // 回答の画面を渡す文（ファイルで開く形。AI は board を起動しない）を tell・next の先頭に置き、図の案内を後ろに続ける（同じファイルの場所は 1 度だけ言う）。
       // 画面があるのに画面の移り変わりの行が無い間は出さない（図の無い画面を人に渡さない。next の先頭に、表を書く手が出る）。
-      const screenGuide = screenFlowMissing(result.guide) ? {} : answerScreenMessages({ ...result.guide, tier }, (path) => resolve(dir, "表示", path));
-      const figureGuide = figureGuideMessages(result.guide, (path) => resolve(dir, "表示", path), { screenTold: Boolean(screenGuide.tell) });
+      // 承認できる状態なら、回答の画面と図の案内の代わりに、承認を求める文を出す（承認の 1 枚に図も入っている。止めない確かめが残る画面は、その文が添える）。
+      // 承認を頼んでも道具が記録を断る物が残る間は、人に何も頼まず、AI が先に済ませる事だけを出す。
+      const approvable = new Set((result.guide?.approvals ?? []).filter((sheet) => sheet.canApprove === true).map((sheet) => sheet.path));
+      const problems = approvable.size ? await (await import("./lib/intake.mjs")).approvalRequestProblems(root, { paths: approvable }) : [];
+      const request = screenFlowMissing(result.guide) ? {} : approvalRequestMessages(result.guide, (path) => resolve(dir, "表示", path), { approved: await approvedUnitPaths(root), figures: figureKindsText(result.guide), problems, tier });
+      const screenGuide = screenFlowMissing(result.guide) || request.next ? {} : answerScreenMessages({ ...result.guide, tier }, (path) => resolve(dir, "表示", path));
+      const figureGuide = request.next ? request : figureGuideMessages(result.guide, (path) => resolve(dir, "表示", path), { screenTold: Boolean(screenGuide.tell) });
       const joined = (key, separator) => [screenGuide[key], figureGuide[key]].filter(Boolean).join(separator);
       const guide = { ...(joined("tell", "\n") ? { tell: joined("tell", "\n") } : {}), ...(joined("next", " ") ? { next: joined("next", " ") } : {}) };
-      console.log(JSON.stringify({ written: result.written.length, removed: result.removed, ...guide }, null, 2));
+      const unreflected = await unreflectedCount();
+      console.log(JSON.stringify({ written: result.written.length, removed: result.removed, ...guide, ...(unreflected ? { unreflected } : {}) }, null, 2));
+      await unreflectedNotice(unreflected);
       // 出どころの分からない文書が残る間（骨子の合意と展開の前）: stderr の先頭にその次の手を出し、下の止めの知らせから
       // 雛形を埋める手と「回答の画面はまだ渡さない」を外す（表示を作ること自体と終了コードは変えない。読めない時は今までの文のまま）。
       let unowned = null;
@@ -1068,8 +1086,10 @@ try {
       if (unowned) {
         result.notices.unshift({ code: SET_WITHOUT_INTAKE_CODE, document: null, line: null, id: null, intake: unowned.intake, detail: setWithoutIntakeStep(unowned.count) });
       }
-      console.log(JSON.stringify(result, null, 2));
+      const unreflected = briefOnly ? 0 : await unreflectedCount();
+      console.log(JSON.stringify(unreflected ? { ...result, unreflected } : result, null, 2));
       if (unowned) console.error(setWithoutIntakeLine(unowned));
+      await unreflectedNotice(unreflected);
       if (result.errors.length) {
         const codes = [...new Set(result.errors.map((entry) => entry.code))];
         console.error(`要件の正本の点検: 失敗 ${result.errors.length} 件（${codes.join("、")}）。`);

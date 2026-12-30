@@ -126,9 +126,32 @@ test('AC-06: intake create（段 2）の直後の views --write では 回答-�
   assert.equal(permission.columns['仮の答え（おすすめ）と理由'], '—', '重い問いに、おすすめ（仮の答え）を置かない');
   assert.equal(permission.recommendationLabel ?? null, null);
   assert.equal(permission.approval.stops, true, '権限の未決は承認を止める');
-  assert.equal(aspectIssue('機密と出力').title, '非機能の観点「機密と出力」: 扱うデータの機密の区分と、画面・ファイル・外のサービスへ出してよい範囲（非機能の観点）');
-  assert.equal(aspectIssue('監査・法規').title, '非機能の観点「監査・法規」: 従う法規・社内の決まりと、後から確かめたい記録（誰がいつ何を見た・変えたか）（非機能の観点）');
-  for (const name of HEAVY_NON_FUNCTIONAL_ASPECTS.filter(aspect => aspect !== '権限')) assert.equal(aspectIssue(name).candidates.kind, 'none', `${name} は今までどおり書いて答える`);
+  // ほかの 5 つの重い観点も、普段の言葉の問いの文と、選んだ文をそのまま値に使える候補（1 文で言い切る形）を持つ。おすすめは置かない。
+  const ASPECT_TEXTS = {
+    '機密と出力': ['このアプリのデータを、関係のない人に見られると困りますか。ファイルや外のサービスへ出してよいですか',
+      ['社内なら誰が見てもよく、ファイルに出してもよい', '使う人だけが見てよく、使う人はファイルに出してもよい', '使う人だけが画面で見てよく、ファイルや外のサービスには出さない', '会社の決まりは無いので、使う人だけが画面で見る形にする',
+        '使う人だけが見てよい。ファイルや外のサービスへ出してよいかは、使い始める前までに決める（それまでは、出す機能を作らない）']],
+    '監査・法規': ['誰がいつ変えたか・見たかの記録を残しますか（従う法律や社内の決まりがあれば、補足に書いてください）',
+      ['記録は要らない', '誰がいつ何を変えたかを残す', '変えた記録と、見た記録の両方を残す', '誰がいつ何を変えたかを残す。見た記録も残すかは、使い始める前までに決める（それまでは、見た記録は残さない）',
+        '従う決まりがある（どの決まりかと、残す記録を下に書く）']],
+    '保持と削除': ['データと記録を、どのくらいの間残しますか。その後は消しますか',
+      ['消さずに残し続ける', '1 年残して、その後に消す', '7 年残して、その後に消す', '使わなくなったら消す', '7 年残す。その後に消すかは、使い始める前までに決める（それまでは、消さない）']],
+    '費用': ['動かすのにかかる費用は、毎月どのくらいまで使ってよいですか（だいたいでよい）',
+      ['月 1 万円まで', '月 5 万円まで', '月 10 万円まで', '上限の決まりは無いので、増えそうな時に知らせてほしい']],
+    '配備先と実行の権限': ['このアプリを、どの環境で動かしますか。元のデータは、誰の権限で読みますか',
+      ['開発用と本番用の環境を分け、アプリ専用の権限で読む', '開発用と本番用を同じ環境で動かし、アプリ専用の権限で読む', '開発用と本番用の環境を分け、使う人それぞれの権限で読む',
+        '開発用と本番用の環境を分ける。元のデータを誰の権限で読むかは、使い始める前までに決める（それまでは、開発用の環境だけで動かす）']],
+  };
+  assert.deepEqual(Object.keys(ASPECT_TEXTS).sort(), HEAVY_NON_FUNCTIONAL_ASPECTS.filter(aspect => aspect !== '権限').sort());
+  for (const [name, [text, candidates]] of Object.entries(ASPECT_TEXTS)) {
+    const issue = aspectIssue(name);
+    assert.equal(issue.title, `非機能の観点「${name}」: ${text}（非機能の観点）`);
+    assert.equal(issue.candidates.kind, 'choices', `${name}: 候補は選択肢として読める形`);
+    assert.deepEqual(issue.candidates.choices.map(choice => choice.text), candidates);
+    assert.deepEqual([...INTAKE_ASPECT_QUESTIONS[name].candidates], candidates);
+    assert.equal(issue.columns['仮の答え（おすすめ）と理由'], '—', `${name}: おすすめを置かない`);
+    assert.equal(issue.approval.stops, true);
+  }
   // 観点でない未決は、ちょうど 1 つの問いに結ぶ（同じ問いの未決が 2 行無い）。
   for (const issue of issues.filter(item => !aspectOf(item.title))) {
     assert.equal(Object.values(manifest.questionIssues).filter(ids => ids.includes(issue.id)).length, 1, `${issue.id} は 1 つの問いに結ぶ`);

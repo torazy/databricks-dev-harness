@@ -122,11 +122,46 @@
             "additionalProperties": false
           }
         },
-        "open": { "type": "array", "items": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string", "minLength": 1 }, "ask": { "type": ["string", "null"] } }, "additionalProperties": false } }
+        "open": { "type": "array", "items": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string", "minLength": 1 }, "ask": { "type": ["string", "null"] } }, "additionalProperties": false } },
+        "success": {
+          "type": "object",
+          "description": "成功の姿をまだ聞いていない骨子で、人が骨子の 1 枚の欄に書いた文",
+          "required": ["text", "written"],
+          "properties": { "text": { "type": "string", "minLength": 1 }, "written": { "type": "string", "minLength": 1 } },
+          "additionalProperties": false
+        },
+        "askTo": {
+          "type": "array",
+          "description": "誰に確かめるか（4 つの事ごとの答える人。chosen は、人が選んだか、答えを省いた時の道具の既定か）",
+          "items": {
+            "type": "object",
+            "required": ["id", "topic", "who", "kind", "chosen"],
+            "properties": { "id": { "type": "string", "pattern": "^W-[0-9]{2}$" }, "topic": { "type": "string", "minLength": 1 }, "who": { "type": "string", "minLength": 1 },
+              "kind": { "enum": ["requester", "named", "other", "unknown"] }, "chosen": { "type": "string", "minLength": 1 } },
+            "additionalProperties": false
+          }
+        }
       },
       "additionalProperties": false
     },
     "gitHead": { "type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    "amendments": {
+      "type": "array",
+      "minItems": 1,
+      "description": "骨子の合意（gate: brief）で、人が頁で「この直しを入れて進める」を選んだ項目と直しの文（任意）",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "note"],
+        "properties": { "id": { "type": "string", "pattern": "^[A-Z]-[0-9]{2}$" }, "name": { "type": "string", "minLength": 1 }, "note": { "type": "string", "minLength": 1 } },
+        "additionalProperties": false
+      }
+    },
+    "carried": {
+      "type": "array",
+      "minItems": 1,
+      "description": "骨子の合意（gate: brief）で、見せ直しの頁が前の答えを先に選び、人が変えなかった項目の ID（任意）",
+      "items": { "type": "string", "pattern": "^[A-Z]-[0-9]{2}$" }
+    },
     "checks": {
       "type": "array",
       "items": {

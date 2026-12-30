@@ -247,4 +247,40 @@ export async function fillRequirementTemplate(root, { tier = 2, keepIntakeIssues
   }
   if (record && (nf !== firstNf || goal !== firstGoal)) await writeFile(recordPath,`${JSON.stringify({ ...record, highest: { ...record.highest, ...(goal !== firstGoal ? { G: goal } : {}), NF: nf } }, null, 2)}\n`);
   await refreshRequirementViews(root, { tier });
+  await confirmHeavyOnScreen(root, { tier });
+}
+
+// 道具が最初に展開した組（依頼の記録に印がある組）では、重い観点の行は、出どころの列の字では通らず、担当の人が回答の画面で付けた ○ が要る。
+// 試験の材料でも同じ道を通す: 答える人ごとの回答の画面（正本から作った物）で、AI が書いた行の全部に ○ を付けた書き出しを作り、取り込む。
+// 印の無い組（骨子の段を通らない依頼・前の版で作った組）では何もしない。問いには答えない（問いの答えは、それぞれの試験が決める）。
+export async function confirmHeavyOnScreen(root, { tier = 2 } = {}) {
+  const { mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { readHeavyProvenance, VIEW_RECORD_NAME } = await import('../../tools/lib/requirements-views.mjs');
+  const { ANSWER_EXPORT_FORMAT, importAnswerExport } = await import('../../tools/lib/requirements-import.mjs');
+  const { refreshRequirementViews } = await import('../../tools/lib/requirements-approval.mjs');
+  const dir = join(root, REQUIREMENT_SET);
+  if (!await readHeavyProvenance(dir)) return [];
+  // 人が開く物と同じ、道具が書いた回答の画面（表示/回答-<人>.html）を読む。
+  const record = JSON.parse(await readFile(join(dir, '表示', VIEW_RECORD_NAME), 'utf8'));
+  const imported = [];
+  for (const sheet of record.answerSheets ?? []) {
+    const html = await readFile(join(dir, '表示', sheet.page), 'utf8').catch(() => '');
+    const found = /<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
+    if (!found) continue; // 準備中の画面（AI が埋める物が残る）には、答える口が無い。
+    const data = JSON.parse(found[1]);
+    const marks = data.ai.filter(row => row.markable).map(row => ({ id: row.id, heavy: row.heavy, mark: '○', note: '' }));
+    if (!marks.length) continue;
+    const payload = {
+      format: ANSWER_EXPORT_FORMAT, sheet: data.sheet, person: data.person, version: sheet.version, exportedAt: '2026-12-08T00:00:00.000Z',
+      questions: data.qs.map(question => ({ id: question.id, n: question.n, heavy: question.heavy, choice: null, text: '', who: '', firstChoice: null, sawAi: false, changedAfterAi: false })),
+      marks, figures: data.figs.map(figure => ({ n: figure.n, title: figure.title, note: '' })),
+      figureNote: '', walks: [], walkNote: '', other: '', counts: { unansweredHeavy: 0, unmarkedHeavy: 0, unconfirmedLight: 0 }, unconfirmed: [],
+    };
+    const file = join(root, '.harness/test-exports', `${imported.length + 1}.json`);
+    await mkdir(join(root, '.harness/test-exports'), { recursive: true });
+    await writeFile(file, JSON.stringify(payload), 'utf8');
+    imported.push({ person: data.person, result: await importAnswerExport(root, { file, tier }) });
+  }
+  if (imported.length) await refreshRequirementViews(root, { tier });
+  return imported;
 }

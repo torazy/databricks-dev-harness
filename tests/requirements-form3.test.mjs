@@ -486,9 +486,9 @@ test('CLI: intake create --tier の誤りは終了コード 0 でない。--tier
   assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
   assert.match(checked.stdout, /Harness check passed\./);
 
-  // intake create（段 2）が依頼の問いと重い非機能の観点の未決を採番するので、次の番号は番号の記録の ISS の後ろ。
+  // intake create（段 2）が依頼の問い（骨子で決まった成功の姿は、もう一度聞かないので 1 件）と重い非機能の観点（6 件）の未決を採番するので、次の番号は番号の記録の ISS の後ろ。
   const highest = JSON.parse(await readFile(join(root, ID_RECORD_PATH), 'utf8')).highest.ISS;
-  assert.ok(highest >= 8, `依頼の作成で採った未決の番号: ${highest}`);
+  assert.ok(highest >= 7, `依頼の作成で採った未決の番号: ${highest}`);
   const issued = run('requirements', 'id', '--kind', 'ISS', '--count', '2');
   assert.equal(issued.status, 0, issued.stderr);
   assert.deepEqual(JSON.parse(issued.stdout).ids, [highest + 1, highest + 2].map(n => `ISS-${String(n).padStart(2, '0')}`));
@@ -506,7 +506,7 @@ test('採番: 表示/ の md に大きな番号の ID が出ても、番号は�
   assert.deepEqual((await allocateRequirementIds(root, { kind: 'AC' })).ids, ['AC-02']);
   // intake create（段 2）が依頼の問いと重い非機能の観点の未決を採番するので、次の番号はその後ろ。表示/ の ISS-80 は数えない。
   const issued = JSON.parse(await readFile(join(root, ID_RECORD_PATH), 'utf8')).highest.ISS;
-  assert.ok(issued >= 8 && issued < 80, `依頼の作成で採った未決の番号: ${issued}`);
+  assert.ok(issued >= 7 && issued < 80, `依頼の作成で採った未決の番号: ${issued}`);
   assert.deepEqual((await allocateRequirementIds(root, { kind: 'ISS' })).ids, [`ISS-${String(issued + 1).padStart(2, '0')}`]);
   // 表示/ の外（正本の組の中）に書いた番号は今までどおり数える。
   await put(root, 'docs/product/requirements/変更/0001-例.md', '# 変更\n\nREQ-40\n');

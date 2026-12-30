@@ -545,7 +545,9 @@ test('重い問いの候補は問いの ID だけから決まる順に付け直�
   }
   // 材料の重い問い（開いた重い未決で、仮の答えに候補の記号がある物と、画面の答えの無い重い例でおすすめがある物）の数と、偏りの数を固定する。
   // 会話で聞いた答えのある重い例でおすすめがある物（材料では 3 件）も問いに戻るので、53 件・17・23 から 56 件・18・25 になった。
-  assert.deepEqual({ total: positions.length, first, last }, { total: 56, first: 18, last: 25 });
+  // 重い観点（配備先と実行の権限）の非機能に結ぶ ISS-09 が重い未決になり（おすすめ B は付け直しで最初の記号）、57 件・19・25 になった。
+  assert.ok(positions.some(entry => entry.id === 'ISS-09') && issueWeight(MODEL, 'ISS-09').reasons.includes('permission-privacy'));
+  assert.deepEqual({ total: positions.length, first, last }, { total: 57, first: 19, last: 25 });
   assert.ok(first * 2 <= positions.length && last * 2 <= positions.length, `最初 ${first}・最後 ${last}（全 ${positions.length}）はどちらも半分以下`);
   // 回答の画面と作った記録の付け直しは同じ関数の結果。
   const views = renderRequirementViews(SOURCES, { tier: 3 });
@@ -576,8 +578,12 @@ test('重い未決の AI の見立てには、仮の答えの先頭の候補の�
     }
   }
   assert.ok(checked >= 5, `記号のある重い未決の見立てを確かめた（${checked} 件）`);
-  // 軽い未決は、おすすめに正本の記号を添える。
-  const light = pageData(views.get('回答-IT.html')).qs.find(entry => entry.id === 'ISS-09');
+  // 軽い未決は、おすすめに正本の記号を添える。材料の ISS-09 は重い観点（配備先と実行の権限）の行に結ぶ重い未決なので、
+  // その結びを外して承認の列を止めないにした写し（ISS-09 が軽い未決になる）で確かめる。
+  assert.ok(pageData(views.get('回答-IT.html')).qs.find(entry => entry.id === 'ISS-09').heavy, '材料の ISS-09 は重い');
+  const lightSources = replaced(replaced(SOURCES, '02-全体に関わること.md', '| ISS-09, ISS-58, ISS-59 | 配備先と実行の権限 |', '| ISS-58, ISS-59 | 配備先と実行の権限 |'), '30-未決.md', '| ISS-09 | 止める（安全と運用） |', '| ISS-09 | 止めない |');
+  const light = pageData(renderRequirementViews(lightSources, { tier: 3 }).get('回答-IT.html')).qs.find(entry => entry.id === 'ISS-09');
+  assert.equal(light.heavy, false);
   assert.match(light.rec, /^B。開発用とは別のワークスペース/);
 });
 
@@ -761,10 +767,24 @@ test('承認の 1 枚は、まだ承認できない間だけ答えを待つ行�
   // 重い問いの答えと重い前提の印は、画面の取り込みでなければ数えない（要件 4 節・6 節）。写しのままでは承認できない。
   assert.match(renderRequirementViews(sources, { tier: 3 }).get(`承認の1枚-${unit}.md`), /^まだ承認できません。$/m, '会話・手で書いた答えと合意だけでは承認できない');
   // このまとまりに及ぶ重い未決の答える人の答え、AI が足した重い行の印 ○、重い例の答える人の答えを、画面からの取り込みの節（取り込みの記録つき）で足す。
+  // 画面の ○ で合意にした行は、出どころにその印を持つ（AI の提案だけの合意は、承認も止める）。
+  {
+    const before = parseRequirementSet(sources);
+    for (const definition of Object.values(before.definitions)) {
+      if (['REQ', 'BR', 'NF'].includes(definition.kind) && isAiAdded(definition.source) && !/^(?:不採用|取り下げ)/.test(definition.status ?? '')
+        && unitsOf(before, definition.id).includes(unit) && rowWeight(before, definition.id).heavy) sources = setCell(sources, before, definition.document, definition.line, '出どころ', `${definition.source}、画面の印 ${SCREEN_EXPORT}`);
+    }
+    // 画面で決まった答えをもらう重い未決（後で決める物を除く）は、答えを写して閉じる（決まった答えがあるのに開いたままの未決は、承認も止める）。
+    for (const issue of before.issues) {
+      const units = issueUnits(before, issue.id);
+      if (isOpenIssue(issue) && issueWeight(before, issue.id).heavy && (!units.length || units.includes(unit)) && !isDeferredHeavyIssue(before, issue)) sources = setCell(sources, before, issue.document, issue.line, '状態', '決定');
+    }
+  }
   const edited = parseRequirementSet(sources);
   const reaches = id => { const units = issueUnits(edited, id); return !units.length || units.includes(unit); };
+  // 後で決める重い問いには、決まった答えを足さない（決まった答えがあるのに開いたままの未決は、承認も止める）。足すのは「決めてよい」の ○ だけ。
   const rows = [
-    ...edited.issues.filter(issue => issueWeight(edited, issue.id).heavy && reaches(issue.id)).map(issue => screenRow(issue.id, 'A を選ぶ', issue.answerer.name)),
+    ...edited.issues.filter(issue => issueWeight(edited, issue.id).heavy && reaches(issue.id) && !isDeferredHeavyIssue(edited, issue)).map(issue => screenRow(issue.id, 'A を選ぶ', issue.answerer.name)),
     ...Object.values(edited.definitions).filter(definition => ['REQ', 'BR', 'NF'].includes(definition.kind) && isAiAdded(definition.source) && !/^(?:不採用|取り下げ)/.test(definition.status ?? '')
       && unitsOf(edited, definition.id).includes(unit) && rowWeight(edited, definition.id).heavy).map(definition => screenRow(definition.id, '', '依頼者', '○')),
     ...edited.examples.filter(example => unitsOf(edited, example.id).includes(unit) && rowWeight(edited, example.id).heavy).map(example => screenRow(example.id, 'A を選ぶ', example.answerer.name)),
@@ -951,9 +971,9 @@ test('承認の 1 枚（md・HTML）に、照合の通った取り込みの答�
   const dir = await copiedSet(t);
   const root = resolve(dir, '../../..');
   await writeRequirementViews(dir, { tier: 3 });
-  const line = counts => `画面からの答え（照合の通った取り込み）: board の受領あり ${counts.board} 件・控えの道 ${counts.file} 件`;
+  const line = people => `取り込んだ答え: ${people.all} 人分（ファイルで ${people.file}・board で ${people.board}）`;
   const before = listApprovalSheets(await readRequirementSources(dir), { tier: 3, answerImportRecord: await readAnswerImportRecordText(dir) });
-  for (const entry of before) assert.ok((await readFile(join(dir, '表示', entry.md), 'utf8')).includes(`- ${line({ board: 0, file: 0 })}\n`), `${entry.unit} は 0 件`);
+  for (const entry of before) assert.ok((await readFile(join(dir, '表示', entry.md), 'utf8')).includes(`- ${line({ all: 0, board: 0, file: 0 })}\n`), `${entry.unit} は 0 人分`);
   const exportFor = (person, answers) => {
     const { data } = answerPageData(SOURCES, { tier: 3, person });
     const questions = data.qs.map(question => ({ id: question.id, n: question.n, heavy: question.heavy, choice: null, text: '', who: '', firstChoice: null, sawAi: false, changedAfterAi: false, ...answers[question.id] }));
@@ -994,14 +1014,22 @@ test('承認の 1 枚（md・HTML）に、照合の通った取り込みの答�
     月次の売上一覧: { board: 0, file: 1 },
     安全と運用: { board: 0, file: 0 },
   });
+  // 人の数（行に出す数）: 経理は控えの道で 1 人、受注担当は board で 1 人。
+  assert.deepEqual(Object.fromEntries(after.map(entry => [entry.unit, entry.screenPeople])), {
+    商品の管理: { all: 0, file: 0, board: 0 },
+    注文の受付: { all: 1, file: 0, board: 1 },
+    発送の登録: { all: 1, file: 1, board: 0 },
+    月次の売上一覧: { all: 1, file: 1, board: 0 },
+    安全と運用: { all: 0, file: 0, board: 0 },
+  });
   const model = parseRequirementSet(sources);
   for (const unit of issueUnits(model, 'ISS-04')) assert.ok(after.find(entry => entry.unit === unit).screenAnswers.file >= 1, `ISS-04 のまとまり ${unit} に控えの道の答えがある`);
   for (const unit of unitsOf(model, 'EX-05')) assert.ok(after.find(entry => entry.unit === unit).screenAnswers.board >= 1, `EX-05 のまとまり ${unit} に board の答えがある`);
   for (const entry of after) {
     const md = await readFile(join(dir, '表示', entry.md), 'utf8');
     const page = await readFile(join(dir, '表示', entry.html), 'utf8');
-    assert.ok(md.includes(`- ${line(entry.screenAnswers)}\n`), `${entry.unit} の md に数の行`);
-    assert.ok(page.includes(`<li>${line(entry.screenAnswers)}</li>`), `${entry.unit} の HTML に数の行`);
+    assert.ok(md.includes(`- ${line(entry.screenPeople)}\n`), `${entry.unit} の md に数の行`);
+    assert.ok(page.includes(`<li>${line(entry.screenPeople)}</li>`), `${entry.unit} の HTML に数の行`);
     assert.equal(entry.canApprove, before.find(old => old.unit === entry.unit).canApprove, `${entry.unit} の承認できるかは変わらない`);
   }
   // 取り込みの記録を書き換えて照合が通らなくなった節は数えない。
@@ -1038,6 +1066,33 @@ test('まだ承認できない承認の 1 枚は、要求の表でも答え待�
 
 // ---- 回答の画面の「図で全体を見る」・承認の 1 枚のまとまりに結ばない絵・図の場所の案内 ----
 
+test('承認の 1 枚の「まだ答えの無い問い」の表: 件数は表の行の数と合い、承認の止めと同じ範囲の未決を出し、まだ承認できない間は伏せた行の文を出さない', () => {
+  const views = renderRequirementViews(SOURCES, { tier: 3 });
+  const record = JSON.parse(views.get('作った記録.json'));
+  // 回答用紙で伏せた行（答える人の全員の分の和）の文。
+  const hiddenTexts = [...new Set(record.answerSheets.flatMap(sheet => sheet.hidden))].map(id => MODEL.definitions[id]?.name).filter(text => typeof text === 'string' && text.trim().length >= 8);
+  assert.ok(hiddenTexts.length >= 5, '材料に、回答用紙で伏せた行がある');
+  let rows = 0;
+  for (const unit of MODEL.units) {
+    const sheet = views.get(`承認の1枚-${unit.name}.md`);
+    assert.ok(sheet.includes('まだ承認できません。'), unit.name);
+    const lines = sheet.split('\n');
+    const start = lines.findIndex(line => /^## まだ答えの無い問い（\d+ 件）$/.test(line));
+    const end = lines.findIndex((line, index) => index > start && line.startsWith('## '));
+    const section = lines.slice(start, end);
+    const cells = line => line.split('|').slice(1, -1).map(cell => cell.trim());
+    const tableRows = section.filter(line => line.startsWith('|') && !/^\|\s*-/.test(line)).map(cells).filter(row => !row.includes('ID'));
+    assert.equal(tableRows.length, Number(/（(\d+) 件）/.exec(lines[start])[1]), `${unit.name}: 件数が表の行の数と合う`);
+    // 未決の行は、このまとまりに及ぶ開いた未決と、どのまとまりにも結ばない開いた未決（承認の止めと同じ範囲）に、このまとまりを止める未決を足した物。
+    const expected = MODEL.issues.filter(issue => { const units = issueUnits(MODEL, issue.id); return isOpenIssue(issue) && (!units.length || units.includes(unit.name) || (issue.approval.stops === true && (issue.approval.scope === 'all' || issue.approval.units.includes(unit.name)))); }).map(issue => issue.id);
+    assert.deepEqual(tableRows.map(row => row[1]).filter(id => id.startsWith('ISS-')), expected, unit.name);
+    assert.ok(expected.some(id => !issueUnits(MODEL, id).length), `${unit.name}: どのまとまりにも結ばない未決が入っている`);
+    for (const text of hiddenTexts) assert.ok(!section.join('\n').includes(text), `${unit.name}: 伏せた行の文「${text}」を出さない`);
+    rows += tableRows.length;
+  }
+  assert.ok(rows > 0);
+});
+
 const sha256Of = text => createHash('sha256').update(text, 'utf8').digest('hex');
 // 直す前の道具（next 5b74b95c）で、同じ材料から作った回答用紙の版と md の sha256（答える人の順）。
 const SHEETS_BEFORE = [
@@ -1047,20 +1102,39 @@ const SHEETS_BEFORE = [
   ['経理', '2912b5e3484f', 'fe7e08201b9b3d37e6a1eef05743b820e0c9345e314ffa5c29284f53949f7d39', 3, 29.2],
   ['IT', '472cbe1c8c55', '472cbe1c8c55adb0ba7677144612243154a1d0aa07648d4c67ca8efe0014de7e', 0, 11.7],
 ];
+// 重い観点（配備先と実行の権限）の非機能に結ぶ未決（ISS-09・ISS-58）を重い問いとして聞くようになった後の、IT の用紙。
+// この 2 件を持つ IT の用紙だけ、問いの並び（重い問いが先）と候補の出し方（おすすめを見せない）が変わり、版が変わる。
+// 重い観点の未決を持たないほかの 4 人の用紙は、md も版も直す前と 1 字も変わらない。
+const HEAVY_ASPECT_SHEET = ['IT', 'a9b094cde3d2', 'a9b094cde3d2d63206d831fbf04b134a6ff94de04ef2a544a6e82dd4ed18d49f', 0, 11.6];
+const SHEETS_NOW = SHEETS_BEFORE.map(row => (row[0] === HEAVY_ASPECT_SHEET[0] ? HEAVY_ASPECT_SHEET : row));
+// ISS-09・ISS-58 を重い観点の行から外し、承認の列を直す前の「止めない」に戻した写し（2 件が軽い未決になる）。
+const withoutHeavyAspectLinks = sources => ['ISS-09', 'ISS-58'].reduce((files, id) => replaced(files, '30-未決.md', `| ${id} | 止める（安全と運用） |`, `| ${id} | 止めない |`),
+  replaced(sources, '02-全体に関わること.md', '| ISS-09, ISS-58, ISS-59 | 配備先と実行の権限 |', '| ISS-59 | 配備先と実行の権限 |'));
 // 同じく、画面の移り変わりの表を持たない材料（表の見出しを変えた物）の版。
 const SHEETS_BEFORE_WITHOUT_FLOW = [['依頼者', '6e2d4d2901f0'], ['受注担当', '8c835f052efd'], ['倉庫担当', 'c1cac42ce352'], ['経理', '9ba91e8d4095'], ['IT', '472cbe1c8c55']];
+const SHEETS_NOW_WITHOUT_FLOW = SHEETS_BEFORE_WITHOUT_FLOW.map(row => (row[0] === HEAVY_ASPECT_SHEET[0] ? [HEAVY_ASPECT_SHEET[0], HEAVY_ASPECT_SHEET[1]] : row));
 const withoutFlowTable = () => replaced(SOURCES, '21-機能と画面.md', '| 操作 | 元の画面 | 行き先の画面 | 条件 | 未決 |', '| 動き | 元 | 先 | 条件 | 未決 |');
 
 test('図で全体を見る を足しても、回答用紙の md・版・絵の枚数・目安の分は直す前と同じ（書き出し済みの答えがそのまま取り込める）。画面の移り変わりの表が無い材料でも版は同じで、準備中にならない', () => {
   const views = renderRequirementViews(SOURCES, { tier: 3 });
   const record = JSON.parse(views.get('作った記録.json'));
-  assert.deepEqual(record.answerSheets.map(sheet => [sheet.answerer, sheet.version, sha256Of(views.get(sheet.sheet)), sheet.figures, sheet.minutes]), SHEETS_BEFORE);
+  const pinned = (rendered, sheets) => sheets.map(sheet => [sheet.answerer, sheet.version, sha256Of(rendered.get(sheet.sheet)), sheet.figures, sheet.minutes]);
+  assert.deepEqual(pinned(views, record.answerSheets), SHEETS_NOW);
+  // 直す前と違うのは、重い観点の未決（ISS-09・ISS-58）を持つ IT の用紙だけ。ほかの用紙は直す前の値のまま。
+  assert.deepEqual(SHEETS_NOW.filter((row, index) => JSON.stringify(row) !== JSON.stringify(SHEETS_BEFORE[index])).map(row => row[0]), ['IT']);
+  const itQuestions = record.answerSheets.find(sheet => sheet.answerer === 'IT').questions;
+  assert.ok(['ISS-09', 'ISS-58'].every(id => itQuestions.includes(id)), 'IT の用紙が ISS-09・ISS-58 を持つ');
+  assert.ok(record.answerSheets.filter(sheet => sheet.answerer !== 'IT').every(sheet => ![...sheet.questions, ...sheet.next].some(id => ['ISS-09', 'ISS-58'].includes(id))), 'ほかの用紙は持たない');
+  // その 2 件を重い観点の行から外した写しでは、IT の用紙も直す前の md・版と同じ（版が変わる元は、この 2 件の重さだけ）。
+  const lightViews = renderRequirementViews(withoutHeavyAspectLinks(SOURCES), { tier: 3 });
+  assert.deepEqual(pinned(lightViews, JSON.parse(lightViews.get('作った記録.json')).answerSheets), SHEETS_BEFORE);
   for (const sheet of record.answerSheets) {
     assert.ok(!views.get(sheet.sheet).includes('図で全体を見る'), `${sheet.sheet} に参考の図の節を書かない`);
     assert.equal(pageData(views.get(sheet.page)).version, sheet.version);
   }
   const without = JSON.parse(renderRequirementViews(withoutFlowTable(), { tier: 3 }).get('作った記録.json'));
-  assert.deepEqual(without.answerSheets.map(sheet => [sheet.answerer, sheet.version]), SHEETS_BEFORE_WITHOUT_FLOW);
+  assert.deepEqual(without.answerSheets.map(sheet => [sheet.answerer, sheet.version]), SHEETS_NOW_WITHOUT_FLOW);
+  assert.deepEqual(JSON.parse(renderRequirementViews(withoutHeavyAspectLinks(withoutFlowTable()), { tier: 3 }).get('作った記録.json')).answerSheets.map(sheet => [sheet.answerer, sheet.version]), SHEETS_BEFORE_WITHOUT_FLOW);
   assert.ok(without.answerSheets.every(sheet => sheet.held === undefined), '画面の移り変わりの表が無くても、回答の画面は止めない');
 });
 

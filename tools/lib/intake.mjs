@@ -11,12 +11,13 @@ import { localizeNewSession } from "./session-state.mjs";
 import { approvedVerdictContract } from "./verdict.mjs";
 import { documentFormat, frontMatterValue } from "./document-format.mjs";
 import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
-import { briefChoiceValue } from "./requirements-weight.mjs";
+import { briefChoiceValue, HEAVY_NON_FUNCTIONAL_ASPECTS } from "./requirements-weight.mjs";
 import { expandOutputText, INTAKE_FILL_WITH, intakeFillExample, intakeFillGuide, intakeNextStep, PRODUCT_KEPT_STEP, setWithoutIntakeStep } from "./requirements-next-steps.mjs";
 // 依頼を作る時だけ Git を読む（会話の終わりの点検が読む intake-brief.mjs には Git の読み取りを置かない）。
 import { uncommittedAtCreate } from "./intake-brief-git.mjs";
-import { BRIEF_GATE, BRIEF_ITEMS, BRIEF_STEPS, briefCreateNextStep, briefExpanded, briefItem, briefNextStep, briefOutlineState, briefRows, briefSheet, briefStatus, briefVersion, emptyBrief, existingDocumentsAtCreate, hasBriefLedger, UNIT_REQUIREMENT_DIRECTORY, unitRequirementPath, isUnknownAnswer, outlineOpenProblems, readBriefAgreement, rowProvenance, unownedRequirementCount, unrestatedUnknowns } from "./intake-brief.mjs";
-import { normalizeOutline, OUTLINE_FILE_EXAMPLE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS, OUTLINE_LIMITS, OUTLINE_USAGE, unsafeCharacter } from "./intake-brief-outline.mjs";
+import { namedAnswerers } from "./requirements-checks.mjs";
+import { BRIEF_SUCCESS_ITEM, BRIEF_SUCCESS_WRITTEN, briefAgreedAnswerers, briefAskAnswers, briefAskOmittable, outlineAskProblems, BRIEF_GATE, BRIEF_ITEMS, BRIEF_STEPS, briefCreateNextStep, briefExpanded, briefItem, briefNextStep, briefOutlineState, briefRows, briefSheet, briefStatus, briefVersion, emptyBrief, existingDocumentsAtCreate, hasBriefLedger, UNIT_REQUIREMENT_DIRECTORY, unitRequirementPath, isUnknownAnswer, outlineOpenProblems, readBriefAgreement, rowProvenance, unownedRequirementCount, unrestatedUnknowns } from "./intake-brief.mjs";
+import { OUTLINE_ASK_TOPICS, OUTLINE_WRITES_LABEL, OUTLINE_WRITES_NONE, OUTLINE_AMEND_LIMIT, outlineDifferences, outlineFieldsOfItem, normalizeOutline, OUTLINE_FILE_EXAMPLE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS, OUTLINE_LIMITS, OUTLINE_USAGE, unsafeCharacter } from "./intake-brief-outline.mjs";
 import {
   cleanInline,
   compactTimestamp,
@@ -594,12 +595,14 @@ async function writeIntakeDocuments(root, manifest, { name, legacyNames, format,
   const productPath = (layout.requirementsSet ?? []).find(entry => entry.template === "product")?.path ?? null;
   for (const [path, content] of Object.entries(await requirementsSetDocuments(manifest, layout, { product }))) {
     await atomicWrite(join(root, path), brief && path === productPath ? withBriefProduct(content, brief) : content);
+    // 目的と範囲の文書を今回作った時だけ、骨子で選ばれた答える人を、表と観点の行と未決に書く（前からある文書は書き換えない。展開の出力で知らせる）。
+    if (brief && path === productPath) brief.productWritten = true;
   }
   // issueNotes: 骨子の 1 枚で人が選んだ権限の答えを、展開がどう扱ったかの知らせ（展開の出力の notes に出す）。
   let issueNotes = [];
   if (format === 3) {
     issueNotes = (await (await import("./intake-issues.mjs")).writeIntakeIssues(root, manifest, intakeWork(manifest).humanDecisionTopics,
-      brief ? { closedQuestions: brief.closedQuestions, briefUnknowns: brief.unknowns, aspectAnswers: brief.aspectAnswers, agreement: brief.agreement } : undefined))?.notes ?? [];
+      brief ? { closedQuestions: brief.closedQuestions, briefUnknowns: brief.unknowns, aspectAnswers: brief.aspectAnswers, agreement: brief.agreement, askTo: brief.productWritten ? brief.sheet?.askTo ?? [] : [], usersClosed: brief.usersClosed === true } : undefined))?.notes ?? [];
   }
   for (const [key, content] of Object.entries(documents)) await atomicWrite(join(root, paths[`${key}Path`]), content);
   if (firstRequirement) await atomicWrite(join(root, firstRequirement.path), firstRequirement.text);
@@ -1107,8 +1110,39 @@ export function undecidedAnswers(questions) {
     .map((item) => item.id);
 }
 
-async function approveIntakeLocked(root, input, { path, manifest }) {
-  const { actor } = input;
+// 会話の記録の場所の新しさと、無人の実行だけによる失敗。人が承認の言葉を書いた時には変わるので、承認を頼む前の確かめでは数えない。
+// 照らし直しの失敗は、場所の理由を cause に持つ（code は not-reverifiable）。
+const CONVERSATION_TIMING_CODES = new Set(["autonomous", "no-pointer", "stale-pointer"]);
+const timingOnly = (result) => CONVERSATION_TIMING_CODES.has(result.code) || CONVERSATION_TIMING_CODES.has(result.cause);
+
+/**
+ * 承認を人に頼む前に、intake approve が承認の言葉を見る前に断る物を集める（人が「承認します」と書いた後に、道具が記録を断る形を作らない）。
+ * 読むだけ。まだ承認していない依頼のうち、要件がまとまりの文書の物だけを見る。
+ * @param {{ paths?: Set<string>|null }} [options]  paths: 見るまとまりの文書（要件の正本の組からの相対パス）。無ければ全部
+ * @returns {Promise<{ id: string, path: string, message: string }[]>}  path は要件の正本の組からの相対パス。
+ */
+export async function approvalRequestProblems(root, { paths = null } = {}) {
+  const directory = pathInside(root, "docs/product/intake"), problems = [];
+  if (!await exists(directory)) return problems;
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    let manifest;
+    try { manifest = JSON.parse(await readFile(pathInside(root, `docs/product/intake/${entry.name}/intake.json`), "utf8")); } catch { continue; }
+    if (manifest.approval || manifest.status === "accepted") continue;
+    // 依頼の記録のパスの書き方（区切り・大文字と小文字）でなく、実際の場所で比べる（書き方の違いで、確かめが黙って抜けない）。
+    const path = unitRequirementPath(root, String(manifest.artifacts?.requirementPath ?? ""))?.replace(UNIT_REQUIREMENT_DIRECTORY, "");
+    if (!path || (paths && !paths.has(path))) continue;
+    try { await approvalReadiness(root, manifest, { asking: true }); }
+    catch (error) { problems.push({ id: manifest.id, path, message: error.message }); }
+  }
+  return problems;
+}
+
+/**
+ * 承認の言葉（か board の受領）を見る前に確かめる物の全部。足りなければ、次の手を添えて断る。intake approve と、承認を人に頼む前の確かめが同じ物を使う。
+ * @param {{ asking?: boolean }} [options]  asking: 承認を頼む前の確かめ（未定の答えの知らせを出さず、会話の場所の新しさだけの失敗は数えない）
+ */
+async function approvalReadiness(root, manifest, { asking = false } = {}) {
   // 骨子の段を通る依頼（骨子の台帳を持つ）は、今の台帳への骨子の合意と展開が無ければ承認しない。台帳の無い前の依頼には当てない。
   await assertBriefAgreed(root, manifest, "intake approve");
   // 人の判断の問いか・重要かは、保存された欄ではなく作成時と同じ規則から決め直す（台帳の格下げで止めを抜けない）。
@@ -1122,14 +1156,39 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   // 骨子の合意で埋めた観点の行（権限）も、受領証と版と、人が選んだ答えで確かめる。
   const briefAspect = await briefAspectProblems(root, manifest);
   if (briefAspect.length) throw briefAspectError(briefAspect);
+  // 骨子の直しの未決に、人が「後のとおり」でない答え（前のまま・書き直す）を決めたのに、展開が文書に入れた「後」の文が残っている時は承認しない
+  // （戻すのは AI の仕事。道具は書き換えない。どの文をどこで直すかを出す）。
+  const issuesLib = await import("./intake-issues.mjs");
+  // 骨子の直しの問い（前と後を見て答える未決）は、消しても・書き換えても・依頼の記録から外しても、ここで止める。
+  const amendRows = await briefAmendRowCheck(root, manifest, issuesLib);
+  if (amendRows.error) throw amendRows.error;
+  // 骨子の未決の行（依頼の記録の briefIssues）が、未決の一覧から消えていれば止める（その記録の無い依頼には当てない）。
+  // 展開の印のある依頼だけ（前の版で展開が済んだ依頼は、今までどおり）。
+  const briefGone = manifest.heavyProvenance === true ? await issuesLib.briefIssueRowsMissing(root, manifest) : [];
+  if (briefGone.length) throw new Error([`intake approve を記録できません: 骨子の未決の行が、未決の一覧にありません（${briefGone.join("、")}）。骨子でまだ決まっていない事は、答える人が答えるまで未決の一覧に残します。承認は記録していません。`,
+    `次の手: 展開した時の未決の一覧（${issuesLib.ISSUES_DOCUMENT_PATH}）から、その ID の行を、題の終わりの印（骨子の未決・骨子の直し）のまま戻す。表示を作り直して、答える人の回答の画面で答えをもらう。未決の番号を付け直した時（枝を合わせた後など）は、依頼の記録の briefIssues・questionIssues の番号が、今の行の番号と合っているかを確かめる。`].join("\n"));
+  const amendLeft = await issuesLib.briefAmendProblems(root, amendRows.amended ? { ...manifest, brief: { ...manifest.brief, amended: amendRows.amended } } : manifest);
+  if (amendLeft.length) {
+    throw new Error([`骨子の直しの未決に、依頼した人が「後のとおり」でない答えを決めていますが、要件の文書が、その答えのとおりに直っていません（${amendLeft.length} 件。展開が入れた直した後の文が残っているか、直しで消した文が戻っていない）。承認しません。`,
+      ...amendLeft.map((entry) => (entry.kind === "missing"
+        ? `- ${entry.issue}「${entry.label}」: 人の答え「${entry.answer}」。直しで消した文「${entry.text}」が、要件の文書に戻っていません`
+        : `- ${entry.issue}「${entry.label}」: 人の答え「${entry.answer}」。残っている文「${entry.text}」（${entry.paths.join("、")}）`)),
+      "次の手: 上の文書の、その文を、人の答えのとおりに直す（「前のまま」なら合意した骨子の前の文に戻し、「書き直す」なら人が書いた文にする。道具は書き換えません）。直した後に、表示を作り直して、承認をやり直してください。"].join("\n"));
+  }
   const byBrief = (item) => item.status === "answered" && item.answeredVia === BRIEF_ANSWER_VIA && briefRoute.passed.has(item.id);
   // 答えが未定の問いは未決として数え、承認の前に知らせる（止めない。stdout は受領証のパスだけのまま）。
   const undecided = undecidedAnswers(manifest.questions);
-  if (undecided.length) process.stderr.write(`知らせ: 答えが「未定」「分からない」「未確認」の問いが ${undecided.length} 件あります（${undecided.join(", ")}）。未決として残り、承認しても決まりません。決まったら intake answer で答え直してください。\n`);
+  if (undecided.length && !asking) process.stderr.write(`知らせ: 答えが「未定」「分からない」「未確認」の問いが ${undecided.length} 件あります（${undecided.join(", ")}）。未決として残り、承認しても決まりません。決まったら intake answer で答え直してください。\n`);
   // 形 3 の依頼の人の問いは、照合の通った画面からの取り込みに、その問いの未決への答える人の決まった答えがあれば答えたと数える
   // （intake answer は要らない。未決の行の状態だけを「決定」に書き換えても数えない）。
   const screen = await (await import("./intake-issues.mjs")).screenAnsweredQuestions(root, manifest);
   const onScreen = (item) => rule(item).humanDecision && item.status !== "answered" && screen.has(item.id);
+  // 画面の答えで閉じたと数える問いは、問いと未決の結び（依頼の記録の questionIssues）が、その問いの観点の全部に届いている事と、
+  // 「今回もこのままでよい」と答えた時に見せた値が今の値と同じ事を確かめる（結びの ID を抜く・替える、答えの後に値を変える形を通さない）。
+  const linkProblems = await issuesLib.questionLinkProblems(root, manifest, manifest.questions.filter(onScreen).map((item) => item.id));
+  if (linkProblems.length) throw new Error([`intake approve を記録できません: 回答の画面の答えで閉じた依頼の問いに、確かめられない所があります（${linkProblems.length} 件）。承認は記録していません。`,
+    ...linkProblems.map((text) => `- ${text}`),
+    "次の手: 問いと未決の結び（依頼の記録の questionIssues）を、展開が書いた形に戻す。値を変えた時は、元の値に戻すか、依頼した人に今の値でもう一度聞く（その問いの未決の行の「困ること」の値を今の値に直し、表示を作り直して、回答の画面で答えをもらう）。"].join("\n"));
   const open = manifest.questions.filter((item) => rule(item).material && item.status !== "answered" && !onScreen(item));
   if (open.length) throw openQuestionsError(manifest, open, rule);
   // 人の判断の問いは、人の経路（chat か画面の取り込みか、受領証と版で確かめた骨子の合意）の答えでなければ承認しない。
@@ -1169,9 +1228,17 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
       questionText: typeof question.question === "string" ? question.question : undefined, transcriptSha256: question.transcriptSha256, env: process.env,
     });
     if (result.ok) checked.set(question.id, { ...result, verifiedAt: timestamp() });
-    else failures.push({ question, result });
+    else if (!(asking && timingOnly(result))) failures.push({ question, result });
   }
   if (failures.length) throw reaskError(failures);
+  // 台帳は道具が依頼記録から描き直す部分なので、描き直した台帳で検査する。本文は書かれたとおりに検査する。
+  await readRequirementAcceptance(root, manifest.artifacts.requirementPath, { text: withAnswerLedger(await readFile(pathInside(root, manifest.artifacts.requirementPath), "utf8"), manifest.questions) });
+  return { rule, onScreen, byBrief, briefRoute, checked, requirementsApproval };
+}
+
+async function approveIntakeLocked(root, input, { path, manifest }) {
+  const { actor } = input;
+  const { rule, onScreen, byBrief, briefRoute, checked, requirementsApproval } = await approvalReadiness(root, manifest);
   // 承認そのものの経路。
   let route;
   if (input.via === "chat") {
@@ -1194,8 +1261,6 @@ async function approveIntakeLocked(root, input, { path, manifest }) {
   });
   // 受領証の evidence は空にしない。--evidence が無ければ、chat は人の承認の言葉、board は受領の id を書く。
   const evidence = input.evidence || (input.via === "chat" ? `会話の人の言葉: ${cleanInline(input.quote)}` : `board のボタンの受領: ${input.receipt}`);
-  // 台帳は道具が依頼記録から描き直す部分なので、描き直した台帳で検査する。本文は書かれたとおりに検査する。
-  await readRequirementAcceptance(root, manifest.artifacts.requirementPath, { text: withAnswerLedger(await readFile(pathInside(root, manifest.artifacts.requirementPath), "utf8"), manifest.questions) });
   // 審判（verdict-contract）が承認済みなら、session の gate を保ち、審判が凍結した要件・ベンチマークを変える approve は拒否する。
   const verdictReceipt = await approvedVerdictContract(root, manifest.sessionId);
   manifest.status = "accepted";
@@ -1335,8 +1400,15 @@ const BRIEF_ORDER = "言い直しと問いで止まる → 答えを記録 → �
 // 会話の言葉の照合を通った物だけが作れる）を「人が答えた経路」として扱う。使える問いは下の 2 つ（目的・範囲）だけで、
 // 承認の時に受領証と版を照らす（briefRouteCheck）。記録の欄を書き換えただけでは通らない。
 export const BRIEF_ANSWER_VIA = "brief";
-const BRIEF_ROUTE_ITEMS = new Map(BRIEF_QUESTION_LINKS.map(([itemId, questionId]) => [questionId, itemId]));
-const BRIEF_ROUTE_QUESTION_LIST = [...BRIEF_ROUTE_ITEMS.keys()].join("・");
+// 登録や変更をするかの問い。整理した骨子に writes がある時、骨子の 1 枚の範囲（B-03）の ○ で閉じる。答えの文は writes から作る。
+const BRIEF_WRITES_QUESTION = "Q-21";
+const briefWritesAnswer = (writes) => (writes.length ? `登録・変更する: ${writes.join("、")}` : "見るだけ（登録・変更はしない）");
+// 使う人・端末・画面の状態の問い。使う人の事は骨子の 1 枚の「使われ方」で閉じるので、展開の後は、残りだけの文にする。
+const BRIEF_USERS_QUESTION = Object.freeze({ id: "Q-20", rest: "端末と、必要な画面状態（通常・空・読込・エラー・権限不足・部分データ）は何ですか。" });
+// 「何ができれば使えると言えるか」の依頼の問い。成功の姿が人の言葉で決まっている時、展開が骨子の合意で閉じる。
+const BRIEF_SUCCESS_QUESTION = "Q-04";
+const BRIEF_ROUTE_ITEMS = new Map([...BRIEF_QUESTION_LINKS.map(([itemId, questionId]) => [questionId, itemId]), [BRIEF_WRITES_QUESTION, "B-03"], [BRIEF_SUCCESS_QUESTION, "B-05"]]);
+const BRIEF_ROUTE_QUESTION_LIST = BRIEF_QUESTION_LINKS.map(([, questionId]) => questionId).join("・");
 const briefItemName = (itemId) => `${BRIEF_ITEMS.find((item) => item.id === itemId)?.label ?? itemId}（${itemId}）`;
 
 // 表示用（intake show）: 展開の時に骨子の合意で閉じた目的・範囲の問いか。承認の可否はここでは決めない（briefRouteCheck が受領証と版を照らす）。
@@ -1367,12 +1439,27 @@ function briefRouteProblem(manifest, question, agreement) {
   if (manifest.brief.expandedVersion !== agreement.version) return "今の骨子の合意の版が、展開した時の版と違います（展開の後に台帳を変えて合意を取り直した）";
   const closed = question.closedBy;
   if (!closed || closed.gate !== BRIEF_GATE || closed.item !== itemId || closed.briefVersion !== agreement.version) return "問いを閉じた記録（closedBy）が、今の骨子の合意（項目・版）と合いません";
+  // 骨子の 1 枚の成功の姿の欄に人が書いた文で閉じた問いは、受領証に残ったその文と照らす（項目の ○ は無い）。
+  if (String(question.id) === BRIEF_SUCCESS_QUESTION && closed.written === true) {
+    const written = agreement.receipt?.briefSheet?.success?.text;
+    return typeof written === "string" && cleanInline(written) && cleanInline(written) === cleanInline(String(question.answer ?? "")) ? null : "問いの答えが、骨子の 1 枚の成功の姿の欄に人が書いた文（受領証）と違います";
+  }
   if (!briefItemAgreed(agreement.receipt, itemId)) return `骨子の合意の受領証の項目の確かめで、${briefItemName(itemId)}が ok ではありません`;
+  if (String(question.id) === BRIEF_WRITES_QUESTION) {
+    // 直しのある合意では、人が合意した骨子の写しの writes と照らす（今の骨子の writes は、合意の後に AI が変えられる）。
+    const writes = (agreement.amended ? manifest.brief?.agreed?.outline : manifest.brief?.outline)?.writes;
+    if (!Array.isArray(writes)) return "合意した骨子に、このアプリでの登録・変更（writes）がありません";
+    return cleanInline(String(question.answer ?? "")) === briefWritesAnswer(writes) ? null : "問いの答えが、合意した骨子の登録・変更（writes）の文と違います";
+  }
   const row = briefRows(manifest, itemId)[0];
   if (briefStatus(manifest).missingRequired.some((item) => item.id === itemId) || !row) return `骨子の${briefItemName(itemId)}に、人の言葉も資料の出どころもありません`;
   if (cleanInline(String(question.answer ?? "")) !== cleanInline(row.answer)) return `問いの答えが、合意した骨子の${briefItemName(itemId)}の文と違います`;
   return null;
 }
+
+// 直しのある骨子の合意の後の、違い 1 つの未決の候補（回答の画面で、依頼した人が選ぶ）。
+// 「下に書く）」で終わる候補は、文が空だと答えた事に数えない（画面と取り込みの決まり）。
+const BRIEF_AMEND_CANDIDATES = Object.freeze(["後のとおり", "前のまま", "書き直す（どう直すかを下に書く）"]);
 
 // 骨子の合意が取り消されている時の理由の文（合意の後に、人が同じ版の骨子の 1 枚に合意でない答えを貼り、--from-reply が受領証を取り消した）。
 const BRIEF_REVOKED_REASON = "骨子の合意は取り消されています（合意の後に、人が同じ骨子の 1 枚に × か ？ か直しの文を会話に貼ったか、board で差し戻した。一番新しい人の答えが合意ではない）";
@@ -1882,7 +1969,8 @@ export async function setIntakeBriefOutline(root, options) {
   return withLockedIntake(root, options.id, async ({ path, manifest }) => {
     assertBriefLedger(manifest, "intake brief outline");
     // open の item・key（台帳の「分からない」の行の言い直し）は、当たる行が台帳にある時だけ受ける（無い行の言い直しは、台帳を変えずに断る）。
-    const openProblems = outlineOpenProblems(outline, briefStatus(manifest));
+    // askTo の名前は、台帳の人の言葉か資料の行に字面で出ている時だけ受ける（AI が作った名前を断る）。
+    const openProblems = [...outlineOpenProblems(outline, briefStatus(manifest)), ...outlineAskProblems(outline, manifest)];
     if (openProblems.length) {
       throw new Error([`intake brief outline を記録できません: 整理した骨子の形が合いません（${openProblems.length} 件）。台帳は変えていません。`,
         ...openProblems.map((problem) => `- ${problem}。`), OUTLINE_USAGE, `次の手: ${relativePath} を直して、同じコマンドを打ち直してください（台帳の「分からない」の行は intake brief show --id ${manifest.id} の unknowns）。`].join("\n"));
@@ -1973,6 +2061,23 @@ function withBriefProduct(content, brief) {
     ? `出どころ: ${briefSheetSource(brief, brief.rows("B-03"))}\n\n| 範囲 | 作る・作らない | 理由 |\n|---|---|---|\n${[
       ...sheet.scope.in.map((entry) => `| ${tableCell(entry)} | 作る | 骨子の合意で確かめた |`), ...sheet.scope.out.map((entry) => `| ${tableCell(entry)} | 作らない | 骨子の合意で確かめた |`)].join("\n")}`
     : `出どころ: ${briefSourceNote(brief, brief.scope)}\n\n| 範囲 | 作る・作らない | 理由 |\n|---|---|---|\n| ${tableCell(brief.scope.answer)} | 文のとおり | 骨子の合意 |`, "範囲");
+  // 答える人: 骨子の 1 枚の「誰に確かめるか」で、依頼した人のほかの人が選ばれた時だけ、その人の行と「主に読むまとまり」の列を足す
+  // （細かい業務の決まりの人には、この依頼のまとまりを書く）。選ばれていない時は、雛形のまま（依頼した人の 1 行）。
+  const people = new Map();
+  for (const entry of sheet?.askTo ?? []) if (entry.kind === "named" || entry.kind === "other") people.set(entry.who, [...(people.get(entry.who) ?? []), entry]);
+  // 骨子で決まった聞く相手（気になった点の補足で名指しした人・まだ決まっていないことの聞く相手）のうち、上で選ばれていない人。
+  const agreedOnly = (sheet?.agreedAnswerers ?? []).filter((name) => !people.has(name));
+  if (people.size || agreedOnly.length) {
+    const table = /\| 呼び名 \| 答える範囲 \| 答え方 \|\n\|---\|---\|---\|\n(\| 依頼した人 \|[^\n]*\|)\n/;
+    if (!table.test(text)) throw new Error("目的と範囲の文書の雛形の「答える人」の節の形が変わっていて、骨子で選ばれた答える人を入れられません。雛形（harness/templates/requirements-v3/product.md）を確かめてください。");
+    const topicOf = (id) => OUTLINE_ASK_TOPICS.find((topic) => topic.id === id);
+    const rows = [...people].map(([who, entries]) => `| ${tableCell(who)} | ${entries.map((entry) => `${entry.topic}${topicOf(entry.id)?.detail ? `（${topicOf(entry.id).detail}）` : ""}`).join("、")}（骨子の合意で、依頼した人が「この人に確かめる」と選んだ） | 回答の画面 | ${entries.some((entry) => topicOf(entry.id)?.key === "rules") ? tableCell(brief.unit) : "—"} |`);
+    // 依頼した人の行からは、ほかの人に渡した重い観点を外す（2 人が同じ範囲を持つと、どちらに聞くのか読めない）。
+    const handed = new Set([...people.values()].flat().flatMap((entry) => topicOf(entry.id)?.aspects ?? []));
+    const ownScope = `依頼の目的・範囲と、非機能の重い観点（${HEAVY_NON_FUNCTIONAL_ASPECTS.filter((aspect) => !handed.has(aspect)).join("・")}）`;
+    rows.push(...agreedOnly.map((who) => `| ${tableCell(who)} | 骨子でまだ決まっていない事のうち、聞く相手がこの人の物（骨子の合意で、依頼した人が、この人に聞くと書いたか、聞く相手として見て合意した） | 回答の画面 | — |`));
+    text = text.replace(table, () => `| 呼び名 | 答える範囲 | 答え方 | 主に読むまとまり |\n|---|---|---|---|\n| 依頼した人 | ${ownScope} | 回答の画面 | — |\n${rows.join("\n")}\n`);
+  }
   return text;
 }
 
@@ -1997,7 +2102,9 @@ function withBriefDescription(content, brief) {
     `- 使う人と場面: ${flowText(sheet.flow)}（根拠: ${briefEvidenceNote(brief.rows("B-02"))}）`,
     `- 今回やること: ${sheet.scope.in.join("、")}（根拠: ${briefEvidenceNote(brief.rows("B-03"))}）`,
     ...(sheet.scope.out.length ? [`- 今回やらないこと: ${sheet.scope.out.join("、")}`] : []),
-    ...sheet.received.map((entry) => `- ${entry.label}: ${entry.text}（根拠: ${briefEvidenceNote(brief.rows(entry.id))}）`), "",
+    ...sheet.received.map((entry) => `- ${entry.label}: ${entry.text}（根拠: ${briefEvidenceNote(brief.rows(entry.id))}）`),
+    ...(sheet.success ? [`- 成功の姿: ${sheet.success}（依頼した${BRIEF_SUCCESS_WRITTEN}）`] : []),
+    ...(sheet.writes ? [`- ${OUTLINE_WRITES_LABEL}: ${sheet.writes.length ? sheet.writes.join("、") : OUTLINE_WRITES_NONE}`] : []), "",
     ...(sheet.assumptions.length ? ["人が骨子で確かめた前提（AI が置いた仮定を骨子の 1 枚に出し、依頼した人が合っていると答えた物。確かめ済みなので聞き直さない）。", "",
       ...sheet.assumptions.map((entry) => `- ${entry.text}`), ""] : []),
     ...(sheet.chosen.length ? ["骨子の合意で人が選んだこと（AI が気になった点に、依頼した人が骨子の 1 枚で選んだ答え。決まったこと）。", "",
@@ -2006,42 +2113,154 @@ function withBriefDescription(content, brief) {
   return text.replace(mark, () => `\n${lines.join("\n")}${mark}`);
 }
 
+// 骨子の未決の題: 問いの文だけにする（終わりの句点は外す。印は、未決の行を書く所が足す）。
+const briefQuestionTitle = (text) => cleanInline(String(text ?? "")).replace(/[。．\s]+$/, "");
+
 // 展開に使う、合意した整理（整理した骨子と、受領証の項目ごとの答え）。整理した骨子の無い合意（前の版の合意）では null。
 // ○ の仮定は人が骨子で確かめた前提、気になった点の答えは人が選んだこと。「分からない・ほかの人に聞く」を選んだ点と、まだ決まっていないことは未決の行にする。
 function agreedBriefSheet(manifest, status, agreement) {
   if (!briefOutlineState(manifest).present) return null;
   const sheet = briefSheet(manifest, status);
+  // 直しのある合意で整理した骨子が変わっている時: 受領証の項目ごとの答えは、合意した骨子（写し）の項目で確かめる（直した骨子で増えた・変わった項目に、
+  // 人の答えは無い。違いは、展開が 1 件ずつ未決にして人に確かめる）。気になった点は、合意した骨子と同じである事を展開が先に確かめている。
+  const agreedSheet = agreement.amended ? briefSheet({ ...manifest, brief: { ...manifest.brief, outline: manifest.brief.agreed.outline } }, status) : sheet;
+  const agreedItems = agreedSheet.items;
   const stop = (reason) => new Error([`intake expand を実行できません: ${reason}。要件の文書は作っていません。`, `次の手: ${briefStepText(BRIEF_STEPS.page, manifest)}。${briefStepText(BRIEF_STEPS.reply, manifest)}。`].join("\n"));
   if (sheet.problems.length) throw stop(`整理した骨子（outline）が骨子の 1 枚を作れる形ではありません（${sheet.problems.join("／")}）`);
   const checks = Array.isArray(agreement.receipt?.checks) ? agreement.receipt.checks : [];
   const answerOf = (id) => { const found = checks.filter((check) => check?.id === id); return found.length === 1 ? found[0] : null; };
-  for (const item of sheet.items) {
+  for (const item of agreedItems) {
     const check = answerOf(item.id);
+    // 誰に確かめるか: 答えの無い事は、依頼した人（道具の既定。前の版の合意と、会話の言葉の道で省いた合意）。AI の仮の割り当てがある骨子では、答えが要る。
+    if (item.ask === true) {
+      if (!check && !briefAskOmittable(agreedSheet)) throw stop(`骨子の合意の受領証（${agreement.path}）に、誰に確かめるか（${item.name}）の答えがありません`);
+      if (check && !item.choices.some((choice) => choice.value === check.answer)) throw stop(`骨子の合意の受領証（${agreement.path}）の、誰に確かめるか（${item.name}）の答えが、頁の選択肢のどれでもありません`);
+      continue;
+    }
     if (item.kind === "check" && check?.answer !== "ok") throw stop(`骨子の合意の受領証（${agreement.path}）の項目の確かめで、${item.id} ${item.name} が ok ではありません`);
     if (item.kind === "choice" && !item.choices.some((choice) => choice.value === check?.answer)) throw stop(`骨子の合意の受領証（${agreement.path}）に、気になった点 ${item.id} ${item.name} の答えがありません`);
   }
+  // 骨子の 1 枚で、依頼した人が見て合意した・自分で書いた聞く相手（合意した骨子と受領証から）。
+  const askTo = briefAskAnswers(agreedSheet, checks);
+  const agreedOutline = agreement.amended ? manifest.brief.agreed.outline : manifest.brief.outline;
+  const agreedAnswerers = briefAgreedAnswerers(agreedOutline, checks, askTo.filter((entry) => entry.kind === "named" || entry.kind === "other").map((entry) => entry.who), (note, names) => namedAnswerers(note, names, null));
   const concerns = sheet.concerns.map((entry) => {
     const check = answerOf(entry.id);
     const choice = entry.choices.find((item) => item.value === check.answer);
     // aspect: 気になった点の印（今は「権限」だけ）。印の付いた点の答えは、展開が要件の文書のその観点の行に入れる（options は、その点の選択肢の文）。
-    return { id: entry.id, question: entry.question, label: choice.label, ask: choice.ask === true, note: check.note ? cleanInline(check.note) : null,
+    return { id: entry.id, question: entry.question, label: choice.label, ask: choice.ask === true, note: check.note ? cleanInline(check.note) : null, answerer: choice.ask === true ? agreedAnswerers.notes.get(entry.id) ?? null : null,
       aspect: entry.aspect ?? null, options: entry.choices.filter((item) => item.ask !== true).map((item) => item.label) };
   });
+  // 成功の姿: 人が骨子の 1 枚の欄に書いた文があれば、それを成功の姿として使い、同じ問いの未決（台帳に行が無い事と、その言い直し）を立てない。
+  const written = agreement.receipt?.briefSheet?.success;
+  const success = agreedSheet.success && typeof written?.text === "string" && cleanInline(written.text) ? cleanInline(written.text) : null;
+  const answeredHere = (entry) => Boolean(success) && entry.item === BRIEF_SUCCESS_ITEM.id && !entry.key;
   return {
     headline: sheet.headline, purpose: sheet.received.find((entry) => entry.id === "B-01")?.text ?? null, flow: sheet.flow, scope: sheet.scope,
     received: sheet.received.map((entry) => ({ id: entry.id, label: entry.label, text: entry.text })),
     assumptions: sheet.assumptions.map((entry) => ({ text: entry.text })),
     chosen: concerns.filter((entry) => !entry.ask),
+    // 誰に確かめるか（4 つの事ごとの答える人）。展開が、答える人の表・重い観点の行と未決の「答える人」に書く。
+    askTo,
+    // 骨子で決まった聞く相手のうち、「誰に確かめるか」で選ばれていない人（答える人の表に、展開が行を足す）。
+    agreedAnswerers: agreedAnswerers.names.filter((name) => !askTo.some((entry) => (entry.kind === "named" || entry.kind === "other") && entry.who === name)),
+    // 人が骨子の 1 枚の成功の姿の欄に書いた文（受領証に残った物。無ければ null）と、このアプリでの登録・変更（整理した骨子に writes がある時だけ）。
+    // writes は、人が合意した骨子（直しのある合意では写し）の物。合意の後に AI が足した・変えた writes では、問いを閉じない（違いは骨子の直しの未決になる）。
+    success, writes: Array.isArray(agreedSheet.writes) ? agreedSheet.writes : null,
     // 台帳の「分からない」の行のうち、整理した骨子の open が言い直していない物（言い直した物は、下の unknowns に AI の文で 1 件だけ入る。2 件にしない）。
-    ledgerUnknowns: status.unknowns.filter((entry) => !sheet.open.some((open) => open.restates && open.item === entry.item && cleanInline(open.key ?? "") === cleanInline(entry.key ?? ""))),
+    ledgerUnknowns: status.unknowns.filter((entry) => !answeredHere(entry) && !sheet.open.some((open) => open.restates && open.item === entry.item && cleanInline(open.key ?? "") === cleanInline(entry.key ?? ""))),
     unknowns: [
-      ...concerns.filter((entry) => entry.ask).map((entry) => ({ title: `骨子で気になった点「${entry.question}」: 骨子の合意で「${entry.label}」を選んだ（聞く相手: 未定${entry.note ? `。補足: ${entry.note}` : ""}）`, trouble: "決まらないと、作る物が変わる",
+      // 題は問いの文だけ（答える人が読んで、何を答えるかが分かる文）。経緯（骨子で誰が何と答えたか・聞く相手）は、困ることの後ろに 1 文で置く。
+      ...concerns.filter((entry) => entry.ask).map((entry) => ({ title: briefQuestionTitle(entry.question),
+        trouble: `決まらないと、作る物が変わる。依頼した人は、骨子の 1 枚のこの点に『${entry.label}${entry.note ? `。${entry.note}` : ""}』と答えました（聞く相手: ${entry.answerer ?? "未定"}）`,
+        // 補足で 1 人だけ名指しされた、骨子に出ている人は、その人が答える。候補は、骨子の 1 枚で見せた選択肢の文（「分からない・ほかの人に聞く」は除く）。
+        ...(entry.answerer ? { answerer: entry.answerer } : {}), candidates: entry.options,
         // 印の付いた点は、この未決の行 1 件が観点の未決を兼ねる（観点の行を別に立てない）。候補は、骨子の 1 枚で見せた選択肢の文。
         ...(entry.aspect ? { aspect: entry.aspect, candidates: entry.options } : {}) })),
       // 整理した骨子の「まだ決まっていないこと」（頁に出した文と聞く相手のまま。台帳の行を言い直した物は、聞く相手が open に無ければ台帳の行の物）。
-      ...sheet.open.filter((entry) => entry.from === "outline").map((entry) => ({ title: `骨子でまだ決まっていないこと「${entry.text}」（聞く相手: ${entry.ask || "未定"}）`, trouble: "決まらないと、作るものを決められない" })),
+      ...sheet.open.filter((entry) => entry.from === "outline" && !answeredHere(entry)).map((entry) => ({ ...(entry.restates && entry.item ? { item: entry.item, ask: entry.ask || null, ...(entry.key ? { key: entry.key } : {}) } : {}), title: briefQuestionTitle(entry.text), trouble: `決まらないと、作るものを決められない。骨子の 1 枚の「まだ決まっていないこと」に出した事です（聞く相手: ${entry.ask || "未定"}）`,
+        // 聞く相手が、骨子の 1 枚に出て合意した人なら、その人が答える。
+        ...(agreedAnswerers.open.has(cleanInline(String(entry.ask ?? ""))) ? { answerer: cleanInline(String(entry.ask)) } : {}) })),
     ],
   };
+}
+
+/**
+ * 直しのある合意（人が骨子の 1 枚で ○ に直しを書き、「この直しを入れて進める」を選んだ合意）の後の、合意した骨子と直した骨子の違い（書かない）。
+ * 直しの無い合意では null。次の時は、要件の文書を作らずに断る（投げる）。
+ * - 直しを書いた項目のどれかに、当たる欄の違いが 1 つも無い（直しの入れ忘れ。空白だけの書き換えは違いに数えない）
+ * - 違いが上限（OUTLINE_AMEND_LIMIT）を超える（一言の直しの範囲を超えている。もう一度骨子の 1 枚を見せる）
+ * - 気になった点（人が選んで答えた問い）が変わっている（選んだ答えを当てられない。見せ直す）
+ * 違いは欄ごとに全部返す（AI が頼まれずに変えた所も。asked が、その欄に当たる直しを書いた項目）。展開が、違い 1 つずつを、依頼した人が答える未決にする。
+ */
+// 違い 1 つずつの、依頼した人が答える未決（題と困ること）。展開が未決の一覧に書き、依頼の承認が、同じ文を作り直して一覧の行と照らす。
+function briefAmendUnknowns(differences) {
+  const amendList = (parts) => (parts.length ? parts.join("、") : "（なし）");
+  return differences.map((entry) => ({ amend: true, candidates: BRIEF_AMEND_CANDIDATES,
+    trouble: `あなたが見ていない文のまま作ると、作る物がずれる【前】${entry.before}【後】${entry.after}【足した物】${amendList(entry.shownAdded ?? entry.added ?? [])}【消した物】${amendList(entry.shownRemoved ?? entry.removed ?? [])}`,
+    title: entry.asked.length ? `『${entry.label}』に、あなたの直し『${entry.asked.map((item) => item.note).join("』『")}』を入れました。これでよいですか` : `『${entry.label}』で、あなたの直しに無い所を AI が変えました。これでよいですか` }));
+}
+
+/**
+ * 依頼の承認の時の、骨子の直しの問いの確かめ。依頼の記録の brief.amended には頼らず、合意の受領証の直しと、合意した骨子の写しと今の骨子の違いを
+ * 数え直す（記録を消す・未決の ID を抜くだけでは外れない）。違い 1 つずつに、展開が書いたのと同じ題と困ることの未決が正本に在り、
+ * 依頼した人の、照合の通った回答の画面の決まった答えで閉じている事を求める。
+ * @returns {Promise<{ error: Error|null, amended: object|null }>} amended は、数え直した違いと、見つけた未決の ID（文書に残った文の確かめに渡す）
+ */
+async function briefAmendRowCheck(root, manifest, issuesLib) {
+  const none = { error: null, amended: null };
+  if (!hasBriefLedger(manifest)) return none;
+  const agreement = await readBriefAgreement(root, manifest);
+  let amend;
+  try { amend = briefAmendPlan(manifest, agreement); } catch (error) {
+    return { error: new Error(`intake approve を記録できません: 骨子の直しを数え直せません（${String(error.message).split("\n")[0]}）。承認は記録していません。`), amended: null };
+  }
+  if (!amend || !amend.differences.length) return none;
+  const states = await issuesLib.briefAmendRowStates(root, manifest, briefAmendUnknowns(amend.differences));
+  const amended = { agreedVersion: amend.agreedVersion, version: agreement.version,
+    diffs: amend.differences.map((entry) => ({ field: entry.field, label: entry.label, before: entry.before, after: entry.after, added: entry.added, removed: entry.removed, asked: entry.asked.map((item) => item.id) })),
+    issues: states.map((entry) => entry.id) };
+  const of = (state) => states.filter((entry) => entry.state === state);
+  const head = (text) => `intake approve を記録できません: ${text}承認は記録していません。`;
+  const rows = (list) => list.map((entry) => entry.row);
+  if (of("missing").length) return { amended, error: new Error([head(`骨子の直しの問いが、未決の一覧にありません（${of("missing").length} 件）。直しを入れた骨子は、依頼した人が前と後を見て答えるまで進められません。`),
+    `次の手: 次の行を、1 字も変えずに、未決の一覧（${issuesLib.ISSUES_DOCUMENT_PATH}）の表の終わりに足す。表示を作り直して、依頼した人の回答の画面で答えをもらう。`, ...rows(of("missing"))].join("\n")) };
+  if (of("changed").length) return { amended, error: new Error([head(`骨子の直しの問いの文が、展開が書いた物と違います（${of("changed").map((entry) => entry.id).join("、")}）。題と困ること（前と後の文）は、合意した骨子と今の骨子の違いから道具が作ります。`),
+    "次の手: 未決の一覧のその行を、次の行に 1 字も変えずに戻す。表示を作り直して、依頼した人の回答の画面で答えをもらう。", ...rows(of("changed"))].join("\n")) };
+  const open = [...of("unanswered"), ...of("answerer")];
+  if (open.length) return { amended, error: new Error([head(`骨子の直しの問いに、依頼した人の回答の画面の決まった答えがありません（${open.map((entry) => entry.id).join("、")}）。`),
+    ...(of("answerer").length ? [`- 答える人が依頼した人でない行があります（${of("answerer").map((entry) => entry.id).join("、")}）。答える人の列を「${issuesLib.INTAKE_ANSWERER}」に戻してください。`] : []),
+    "次の手: 依頼した人が、回答の画面で、前と後を見て「後のとおり」「前のまま」「書き直す」のどれかを答える。書き出しを取り込んでから、承認をやり直す。"].join("\n")) };
+  return { error: null, amended };
+}
+
+function briefAmendPlan(manifest, agreement) {
+  const amendments = (Array.isArray(agreement.receipt?.amendments) ? agreement.receipt.amendments : []).filter((entry) => entry && typeof entry.id === "string");
+  if (!amendments.length) return null;
+  const stop = (reason, next) => new Error([`intake expand を実行できません: ${reason}。要件の文書は作っていません。`, `次の手: ${next}`].join("\n"));
+  const reshow = `${briefStepText(BRIEF_STEPS.page, manifest)}。${briefStepText(BRIEF_STEPS.reply, manifest)}。`;
+  const current = briefOutlineState(manifest).outline;
+  // 整理した骨子がまだ直されていない時（版が合意の時のまま）は、合意した骨子 = 今の骨子（違いは 0）。
+  const agreed = agreement.amended ? normalizeOutline(manifest.brief?.agreed?.outline).outline : current;
+  if (!current || !agreed) throw stop("整理した骨子（今の物か、合意した時の写し）を読めません", reshow);
+  const { differences, concernsChanged, askChanged } = outlineDifferences(agreed, current);
+  if (askChanged) throw stop("誰に確かめるか（出た名前と、仮の割り当て）が、合意した骨子と違います（一言の直しで変えてよいのは、整理した文だけです。名前か割り当てを変える時は、もう一度骨子の 1 枚を見せます）", reshow);
+  if (concernsChanged) throw stop("気になった点（人が選んで答えた問い）が、合意した骨子と違います（一言の直しで変えてよいのは、整理した文だけです。問いか選択肢を変える時は、もう一度骨子の 1 枚を見せます）", reshow);
+  const name = (entry) => `${cleanInline(String(entry.name ?? entry.id))}（人の直し「${cleanInline(String(entry.note ?? ""))}」）`;
+  // 直しと欄の結び方: 整理した骨子の amended に、AI がその直しで変えた欄を書いていれば、その欄。書いていなければ、項目ごとの決まった欄。
+  // 結ぶのは、実際に違いのある欄だけ（書いただけで違いの無い欄は、違いにも、人の直しを入れた所にもならない）。
+  const told = new Map();
+  for (const entry of current.amended ?? []) told.set(entry.item, [...(told.get(entry.item) ?? []), ...entry.fields]);
+  const fieldsOf = (id) => told.get(id) ?? outlineFieldsOfItem(id);
+  const missing = amendments.filter((entry) => !differences.some((difference) => fieldsOf(entry.id).includes(difference.field)));
+  if (missing.length) {
+    throw stop(`直しの入れ忘れ: ${missing.map(name).join("、")}に当たる違いが、整理した骨子にありません`,
+      `人の直しの文を、整理した骨子に入れて（JSON のファイルを直して intake brief outline --id ${manifest.id} --file <そのパス>。直す所がその項目の欄でない時は、整理した骨子の amended に { "item": 項目の ID, "fields": [ 変えた欄 ] } を書く）、intake expand --id ${manifest.id} を打ち直す（空白だけの書き換えは、違いに数えません。直しが要らなかった時は、人に骨子の 1 枚で直しの欄を空にして答え直してもらう）。`);
+  }
+  if (differences.length > OUTLINE_AMEND_LIMIT) {
+    throw stop(`合意した骨子との違いが ${differences.length} つあります（${OUTLINE_AMEND_LIMIT} つまで）: ${differences.map((entry) => entry.label).join("、")}。一言の直しの範囲を超えているので、直した骨子をもう一度人に見せます`, reshow);
+  }
+  return { agreedVersion: agreement.agreedVersion, differences: differences.map((entry) => ({ ...entry, asked: amendments.filter((item) => fieldsOf(item.id).includes(entry.field)).map((item) => ({ id: item.id, note: cleanInline(String(item.note ?? "")) })) })) };
 }
 
 /**
@@ -2079,9 +2298,15 @@ async function expandIntakeLocked(root, { path, manifest }) {
   const first = (id) => briefRows(manifest, id)[0];
   const now = timestamp();
   // 合意した整理（整理した骨子のある合意だけ）。文は台帳の整理した骨子（合意の版で照らし済み）、仮定と気になった点の答えは受領証の項目ごとの答え。
+  // 直しのある合意: 合意した骨子と直した骨子の違いを確かめる（入れ忘れ・上限・気になった点の変更は、ここで断る）。違い 1 つずつを、依頼した人が答える、
+  // 承認を止める未決にする（文に前と後。回答の画面で決まった答えが付くまで、承認は止まる）。未決の一覧の先に置く。
+  const amend = briefAmendPlan(manifest, agreement);
   const sheet = agreedBriefSheet(manifest, status, agreement);
+  // 題は「どこに、どの直しを入れたか。これでよいか」だけにする。前・後・足した物・消した物は「困ること」の列に、決まった印（【前】【後】【足した物】【消した物】）で
+  // 分けて渡す（回答の画面が、印で分けて別の行に並べる）。違いの中身の正は、依頼の記録の brief.amended（承認の守りが照らす）。
+  const amendUnknowns = briefAmendUnknowns(amend?.differences ?? []);
   const brief = { version: agreement.version, agreedDate: String(agreement.decidedAt ?? now).slice(0, 10), purpose: first("B-01"), users: first("B-02"), scope: first("B-03"),
-    rows: (id) => briefRows(manifest, id), sheet, unknowns: sheet ? [...sheet.ledgerUnknowns, ...sheet.unknowns] : status.unknowns,
+    rows: (id) => briefRows(manifest, id), sheet, unit: cleanInline(manifest.title), unknowns: [...amendUnknowns, ...(sheet ? [...sheet.ledgerUnknowns, ...sheet.unknowns] : status.unknowns)],
     // 印（aspect）の付いた気になった点に、人が骨子の 1 枚で選んだ答え。展開が要件の文書のその観点の行に入れ、同じ問いの未決を立てない。
     aspectAnswers: sheet ? sheet.chosen.filter((entry) => entry.aspect).map((entry) => ({ aspect: entry.aspect, value: briefChoiceValue(entry.label, entry.note), question: entry.question, concern: entry.id })) : [],
     agreement: { version: agreement.version, date: String(agreement.decidedAt ?? now).slice(0, 10), receipt: agreement.path } };
@@ -2112,6 +2337,53 @@ async function expandIntakeLocked(root, { path, manifest }) {
     closedQuestions.push(questionId);
     closedVia[questionId] = question.answeredVia;
   }
+  // 「何ができれば使えると言えるか」の問いは、成功の姿が人の言葉で決まっている時、骨子の合意で閉じる（同じ事を、展開の後にもう一度聞かない）。
+  // - 骨子の台帳の成功の姿の行（分からない でない物）: 人の言葉の行は経路 chat、そうでない行は、人が骨子の 1 枚でその項目に ○ を付けた時だけ経路 brief。
+  // - 骨子の 1 枚の成功の姿の欄に人が書いた文（受領証に残る）: 経路 brief。承認の時に、受領証のその文と照らす。
+  const successQuestion = manifest.questions.find((item) => item.id === BRIEF_SUCCESS_QUESTION);
+  if (successQuestion && successQuestion.status !== "answered") {
+    const row = first(BRIEF_SUCCESS_ITEM.id);
+    const known = Boolean(row) && Boolean(cleanInline(String(row.answer ?? ""))) && !status.unknowns.some((entry) => entry.item === BRIEF_SUCCESS_ITEM.id);
+    const spoken = known && rowProvenance(row) === "human" && row.answerSource === "human";
+    const closedBy = { gate: BRIEF_GATE, item: BRIEF_SUCCESS_ITEM.id, briefVersion: agreement.version, receipt: agreement.path };
+    const actor = cleanInline(String(agreement.receipt.actor ?? "")) || DEFAULT_HUMAN_LABEL;
+    let closed = true;
+    if (spoken) {
+      for (const field of ROUTE_FIELDS) delete successQuestion[field];
+      Object.assign(successQuestion, { status: "answered", answer: row.answer, answeredBy: row.recordedBy ?? DEFAULT_HUMAN_LABEL, answeredAt: now, answeredVia: "chat", closedBy });
+      for (const field of BRIEF_ROUTE_FIELDS) if (row[field] !== undefined) successQuestion[field] = row[field];
+    } else if (known && briefItemAgreed(agreement.receipt, BRIEF_SUCCESS_ITEM.id)) {
+      for (const field of ROUTE_FIELDS) delete successQuestion[field];
+      Object.assign(successQuestion, { status: "answered", answer: row.answer, answeredBy: actor, answeredAt: now, answeredVia: BRIEF_ANSWER_VIA, closedBy });
+    } else if (sheet?.success) {
+      for (const field of ROUTE_FIELDS) delete successQuestion[field];
+      Object.assign(successQuestion, { status: "answered", answer: sheet.success, answeredBy: actor, answeredAt: now, answeredVia: BRIEF_ANSWER_VIA, closedBy: { ...closedBy, written: true } });
+    } else closed = false;
+    if (closed) { closedQuestions.push(BRIEF_SUCCESS_QUESTION); closedVia[BRIEF_SUCCESS_QUESTION] = successQuestion.answeredVia; }
+    else {
+      // 成功の姿がまだ決まっていない時: 骨子の未決（台帳の行か、整理した骨子の言い直し）が同じ事を聞くので、問いの未決を別に立てず、
+      // その 1 件に問いを結ぶ（答えが付いたら、問いも閉じる）。題は、読んで答えられる文にする。
+      const same = brief.unknowns.find((entry) => entry.item === BRIEF_SUCCESS_ITEM.id && !entry.key && !entry.amend);
+      if (same) Object.assign(same, { question: BRIEF_SUCCESS_QUESTION, title: `どうなったら『使える』と言えますか（例: 月末の締めまでに、訂正が全部済んでいる。骨子では、まだ決まっていない${same.ask ? `。聞く相手: ${same.ask}` : ""}）`, trouble: "決まらないと、できあがった物が使えるかどうかを確かめられない" });
+    }
+  }
+  if (sheet) {
+    // 使う人の事は、骨子の 1 枚の「使われ方」で人が確かめている。展開の後に聞くのは、残り（端末・必要な画面の状態）だけにする。
+    const users = manifest.questions.find((item) => item.id === BRIEF_USERS_QUESTION.id);
+    if (users && users.status !== "answered") users.question = BRIEF_USERS_QUESTION.rest;
+    // このアプリで登録や変更をするかは、整理した骨子に writes がある時、骨子の 1 枚の範囲で人が確かめている。問いを骨子の合意で閉じる（経路 brief）。
+    // 登録・変更がある時の細かい決まりは、細かい業務の決まりを確かめる人への未決にする。
+    const writes = manifest.questions.find((item) => item.id === BRIEF_WRITES_QUESTION);
+    if (sheet.writes && writes && writes.status !== "answered" && briefItemAgreed(agreement.receipt, "B-03")) {
+      for (const field of ROUTE_FIELDS) delete writes[field];
+      Object.assign(writes, { status: "answered", answer: briefWritesAnswer(sheet.writes), answeredBy: cleanInline(String(agreement.receipt.actor ?? "")) || DEFAULT_HUMAN_LABEL, answeredAt: now,
+        answeredVia: BRIEF_ANSWER_VIA, closedBy: { gate: BRIEF_GATE, item: "B-03", briefVersion: agreement.version, receipt: agreement.path } });
+      closedQuestions.push(BRIEF_WRITES_QUESTION);
+      closedVia[BRIEF_WRITES_QUESTION] = BRIEF_ANSWER_VIA;
+    }
+    if (sheet.writes?.length) brief.unknowns.push({ title: `${sheet.writes.map(text => `「${text}」`).join("")}の決まりを教えてください。① 誰ができますか ② いつまで直せますか ③ 取り消す時はどうしますか（例: ① 担当した本人 ② 承認されるまで ③ 本人が取り下げ、記録は残す）`, trouble: "決まらないと、登録・変更の画面と権限を作れない", askTopic: "W-01" });
+    brief.usersClosed = true;
+  }
   const sessionPath = manifest.artifacts.sessionPath;
   const { layout, paths, issueNotes } = await writeIntakeDocuments(root, manifest, { name, legacyNames: Array.isArray(manifest.briefStage.legacyNames) ? manifest.briefStage.legacyNames : [],
     format: 3, sessionPath, newSession: false, brief });
@@ -2126,11 +2398,28 @@ async function expandIntakeLocked(root, { path, manifest }) {
   manifest.updatedAt = timestamp();
   manifest.brief.expandedAt = manifest.updatedAt;
   manifest.brief.expandedVersion = agreement.version;
+  // 道具が「全体に関わること」の文書を最初に作った展開の印。印のある組では、点検と承認が、重い観点の行の出どころを、骨子の合意か
+  // 回答の画面の本人の答え・○ と照らす（出どころの列の字では通さない）。前からある文書（2 件目からの依頼・前の版で作った物）には付けない。
+  // 印は 2 か所に書く（依頼の記録と、取り込みの記録の expandedBy）。片方だけの時は、点検が失敗にし、承認も止まる。
+  if (manifest.createdDocuments.includes((await import("./intake-issues.mjs")).OVERALL_PATH)) {
+    manifest.heavyProvenance = true;
+    await (await import("./requirements-views.mjs")).writeExpandMark(pathInside(root, BRIEF_ASPECT_RECORD_PATH), manifest.id);
+  }
+  // 直しのある合意の後の違いの記録（合意した版・違いの欄と前後の文・立てた未決の ID。未決は一覧の先頭から違いの数だけ）。
+  if (amend) manifest.brief.amended = { agreedVersion: amend.agreedVersion, version: agreement.version,
+    diffs: amend.differences.map((entry) => ({ field: entry.field, label: entry.label, before: entry.before, after: entry.after, added: entry.added, removed: entry.removed, asked: entry.asked.map((item) => item.id) })),
+    issues: (manifest.briefIssues ?? []).slice(0, amend.differences.length) };
   const rule = questionRules(manifest);
   manifest.status = manifest.questions.some((item) => rule(item).material && item.status !== "answered") ? "needs-answers" : "ready-for-approval";
   await updateArtifacts(root, manifest, false);
   await writeJson(path, manifest);
   const notes = [...layoutNotes(layout), ...issueNotes];
+  const askToAdd = brief.productWritten ? [] : [...(sheet?.askTo ?? []).filter((entry) => entry.kind === "named" || entry.kind === "other").reduce((map, entry) => {
+    const detail = OUTLINE_ASK_TOPICS.find((topic) => topic.id === entry.id)?.detail;
+    return map.set(entry.who, [...(map.get(entry.who) ?? []), `${entry.topic}${detail ? `（${detail}）` : ""}`]);
+  }, new Map())].map(([name, asks]) => ({ name, asks }));
+  // 骨子で決まった聞く相手（気になった点の補足で名指しした人・まだ決まっていないことの聞く相手）も、表に無ければ足してもらう。
+  if (!brief.productWritten) for (const name of sheet?.agreedAnswerers ?? []) if (!askToAdd.some((entry) => entry.name === name)) askToAdd.push({ name, asks: ["骨子でまだ決まっていない事のうち、聞く相手がこの人の物"] });
   // 出どころの分からない組の印がある依頼で、前からある 目的と範囲の文書を上書きしなかった時: 3 節は骨子の文になっていないので、次の手の先頭に出す（自動では書き換えない）。
   const productPath = await productDocumentPath(root);
   const productKept = manifest.briefStage?.existing?.unowned === true && !manifest.createdDocuments.includes(productPath) && await existsIgnoringCase(root, productPath);
@@ -2139,6 +2428,11 @@ async function expandIntakeLocked(root, { path, manifest }) {
     // 骨子の 1 枚で人が選んだ答えで埋めた観点の行（同じ問いは、展開の後の未決に立てていない）。
     ...(manifest.briefAspects?.length ? { briefAspects: manifest.briefAspects.map((entry) => ({ id: entry.id, aspect: entry.aspect, value: entry.value })) } : {}),
     ...(sheet ? { fromBrief: { text: `合意した整理の文（ひとこと・目的・使われ方・やること・やらないこと・項目ごとの受け取り）を ${productPath} と最初の要求の文書の説明に入れた`, confirmedAssumptions: sheet.assumptions.length, chosen: sheet.chosen.length, unknowns: sheet.unknowns.length } } : {}),
+    // 直しのある合意の後の違い（欄・頼まれた直しに当たるか・立てた未決）。違いは、依頼した人が回答の画面で答えるまで承認を止める。
+    ...(amend ? { briefAmendments: amend.differences.map((entry, index) => ({ field: entry.field, label: entry.label, asked: entry.asked.length > 0, issue: manifest.brief.amended.issues[index] ?? null })),
+      briefAmendmentsNote: "合意した骨子と直した骨子の違いを、1 つずつ、依頼した人が答える未決にした（頼まれずに変えた所も）。回答の画面で「後のとおり」「前のまま」「書き直す」の答えが付くまで、承認は止まる。AI が答えを書かない。" } : {}),
+    // 目的と範囲の文書が前からある時（2 件目からの依頼）: 骨子の 1 枚で選ばれた答える人を、道具は表に足していない。足す人と確かめる事を出す。
+    ...(askToAdd.length ? { askToAdd, askToAddNote: `骨子の 1 枚で、依頼した人が上の人に確かめると選びました。目的と範囲の文書は前からあるので、道具は答える人の表を書き換えていません。次にする事: ${productPath} の「答える人」の表に、上の人の行を足し（答える範囲に確かめる事を書き、同じ事を依頼した人の行から外す。細かい業務の決まりの人には「主に読むまとまり」にこの依頼のまとまりを書く）、その事に当たる観点の行と未決の「答える人」をその人にして、変更の記録に書く。` } : {}),
     ...(notes.length ? { notes } : {}),
     // 埋め方（行は 1 つのファイルで requirements fill に渡す）と、そのまま使える入力の見本（この案件の文書の名前つき）。
     fillWith: INTAKE_FILL_WITH, fillExample: intakeFillExample({ intakeId: manifest.id, documents: [productPath, manifest.artifacts?.requirementPath ?? ""], unitTitle: manifest.title, shared: manifest.createdDocuments.includes(productPath) ? "new" : "existing" }),

@@ -31,7 +31,7 @@ textarea.out-json { min-height:120px; }
 label.opt { display:block; border:1px solid var(--line); border-radius:6px; padding:6px 10px; margin:6px 0; cursor:pointer; background:#fff; }
 label.opt:has(input:checked) { border-color:var(--acc); background:#eef4ff; }
 .ai { margin-top:10px; padding:8px 12px; border-radius:6px; background:#f0f4f8; border:1px dashed #9fb3c8; }
-.btn { border:1px solid var(--acc); background:#fff; color:var(--acc); border-radius:6px; padding:4px 12px; cursor:pointer; font:inherit; }
+.btn { border:1px solid var(--acc); background:#fff; color:var(--acc); border-radius:6px; padding:4px 12px; cursor:pointer; font:inherit; max-width:100%; white-space:normal; overflow-wrap:anywhere; }
 .btn.main { background:var(--acc); color:#fff; }
 .btn:disabled { opacity:.4; cursor:default; }
 .marks button { border:1px solid var(--line); background:#fff; border-radius:6px; width:36px; cursor:pointer; font:inherit; }
@@ -45,3 +45,7 @@ table { border-collapse:collapse; width:100%; }
 td, th { border-bottom:1px solid var(--line); padding:4px 8px; text-align:left; vertical-align:top; font-size:14px; }
 @media (max-width:800px) { .cmp { grid-template-columns:1fr; } .row { grid-template-columns:1fr; } }
 section h2 { font-size:16px; margin:8px 0 0; }
+
+/* 長い英数字（テーブル名・URL など）が続いても、狭い幅ではみ出さない */
+.card h3, .card p, .part, label.opt { overflow-wrap:anywhere; word-break:break-word; }
+.part { margin:.3em 0 .3em .6em; }

@@ -569,7 +569,7 @@ function boardClient() {
       box.append(el('h4', { text: '承認の 1 枚（まとまりごと）' }));
       box.append(el('ul', null, approvals.map(entry => el('li', null, [
         el('span', { className: 'badge' + (entry.canApprove ? '' : ' bad'), text: entry.canApprove ? '承認できる' : 'まだ承認できない' }),
-        entry.unit + '（画面からの答え: board ' + ((entry.screenAnswers || {}).board || 0) + ' 件・控えの道 ' + ((entry.screenAnswers || {}).file || 0) + ' 件） ',
+        entry.unit + '（取り込んだ答え: ' + ((entry.screenPeople || {}).all || 0) + ' 人分。ファイルで ' + ((entry.screenPeople || {}).file || 0) + '・board で ' + ((entry.screenPeople || {}).board || 0) + '） ',
         viewButton(entry.md),
       ]))));
     }

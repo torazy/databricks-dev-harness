@@ -423,12 +423,18 @@ test('未決の重さ: 6 つの条件ごとに、その条件の元の列を外�
     ['business-rule', 'ISS-15', [['10-注文の受付.md', '| AI の提案 | ISS-15 | 足りる分だけ受けると', '| AI の提案 | — | 足りる分だけ受けると']]],
     ['permission-privacy', 'ISS-19', [
       ['02-全体に関わること.md', '| NF-18 | セキュリティ |', '| NF-18 | 運用・保守性 |'],
+      // NF-18 は観点も重い観点（監査・法規）なので、観点の列も外す（大項目か観点のどちらかが残れば、理由は残る）。
+      ['02-全体に関わること.md', '| ISS-19 | 監査・法規 |', '| ISS-19 | — |'],
       ['10-安全と運用.md', '| REQ-18 | セキュリティ |', '| REQ-18 | 機能 |'],
     ]],
+    // 観点だけで重くなる場合: ISS-58 が結ぶ NF-24 は大項目がシステム環境で、観点が重い観点（配備先と実行の権限）。
+    ['permission-privacy', 'ISS-58', [['02-全体に関わること.md', '| ISS-09, ISS-58, ISS-59 | 配備先と実行の権限 |', '| ISS-09, ISS-58, ISS-59 | — |']]],
     ['scope', 'ISS-02', [['10-注文の受付.md', '| REQ-13 | 機能 | 必須 | 1 | 提案 | AI の提案 |', '| REQ-13 | 機能 | 必須 | 1 | 提案 | 依頼 |']]],
     ['blocks-start', 'ISS-01', [['30-未決.md', '| ISS-01 | 止める（商品の管理） |', '| ISS-01 | 止めない |']]],
   ];
-  assert.deepEqual(cases.map(([reason]) => reason).sort(), [...ISSUE_WEIGHT_REASONS].sort(), '6 つの条件の全部に試験がある');
+  assert.deepEqual([...new Set(cases.map(([reason]) => reason))].sort(), [...ISSUE_WEIGHT_REASONS].sort(), '6 つの条件の全部に試験がある');
+  // 大項目だけを外しても、観点が重い観点のままなら理由は残る（観点の列も重さの元）。
+  assert.ok(issueWeight(parseRequirementSet(broken('02-全体に関わること.md', '| NF-18 | セキュリティ |', '| NF-18 | 運用・保守性 |', broken('10-安全と運用.md', '| REQ-18 | セキュリティ |', '| REQ-18 | 機能 |'))), 'ISS-19').reasons.includes('permission-privacy'), '観点が残れば理由は残る');
   const model = parseRequirementSet(SOURCES);
   for (const [reason, id, replacements] of cases) {
     const before = issueWeight(model, id);

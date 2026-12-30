@@ -20,16 +20,16 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   screenFlowState,
-  ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_NAME, CHECK_ERROR_CODES, CHECK_NOTICE_CODES, IMPORT_INTEGRITY_CODES, acceptancePending, answerImportSections, answerScreenHolds, approvalBlockers,
-  approvalUnreadable, checkAnswerImports, checkRequirements, CONVERGENCE_NOTICE_CODES, convergenceNotices, SCOPE_GAP_NOTICE_CODES, SCOPE_GAP_STEPS, scopeGapNotices, decidedBeforeBuild, deferralConfirmed, deferralRowText,
-  isDeferredHeavyIssue, markRowText, markedIssuesOf, parseAnswerImportRecord, screenAnswerLookup, screenAnswerRows, screenMarkState,
+  ANSWER_IMPORT_ERROR_CODES, ANSWER_IMPORT_RECORD_NAME, ANSWER_IMPORT_RECORD_SCHEMA_VERSION, CHECK_ERROR_CODES, WORDS_LINK_ERROR_CODE, NEW_ANSWERER_ERROR_CODE, ANSWER_TITLE_ERROR_CODE, APPROVAL_STOPPING_CHECK_CODES, ANSWERED_VALUE_NOTICE_CODE, approvalStopLine, CHECK_NOTICE_CODES, IMPORT_INTEGRITY_CODES, acceptancePending, answerImportSections, answerScreenHolds, approvalBlockers,
+  approvalUnreadable, checkAnswerImports, checkRequirements, CONVERGENCE_NOTICE_CODES, convergenceNotices, SCOPE_GAP_NOTICE_CODES, SCOPE_GAP_STEPS, scopeGapNotices, askedNow, decidedBeforeBuild, deferralConfirmed, deferralHandling, deferralState, splitRestHandlingChosen, unprovenHeavyRows, deferralRowText, screenDeferrals,
+  exportPeople, handedBackRows, isDeferredHeavyIssue, isHollowHeavyRow, leftOutWords, rewordedWords, MARK_WAIT_NOTICE_CODE, markPasses, markRowText, markedIssuesOf, parseAnswerImportRecord, PROVENANCE_MARK_ERROR_CODE, requesterOf, waitingAnswerers, waitingAnswererLine, NEW_ANSWERER_WAIT_NOTICE_CODE, rowAssignees, rowAudience, screenAnswerLookup, screenAnswerRows, screenMarkState, screenSentenceRows,
 } from './requirements-checks.mjs';
 import { assertSafeSvg, escapeXml, renderRequirementFigures, safeFileBase } from './requirements-figures.mjs';
 import { atomicWrite } from './shared.mjs';
 import { DESIGN_SET_ERROR_CODES, designIndex, designSetErrors, readDesignSources, testRefsFromSpecs } from './design-documents.mjs';
 import { PREPARING_REQUEST, SCREEN_TRANSITIONS_REQUEST, SCREEN_TRANSITIONS_STEP, requirementsNextSteps } from './requirements-next-steps.mjs';
 import { VIEW_DIRECTORY_NAME, compareCodePoints, compareIds, parseRelationCell, parseRequirementSet, parseRespondent, readRequirementSources } from './requirements-model.mjs';
-import { MIGRATION_SOURCE_PREFIX, isAiAdded, isMigrationSource, isOpenIssue, issueUnits, issueWeight, rowWeight, unitsOf } from './requirements-weight.mjs';
+import { MIGRATION_SOURCE_PREFIX, intakeAspectTitlePrefix, isBriefAmendTitle, markedParts, shownQuestionTitle, isAiAdded, isMigrationSource, isOpenIssue, isRequestRaisedIssue, issueUnits, issueWeight, rowWeight, unitsOf } from './requirements-weight.mjs';
 
 // 回答の画面 1 枚の上限と目安の式。目安の分 = 字数 ÷ 字/分 ＋ （問い ＋ 絵の問）× 問い 1 件の分 ＋ 絵の枚数 × 絵 1 枚の分。
 // 絵の問は、絵が 1 枚以上ある時の「絵のとおりに仕事が進むか」の 1 問。字数は回答用紙の md のうち、今回の問いの部分（「次に聞くこと」の見出しより前）の文字（符号位置）の数。
@@ -45,8 +45,10 @@ export const VIEW_NOTICE_CODE = 'answer-sheet-size';
 // 読んで足す（requirements-approval.mjs の approvalScopeErrors）。表示/ と 点検の結果.md には入れない（表示が work/approvals に左右されない）。
 export const APPROVAL_SCOPE_ERROR_CODE = 'approval-scope-changed';
 // 正本の組の点検（checkRequirementSet と、requirements check のコマンドが足す承認の要確認）が返す code の全部。
-export const SET_CHECK_ERROR_CODES = Object.freeze([...CHECK_ERROR_CODES, VIEW_ERROR_CODE, ...ANSWER_IMPORT_ERROR_CODES, APPROVAL_SCOPE_ERROR_CODE, ...DESIGN_SET_ERROR_CODES]);
-export const SET_CHECK_NOTICE_CODES = Object.freeze([...CHECK_NOTICE_CODES, ...CONVERGENCE_NOTICE_CODES, ...SCOPE_GAP_NOTICE_CODES, VIEW_NOTICE_CODE]);
+// 承認を止める物（AI が足した重い行・重い未決・重い例・後で決めてよいかの確かめ）が、どの人の回答の画面にも出ていない。
+export const UNSEEN_STOP_ERROR_CODE = 'stopping-row-unseen';
+export const SET_CHECK_ERROR_CODES = Object.freeze([...CHECK_ERROR_CODES, VIEW_ERROR_CODE, ...ANSWER_IMPORT_ERROR_CODES, APPROVAL_SCOPE_ERROR_CODE, ...DESIGN_SET_ERROR_CODES, UNSEEN_STOP_ERROR_CODE, WORDS_LINK_ERROR_CODE, NEW_ANSWERER_ERROR_CODE, ANSWER_TITLE_ERROR_CODE, PROVENANCE_MARK_ERROR_CODE]);
+export const SET_CHECK_NOTICE_CODES = Object.freeze([...CHECK_NOTICE_CODES, ANSWERED_VALUE_NOTICE_CODE, MARK_WAIT_NOTICE_CODE, NEW_ANSWERER_WAIT_NOTICE_CODE, ...CONVERGENCE_NOTICE_CODES, ...SCOPE_GAP_NOTICE_CODES, VIEW_NOTICE_CODE]);
 export const VIEW_RECORD_NAME = '作った記録.json';
 const RECORD_SCHEMA_VERSION = 1;
 // 候補の記号は正本では A〜Z（26 個まで）なので、付け直しの記号も 26 個を置く（落とさない）。
@@ -175,10 +177,100 @@ function hiddenRowTexts(model, ids) {
 }
 // 回答の画面の「AI が足したこと」の先頭に出す、その人の画面の答えから AI が書いた行（文が答えと一致せず、○ と数えない物）の見出し。
 export const OWN_ROWS_LABEL = 'あなたの答えから書いた行';
+// 人が画面に書いた 1 文を、そのまま行の文にした行の見出し（回答の画面と承認の 1 枚。行の横に、書いた全文を出す）。
+export const OWN_WORDS_LABEL = '本人の言葉をそのまま使った行';
+// 人が書いた 1 文をそのまま使い、その人の ○ と数えた行（ID の順）。person を渡すと、その人の文だけ。
+function ownWordRows(model, verified, person = null) {
+  return Object.values(model.definitions).filter(definition => ['REQ', 'BR', 'NF'].includes(definition.kind) && !CLOSED_ROW.test(definition.status ?? ''))
+    .sort((a, b) => compareIds(a.id, b.id))
+    .flatMap(definition => screenSentenceRows(model, definition, verified).filter(row => row.counts && (person === null || row.person === person))
+      .map(row => ({ id: definition.id, text: row.sentence, person: row.person, place: row.place, full: row.full })));
+}
+/** 承認の 1 枚の、確かめる人が「分からない」とし、書いた本人に任せた行の見出し。 */
+export const HANDED_BACK_LABEL = '確かめる人が「分からない」とし、書いた本人に任せた行';
+// 承認の 1 枚の、人が書いた文のうち AI が行に入れなかった物の見出し。
+export const LEFT_OUT_LABEL = '決まりに入れなかった、人の言葉';
+// 承認の 1 枚の、人が書いた文のうち、AI が言い換えて行に入れた物の見出し（道具は意味を比べられないので、両方の文を並べて人が読む）。
+export const REWORDED_LABEL = 'AI が言い換えて入れた、人の言葉';
+/** 承認の 1 枚で、AI が問いの行だけに結んだ（決まりの行には入れなかった）、人が書いた文の見出し。 */
+export const ON_QUESTIONS_LABEL = '問いに結んだ、人の言葉';
+/** 承認の 1 枚の、製品全体の決まり（承認の受領証が一緒に固定する物。非機能の値・範囲・目標）の見出し。 */
+export const PRODUCT_WIDE_LABEL = '製品全体の決まり';
+// 承認の 1 枚の表で、行の ID の前に添える、何の行かの名前。
+const ROW_KIND_LABELS = Object.freeze({ REQ: '要求', BR: '業務の決まり', NF: '製品全体の決まり', AC: '受入条件', G: '目標', FN: '機能', UI: '画面', DATA: 'データ', RP: '帳票', BT: '処理', IF: '外とのやり取り', ISS: '問い', EX: '例' });
+const labelledId = id => `${ROW_KIND_LABELS[kindOf(id)] ?? ''} ${id}`.trim();
+// 行の文の元が誰か（承認する人が、本人の答え・依頼の言葉・AI の案を見分ける）。
+// unproven は、本人の答え・印 ○ と照らして合わなかった行の ID（出どころの列に書いただけの行を、本人の答えと言わない）。
+const originLine = (people, definition, unproven) => {
+  // 値の無い行には、元になる中身が無い。
+  if (definition.kind === 'NF' && textOf(definition.columns?.['値']) === null) return '—';
+  const text = originOf(people, definition, unproven), note = textOf(definition.columns?.['説明']);
+  // 説明は AI が後から足せて、印の指紋にも入らない。答えた人・○ を付けた人が説明まで見たと読ませない。
+  return note && note !== '—' ? `${text}。説明は AI の読み方で、誰も確かめていない` : text;
+};
+function originOf(people, definition, unproven) {
+  const source = String(definition.source ?? '').trim();
+  if (unproven.has(definition.id)) return 'AI の案（確かめていない）';
+  // 誰の答え・印か（people: 照合の通った書き出しごとの、答えた人）。読めなければ「本人」。
+  const personOf = kind => people.get(new RegExp(`画面の(?:${kind}) ([0-9a-f]{12})`).exec(source)?.[1]) ?? '本人';
+  if (/画面の(?:答え|言葉)/.test(source)) return `${personOf('答え|言葉')}の答え`;
+  if (isAiAdded(source)) return /画面の印/.test(source) && definition.status === CONFIRMED ? `AI の案（${personOf('印')}が ○）` : 'AI の案（確かめていない）';
+  if (/骨子/.test(source)) return '骨子で選んだ答え';
+  return /^依頼/.test(source) ? '依頼の言葉から（AI がまとめた文）' : source || '—';
+}
+// 受入条件の文の終わりの、結びの括弧（要求・決まり）を外す。
+const acceptanceText = definition => `${String(definition.body ?? definition.name).replace(/(?:（(?:要求|決まり)[:：][^（）]*）)+$/, '').trim()}（${definition.id}）`;
 // 回答の画面の「AI が足したこと」に出す、後で決める重い問いの印の行の見出し。
 export const DEFERRAL_GROUP = '後で決めてよいかを確かめる重い問い';
+// 承認の 1 枚の、後で決める重い問いの節（決める人・いつまでに・それまでの扱いと、本人が確かめたか）。
+export const DEFERRED_SECTION_TITLE = '後で決める重い問い';
+// 回答用紙の、人の出どころの重い行（依頼や答えから書いた重い決まりで、担当の人の ○ がまだ要る物）の見出し。AI が足した行の種類の見出しと分ける。
+export const OWNER_CHECK_GROUP = 'あなたの確かめが要る決まり（依頼や答えから書いた、重い決まりです）';
 // 回答の記録の行が、照合の通った取り込みの節のどれかの中にあるか。
+// 前に回した人へ戻ってきた問い: この人が、照合の通った画面で、この問いに「ほかの人に聞く: X」と答えた事がある時の、X（最後の物）と、
+// その後に、この人を名指しで「ほかの人に聞く」と答えた人（戻した人。いなければ null）。無ければ null。
+const { ASK_PREFIX, UNKNOWN_ANSWER } = await import('./requirements-answer-words.mjs');
+const PASSED_ANSWER = new RegExp(`^${UNKNOWN_ANSWER}（${ASK_PREFIX}: (.+)）$`);
+function passedBefore(model, verified, issueId, person) {
+  let passed = null;
+  for (const answer of model.answers ?? []) {
+    if (answer.id !== issueId || !verified.some(section => section.document === answer.document && answer.line >= section.start && answer.line <= section.end)) continue;
+    const who = PASSED_ANSWER.exec(String(answer.answer ?? '').split('。補足: ')[0].trim())?.[1]?.trim();
+    if (!who || who === '—') continue;
+    if (answer.answeredBy === person) passed = { to: who, from: null };
+    else if (passed && who === person) passed.from = answer.answeredBy ?? null;
+  }
+  return passed;
+}
 const insideVerified = (answer, verified) => verified.some(section => section.document === answer.document && answer.line >= section.start && answer.line <= section.end);
+// これまでの答え: 照合の通った取り込みの節の、その問い（同じ ID・今の題のまま）への、ほかの人の最も後の答えのうち、「分からない」と
+// 「ほかの人に聞く」だけ（補足も）。決まった答え・後で決めると答えた物・AI の見立ては出さない（引きずられないように）。1 人 1 行。
+const { answeredSameTitle, parseDeferAnswer } = await import('./requirements-checks.mjs');
+const ASK_FIRST_NOTE = '先に決めたい。';
+function unknownBefore(model, verified, issue, person) {
+  const latest = new Map();
+  for (const answer of model.answers ?? []) {
+    const text = String(answer.answer ?? '').trim(), who = String(answer.answeredBy ?? '').trim();
+    if (answer.id !== issue.id || !insideVerified(answer, verified) || who === '' || who === person || EMPTY.test(text) || !answeredSameTitle(model, answer)) continue;
+    latest.set(who, text);
+  }
+  const list = [];
+  for (const [who, text] of latest) {
+    const [chosen, ...notes] = text.split('。補足: ');
+    const head = chosen.trim();
+    if (!head.startsWith(UNKNOWN_ANSWER) || parseDeferAnswer(text)?.ok === true) continue;
+    const asked = PASSED_ANSWER.exec(head)?.[1]?.trim();
+    // 「分からない」→「よくない（先に決めたい）」→ 聞く相手、と選んだ答えは、補足の頭の「先に決めたい。」（回答の画面が書く）から読み、選んだとおりの言い方で出す。
+    const written = notes.join('。補足: ').trim(), first = asked && asked !== '—' && written.startsWith(ASK_FIRST_NOTE);
+    const passed = Boolean(asked && asked !== '—');
+    list.push({ person: who, said: passed ? `${first ? '分からない（先に決めたい）→ ' : ''}ほかの人に聞く（${asked}）` : /先に決めたい/.test(head) ? '分からない（先に決めたい）' : '分からない',
+      note: first ? written.slice(ASK_FIRST_NOTE.length).trim() : written, ...(passed ? { passed: true } : {}) });
+  }
+  return list;
+}
+// 出口の文（前に 1 人以上が「分からない」と答えた問いで、決める人の画面に出す）。戻せない問いでは、後で決める方だけ。
+export const UNKNOWN_EXIT_DECIDE = '決まりが無い・誰も分からない時は、あなたが候補から選んで決めてよいです。';
+export const UNKNOWN_EXIT_LATER = '後で決めるなら、「分からない」→「よい（後で決める）」を選びます。';
 // 回答の画面と承認の 1 枚で、出どころが移行（「移行（第 N 回の M 行目）」）の行に出す言い方。回の番号と行の番号は業務の人に出さない。
 // 言い換えるのは先頭の「移行（…）」の部分だけで、後ろ（画面の印を反映した時の「。画面の印 …」など）は残す。
 export const MIGRATION_SOURCE_TEXT = '前の文書から AI が書き直した行';
@@ -300,9 +392,11 @@ function requirementDocumentBodies(model, sources) {
 }
 
 // AI が足した、まだ人の印の無い行（要求・業務の決まり・非機能）。
-function aiRows(model) {
+// 道具が最初に展開した組では、担当の人の ○ がまだ要る重い観点の行（出どころが人の言葉と書いてある行）も入れる。
+function aiRows(model, verified = []) {
+  const unproven = new Set(unprovenHeavyRows(model, screenMarkState(model, { verified, accept: answer => insideVerified(answer, verified) })));
   return Object.values(model.definitions)
-    .filter(definition => ['REQ', 'BR', 'NF'].includes(definition.kind) && isAiAdded(definition.source) && isUnconfirmed(definition))
+    .filter(definition => (['REQ', 'BR', 'NF'].includes(definition.kind) && isAiAdded(definition.source) && isUnconfirmed(definition)) || unproven.has(definition))
     .sort((a, b) => compareIds(a.id, b.id));
 }
 
@@ -345,7 +439,7 @@ export function relabelChoices(id, choices) {
 
 // 承認の列の言い方。
 // 承認の列が読めない物（空・括弧の無い 止める・止めない（…） など）は「止めない」と書かず、読めないと書く。
-const recommendationText = issue => { const text = textOf(issue.recommendation); return text !== null && !/^おすすめは置かない/.test(text) ? text : null; };
+const recommendationText = issue => { const text = textOf(issue.recommendation); return text !== null && !blank(text) && !/^おすすめは置かない/.test(text) ? text : null; };
 const unreadableApprovalText = issue => `承認の列が読めません（${issue.approval.text === '' ? '空' : `「${issue.approval.text}」`}）。「止める（まとまり名）」「止める（全部）」「止めない」のどれかに直すまで、承認できません`;
 function approvalText(issue) {
   if (approvalUnreadable(issue)) return unreadableApprovalText(issue);
@@ -413,17 +507,17 @@ const GOAL_QUESTIONS = 2;
 const linksGoal = (model, issueId) => (model.definitions[issueId]?.references ?? []).some(reference => kindOf(reference.id) === 'G')
   || (model.incoming[issueId] ?? []).some(entry => kindOf(entry.id) === 'G');
 
-// 答える人の問い。now は今聞く物（決める時が作る前。空・— も作る前と見る。点検の decidedBeforeBuild と同じ判定）。
+// 答える人の問い。now は今聞く物（askedNow。決める時が作る前の物〔空・— も作る前と見る〕と、道具が依頼から立てた問いを AI が後ろへ動かしただけの物）。
 // 並び: 目標に結ぶ今聞く未決（GOAL_QUESTIONS 件まで）→ 止める（全部）→ 止める → 重い → ID の順。
 // 例は、人の答えの無い物と、人の答えはあるが照合の通った画面の取り込みにその答える人の決まった答えが無い重い例（会話・依頼から
 // 書いた答え。承認の止め approvalBlockers の unmarkedHeavy と同じ判定）を問いにする（会話で聞いた答えも、画面で本人に確かめる）。
 // 会話の答えは問いに出さない（重い問いに既定の答えを置かない。confirm: true の印だけを付ける）。
 function questionUnits(model, answerer, verified = []) {
-  const items = [];
+  const items = [], deferrals = screenDeferrals(model, verified);
   for (const issue of model.issues) {
     if (!isOpenIssue(issue) || issue.answerer.name !== answerer.name) continue;
-    const stops = issue.approval.stops === true;
-    items.push({ kind: 'ISS', id: issue.id, issue, heavy: issueWeight(model, issue.id).heavy, stops, stopsAll: stops && issue.approval.scope === 'all', when: issue.when, now: decidedBeforeBuild(issue), goal: linksGoal(model, issue.id) });
+    const stops = issue.approval.stops === true, now = askedNow(issue, deferrals);
+    items.push({ kind: 'ISS', id: issue.id, issue, heavy: issueWeight(model, issue.id).heavy, stops, stopsAll: stops && issue.approval.scope === 'all', when: decidedBeforeBuild(issue) || !now ? issue.when : '作る前', now, goal: linksGoal(model, issue.id) });
   }
   const answeredOnScreen = screenAnswerLookup(model, verified);
   for (const example of model.examples) {
@@ -477,7 +571,7 @@ function preparingSheet(answerer, holds, heldItems) {
   return { text, chars: characters(text), minutes: 0, asked: [], deferred: [], data: { qs: [], ai: [], notes: [], gloss: [] }, head, nextText: '', figures: [], references: [], held, preparing: true };
 }
 
-function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies = new Map(), holds = NO_HOLDS, redraw = null) {
+function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies = new Map(), holds = NO_HOLDS, redraw = null, fallbackIds = new Set()) {
   // 回答の画面の止め: AI が埋める物が残るまとまりの問い・行・絵は出さない（雛形を埋めてから回答の画面を渡す）。
   const itemUnits = item => (item.kind === 'ISS' ? issueUnits(model, item.id) : unitsOf(model, item.id));
   const everyItem = questionUnits(model, answerer, verified);
@@ -506,7 +600,8 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
   // 「あわせて答えてください」で入れた未決）と、作る前に決めるので次の回に必ず聞く物（10 問・30 分の上限で回った物）に結ぶ行
   // （要件 3 節: 同じ回答用紙の中で伏せ、AI のおすすめを先に見せない）。決める時が後（試作を見て・使い始める前）の重い問いに
   // 結ぶ行は伏せない。伏せると、その行に印を付けられる回が作る前に来ず、承認の止め（印の無い重い前提）が消えない。
-  const heavyBeforeBuild = new Set(model.issues.filter(issue => heavyMine.has(issue.id) && decidedBeforeBuild(issue)).map(issue => issue.id));
+  const deferrals = screenDeferrals(model, verified);
+  const heavyBeforeBuild = new Set(model.issues.filter(issue => heavyMine.has(issue.id) && askedNow(issue, deferrals)).map(issue => issue.id));
   const askedHeavyOf = asked => new Set([...heavyBeforeBuild, ...asked.flatMap(item => item.kind === 'ISS' ? [item.id] : item.example.issues)
     .filter(issueId => heavyMine.has(issueId))]);
   // 画面の答えから書いた行（出どころに「画面の答え <印> <問いの ID>」）で、この人の答えから書いたのに、○ と数えない物
@@ -515,18 +610,34 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
   // 印 × ？ を受けて立てた未決（その行への書き出しの印を持つ未決）で、この人が答える物に結ぶ行（× ？ を受けた未決に結ぶ行を伏せない）。
   // この人の画面に必ず出し、伏せない（文はすでに画面で見せている）。
   const markedForMe = id => markedIssuesOf(model, id).some(issue => issue.answerer.name === answerer.name);
+  const markState = screenMarkState(model, { verified, accept: answer => insideVerified(answer, verified) });
+  // ？ の名指し: 今の文に ？ を付けて、ほかの答える人を 1 人だけ名指しした行は、名指しされた人が今の文に印を付けるまで、名指しした本人の画面に出さず、
+  // 名指しされた人の画面に出す。2 人が互いに名指しした行は、依頼した人の画面に出す（誰の画面にも出ない行を作らない）。
+  const marksOf = id => markState.get(id)?.people ?? [];
+  const markedNow = (id, person) => marksOf(id).some(entry => entry.person === person && entry.current);
+  const requesterName = requesterOf(model)?.name ?? null;
+  const passedAway = id => { const passes = markPasses(marksOf(id)); return passes.mutual ? passes.to(answerer.name) !== null && answerer.name !== requesterName : passes.waiting(answerer.name); };
+  // ？ で 1 人だけに回し、その人の答えで解けた行（まだ ○ は要る）は、回した本人にはもう聞かない。○ は、回された人の画面（markedForMe）で付ける。
+  const settledByOther = id => { const own = marksOf(id).find(entry => entry.person === answerer.name && entry.via === 'mark' && entry.mark === '？' && entry.current && entry.resolved);
+    return Boolean(own) && (own.named ?? []).length === 1 && markedIssuesOf(model, id).some(issue => issue.answerer.name === own.named[0]) && !marksOf(id).some(entry => entry.person === own.named[0] && entry.current); };
+  const passedToMe = id => { const passes = markPasses(marksOf(id)); return passes.mutual ? answerer.name === requesterName : !markedNow(id, answerer.name) && marksOf(id).some(entry => passes.to(entry.person) === answerer.name); };
   // AI が足したこと: このまとまりの行と、答える人がこの人の非機能（と上の 2 つ）。
-  const rows = aiRows(model).filter(definition => {
+  const allRows = aiRows(model, verified).filter(definition => {
     // 止まったまとまりの行は印も聞かない（雛形を埋めた後の文で聞く）。
     if (heldBy(holds, unitsOf(model, definition.id))) return false;
-    if (ownRow(definition) || markedForMe(definition.id)) return true;
-    if (definition.kind === 'NF' && Object.hasOwn(definition.columns, '答える人')) return parseRespondent(definition.columns['答える人']).name === answerer.name;
-    return unitsOf(model, definition.id).some(unit => unitSet.has(unit));
+    if (ownRow(definition) || markedForMe(definition.id) || passedToMe(definition.id)) return true;
+    // 割り当ての無い、承認を止める行（答える人の列が空の非機能・読む人のいないまとまりの行）は、依頼した人の画面に出す。
+    return rowAssignees(model, definition).includes(answerer.name) || fallbackIds.has(definition.id);
   });
+  // この人の答えの文がそのまま入っていて、この人の ○ と数えた行は、もう一度の印を聞かない。
+  const countedForMe = id => (markState.get(id)?.people ?? []).some(entry => entry.via === 'answer' && entry.person === answerer.name && entry.mark === '○' && entry.current && !entry.against);
+  // 中身の無い重い行（値が空で、開いた未決に結ぶ重い観点の行）は、印の行として出さない（中身は問いの答えで決まる）。
+  // この人が答える重い問いに結ぶ物は、伏せた行の一覧（承認の 1 枚と図の伏せ）には今までどおり入れる。
+  const hollowRows = allRows.filter(definition => isHollowHeavyRow(model, definition));
+  const rows = allRows.filter(definition => !hollowRows.includes(definition) && !countedForMe(definition.id) && !passedAway(definition.id) && !settledByOther(definition.id));
   const ownIds = new Set(rows.filter(ownRow).map(definition => definition.id));
-  // 後で決める重い問い: この人が答える物で、照合の通った画面の「決めてよい」の ○ がまだ無い物を、印の行として出す。
-  const markState = screenMarkState(model, { verified, accept: answer => insideVerified(answer, verified) });
-  const deferredIssues = model.issues.filter(issue => issue.answerer.name === answerer.name && isDeferredHeavyIssue(model, issue) && !deferralConfirmed(markState, issue)
+  // 後で決める重い問い: この人が答える物で、照合の通った画面の「決めてよい」の ○ がまだ無い物を、印の行として出す（問いそのものを聞く物は除く）。
+  const deferredIssues = model.issues.filter(issue => issue.answerer.name === answerer.name && isDeferredHeavyIssue(model, issue) && !askedNow(issue, deferrals) && !deferralConfirmed(markState, issue, deferrals)
     && !heldBy(holds, issueUnits(model, issue.id)));
   const relabels = {}, hidden = [], hiddenWords = [];
   const render = count => {
@@ -548,12 +659,14 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
       }
       return ids.size ? asked.filter(item => ids.has(item.id)).map(item => item.id) : null;
     };
+    for (const definition of hollowRows) if (waitsHeavy(definition.id) && !hidden.includes(definition.id)) hidden.push(definition.id);
     const lines = [];
     const data = { qs: [], ai: [], notes: [], gloss: [] };
     lines.push(`# 回答用紙 — ${answerer.name}`, '');
     const head = [
       `読む人: ${answerer.name}（${answerer.who ?? '—'}）`,
-      `主に読むまとまり: ${answerer.units.length ? answerer.units.join('、') : `—${answerer.note ? `（${answerer.note}）` : ''}`}`,
+      // まとまりの割り当ても注記も無い人（データの中身だけを答える人など）には、この行を出さない。
+      ...(answerer.units.length || answerer.note ? [`主に読むまとまり: ${answerer.units.length ? answerer.units.join('、') : `—（${answerer.note}）`}`] : []),
       '答え方: 候補から選ぶ、直して書く、違う所を番号で指す、のどれでも構いません。「分からない」「ほかの人に聞く（誰に）」も答えです。',
       '何も書かない所は「確かめていない」と数えます。「そのとおり」とは扱いません。',
       // 一部のまとまりだけが止まる時の案内（止まったまとまりの問いはこの画面に出さない）。
@@ -573,7 +686,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
       if (marks.size) {
         lines.push('### 絵の中の ？ の意味（まだ決まっていない所）', '');
         for (const [key, issueId] of marks) {
-          const text = issueOf(model, issueId)?.title ?? issueId;
+          const text = shownQuestionTitle(issueOf(model, issueId)?.title ?? issueId);
           lines.push(`- ${key}: ${text}〔${issueId}〕`);
           data.notes.push({ mark: key, text, id: issueId });
         }
@@ -589,10 +702,30 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
       const question = { n, id: item.id, kind: item.kind, heavy: item.heavy, text: '', cands: [], rec: null, ai: null, also: '', alsoIds: [], trouble: '', approval: '' };
       if (item.kind === 'ISS') {
         const issue = item.issue;
-        question.text = issue.title;
+        question.text = shownQuestionTitle(issue.title);
         question.trouble = issue.trouble ?? '';
-        question.approval = approvalText(issue);
-        lines.push(`**問 ${n}.** ${item.heavy ? '◆ ' : ''}${issue.title}〔${issue.id}〕`, '');
+        // 困ることに【名前】値の並びがある問い: 前置きと、名前と値の並びに分けて見せる（題の印には頼らない）。
+        const split = markedParts(question.trouble);
+        if (split.parts.length > 0) { question.troubleLead = split.lead; question.troubleParts = split.parts; }
+        // 骨子の直しの問いだけ: 問いごとの指紋にも、困ることの文を入れる（下の prints）。
+        if (isBriefAmendTitle(issue.title)) question.amend = true;
+        // 前に回した人へ戻ってきた問い（決められる人がいない問い）: 誰に聞くと答えたかを見せ、「ほかの人に聞く」を出さない（決めるか、「分からない」から後で決めるに進む）。
+        const passed = passedBefore(model, verified, issue.id, answerer.name);
+        if (passed) { question.noAsk = true; question.returned = passed; question.returnedText = `前に「${passed.to}」に聞くと答えた問いです。${passed.from ? `${passed.from}は、あなたに聞いてほしいと答えました。` : 'あなたに戻ってきました。'}もう一度ほかの人には回せません。決めるか、「分からない」を選んで後で決めるに進んでください。`; }
+        // これまでの答え（ほかの人の「分からない」・「ほかの人に聞く」）と、決める人への出口の文。頁のデータにだけ置く（用紙の文・版・指紋には入れない。
+        // ほかの人の取り込みで、答えている途中の人の版が変わって断られないように）。
+        const before = unknownBefore(model, verified, issue, answerer.name);
+        if (before.length) {
+          question.before = before;
+          const decider = String(issue.decider ?? '').trim();
+          if ((EMPTY.test(decider) ? requesterOf(model)?.name ?? null : decider) === answerer.name) question.exit = /^戻せない/.test(String(issue.reversible ?? '')) ? UNKNOWN_EXIT_LATER : `${UNKNOWN_EXIT_DECIDE}${UNKNOWN_EXIT_LATER}`;
+        }
+        // 道具が依頼から立てた問いは、行の列が「止めない」でも（軽い問い・AI が後ろへ動かした重い問い）、答えるまで依頼を承認できない。
+        // 軽い問いには needed を置く（頁が、答えなくても進めると言わない）。
+        const needed = isRequestRaisedIssue(issue) && issue.approval.stops !== true;
+        if (needed && !item.heavy) question.needed = true;
+        question.approval = needed ? '答えるまで、承認できません' : approvalText(issue);
+        lines.push(`**問 ${n}.** ${item.heavy ? '◆ ' : ''}${shownQuestionTitle(issue.title)}〔${issue.id}〕`, '');
         if (item.heavy) {
           if (issue.candidates.kind === 'choices') {
             const { shown, map } = relabelChoices(issue.id, issue.candidates.choices);
@@ -617,7 +750,8 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
           question.rec = issue.recommendationLabel ? `${issue.recommendationLabel}${recommendation !== null ? `。${recommendation}` : ''}` : recommendation;
           lines.push(`- おすすめ: ${question.rec ?? '無し。答えを書いてください'}`);
         }
-        lines.push(`- 決めないと困ること: ${issue.trouble ?? '—'}`, `- 承認: ${question.approval}`, '- 答え:', '');
+        if (question.troubleParts) lines.push(`- 決めないと困ること: ${question.troubleLead || '—'}`, ...question.troubleParts.map(part => `  - ${part.name}: ${part.value}`), `- 承認: ${question.approval}`, '- 答え:', '');
+        else lines.push(`- 決めないと困ること: ${issue.trouble ?? '—'}`, `- 承認: ${question.approval}`, '- 答え:', '');
       } else {
         const example = item.example;
         const linked = example.issues.map(id => issueOf(model, id)).filter(issue => issue && isOpenIssue(issue));
@@ -639,7 +773,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
         }
         // 同じ用紙で未決そのものを問いにしている物は、あわせない（1 つの未決を問い 1 つで聞く。重ねると記号の違う問いで何度も聞く）。
         const alsoIssues = linked.filter(issue => issue.answerer.name === answerer.name && !askedIssueIds.has(issue.id));
-        question.also = alsoIssues.map(issue => `${issue.title}〔${issue.id}〕`).join('。');
+        question.also = alsoIssues.map(issue => `${shownQuestionTitle(issue.title)}〔${issue.id}〕`).join('。');
         question.alsoIds = alsoIssues.map(issue => issue.id);
         lines.push(`**問 ${n}.** ${item.heavy ? '◆ ' : ''}${example.scene}〔${example.id}〕`, '');
         if (example.candidates.kind === 'choices') {
@@ -681,10 +815,13 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
       '- ◆ の無い行は、印が無ければ「確かめていない」と数えます。',
       `- 「${HIDDEN_TEXT}」の行は、この人が答える ◆ の問いの答えで中身が決まる行です。AI の案を先に見せないように、答えが出てから中身を書きます。`, '');
     // 先頭は、この人の答えから書いた行（答えから書いた行を伏せない）。次に種類ごと。
-    const groups = [[null, OWN_ROWS_LABEL], ['REQ', '要求'], ['BR', '業務の決まり'], ['NF', '使い方・速さ・守りなど（非機能）']];
+    // 人の出どころの重い行（道具が最初に展開した組で、担当の人の ○ がまだ要る行）は、種類の見出しでなく、確かめが要る決まりの見出しで出す。
+    const ownerIds = new Set(rows.filter(definition => !isAiAdded(definition.source) && !ownIds.has(definition.id)).map(definition => definition.id));
+    const groups = [[null, OWN_ROWS_LABEL], ['OWNER', OWNER_CHECK_GROUP], ['REQ', '要求'], ['BR', '業務の決まり'], ['NF', '使い方・速さ・守りなど（非機能）']];
     let anyAi = false;
     for (const [kind, label] of groups) {
-      const list = rows.filter(definition => (kind === null ? ownIds.has(definition.id) : definition.kind === kind && !ownIds.has(definition.id)));
+      const list = rows.filter(definition => (kind === null ? ownIds.has(definition.id) : kind === 'OWNER' ? ownerIds.has(definition.id)
+        : definition.kind === kind && !ownIds.has(definition.id) && !ownerIds.has(definition.id)));
       if (!list.length) continue;
       anyAi = true;
       lines.push(`**${label}**`, '');
@@ -693,7 +830,10 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
         // 印の行の文は markRowText（取り込みの指紋と、画面の答えとの一致を見るのと同じ文）に出どころを添えた物。
         // 要求の文書から読んだ要求は、文書の本文の全体を添える（伏せる時は本文ごと伏せ、答えの後に出す文 rowText に入れる）。
         const body = definition.kind === 'REQ' ? bodies.get(definition.document) : undefined;
-        const text = `${markRowText(definition)} — 出どころ: ${shownSource(definition.source)}${body ? ` — 本文: ${body}` : ''}`;
+        // ほかの答える人が画面に書いた 1 文をそのまま使った行は、英数字の印でなく、誰が書いた文かを出す（知らない事なら、書いた人に任せられる）。
+        const said = screenSentenceRows(model, definition, verified).find(row => row.saidByOther && row.person !== answerer.name);
+        const origin = said ? `${said.person}が画面に書いた文（${said.place}）` : shownSource(definition.source);
+        const text = `${markRowText(definition)} — 出どころ: ${origin}${body ? ` — 本文: ${body}` : ''}`;
         if (waitsHeavy(definition.id)) {
           if (!hidden.includes(definition.id)) hidden.push(definition.id);
           // 回答用紙の md には文を出さない（答える前の人も読む）。回答の画面のデータには、答えの後に出す文（rowText）と、
@@ -701,11 +841,11 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
           // すべてに答えが入るまで文を描かない。伏せる理由の重い未決のどれかをこの用紙で聞かない（次の回に回った）時は持たせない。
           const after = openAfter(definition.id);
           lines.push(`- ${heavy ? '◆' : ''}（${HIDDEN_TEXT}）${label} 1 件〔${definition.id}〕`);
-          data.ai.push({ group: label, id: definition.id, markable: false, heavy, hidden: true, text: `${label} 1 件（${HIDDEN_TEXT}）`, ...(after ? { after, rowText: text } : {}) });
+          data.ai.push({ group: label, id: definition.id, markable: false, heavy, hidden: true, text: `${label} 1 件（${HIDDEN_TEXT}）`, ...(after ? { after, rowText: text, ...(said?.handsBack ? { saidBy: said.person } : {}) } : {}) });
           continue;
         }
         lines.push(`- ［ ］${heavy ? '◆ ' : ''}${text}〔${definition.id}〕`);
-        data.ai.push({ group: label, id: definition.id, markable: true, heavy, hidden: false, text, ...(kind === null ? { own: true } : {}) });
+        data.ai.push({ group: label, id: definition.id, markable: true, heavy, hidden: false, text, ...(kind === null ? { own: true } : {}), ...(said?.handsBack ? { saidBy: said.person } : {}) });
       }
       lines.push('');
     }
@@ -727,7 +867,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
     // 次に聞くこと（ここから後ろは今回は読まなくてよいので、字数と目安の時間に数えない）
     const askedChars = characters(lines.join('\n'));
     lines.push(`## 次に聞くこと（${deferred.length} 件。今は答えなくてよい）`, '');
-    const nextLines = deferred.map(item => `- ${item.heavy ? '◆ ' : ''}${item.kind === 'ISS' ? item.issue.title : item.example.scene}（決める時: ${item.when ?? '—'}）〔${item.id}〕`);
+    const nextLines = deferred.map(item => `- ${item.heavy ? '◆ ' : ''}${item.kind === 'ISS' ? shownQuestionTitle(item.issue.title) : item.example.scene}（決める時: ${item.when ?? '—'}）〔${item.id}〕`);
     lines.push(...(nextLines.length ? nextLines : ['- 無し']), '');
     // 言葉
     const bodyText = lines.join('\n');
@@ -775,7 +915,7 @@ function buildAnswerSheet(model, answerer, figures, state, verified = [], bodies
   // 回答用紙の md・問いの数・目安の分には入れない（答えなくてよい。版も変わらない）。図は全員に必ず絵として出し、伏せた文に当たるセルの
   // 文だけを替える（「絵で確かめる」の絵 myFigures は替えない。前の版のまま）。
   const references = redactFigures(figures.filter(figure => !myFigures.includes(figure) && !heldBy(holds, figure.units)), figureTextMatcher(state.hiddenTexts, visibleNames), redraw);
-  return { ...sheet, figures: myFigures, references, held: heldInfo, preparing: false };
+  return { ...sheet, figures: myFigures, references, held: heldInfo, preparing: false, words: ownWordRows(model, verified, answerer.name) };
 }
 
 // 回答の画面のデータ（file の控えの画面に埋める物。見立て ai・rec を含む）と、絵（SVG つき）。純粋な関数。
@@ -803,14 +943,31 @@ function answerPageParts(answerer, sheet, version, model) {
     .map(row => ({ from: row.initial ? 'start' : firstUi(row.from) ?? 'start', to: firstUi(row.to) ?? 'start', op: row.action }))
     .filter(edge => (edge.from === 'start' || screens[edge.from]) && (edge.to === 'start' || screens[edge.to]));
   const data = {
+    // 答える人の表の名前（「分からない」の続きの「誰が決めるか」の候補）。
+    people: model.answerers.map(entry => entry.name),
     person: answerer.name, version, sheet: `回答用紙-${safeFileBase(answerer.name)}.md`, title: `回答 — ${answerer.name}`, head: sheet.head,
     figs: figures.map(({ svg, ...rest }) => rest), notes: sheet.data.notes, screens, edges, reqs: [], qs: sheet.data.qs, ai: sheet.data.ai,
     // 図で全体を見る（答えなくてよい）。figs に出ていない図の全部。セルの文を 1 つでも替えた時だけ、節の冒頭に出す 1 文（refsNote）を持つ。
     refs: references.map(({ svg, raw, ...rest }) => rest), refsTitle: REFERENCE_FIGURES_TITLE, ...(redactions.length ? { refsNote: FIGURE_REDACTED_NOTE } : {}),
     aiNotes: ['◆ の行は重い前提です。印が付くまで、その行に関わるまとまりを作り始めません。', '◆ の無い行は、印が無ければ「確かめていない」と数えます。'],
-    next: sheet.nextText || '無し', nextTitle: `次に聞くこと（${sheet.deferred.length} 件。今は答えなくてよい）`, proto: '', protoTitle: '', gloss: sheet.data.gloss,
+    next: sheet.nextText || '無し', nextCount: sheet.deferred.length, nextTitle: `次に聞くこと（${sheet.deferred.length} 件。今は答えなくてよい）`, proto: '', protoTitle: '', gloss: sheet.data.gloss,
   };
   // 準備中の画面（board の回答の頁も、問い・書き出しの口を出さずにこの文だけを出す。requirements-answer-page.js）。
+  // 問い・印の行・絵ごとの指紋（12 桁）。書き出しが写し、取り込みが、用紙の全体の版が変わった時に、今の指紋と 1 件ずつ照らす。
+  // 問い: 問いの文・候補の文と並び・あわせて聞く未決・その問いの答えの後に出す伏せた行の文・軽い問いに出した AI のおすすめ
+  // （「AI のおすすめでよい」の答えを、本人が見ていないおすすめに結ばない）。印の行: 画面に出した行の文（出どころ・本文を含む）。
+  // 絵: 絵の中身（鍵は画面に出した題。絵の番号が変わっても、中身が同じ絵は合う）。
+  const print = value => sha256(JSON.stringify(value)).slice(0, 12);
+  data.prints = {
+    qs: Object.fromEntries(sheet.data.qs.map(question => [question.id, print(['q', question.id, question.kind, question.heavy, question.text, question.cands.map(choice => [choice.label, choice.text]), question.also,
+      sheet.data.ai.filter(row => row.hidden && (row.after ?? []).includes(question.id)).map(row => [row.id, row.rowText ?? null]),
+      // 困ることを分けて見せる問い（【名前】値の並びがある問い）と骨子の直しの問い: 人が見た値（困ること）も入れる。ほかの問いの指紋は変えない。
+      ...(question.amend || question.troubleParts ? [question.trouble] : []), ...(question.rec ? [{ rec: question.rec }] : [])])])),
+    marks: Object.fromEntries(sheet.data.ai.filter(row => row.markable).map(row => [row.id, print(['m', row.id, row.heavy, row.text])])),
+    figs: Object.fromEntries(figures.map(figure => [figure.title, print(['f', figure.svg])])),
+  };
+  // この人が書いた 1 文をそのまま使った行（読むだけ。印は要らない。ある時だけ持つ）。
+  if (sheet.words?.length) data.words = { title: OWN_WORDS_LABEL, note: 'あなたが書いた文を、1 字も変えずに決まりにした行です。あなたの「そのとおり」と数えています。違う時は、ほかに気づいたこと に書いてください。', rows: sheet.words };
   if (sheet.preparing) data.preparing = { total: sheet.held.total, questions: sheet.held.questions, request: PREPARING_REQUEST, lines: sheet.head.slice(1) };
   // figures は頁に埋める絵（figs の後ろに参考の図。n の順）。redactions は替えたセル（測る時と試験が読む。頁・データ・作った記録には入れない）。
   return { data, figures: [...figures, ...references], redactions };
@@ -855,19 +1012,60 @@ function screenAnswerCounts(model, files, recordText, verified) {
     const road = typeof entry.receipt === 'string' && entry.receipt !== '' ? 'board' : 'file';
     for (const answer of model.answers) {
       if (answer.document !== section.document || answer.line < section.start || answer.line > section.end || blank(answer.answer)) continue;
-      const units = kindOf(answer.id) === 'ISS' ? issueUnits(model, answer.id) : unitsOf(model, answer.id);
+      const linked = kindOf(answer.id) === 'ISS' ? issueUnits(model, answer.id) : unitsOf(model, answer.id);
+      // どのまとまりにも結ばれていない問い・行（全体に関わる未決・観点）への答えは、承認の止めと同じく、全部のまとまりに数える。
+      const units = linked.length ? linked : model.units.map(unit => unit.name);
+      const person = String(answer.answeredBy ?? '').trim();
       for (const unit of new Set(units)) {
-        if (!counts.has(unit)) counts.set(unit, { board: 0, file: 0 });
-        counts.get(unit)[road] += 1;
+        if (!counts.has(unit)) counts.set(unit, { board: 0, file: 0, people: { all: new Set(), board: new Set(), file: new Set() } });
+        const counted = counts.get(unit);
+        counted[road] += 1;
+        if (person) { counted.people.all.add(person); counted.people[road].add(person); }
       }
     }
   }
   return counts;
 }
 
+/** 取り込んだ答えを、答えた人の数にする（全部・ファイルで・board で）。 */
+const screenPeopleOf = counted => ({ all: counted?.people?.all.size ?? 0, file: counted?.people?.file.size ?? 0, board: counted?.people?.board.size ?? 0 });
+/** 承認の 1 枚の、取り込んだ答えの数の行。 */
+export const screenAnswerLine = people => `取り込んだ答え: ${people.all} 人分（ファイルで ${people.file}・board で ${people.board}）`;
+
+// 承認できる時の「この承認で決まること」: 決まりの横に元と受入条件の中身を置き、承認の受領証が一緒に固定する製品全体の決まり
+// （非機能の値・範囲・目標）も出す（承認する人が、読んでいない物まで承認した事にしない）。
+function decidedBlocks({ model, requirements, rules, unproven, verified, handed }) {
+  const people = exportPeople(model, verified);
+  // 書いた本人に任せた行は、元の後ろに、任せた人が「分からない」とした事を添える。
+  const passedBy = new Map(handed.map(row => [row.id, `（${row.asked.map(entry => entry.person ?? '担当の人').join('・')}は「分からない」とし、書いた本人に任せた）`]));
+  const originText = (list, definition, open) => `${originLine(list, definition, open)}${passedBy.get(definition.id) ?? ''}`;
+  const acceptanceOf = (id, column) => (model.incoming[id] ?? []).filter(entry => kindOf(entry.id) === 'AC' && entry.column === column).map(entry => model.definitions[entry.id]).filter(Boolean);
+  const ruleText = definition => { const note = textOf(definition.columns?.['説明']); return note && note !== '—' ? `${definition.name}（AI の説明: ${note}）` : definition.name; };
+  const listed = new Set(rules.flatMap(rule => acceptanceOf(rule.id, '決まり').map(row => row.id)));
+  const table = (header, rows) => (rows.length ? [{ table: { header, rows } }] : []);
+  const open = definition => !CLOSED_ROW.test(definition.status ?? '');
+  const all = Object.values(model.definitions).filter(open).sort((a, b) => compareIds(a.id, b.id));
+  const valueText = definition => textOf(definition.columns?.['値']) ?? `（まだ決まっていない。${linkedIssueIds(model, definition.id).join('、') || '問いが無い'} の答えを待つ）`;
+  const scope = model.tables.filter(entry => entry.section.h2 === '範囲' && entry.header.includes('作る・作らない'))
+    .flatMap(entry => entry.rows.map(row => row.cells.map(cell => String(cell ?? '').trim())).map(cells => ({ name: cells[entry.header.indexOf('範囲')], make: cells[entry.header.indexOf('作る・作らない')] }))).filter(row => row.name && row.make);
+  const notMade = scope.filter(row => row.make !== '作る').map(row => (row.make === '作らない' ? row.name : `${row.name}（${row.make}）`)).join('、');
+  const goals = all.filter(definition => definition.kind === 'G');
+  const productRules = all.filter(definition => definition.kind === 'BR' && !unitsOf(model, definition.id).length);
+  return [
+    ...table(['要求', 'ID', 'もと', '決まりに結ばない受入条件'], requirements.map(definition => [definition.name, definition.id, originText(people, definition, unproven), join_(acceptanceOf(definition.id, '要求').filter(row => !listed.has(row.id)).map(acceptanceText))])),
+    ...table(['業務の決まり', 'ID', 'もと', 'こう動けば受け入れる（受入条件）'], rules.map(definition => [ruleText(definition), definition.id, originText(people, definition, unproven), join_(acceptanceOf(definition.id, '決まり').map(acceptanceText))])),
+    { h: 3, text: PRODUCT_WIDE_LABEL },
+    { p: '承認すると、この製品全体の決まりも一緒に決まります。' },
+    ...(notMade ? [{ p: `作らない物: ${notMade}` }] : []),
+    ...table(['決めること', 'ID', '決めた中身', 'もと'], [...productRules.map(definition => ['業務の決まり', definition.id, ruleText(definition), originText(people, definition, unproven)]),
+      ...all.filter(definition => definition.kind === 'NF').map(definition => [definition.name, definition.id, valueText(definition), originText(people, definition, unproven)])]),
+    ...table(['目標', 'ID', '測り方', 'もと'], goals.map(definition => [definition.name, definition.id, textOf(definition.columns?.['測り方']) ?? '—', originText(people, definition, unproven)])),
+  ];
+}
+
 // 承認の 1 枚の「承認できるか」と数は、承認のコマンド（requirements-approval.mjs の requirementApprovalStatus）と同じ関数で数える:
 // 止める物は approvalBlockers（照合の通った画面の取り込み verified を渡す）、取り込みの照合の失敗は IMPORT_INTEGRITY_CODES。
-function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0, file: 0 }, { verified = [], importErrors = [], hiddenIds = new Set(), hiddenTexts = [], redraw = null, base = null } = {}) {
+function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0, file: 0 }, { verified = [], importErrors = [], hiddenIds = new Set(), hiddenTexts = [], redraw = null, base = null, briefAmendStops = [] } = {}) {
   // まとまりに結ばない絵（units が空。雛形の「今とこれから」の表は関連の列を持たない）は、製品全体の絵として、どのまとまりの 1 枚にも出す。
   // 並びは絵の作る順（今とこれから → 状態 → 画面の移り変わり → 画面）のまま。
   const unitFigures = figures.filter(figure => figure.units.length === 0 || figure.units.includes(unit.name));
@@ -889,25 +1087,47 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
   const heavy = blockers.unmarkedHeavy.map(entry => rowOf(entry.id));
   const light = blockers.lightUnconfirmed.map(rowOf);
   const unconfirmed = [...heavy, ...light].sort(byKind);
+  // 目標は回答の画面で聞かないので、軽い行の数に入らない。承認する人が読む所で、AI の案の数を言う。
+  const aiGoals = Object.values(model.definitions).filter(definition => definition.kind === 'G' && !CLOSED_ROW.test(definition.status ?? '') && isAiAdded(definition.source)).length;
   const stoppingIds = new Set(stopping.map(issue => issue.id));
-  const openIssues = model.issues.filter(issue => isOpenIssue(issue) && (stoppingIds.has(issue.id) || issueUnits(model, issue.id).includes(unit.name)));
-  const openExamples = model.examples.filter(example => !example.answer.answered && unitsOf(model, example.id).includes(unit.name));
+  // まだ答えの無い問いの範囲は、承認の止め（approvalBlockers）と同じ: このまとまりに及ぶ物と、どのまとまりにも結ばない物
+  // （製品全体の物。全部のまとまりに及ぶ）。承認の列がこのまとまりを止める物も入れる。
+  const reachesUnit = units => !units.length || units.includes(unit.name);
+  const openIssues = model.issues.filter(issue => isOpenIssue(issue) && (stoppingIds.has(issue.id) || reachesUnit(issueUnits(model, issue.id))));
+  const openExamples = model.examples.filter(example => !example.answer.answered && reachesUnit(unitsOf(model, example.id)));
   const requirements = unit.requirements.map(id => model.definitions[id]).filter(definition => definition && !CLOSED_ROW.test(definition.status ?? ''));
-  const rules = unit.definitions.filter(id => kindOf(id) === 'BR').map(id => model.definitions[id]).filter(Boolean);
+  // このまとまりの文書の決まりと、02-全体に関わること に書いた決まりのうちこのまとまりの要求に結ぶ物（承認を止める範囲と同じ）。
+  const allRules = Object.values(model.definitions).filter(definition => definition.kind === 'BR' && (unit.definitions.includes(definition.id) || unitsOf(model, definition.id).includes(unit.name))).sort((a, b) => compareIds(a.id, b.id));
+  const [rules, closedRules] = [allRules.filter(definition => !CLOSED_ROW.test(definition.status ?? '')), allRules.filter(definition => CLOSED_ROW.test(definition.status ?? ''))];
   // 受入条件がまだ無い要求・業務の決まり（点検が「まだ書けない」として失敗にしなかった物）。
   const pendingRows = [...requirements.filter(definition => !(model.incoming[definition.id] ?? []).some(entry => kindOf(entry.id) === 'AC' && entry.column === '要求')),
     ...rules.filter(definition => !CLOSED_ROW.test(definition.status ?? '') && !(model.incoming[definition.id] ?? []).some(entry => kindOf(entry.id) === 'AC' && entry.column === '決まり'))]
     .map(definition => ({ id: definition.id, pending: acceptancePending(model, definition.id) })).filter(row => row.pending);
   const pendingNotStopping = pendingRows.filter(row => !row.pending.stopping.length);
-  const canApprove = blockers.canApprove && !integrity.length;
+  // 承認も止める点検の失敗（聞いてよいかを確かめていない答える人・題が書き換わった答え）。
+  const binding = importErrors.filter(error => APPROVAL_STOPPING_CHECK_CODES.includes(error.code));
+  const canApprove = blockers.canApprove && !integrity.length && !binding.length && !briefAmendStops.length;
   const ids = list => (list.length ? `（${list.map(entry => entry.id).join('、')}）` : '');
   // 開いた重い未決の答えで中身が決まる行: 承認できない間は、回答用紙で伏せた行（答える人ごとの用紙の伏せた行の和）だけを伏せ、
   // ほかは中身に「答え待ち・AI の仮」と添えて出す（承認の 1 枚の伏せ。依頼・合意・不採用の行も読める）。承認できる時は伏せない。
+  const wordRows = ownWordRows(model, verified).filter(row => { const units = unitsOf(model, row.id); return !units.length || units.includes(unit.name); });
+  // 1 つの答えから作った行は、書いた全文を 1 回だけ出して、行の ID をまとめる。
+  const wordGroups = [...Map.groupBy(wordRows, row => JSON.stringify([row.person, row.place, row.full])).values()];
+  const handed = handedBackRows(model, verified).filter(row => { const units = unitsOf(model, row.id); return !units.length || units.includes(unit.name); });
+  // ？ の横に書いた文は、任せた行の表に全文が出るので、「言い換えて入れた」の表には重ねない（言い換えではない）。
+  const passedNotes = new Set(handed.flatMap(row => row.asked.map(entry => JSON.stringify([entry.exportSha, `${row.id} の印の補足`]))));
+  const leftOut = leftOutWords(model, verified);
+  // 言い換えて入れた文は、入れた行がこのまとまり（か、どのまとまりにも入らない所）にある物を並べる。ほかのまとまりだけに入れた物は、件数と ID を言う。
+  const reworded = rewordedWords(model, verified).filter(row => !(passedNotes.has(JSON.stringify([row.exportSha, row.place])) && row.rows.every(({ id }) => row.place === `${id} の印の補足`))).map(row => ({ ...row, here: row.rows.some(({ id }) => { const units = unitsOf(model, id); return !units.length || units.includes(unit.name); }) }));
+  const [rewordedAll, rewordedElsewhere] = [reworded.filter(row => row.here), reworded.filter(row => !row.here)];
+  // 決まりや画面・データの行に入れた物（意味を見比べる物）と、問いの行だけに結んだ物（問いごとに 1 行にまとめる）を分ける。
+  const [rewordedHere, onQuestions] = [rewordedAll.filter(row => row.rows.some(({ id }) => !issueOf(model, id))), rewordedAll.filter(row => row.rows.every(({ id }) => issueOf(model, id)))];
   const rowText = (id, text) => {
     const waits = openHeavyIssues(model, id);
     if (!waits.length) return text;
     return canApprove || !hiddenIds.has(id) ? `${text}（${waits.map(issue => issue.id).join('、')} の答え待ち・AI の仮）` : `（${HIDDEN_TEXT}）`;
   };
+  const questionWords = uniqueSorted(onQuestions.flatMap(row => row.rows.map(({ id }) => id)), compareIds).map(id => [rowText(id, shownQuestionTitle(issueOf(model, id).title)), id, onQuestions.filter(row => row.rows.some(entry => entry.id === id)).map(row => `${row.sentence}（${row.person ?? '—'}）`).join(' ／ ')]);
   // 状態が合意でも、照合の通った画面の印 ○ が無い重い行（印の無い重い前提）は、状態の列にそう添える（承認する人が読み違えない）。
   const unmarkedIds = new Set(blockers.unmarkedHeavy.map(entry => entry.id));
   const statusText = definition => (definition.status === CONFIRMED && unmarkedIds.has(definition.id) ? `${CONFIRMED}（画面で確かめていない）` : definition.status ?? '—');
@@ -932,18 +1152,47 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
       `画面からの答えが無い重い問い: ${heavyIssues.length} 件${ids(heavyIssues)}${heavyIssues.length ? '（会話で聞いた答えは数えません。回答の画面で本人に確かめます）' : ''}`,
       `印の無い重い前提（◆）: ${heavy.length} 件${ids(heavy)}${heavy.some(row => row.kind === 'EX') ? '（会話で聞いた例の答えは数えません。回答の画面で本人に確かめます）' : ''}`,
       // 後で決める重い問いと、止めるにした軽い未決は、ある時だけ行を出す。
-      ...(blockers.laterUnconfirmed.length ? [`後で決めてよいかを確かめていない重い問い: ${blockers.laterUnconfirmed.length} 件${ids(blockers.laterUnconfirmed)}（答える人の回答の画面で「決めてよい」に ○ をもらうまで、承認できません）`] : []),
+      ...(blockers.unlinkedWords.length ? [`行き先の無い、人が書いた文: ${blockers.unlinkedWords.length} 件（答えた人が画面に書いた文のうち、どの行に入れたか、入れない理由は何かを AI がまだ書いていない物。書くまで承認できません。中身は点検の結果にあります）`] : []),
+      ...(blockers.waitingMarks.length ? [`名指しした人の印を待つ行: ${blockers.waitingMarks.length} 件${ids(blockers.waitingMarks)}（「分からない」の印で聞くように書かれた人が、その人の回答の画面で印を付けるまで、承認できません）`] : []),
+      ...(blockers.laterUnconfirmed.length ? [`後で決めてよいかを確かめていない重い問い: ${blockers.laterUnconfirmed.length} 件${ids(blockers.laterUnconfirmed)}（答える人の回答の画面で、問いの答えか、「決めてよい」の ○ をもらうまで、承認できません）`] : []),
       `確かめていない軽い行: ${light.length} 件${ids(light)}（承認を止めませんが、AI の案のまま進みます）`,
+      ...(canApprove && aiGoals ? [`目標のうち AI の案: ${aiGoals} 件（回答の画面では聞いていません。「${PRODUCT_WIDE_LABEL}」の目標の表で確かめてください）`] : []),
       ...(blockers.lightStopping.length ? [`承認を止めるにした軽い未決: ${blockers.lightStopping.length} 件（${blockers.lightStopping.join('、')}。重さの判定では軽い問いです。止めるのは、重い問いか、答えた人が作る前に決めたいと書いた問いだけにします）`] : []),
+      ...binding.map(approvalStopLine),
+      ...blockers.answeredValueMissing.map(row => `承認の前に直す事: ${row.detail}`),
+      ...briefAmendStops,
       // 件数と code は出さない（中身は点検の結果にある。取り込みの記録の壊れ方で承認の 1 枚が揺れないようにする）。
       `回答の記録の取り込みの照合: ${integrity.length ? '失敗があります（点検の結果の answer-import-* を直すまで、承認できません）' : '失敗はありません'}`,
       `受入条件がまだ無い要求・業務の決まり: ${pendingRows.length} 件${pendingRows.length ? `（${pendingRows.map(row => row.id).join('、')}）` : ''}${pendingNotStopping.length ? `。うち ${pendingNotStopping.length} 件（${pendingNotStopping.map(row => row.id).join('、')}）は承認を止めない未決を待つので、受入条件が無いまま承認になります` : ''}`,
-      `画面からの答え（照合の通った取り込み）: board の受領あり ${screenAnswers.board} 件・控えの道 ${screenAnswers.file} 件`,
+      // 人の数で言う（答えの行の数は、画面の作りで変わるので出さない）。数えるのは、照合の通った取り込みだけ。
+      screenAnswerLine(screenPeopleOf(screenAnswers)),
     ] },
     { h: 2, text: `この承認で決まること（要求 ${requirements.length} 件・業務の決まり ${rules.length} 件）` },
     // 要求の表も、業務の決まり・AI が足した行と同じ伏せを通す（まだ承認できない間は、答え待ちの要求の文を出さない）。
+    // 承認できる時は、行の元（本人の答え・依頼・AI の案）と受入条件の中身も並べる。それまでは、答える前の人に AI の案を見せないように出さない。
+    ...(canApprove ? decidedBlocks({ model, requirements, rules, verified, handed, unproven: new Set([...blockers.lightUnconfirmed, ...blockers.unmarkedHeavy.map(entry => entry.id)]) }) : [
     { table: { header: ['要求', 'ID', '状態', '受入条件'], rows: requirements.map(definition => [rowText(definition.id, definition.name), definition.id, statusText(definition), join_((model.incoming[definition.id] ?? []).filter(entry => kindOf(entry.id) === 'AC').map(entry => entry.id))]) } },
     { table: { header: ['業務の決まり', 'ID', '状態'], rows: rules.map(definition => [rowText(definition.id, definition.name), definition.id, statusText(definition)]) } },
+    { p: `${PRODUCT_WIDE_LABEL}（見られる範囲・費用・残す期間・作らない物など）と、受入条件の中身は、承認できるようになった時に、ここに出します。` }]),
+    ...(closedRules.length ? [{ p: `採らないと決めた決まり（${closedRules.length} 件。作りません）: ${closedRules.map(definition => `${rowText(definition.id, definition.name)}〔${definition.id}〕`).join(' ／ ')}` }] : []),
+    // 人が画面に書いた 1 文を、そのまま行の文にした行（その人の ○ と数えた物）。行の横に、書いた人と書いた全文を出す。
+    ...(wordRows.length ? [{ h: 3, text: `${OWN_WORDS_LABEL}（${wordRows.length} 件）` },
+      { p: '答えた人が回答の画面に書いた文を、1 字も変えずに行の文にした物です。その人の「そのとおり」と数えています。書いた全文と、そこから作った行を並べます。' },
+      { table: { header: ['書いた全文', '書いた人', '書いた所', 'そのまま使った行'], rows: wordGroups.map(rows => [rows[0].full, rows[0].person, rows[0].place, rows.map(row => row.id).join('、')]) } }] : []),
+    ...(handed.length ? [{ h: 3, text: `${HANDED_BACK_LABEL}（${handed.length} 件）` },
+      { p: '回答の画面で行を見た人が「分からない」と答え、その文を書いた本人に任せた行です。本人が書いた文を、本人の確かめと数えています。任せた人は、中身を確かめていません。ほかの人が確かめるべき物があれば、承認する前に AI に言ってください。' },
+      { table: { header: ['行の文', 'ID', '書いた人', '書いた全文', '任せた人の言葉'], rows: handed.map(row => [rowText(row.id, row.text), row.id, `${row.person}（${row.place}）`, row.full, row.asked.map(entry => `${entry.person ?? '—'}: ${entry.said}`).join(' ／ ')]) } }] : []),
+    // 人が書いた文のうち、AI が理由だけを書いて、どの行にも入れなかった物（承認する人が、落とした文を理由と並べて読む）。
+    ...(leftOut.length ? [{ h: 3, text: `${LEFT_OUT_LABEL}（${leftOut.length} 件）` },
+      { p: '答えた人が回答の画面に書いた文のうち、AI が、決まりに入れないと判断した物の全部です。理由がおかしい物があれば、承認する前に AI に言ってください。' },
+      { table: { header: ['書いた文', '書いた人', '書いた所', '入れない理由'], rows: leftOut.map(row => [row.sentence, row.person ?? '—', row.place, row.reason]) } }] : []),
+    // 人が書いた文のうち、AI が「入れた行」の ID を書いたが、その行に文がそのまま入っていない物（言い換えて意味が変わっていないかを、人が見比べる）。
+    ...(rewordedHere.length || rewordedElsewhere.length ? [{ h: 3, text: `${REWORDED_LABEL}（${rewordedHere.length} 件）` },
+      { p: `答えた人が回答の画面に書いた文と、AI がそれを入れたという行の文です。意味が変わっている物や、関係の無い行に入れた物があれば、承認する前に AI に言ってください。${rewordedElsewhere.length ? `ほかのまとまりの行に入れた文が ${rewordedElsewhere.length} 件あります（${[...new Set(rewordedElsewhere.flatMap(row => row.rows.map(({ id }) => id)))].join('、')}）。` : ''}` },
+      ...(rewordedHere.length ? [{ table: { header: ['書いた文', '書いた人', '入れた行', 'その行の文'], rows: rewordedHere.map(row => [row.sentence, row.person ?? '—', row.rows.map(({ id }) => labelledId(id)).join('、'), row.rows.map(({ id, text }) => rowText(id, text)).join(' ／ ')]) } }] : [])] : []),
+    ...(onQuestions.length ? [{ h: 3, text: `${ON_QUESTIONS_LABEL}（問い ${questionWords.length} 件）` },
+      { p: '答えた人が書いた文のうち、AI が、決まりの行でなく、問いの行だけに結んだ物です。決まりに入れるべき文があれば、承認する前に AI に言ってください。' },
+      { table: { header: ['問い', 'ID', '書いた文（書いた人）'], rows: questionWords } }] : []),
   ];
   if (unitFigures.length) {
     // まだ承認できない間は、まとまりに結ぶ絵も結ばない絵も、回答用紙で伏せた行の文に当たるセルの文だけを替えた絵を出す（回答の画面の
@@ -963,7 +1212,43 @@ function approvalBlocks(model, unit, figures, files, screenAnswers = { board: 0,
     { p: '承認すると、これも「決まったこと」になります。◆ は重い前提です。◆ の行は、画面で印か答えをもらうまで承認できません（会話で聞いた重い例の答えも、ここに入ります）。' },
     { table: { header: ['行', 'ID', '重さ', '出どころ'], rows: unconfirmed.map(row => [rowText(row.id, row.text), row.id, rowWeight(model, row.id).heavy ? '◆ 重い' : '軽い', shownSource(row.source) ?? '—']) } },
     { h: 2, text: `まだ答えの無い問い（${openIssues.length + openExamples.length} 件）` },
-    { ul: [`未決: ${openIssues.length} 件（うち承認を止める物 ${stopping.length} 件）`, `確かめる例: ${openExamples.length} 件`] },
+    { ul: [`未決: ${openIssues.length} 件（うち承認を止める物 ${stopping.length} 件）`, `確かめる例: ${openExamples.length} 件`] });
+  // 1 件ずつの中身（件数だけにしない。承認する人が、決まっていない問いを読んでから承認する）。行の数は見出しの件数と同じ。
+  const laterIds = new Set(blockers.laterUnconfirmed.map(entry => entry.id));
+  const unreadableIds = new Set(unreadable.map(issue => issue.id));
+  const stopsText = issue => {
+    if (stoppingIds.has(issue.id)) return issue.approval.text;
+    if (unreadableIds.has(issue.id)) return `読めない（${issue.approval.text || '空'}。直すまで承認できません）`;
+    const text = issue.approval.text || '—';
+    return laterIds.has(issue.id) ? `${text}（後で決めてよいかを、答える人が確かめるまで承認できません）` : text;
+  };
+  // 決まるまでの扱いを、答える人が自分で選んだか書いた物（後で決めると答えた時の扱い・「（それまでは、…）」の候補）だけは、案と言わない。
+  const answeredDeferrals = canApprove ? screenDeferrals(model, verified) : new Map();
+  const handlingText = issue => { const text = deferralHandling(issue); return text === '—' || splitRestHandlingChosen(model, verified, issue) || deferralState(issue, answeredDeferrals.get(issue.id) ?? null).counts ? text : `${text}（AI か道具の案）`; };
+  // 承認できる時は、決まるまでの扱いも出す（答えの無いまま作り始める物を、承認する人が読んでから承認する）。まだ承認できない間は、答える前の人に AI の案を見せない。
+  if (openIssues.length && canApprove) blocks.push({ p: '承認すると、答えが決まるまで「決まるまでの扱い」で作り始めます。「（AI か道具の案）」と書いた扱いは、誰も確かめていません。' });
+  if (openIssues.length) blocks.push({ table: { header: ['問い', 'ID', '答える人', '決める時', '承認を止めるか', ...(canApprove ? ['決まるまでの扱い'] : [])],
+    rows: openIssues.map(issue => [shownQuestionTitle(issue.title), issue.id, issue.answerer.name ?? (issue.answerer.text || '—'), issue.when ?? '—', stopsText(issue), ...(canApprove ? [handlingText(issue)] : [])]) } });
+  if (openExamples.length) blocks.push({ table: { header: ['確かめる例', 'ID', '答える人'],
+    rows: openExamples.map(example => [example.scene, example.id, example.answerer.name ?? (example.answerer.text || '—')]) } });
+  // 後で決める重い問い: 1 件ずつ、決める人・いつまでに（決める時）・それまでの扱い（仮の答えの列）と、答える人が確かめたかを出す。
+  const deferredHeavy = openIssues.filter(issue => isDeferredHeavyIssue(model, issue));
+  // その問いの答えを待つ、値の空の重い観点の行（承認する人が、どの観点が決まっていないまま進むかを読む）。
+  const waitingRowsText = issue => { const rows = Object.values(model.definitions).filter(definition => isHollowHeavyRow(model, definition) && linkedIssueIds(model, definition.id).includes(issue.id));
+    return rows.length ? `（この答えを待って、まだ決まっていない所: ${rows.map(row => `${row.name}〔${row.id}〕`).join('、')}）` : ''; };
+  if (deferredHeavy.length) {
+    const deferrals = screenDeferrals(model, verified);
+    const confirmedText = issue => {
+      if (laterIds.has(issue.id)) return 'まだ確かめていない（確かめるまで承認できません）';
+      const deferral = deferrals.get(issue.id);
+      return deferral?.ok ? `${deferral.person} が回答の画面で「決まらないまま作り始めてよい」と答えた` : `${issue.answerer.name ?? '答える人'} が回答の画面で「${issue.when ?? '—'}に決めてよい」に ○ を付けた`;
+    };
+    blocks.push({ h: 2, text: `${DEFERRED_SECTION_TITLE}（${deferredHeavy.length} 件）` },
+      { p: '決まらないまま作り始める重い問いです。承認すると、下の「それまでの扱い」で作り始めます。' },
+      { table: { header: ['問い', 'ID', '決める人', 'いつまでに', 'それまでの扱い', '本人の確かめ'],
+        rows: deferredHeavy.map(issue => [`${shownQuestionTitle(issue.title)}${waitingRowsText(issue)}`, issue.id, issue.decider ?? '—', issue.when ?? '—', deferralHandling(issue), confirmedText(issue)]) } });
+  }
+  blocks.push(
     { h: 2, text: '承認の後に変える時' });
   if (after) blocks.push({ p: `${after.document} の「${after.heading}」から写しました。` }, { copied: after.body });
   else blocks.push({ p: '製品の文書に「承認した後の変更の扱い」の節がありません。' });
@@ -1145,11 +1430,75 @@ function scopeExtract(model, unit, files) {
   return finish(lines.join('\n'));
 }
 
+// ---- どの画面にも出ない、承認を止める物 ----
+
+/**
+ * 承認を止める物（まとまりごとの承認の止めの stopping・heavyWithoutScreen・unmarkedHeavy・laterUnconfirmed）のうち、どの人の回答の画面にも
+ * 出ていない物（今回の問い・次に聞くこと・印の行・答えの後に出す行・準備中で止めた問いのどれにも無い）。ほかの点検が同じ行を失敗にする物
+ * （合意にした印の無い重い行・閉じた重い問い・答える人が表に無い問い）と、準備中のまとまりの行は数えない。
+ * 今の決まりでは、割り当ての無い行は依頼した人の画面に出て、答える人が表に無い行は unknown-answerer が先に失敗にするので、
+ * ここで見つかるのは、出す相手の決まりが崩れた時（道具の誤りを含む）。承認を止める物が人に見えないまま残るのを、点検で必ず見つける。
+ * @param {object} model  parseRequirementSet の結果
+ * @param {{ entry: object, data: object }[]} pages  答える人ごとの、作った記録の 1 件と回答の画面のデータ
+ * @param {object[]} approvalSummary  まとまりごとの承認を止める物の ID
+ * @returns {{ code: string, document: string|null, line: number|null, id: string, detail: string }[]}
+ */
+export function unseenStops(model, pages, approvalSummary, holds = NO_HOLDS, waiting = new Set()) {
+  if (holds.all) return [];
+  const shown = new Set(pages.flatMap(({ entry, data }) => [...entry.questions, ...entry.next, ...(entry.held?.ids ?? []), ...entry.hidden,
+    ...data.qs.flatMap(question => question.alsoIds ?? []), ...data.ai.map(row => row.id)]));
+  // 後で決めると確かめ済みの問い（「次に聞くこと」に題だけが出る物）は、もう聞かないので、値の空の行が待つ相手に数えない。
+  // まだ後で決めると確かめていない問い（承認を止めている物）は、数の上限で次の回に回っても、次に聞く。
+  const unconfirmed = new Set(approvalSummary.flatMap(unit => unit.laterUnconfirmed));
+  const asking = id => shown.has(id) && (!isDeferredHeavyIssue(model, issueOf(model, id)) || unconfirmed.has(id) || pages.some(({ entry, data }) => entry.questions.includes(id) || data.ai.some(row => row.id === id)));
+  const names = new Set(model.answerers.map(answerer => answerer.name));
+  const ids = uniqueSorted(approvalSummary.flatMap(unit => [...unit.stopping, ...unit.heavyWithoutScreen, ...unit.unmarkedHeavy, ...unit.laterUnconfirmed, ...(unit.waitingMarks ?? [])]), compareIds);
+  const errors = [];
+  const fail = (row, detail) => errors.push({ code: UNSEEN_STOP_ERROR_CODE, document: row.document ?? null, line: row.line ?? null, id: row.id, detail });
+  for (const id of ids) {
+    if (shown.has(id)) continue;
+    const question = issueOf(model, id) ?? model.examples.find(example => example.id === id) ?? null;
+    if (question) {
+      const issue = kindOf(id) === 'ISS';
+      // 聞いてよいかの答えを待っている人への問いは、行き詰まりでなく待ち（その人の画面は、答えの後に作る）。
+      if (waiting.has(question.answerer?.name)) continue;
+      if ((issue && !isOpenIssue(question)) || !names.has(question.answerer?.name) || heldBy(holds, issue ? issueUnits(model, id) : unitsOf(model, id))) continue;
+      fail(question, `承認を止める問い ${id} が、どの人の回答の画面にも出ていない（答える人: ${question.answerer.name}）。表示を作り直しても出ない時は、この問いの答える人を、答える人の表に居る人に直す`);
+      continue;
+    }
+    const definition = model.definitions[id];
+    if (!definition || definition.status === CONFIRMED || heldBy(holds, unitsOf(model, id))) continue;
+    // 中身の無い重い行は、中身を決める開いた未決の問いが画面に出ていればよい。
+    const hollow = isHollowHeavyRow(model, definition);
+    if (hollow && linkedIssueIds(model, id).some(asking)) continue;
+    if (hollow && linkedIssueIds(model, id).some(issueId => shown.has(issueId))) {
+      fail(definition, `承認を止める行 ${id}（${definition.name}）は値が空で、待っている問い（${linkedIssueIds(model, id).join('、')}）は、この観点の問いでないか、後で決めると答え済みなので、どの人の画面でも聞かない。この観点の問い（題の頭が「${intakeAspectTitlePrefix(textOf(definition.columns?.['観点']))}」）を未決に立てて、この行の未決の列に書く`);
+      continue;
+    }
+    const named = definition.kind === 'NF' ? parseRespondent(definition.columns?.['答える人'] ?? '').name : null;
+    if (named !== null && waiting.has(named)) continue;
+    const reason = !names.size ? '答える人の表に人が居ない。目的と範囲の文書の答える人の表に、依頼した人を足す'
+      : named !== null && !names.has(named) ? `この行の答える人「${named}」が答える人の表に無い。目的と範囲の文書の答える人の表に ${named} を足すか、この行の答える人を表に居る人に直す`
+        : 'この行の答える人の列か、行が属するまとまりを「主に読むまとまり」に持つ人を、答える人の表に書く';
+    fail(definition, `承認を止める行 ${id}（${definition.name}）が、どの人の回答の画面にも出ていない。${reason}`);
+  }
+  return errors;
+}
+
+/**
+ * 承認を止める物のうち、どの人の回答の画面にも出ていない物の一覧（点検の失敗と同じ物。純粋な関数）。
+ * @param {{ path: string, text: string }[]} files
+ * @param {{ tier?: 2|3, answerImportRecord?: string|null }} [options]
+ */
+export function unseenStoppingRows(files, options = {}) {
+  return buildViews(files, options).unseen.map(entry => ({ ...entry }));
+}
+
 // ---- 全体 ----
 
 const sortViews = map => new Map([...map.entries()].sort((a, b) => compareCodePoints(a[0], b[0])));
 
-function buildViews(files, { tier, testRefs = null, transform, answerImportRecord = null, designs = null } = {}) {
+function buildViews(files, { tier, testRefs = null, transform, answerImportRecord = null, designs = null, briefAmendStops = [] } = {}) {
   if (!Array.isArray(files)) throw new TypeError('renderRequirementViews には [{ path, text }] の配列を渡します。');
   const sources = files.map(file => ({ path: String(file.path).replaceAll('\\', '/'), text: String(file.text) })).sort((a, b) => compareCodePoints(a.path, b.path));
   const model = parseRequirementSet(sources);
@@ -1178,10 +1527,16 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
   const bodies = requirementDocumentBodies(model, sources);
   // 回答の画面の止め（AI が埋める物が残るまとまりの問いを出さない。承認の止めと同じ unitFillGaps の割り当て）。
   const holds = answerScreenHolds(model);
+  // 割り当ての無い、AI が足した重い行（承認を止める行）は、依頼した人の画面に出す（どの画面にも出ない止める行を作らない）。
+  const requester = requesterOf(model);
+  const fallbackIds = new Set(aiRows(model, imports.verified).filter(definition => rowWeight(model, definition.id).heavy && !rowAssignees(model, definition).length && rowAudience(model, definition).length).map(definition => definition.id));
+  // 依頼した人が「聞いてよい」と答えるまで、その人の回答の画面（HTML・md）は作らない（前に作った物は、表示の片付けで消える）。
+  const waiting = new Set(waitingAnswerers(model, imports.verified));
   for (const answerer of model.answerers) {
+    if (waiting.has(answerer.name)) continue;
     const name = nameFor(answerer.name);
     const state = {};
-    const sheet = buildAnswerSheet(model, answerer, figures, state, imports.verified, bodies, holds, redraw);
+    const sheet = buildAnswerSheet(model, answerer, figures, state, imports.verified, bodies, holds, redraw, answerer === requester ? fallbackIds : new Set());
     hiddenTexts.push(...(state.hiddenTexts ?? []));
     const version = sheetVersion(sheet);
     const sheetPath = `回答用紙-${name}.md`, pagePath = `回答-${name}.html`;
@@ -1209,6 +1564,7 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
   const approvalRedactions = [];
   // 収束の知らせ（答える人の食い違い・止めるにした軽い未決）。点検の結果と requirements check に出す。
   result.notices.push(...convergenceNotices(model, imports.verified));
+  for (const answerer of model.answerers) if (waiting.has(answerer.name)) result.notices.push({ code: NEW_ANSWERER_WAIT_NOTICE_CODE, document: null, line: answerer.line ?? null, id: null, detail: waitingAnswererLine(model, answerer.name) });
   // 中身が 0 件の要件（目標・要求・受入条件）と、機能とデータの対応の列の誤りの知らせ（失敗にしない。新しい承認は断る）。
   result.notices.push(...scopeGapNotices(model));
   const unitNames = new Set();
@@ -1217,14 +1573,15 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
     for (let index = 2; unitNames.has(base.toLowerCase()); index += 1) base = `${safeFileBase(unit.name)}-${index}`;
     unitNames.add(base.toLowerCase());
     const counted = screenAnswers.get(unit.name) ?? { board: 0, file: 0 };
-    const { blocks, canApprove, figureRedactions, redrawn } = approvalBlocks(model, unit, figures, sources, counted, { verified: imports.verified, importErrors, hiddenIds, hiddenTexts, redraw, base });
+    // 承認も止める点検の失敗は、取り込みの照合の側と、正本の組の点検の側（答えの反映の漏れ・AI の提案だけの合意）の両方から集める。
+    const { blocks, canApprove, figureRedactions, redrawn } = approvalBlocks(model, unit, figures, sources, counted, { verified: imports.verified, importErrors: [...importErrors, ...result.errors], hiddenIds, hiddenTexts, redraw, base, briefAmendStops });
     // まだ承認できない間の、セルの文を替えた絵（md が指す。承認できるようになるか、替える所が無くなれば、作り直しで消える）。
     for (const entry of redrawn) views.set(`図/${entry.file}`, finish(entry.svg));
     const blockers = approvalBlockers({ model, verified: imports.verified, unit: unit.name });
     const idsOf = list => list.map(row => row.id);
     approvalSummary.push({
       unit: unit.name, canApprove, stopping: idsOf(blockers.stopping), unreadable: idsOf(blockers.unreadable), heavyWithoutScreen: idsOf(blockers.heavyWithoutScreen),
-      unmarkedHeavy: idsOf(blockers.unmarkedHeavy), laterUnconfirmed: idsOf(blockers.laterUnconfirmed),
+      unmarkedHeavy: idsOf(blockers.unmarkedHeavy), laterUnconfirmed: idsOf(blockers.laterUnconfirmed), ...(blockers.waitingMarks.length ? { waitingMarks: idsOf(blockers.waitingMarks) } : {}),
       importIntegrity: [...new Set(importErrors.filter(error => IMPORT_INTEGRITY_CODES.includes(error.code)).map(error => error.code))],
       lightUnconfirmed: [...blockers.lightUnconfirmed], lightStopping: [...blockers.lightStopping],
       screenTransitionsMissing: idsOf(blockers.screenTransitionsMissing),
@@ -1236,8 +1593,11 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
     views.set(`取り出し-${base}.md`, scopeExtract(model, unit, sources));
     approvals.push(`承認の1枚-${base}.md`);
     extracts.push(`取り出し-${base}.md`);
-    approvalIndex.push({ unit: unit.name, md: `承認の1枚-${base}.md`, html: `承認の1枚-${base}.html`, canApprove, screenAnswers: { ...counted } });
+    approvalIndex.push({ unit: unit.name, md: `承認の1枚-${base}.md`, html: `承認の1枚-${base}.html`, canApprove, screenAnswers: { board: counted.board, file: counted.file }, screenPeople: screenPeopleOf(counted) });
   }
+  // 承認を止める物のうち、どの人の回答の画面にも出ていない物（点検の失敗）。
+  const unseen = unseenStops(model, pages, approvalSummary, holds, waiting);
+  result.errors.push(...unseen);
   const list = requirementList(model);
   views.set('要求一覧.md', list.md);
   views.set('要求一覧.html', list.html);
@@ -1255,7 +1615,7 @@ function buildViews(files, { tier, testRefs = null, transform, answerImportRecor
     figures: figures.map(figure => figure.name),
   };
   views.set(VIEW_RECORD_NAME, finish(JSON.stringify(record, null, 2)));
-  return { views: sortViews(views), model, result, sheets, importErrors, pages, approvalIndex, approvalSummary, holds, figures, approvalRedactions };
+  return { views: sortViews(views), model, result, sheets, importErrors, pages, approvalIndex, approvalSummary, holds, figures, approvalRedactions, unseen };
 }
 
 /**
@@ -1278,6 +1638,9 @@ export function answerHoldNotice(sheets, tier, { unowned = null } = {}) {
 // ---- 図の場所の案内（requirements views --write の出力の tell と next） ----
 
 const FIGURE_KIND_LABELS = Object.freeze({ 'business-flow': '今とこれから', state: '状態の移り変わり', 'screen-flow': '画面の移り変わり', screen: '画面の絵' });
+/** 作った図の種類を並べた文（同じ種類が 2 枚以上なら枚数を添える）。 */
+export const figureKindsText = guide => Object.entries(FIGURE_KIND_LABELS).map(([kind, label]) => [label, guide.figures.filter(figure => figure.kind === kind).length]).filter(([, count]) => count > 0)
+  .map(([label, count]) => (count > 1 ? `${label} ${count} 枚` : label)).join('・');
 /**
  * 画面の行があるのに、画面の移り変わりの行が無いか（元か先の片方が空欄の印の行は数えない。数が渡らない時は、図の有無で見る）。
  * この間は、回答の画面を人に渡す文を出さない（先に表を書かせる）。
@@ -1304,8 +1667,6 @@ export function figureGuideMessages(guide, absolute, { screenTold = false } = {}
   const hasFlowFigure = guide.figures.some(figure => figure.kind === 'screen-flow');
   if (flowMissing) next.push(`画面の行が ${guide.screens} 件あるのに、${hasFlowFigure ? '画面の移り変わりの表に、元の画面と行き先の画面の両方が決まった行がありません' : '画面の移り変わりの図がありません'}。回答の画面を渡す前に、${withTierText(SCREEN_TRANSITIONS_STEP, guide.tier)}。`);
   if (guide.figures.length && !guide.held.length && !flowMissing) {
-    const kinds = Object.entries(FIGURE_KIND_LABELS).map(([kind, label]) => [label, guide.figures.filter(figure => figure.kind === kind).length]).filter(([, count]) => count > 0)
-      .map(([label, count]) => (count > 1 ? `${label} ${count} 枚` : label));
     const pages = guide.answerPages.filter(page => page.asks && !page.preparing);
     const places = pages.length
       ? pages.map(page => (pages.length > 1 ? `${page.answerer}: ` : '') + absolute(page.page))
@@ -1313,7 +1674,7 @@ export function figureGuideMessages(guide, absolute, { screenTold = false } = {}
     if (places.length) {
       const told = screenTold && pages.length > 0 && pages.every(page => page.open === true);
       const where = pages.length ? '回答の画面の「図で全体を見る」で見られます' : '次のファイルをブラウザーで開くと、「絵」の所で見られます';
-      const made = `図を ${guide.figures.length} 枚作りました（${kinds.join('・')}）。`;
+      const made = `図を ${guide.figures.length} 枚作りました（${figureKindsText(guide)}）。`;
       out.tell = [
         told ? `${made}同じ画面の「図で全体を見る」で見られます。` : `${made}${where}: ${places.length === 1 ? places[0] : ''}`.replace(/ $/, ''),
         ...(places.length > 1 && !told ? places.map(place => `- ${place}`) : []),
@@ -1323,6 +1684,7 @@ export function figureGuideMessages(guide, absolute, { screenTold = false } = {}
       next.push(screenTold ? '図の中身を会話に写さない。' : '回答の画面を人に渡す時に、tell の文を添える（文を変えない。図の中身を会話に写さない）。');
     }
   }
+  for (const line of guide.waiting ?? []) next.push(`${line}（この人の回答の画面を、手で作らない・渡さない）。`);
   if (next.length) out.next = next.join(' ');
   return out;
 }
@@ -1410,7 +1772,7 @@ export function listAnswerPages(files, options = {}) {
  * @returns {{ unit: string, md: string, html: string, canApprove: boolean, screenAnswers: { board: number, file: number } }[]}
  */
 export function listApprovalSheets(files, options = {}) {
-  return buildViews(files, options).approvalIndex.map(entry => ({ ...entry, screenAnswers: { ...entry.screenAnswers } }));
+  return buildViews(files, options).approvalIndex.map(entry => ({ ...entry, screenAnswers: { ...entry.screenAnswers }, screenPeople: { ...entry.screenPeople } }));
 }
 
 /**
@@ -1455,7 +1817,7 @@ async function assertViewDirectory(viewDir) {
  * @returns {Promise<{ written: string[], removed: string[], held: object[], guide: object }>}
  */
 export async function writeRequirementViews(dir, options = {}) {
-  const built = buildViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir) });
+  const built = buildViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir), briefAmendStops: await readBriefAmendStops(dir) });
   const { views } = built;
   const held = built.sheets.filter(sheet => sheet.held);
   const viewDir = join(dir, VIEW_DIRECTORY_NAME);
@@ -1486,8 +1848,10 @@ export async function writeRequirementViews(dir, options = {}) {
     answerPages: built.pages.map(({ entry, data }) => ({ answerer: entry.answerer, page: entry.page, preparing: entry.held?.preparing === true,
       asks: data.qs.length > 0 || data.ai.length > 0 || data.figs.length > 0,
       open: data.qs.length > 0 || data.ai.some(row => row.markable) })),
-    approvals: built.approvalIndex.map(entry => ({ unit: entry.unit, html: entry.html })),
+    approvals: built.approvalIndex.map(entry => ({ unit: entry.unit, html: entry.html, canApprove: entry.canApprove, path: built.model.units.find(unit => unit.name === entry.unit)?.path ?? null })),
     held, screens: screenFlowState(built.model).screens.length, transitions: screenFlowState(built.model).transitions, tier: options.tier ?? null,
+    // 聞いてよいかの答えを待っていて、回答の画面を作らなかった人の知らせ（AI が、作り忘れと見て手で作らないように出す）。
+    waiting: built.result.notices.filter(notice => notice.code === NEW_ANSWERER_WAIT_NOTICE_CODE).map(notice => notice.detail),
   };
   return { written, removed, held, guide };
 }
@@ -1509,7 +1873,7 @@ async function unlinkLinksOnPath(viewDir, path) {
  * @returns {Promise<{ missing: string[], stale: string[], extra: string[] }>}  どれも 表示/ からの相対パス（符号位置の順）。
  */
 export async function compareRequirementViews(dir, options = {}) {
-  const views = renderRequirementViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir) });
+  const views = renderRequirementViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir), briefAmendStops: await readBriefAmendStops(dir) });
   return compareViewMap(dir, views);
 }
 /**
@@ -1518,7 +1882,7 @@ export async function compareRequirementViews(dir, options = {}) {
  * @returns {Promise<{ path: string|null, state: 'same'|'missing'|'stale'|'no-unit' }>}  path は 表示/ からの相対パス。
  */
 export async function compareApprovalSheet(dir, unitName, options = {}) {
-  const built = buildViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir) });
+  const built = buildViews(await readRequirementSources(dir), { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir), briefAmendStops: await readBriefAmendStops(dir) });
   const entry = built.approvalIndex.find(item => item.unit === unitName);
   if (!entry) return { path: null, state: 'no-unit' };
   const single = new Map([[entry.md, built.views.get(entry.md)]]);
@@ -1530,6 +1894,12 @@ export async function compareApprovalSheet(dir, unitName, options = {}) {
  * 表示を書く・比べる・点検する関数は、どれもこれで読んで buildViews に渡す（同じ入力を同じ関数で読む）。
  * フォルダーが docs/product/requirements でなければ、空の組（案件の外を読まない）。
  */
+/** 正本の組のフォルダーが案件の中の決まった場所にある時の、骨子の直しの残り（まとまりの承認を止める理由の行。無ければ空）。 */
+export async function readBriefAmendStops(dir) {
+  const normalized = resolve(dir).replaceAll('\\', '/');
+  if (!normalized.endsWith('/docs/product/requirements')) return [];
+  return (await import('./requirements-reflect.mjs')).briefAmendStops(resolve(dir, '..', '..', '..'));
+}
 export async function readSetDesigns(dir) {
   const normalized = resolve(dir).replaceAll('\\', '/');
   if (!normalized.endsWith('/docs/product/requirements')) return { designs: [], testSpecs: [] };
@@ -1537,7 +1907,106 @@ export async function readSetDesigns(dir) {
 }
 /** 正本の組のフォルダーの取り込みの記録の中身（無ければ null）。一覧の口の answerImportRecord に渡す。 */
 export async function readAnswerImportRecordText(dir) {
-  try { return await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  let text = null;
+  try { text = await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME), 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return markedAnswerImportRecord(dir, text);
+}
+/**
+ * 取り込みの記録の中身（まだファイルに書いていない物でもよい。無ければ null）に、道具が展開した組の印と、依頼した人の知っている名前を足した物。
+ * 取り込みの道でモデルを点検する所は、どこも、生の記録でなくこれを渡す（案内・点検・表示が同じ組として数える）。
+ * 印の置き場は 2 つ（依頼の記録の heavyProvenance と、取り込みの記録の expandedBy の依頼の ID）。どちらかにあれば印のある組として扱い、
+ * 片方にしか無い依頼は provenanceMismatch で渡す（点検が失敗にし、承認も止まる）。名前は、ファイルの欄でなく、骨子の合意の受領証から組み直す。
+ */
+export async function markedAnswerImportRecord(dir, text) {
+  let record = null;
+  if (text !== null) {
+    // 記録が読めない形の時は、そのまま渡す（点検が読めないと言う）。
+    try { record = JSON.parse(text); } catch { return text; }
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return text;
+  }
+  const inIntake = await readProvenanceIntakes(dir);
+  const inRecord = [...new Set((Array.isArray(record?.expandedBy) ? record.expandedBy : []).filter(id => typeof id === 'string' && id))];
+  // 3 つ目の手がかり: 印がどちらにも無くても、新しい版の形の受領証（誰に確かめるかを持つ）のある依頼が、展開で「全体に関わること」の文書を
+  // 作っていれば、道具が展開した組（両方の印が消えた）。合意だけで展開がまだの依頼・前の版の受領証・2 件目からの依頼では、何も言わない。
+  const both = inIntake.length || inRecord.length ? [] : await readExpandedWithoutMark(dir);
+  // 印の無い案件では、ファイルの中身のまま（無ければ null）。
+  if (!inIntake.length && !inRecord.length && !both.length) return text;
+  const mismatch = [...both.map(id => ({ intake: id, missing: 'both' })), ...inIntake.filter(id => !inRecord.includes(id)).map(id => ({ intake: id, missing: 'record' })), ...inRecord.filter(id => !inIntake.includes(id)).map(id => ({ intake: id, missing: 'intake' }))];
+  const { provenanceMismatch, ...kept } = record ?? { schemaVersion: ANSWER_IMPORT_RECORD_SCHEMA_VERSION, sections: [] };
+  return JSON.stringify({ ...kept, heavyProvenance: true, knownAnswerers: await readKnownAnswerers(dir), ...(mismatch.length ? { provenanceMismatch: mismatch } : {}) });
+}
+/** 展開が、取り込みの記録に、道具が展開した組の印（expandedBy に依頼の ID）を書く（依頼の記録の印と対になる、2 つ目の置き場）。 */
+export async function writeExpandMark(recordPath, intakeId) {
+  let record = { schemaVersion: ANSWER_IMPORT_RECORD_SCHEMA_VERSION, sections: [] };
+  try { record = parseAnswerImportRecord(await readFile(recordPath, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw new Error(`取り込みの記録（${ANSWER_IMPORT_RECORD_NAME}）が読めず、展開の印を足せません: ${error.message}`); }
+  record.expandedBy = [...new Set([...(Array.isArray(record.expandedBy) ? record.expandedBy : []), String(intakeId)])];
+  await mkdir(dirname(recordPath), { recursive: true });
+  await atomicWrite(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+}
+// 依頼の記録（正本の組の隣の intake/<依頼>/intake.json）の全部（読めない物は数えない。名前の順）。
+async function readIntakeManifests(dir) {
+  const intakeDir = join(dir, '..', 'intake');
+  let names = [];
+  try { names = (await readdir(intakeDir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort(); } catch { return []; }
+  const found = [];
+  for (const name of names) {
+    try {
+      const manifest = JSON.parse(await readFile(join(intakeDir, name, 'intake.json'), 'utf8'));
+      if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) found.push({ name, manifest });
+    } catch { /* 読めない依頼の記録は数えない */ }
+  }
+  return found;
+}
+// 依頼の記録ごとの、骨子の合意の受領証の「誰に確かめるか」（取り消されていない受領証にある時だけ。無ければ null）。
+async function readIntakeAskTo(dir) {
+  const root = resolve(dir, '..', '..', '..');
+  const { briefAgreedAnswerers, readBriefAgreement } = await import('./intake-brief.mjs');
+  const { namedAnswerers } = await import('./requirements-checks.mjs');
+  const found = [];
+  for (const { name, manifest } of await readIntakeManifests(dir)) {
+    let askTo = null, agreed = [];
+    try {
+      const agreement = await readBriefAgreement(root, manifest);
+      // 合意した骨子が今の依頼の記録と同じ版の時だけ: 骨子の 1 枚で、依頼した人が見て合意した・自分で書いた聞く相手（展開が答える人にする人）。
+      if (agreement.state === 'valid' && Array.isArray(agreement.receipt?.checks)) {
+        const outline = agreement.amended ? manifest.brief?.agreed?.outline : manifest.brief?.outline;
+        const chosen = (Array.isArray(agreement.receipt?.briefSheet?.askTo) ? agreement.receipt.briefSheet.askTo : []).filter(entry => entry?.kind === 'named' || entry?.kind === 'other').map(entry => entry.who);
+        agreed = briefAgreedAnswerers(outline, agreement.receipt.checks, chosen, (note, names) => namedAnswerers(note, names, null)).names;
+      }
+      if ((agreement.state === 'valid' || agreement.state === 'stale') && Array.isArray(agreement.receipt?.briefSheet?.askTo)) askTo = agreement.receipt.briefSheet.askTo;
+    } catch { /* 受領証を読めない依頼の分は数えない */ }
+    found.push({ name, manifest, askTo, agreed });
+  }
+  return found;
+}
+// 新しい版の形の受領証があり、展開が済んでいて、その展開が「全体に関わること」の文書を作ったのに、依頼の記録に印の無い依頼の ID。
+async function readExpandedWithoutMark(dir) {
+  const { OVERALL_PATH } = await import('./intake-issues.mjs');
+  return (await readIntakeAskTo(dir)).filter(({ manifest, askTo }) => askTo !== null && manifest.heavyProvenance !== true
+    && typeof manifest.brief?.expandedAt === 'string' && manifest.brief.expandedAt !== '' && Array.isArray(manifest.createdDocuments) && manifest.createdDocuments.includes(OVERALL_PATH))
+    .map(({ name, manifest }) => String(manifest.id ?? name));
+}
+/**
+ * 依頼した人が骨子の 1 枚の「誰に確かめるか」で選んだ・書いた人の名前。依頼の記録の欄でなく、骨子の合意の受領証（取り消されていない物）から
+ * 毎回組み直す（受領証が無い・読めない・取り消された依頼の分は、数えない）。
+ */
+export async function readKnownAnswerers(dir) {
+  const known = [];
+  for (const { askTo, agreed } of await readIntakeAskTo(dir)) {
+    for (const entry of askTo ?? []) if ((entry?.kind === 'named' || entry?.kind === 'other') && typeof entry.who === 'string' && entry.who.trim()) known.push(entry.who);
+    // 骨子の 1 枚に聞く相手として出て合意した人・気になった点の補足に依頼した人が書いた人（合意した骨子と受領証から、毎回組み直す）。
+    known.push(...agreed);
+  }
+  return [...new Set(known)];
+}
+/** 道具が最初に展開した組の印（heavyProvenance）のある依頼の記録の、依頼の ID（無ければフォルダーの名前）。 */
+export async function readProvenanceIntakes(dir) {
+  return (await readIntakeManifests(dir)).filter(({ manifest }) => manifest.heavyProvenance === true).map(({ name, manifest }) => String(manifest.id ?? name));
+}
+/** 依頼の記録のどれかに、道具が最初に展開した組の印があるか。 */
+export async function readHeavyProvenance(dir) {
+  return (await readProvenanceIntakes(dir)).length > 0;
 }
 async function compareViewMap(dir, views) {
   const viewDir = join(dir, VIEW_DIRECTORY_NAME);
@@ -1563,7 +2032,7 @@ async function compareViewMap(dir, views) {
  */
 export async function checkRequirementSet(dir, options = {}) {
   const sources = await readRequirementSources(dir);
-  const { views, result, sheets, importErrors, approvalSummary } = buildViews(sources, { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir) });
+  const { views, result, sheets, importErrors, approvalSummary } = buildViews(sources, { ...options, answerImportRecord: await readAnswerImportRecordText(dir), designs: await readSetDesigns(dir), briefAmendStops: await readBriefAmendStops(dir) });
   const difference = await compareViewMap(dir, views);
   const entry = (code, document, detail) => ({ code, document, line: null, id: null, detail });
   const errors = [...result.errors, ...importErrors];

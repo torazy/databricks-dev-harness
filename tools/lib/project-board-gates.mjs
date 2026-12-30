@@ -504,7 +504,7 @@ async function answerDecision(root, input, fields, at, actor) {
       const noted = entries.filter((entry) => entry.note && entry.item.kind !== "choice").map((entry) => entry.item.id);
       if (noted.length || note) {
         return { ok: false, error: `${noted.length ? `○ の項目に書き添えがあります: ${noted.join("、")}。` : "全体の書き添えがあります。"}書き添えた事は合意の後どこにも入らないので、合意を記録しません。何も記録していません。`,
-          next: "直しがある項目は × を選んで（直しの文を書き添えて）差し戻してください。AI が直して見せ直します。○ のままでよければ、書き添えを空にして承認してください（気になった点の補足は、そのままで構いません）。" };
+          next: "直しがある項目は × を選んで（直しの文を書き添えて）差し戻してください。AI が直して見せ直します。○ のままでよければ、書き添えを空にして承認してください（気になった点の補足は、そのままで構いません）。直しを入れてそのまま進める時は、骨子の 1 枚（HTML の頁）で「この直しを入れて進める」を選び、「答えをまとめる」でできた文を会話に貼ってください。" };
       }
     }
   } else if (!entries.some(isConcern)) {

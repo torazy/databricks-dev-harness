@@ -5,7 +5,8 @@
 //   irreversible        戻せるかの列が「戻せない」
 //   multi-unit          結ぶ行が 2 つ以上のまとまりに及ぶ（共有の正本はまとまりに数えない）
 //   business-rule       業務の決まり BR に結ぶ
-//   permission-privacy  種類が権限・セキュリティ・個人情報の要求か非機能に結ぶ
+//   permission-privacy  種類が権限・セキュリティ・個人情報の要求か非機能に結ぶ。重い観点（HEAVY_NON_FUNCTIONAL_ASPECTS）の非機能の行に結ぶ
+//                       （行の重さ rowWeight と同じ見方。承認の列を「止めない」に書き換えても、この理由は消えない）
 //   scope               AI が足した機能の要求に結ぶ（出どころが移行の要求も、AI の側なのでここに入る。行の重さでは移行を別の理由にする）
 //   blocks-start        承認の列が止める（ほかの理由と違い、AI が書く列から来る。点検は「止めない」の検査でこの理由を使わない）
 // 「結ぶ」は 1 段だけ: 未決の行が指す ID と、未決を指す定義の行（表の行と受入条件）。まとまりの文書の、ID の無い表の行
@@ -79,11 +80,12 @@ const heavyAspect = definition => HEAVY_NON_FUNCTIONAL_ASPECTS.includes(nonFunct
 /** 機能の要求か（種類の列が無い時は機能として扱う。「非機能」は機能でない）。 */
 export const isFunctionalRequirement = definition => { const kind = requirementKind(definition); return kind === null || /^機能/.test(kind); };
 
-// 権限・セキュリティ・個人情報の要求か非機能の行か。
+// 権限・セキュリティ・個人情報の要求か非機能の行か。非機能は、種類・大項目の列に加えて、観点の列が重い観点の行も数える
+// （今の雛形の非機能の表は種類・大項目の列を持たず、観点の列だけを持つ。行の重さ rowWeight と同じ見方にする）。
 function isPermissionRow(definition) {
   if (!definition) return false;
   if (definition.kind === 'REQ') return PERMISSION_KIND.test(requirementKind(definition) ?? '');
-  if (definition.kind === 'NF') return PERMISSION_KIND.test(nonFunctionalKind(definition) ?? '');
+  if (definition.kind === 'NF') return PERMISSION_KIND.test(nonFunctionalKind(definition) ?? '') || heavyAspect(definition);
   return false;
 }
 // AI が足した機能の要求か。
@@ -145,6 +147,46 @@ export function issueUnits(model, issueId) {
 export const INTAKE_QUESTION_MARK = '（依頼の問い）';
 export const INTAKE_ASPECT_MARK = '（非機能の観点）';
 export const BRIEF_UNKNOWN_MARK = '（骨子の未決）';
+/** 直しのある骨子の合意の後に、展開（intake expand）が、合意した骨子と直した骨子の違い 1 つずつに立てた未決の行の文の末尾の印。 */
+export const BRIEF_AMEND_MARK = '（骨子の直し）';
+/** 展開が立てる、非機能の観点の問いの題の頭（「非機能の観点「X」: 」）。 */
+export const intakeAspectTitlePrefix = aspect => `非機能の観点「${aspect}」: `;
+const ASPECT_TITLE_PREFIX = new RegExp(`^${intakeAspectTitlePrefix('[^」]*')}`);
+const ASPECT_TITLE_NAME = new RegExp(`^${intakeAspectTitlePrefix('([^」]*)')}`);
+/** 題の頭が言う非機能の観点の名前（「非機能の観点「X」: 」で始まる題の X。その形でなければ null）。 */
+export const intakeTitleAspect = title => ASPECT_TITLE_NAME.exec(String(title ?? '').trim())?.[1] ?? null;
+/** 道具が題の終わりに付ける印（画面では見せない）。 */
+// 新しく聞く人の問い（答える人の表に、依頼した人の知らない名前が足された時に、その人に聞いてよいかを依頼した人に聞く未決）の題の終わりの印。
+export const NEW_ANSWERER_MARK = '（新しく聞く人）';
+export const TOOL_TITLE_MARKS = Object.freeze([INTAKE_QUESTION_MARK, INTAKE_ASPECT_MARK, BRIEF_UNKNOWN_MARK, BRIEF_AMEND_MARK, NEW_ANSWERER_MARK]);
+const REQUEST_TITLE_MARKS = Object.freeze([INTAKE_QUESTION_MARK, INTAKE_ASPECT_MARK, BRIEF_UNKNOWN_MARK, BRIEF_AMEND_MARK]);
+/** 道具が依頼から立てた、人に聞く問いの未決か（依頼の問い・非機能の観点・骨子の未決・骨子の直し。題の終わりの印で見分ける）。 */
+export const isRequestRaisedIssue = issue => REQUEST_TITLE_MARKS.some(mark => String(issue?.title ?? '').trim().endsWith(mark));
+/** 骨子の直しの問い（題の終わりが骨子の直しの印）か。 */
+export const isBriefAmendTitle = title => String(title ?? '').trim().endsWith(BRIEF_AMEND_MARK);
+/**
+ * `前置き【名前】値【名前】値…` の形の文を、前置きと、名前と値の並びに分ける（印の名前は決めない）。印が無ければ parts は空。
+ * @param {string} text
+ * @returns {{ lead: string, parts: { name: string, value: string }[] }}
+ */
+export function markedParts(text) {
+  const value = String(text ?? '');
+  const first = value.indexOf('【');
+  if (first < 0) return { lead: value.trim(), parts: [] };
+  const parts = [...value.slice(first).matchAll(/【([^【】]+)】([^【]*)/g)].map(match => ({ name: match[1].trim(), value: match[2].trim() }));
+  return { lead: value.slice(0, first).trim(), parts };
+}
+/**
+ * 答える人に見せる時の、問いの題。道具の内輪の印（終わりの印と、非機能の観点の問いの頭）を外す。正本の行・指紋・照合に使う文は変えない
+ * （見せる時だけ、この関数を通す）。頭を外すのは、終わりが非機能の観点の印の題だけ。
+ */
+export function shownQuestionTitle(title) {
+  const text = String(title ?? '').trim();
+  const mark = TOOL_TITLE_MARKS.find(entry => text.endsWith(entry));
+  if (!mark) return text;
+  const body = text.slice(0, -mark.length).trim();
+  return mark === INTAKE_ASPECT_MARK ? body.replace(ASPECT_TITLE_PREFIX, '') : body;
+}
 // 骨子の 1 枚の気になった点に付けられる印（非機能の重い観点の名前。今は「権限」だけ）。印の付いた点に人が選んだ答えは、展開が
 // 02-全体に関わること のその観点の行に入れる（同じ問いを、展開の後の未決でもう 1 回聞かない）。
 export const BRIEF_CONCERN_ASPECTS = Object.freeze(['権限']);
@@ -167,17 +209,19 @@ export const INTAKE_HEAVY_QUESTION_LABELS = Object.freeze({ 'Q-01': '依頼の�
 
 /**
  * 道具が重い問いとして立てた未決か（承認を止めるのは道具の決まりで、AI が止めを増やした物ではない）。次のどれか:
- * - 非機能の重い観点（HEAVY_NON_FUNCTIONAL_ASPECTS）の行が「未決」の列で指している
- * - 行の文が骨子の未決の印で終わる
+ * - 非機能の重い観点（HEAVY_NON_FUNCTIONAL_ASPECTS）の行が「未決」の列で指している（この形は、重さ issueWeight でも
+ *   permission-privacy の理由で重い。重さの側は、未決の行が影響の列などで観点の行を指す向きも数える）
+ * - 行の文が骨子の未決の印か、骨子の直しの印で終わる
  * - 行の文が重い依頼の問いの名前で始まり、依頼の問いの印で終わる
- * 重さ（issueWeight）と、止める・止めないの判定には使わない。「止めるにした軽い未決」の数からこの未決を除く時だけ使う。
+ * 重さ（issueWeight）と、止める・止めないの判定には使わない。「止めるにした軽い未決」の数からこの未決を除く時だけ使う
+ * （骨子の未決と重い依頼の問いは、結ぶ行からは重さが出ないので、行の文の印で見分ける）。
  * @param {import('./requirements-model.mjs').RequirementModel} model
  * @param {{ id: string, title?: string|null }} issue
  */
 export function isToolRaisedHeavyIssue(model, issue) {
   if ((model.incoming[issue.id] ?? []).some(entry => entry.column === '未決' && model.definitions[entry.id]?.kind === 'NF' && heavyAspect(model.definitions[entry.id]))) return true;
   const title = String(issue.title ?? '').trim();
-  if (title.endsWith(BRIEF_UNKNOWN_MARK)) return true;
+  if (title.endsWith(BRIEF_UNKNOWN_MARK) || title.endsWith(BRIEF_AMEND_MARK)) return true;
   return title.endsWith(INTAKE_QUESTION_MARK) && Object.values(INTAKE_HEAVY_QUESTION_LABELS).some(label => title.startsWith(`${label}: `));
 }
 
@@ -206,6 +250,9 @@ export function issueWeight(model, issueId) {
   if (links.some(definition => definition.kind === 'BR')) reasons.add('business-rule');
   if (links.some(isPermissionRow)) reasons.add('permission-privacy');
   if (links.some(isAiFunctionalRequirement)) reasons.add('scope');
+  // 骨子の直しの問い（頼んだ直しの前と後のどちらで作るか）は、何を作るかを決めるので、承認の列に何が書いてあっても重い
+  // （列を「止めない」に書き換えただけで軽い問いになり、AI のおすすめで済ませられる形を作らない）。
+  if (isBriefAmendTitle(issue.title)) reasons.add('scope');
   if (issue.approval?.stops === true) reasons.add('blocks-start');
   const weight = result(reasons, ISSUE_WEIGHT_REASONS);
   cache.set(issueId, weight);

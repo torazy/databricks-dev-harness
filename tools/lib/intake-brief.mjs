@@ -13,7 +13,7 @@ import { realpathSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { documentFormat, FORMAT_HEAD_BYTES, FORMAT_READ_BATCH, FORMAT_READ_LIMIT, frontMatterValue } from "./document-format.mjs";
-import { assumptionId, concernChoices, concernId, normalizeOutline, OUTLINE_FILE_EXAMPLE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS, OUTLINE_ITEM_IDS, shortName } from "./intake-brief-outline.mjs";
+import { askChoices, OUTLINE_WRITES_LABEL, OUTLINE_WRITES_NONE, OUTLINE_ASK_NAME_LIMIT, OUTLINE_ASK_TOPICS, assumptionId, concernChoices, concernId, normalizeOutline, OUTLINE_FILE_EXAMPLE, OUTLINE_FLOW_KEYS, OUTLINE_FLOW_LABELS, OUTLINE_ITEM_IDS, shortName } from "./intake-brief-outline.mjs";
 import { briefReplyHeading, briefReplySafe } from "./intake-brief-reply.mjs";
 import { UNDECIDED_ANSWER_TERMS } from "./requirements-answer-words.mjs";
 import { cleanInline, exists, pathInside, sha256, SESSION_ID } from "./shared.mjs";
@@ -53,7 +53,7 @@ export const BRIEF_STEPS = Object.freeze({
   outline: `整理した骨子を JSON のファイル（${OUTLINE_FILE_EXAMPLE}）に書き、intake brief outline --id <依頼> --file <そのパス> で記録する（人の言葉を写さず「こう受け取った」を整理する。人が言っていない事は assumptions に置いた理由つきで出し、決めると作る物が変わる点は concerns に出す。道具が出す未決の行（台帳の「分からない」の行と、記録の無いデータ・成功の姿）は、必ず open で item を付けて言い直す。形と上限と、言い直しが要る行は intake brief outline --id <依頼> --show）`,
   // 人に伝える文は approval page --gate brief --write の出力の tell（tools/harness.mjs）だけが持つ。ここには写さない。
   page: "approval page --session <作業記録> --gate brief --write で骨子の 1 枚を作り、出力の tell の文（頁の場所・答え方・かなり初期の「やることの確認」であること）だけを人に伝えて止まる（会話に ○× を書かせない。board の「確かめて答える: 骨子の合意」でも答えられる）",
-  reply: "人が頁の答えを会話に貼ったら approval create --session <作業記録> --gate brief --via chat --from-reply で取り込む（道具が会話の記録の人の発言から読む。AI は ○× を書き写さない。× か ？ か、○ の項目の直しの文か、足された文があれば合意にならないので、整理した骨子を直して頁を作り直し、見せ直す）",
+  reply: "人が頁の答えを会話に貼ったら approval create --session <作業記録> --gate brief --via chat --from-reply で取り込む（道具が会話の記録の人の発言から読む。AI は ○× を書き写さない。× か ？ か、「直した物をもう一度見る」を選んだ ○ の項目の直しの文か、足された文があれば合意にならないので、整理した骨子を直して頁を作り直し、見せ直す。人が ○ の項目に直しを書いて「この直しを入れて進める」を選んだ時は合意になるので、出力の amendments の直しを、書かれた事だけ整理した骨子に入れて intake brief outline で記録し直してから展開する）",
   // 今の台帳の版の骨子の 1 枚が既に作ってあり、合意も、今の版への合意でない答えも無い時（人に渡した後。返事を待つ手を先頭にする）。
   waitReply: "骨子の 1 枚は今の台帳の版で作ってある（<頁>）ので、人の返事を待つ（頁を作り直さない。会話に ○× を書かせない）",
   retell: "頁の場所をまだ人に伝えていない時だけ、approval page --session <作業記録> --gate brief --write を打ち直し、出力の tell の文だけを人に伝えて止まる（台帳が同じなら頁の版と中身は変わらない）",
@@ -193,7 +193,9 @@ export function briefOutlineState(manifest) {
 export function briefVersion(manifest) {
   const rows = (itemId) => briefRows(manifest, itemId).map((row) => [row.key ?? null, row.answer, row.unknown === true, row.ask ?? null, row.via ?? null,
     row.source ?? null, row.sourceSha256 ?? null, row.quote ?? null, row.humanEntryId ?? null, row.answerSource ?? null]);
-  const outline = manifest?.brief?.outline;
+  // 直しの入れ先の欄（amended。直しのある合意の後に AI が書く、どの直しでどの欄を変えたかの覚え）は、頁に出ないので版に入れない。
+  const stored = manifest?.brief?.outline;
+  const outline = stored && typeof stored === "object" && !Array.isArray(stored) && "amended" in stored ? Object.fromEntries(Object.entries(stored).filter(([key]) => key !== "amended")) : stored;
   return sha256(JSON.stringify({ method: BRIEF_VERSION_METHOD, intake: manifest?.id ?? null, title: manifest?.title ?? null, summary: manifest?.summary ?? null,
     items: BRIEF_ITEMS.map((item) => [item.id, rows(item.id)]), ...(outline === undefined || outline === null ? {} : { outline }) }));
 }
@@ -205,6 +207,8 @@ export const briefReceiptPath = (sessionId) => `work/approvals/${sessionId}/${BR
  * 骨子の合意の状態（書かない）。
  * - none: 受領証が無い。 broken: 読めない・この依頼の骨子の合意の形でない。
  * - stale: 合意の後に台帳が変わった（合意した版と今の版が違う）。 valid: 今の台帳への合意がある。
+ *   直しのある合意（人が頁で「この直しを入れて進める」を選んだ合意）で、合意の後に整理した骨子だけが変わった時も valid で、amended: true を付ける
+ *   （agreedVersion が合意した版、version が今の版。違いの確かめは展開が行う）。
  * - revoked: 合意が取り消されている（合意の後に、人が同じ版の骨子の 1 枚に、合意でない答え（× か ？・直しの文・未回答・足した文）を会話に貼り、
  *   approval create --from-reply が受領証を取り消した。または、人が board の同じ版の骨子の 1 枚で × か ？ を付けて差し戻し、board が取り消した。
  *   受領証の decision が revoked）。合意としては使えない（展開は断る）。
@@ -223,6 +227,19 @@ export async function readBriefAgreement(root, manifest) {
 
 const BRIEF_PAGE_DIRECTORY = "work/evidence/decision-pages";
 
+// 直しのある合意（受領証に、人が頁で「この直しを入れて進める」を選んだ項目がある）が、今の台帳に効くか。次の全部が要る。
+// - 依頼の記録に、合意した整理した骨子の写し（brief.agreed）があり、今の台帳の行と写しの骨子で数えた版が、受領証の版と同じ
+//   （台帳の行は合意の時のまま・写しは合意した骨子そのもの。写しを書き換えた時・行を変えた時は合わない）。
+// - 展開の後は、今の版が展開した時の版と同じ（展開の後に整理した骨子をまた変えたら、合意は古い）。
+// 展開の前は、整理した骨子がどう変わっていても有効として返し、違いの確かめ（直しの入れ忘れ・数の上限・違いごとの未決）は展開が行う。
+function amendedAgreementHolds(manifest, receipt, version) {
+  if (!Array.isArray(receipt.amendments) || !receipt.amendments.length) return false;
+  const copy = manifest?.brief?.agreed;
+  if (!copy || typeof copy !== "object" || Array.isArray(copy) || copy.version !== receipt.briefVersion || copy.outline === undefined || copy.outline === null) return false;
+  if (briefVersion({ ...manifest, brief: { ...manifest.brief, outline: copy.outline } }) !== receipt.briefVersion) return false;
+  return !briefExpanded(manifest) || manifest.brief.expandedVersion === version;
+}
+
 async function readBriefReceipt(root, manifest) {
   const path = briefReceiptPath(manifest.sessionId);
   const version = briefVersion(manifest);
@@ -237,6 +254,10 @@ async function readBriefReceipt(root, manifest) {
     return { state: "broken", path, version };
   }
   if (receipt.decision === "revoked") return { state: "revoked", path, version, agreedVersion: receipt.briefVersion, decidedAt: receipt.decidedAt, revokedAt: receipt.revokedAt, via: route, receipt };
+  // 直しのある合意: 合意の後に AI が整理した骨子を直すので、今の版は合意した版と違う。合意した骨子の写しで確かめられる時だけ、有効な合意として扱う。
+  if (receipt.briefVersion !== version && amendedAgreementHolds(manifest, receipt, version)) {
+    return { state: "valid", path, version, agreedVersion: receipt.briefVersion, decidedAt: receipt.decidedAt, via: route, receipt, amended: true };
+  }
   return { state: receipt.briefVersion === version ? "valid" : "stale", path, version, agreedVersion: receipt.briefVersion, decidedAt: receipt.decidedAt, via: route, receipt };
 }
 
@@ -885,6 +906,15 @@ export function briefSheet(manifest, status = briefStatus(manifest)) {
     ...(outline.open ?? []).filter((entry) => !entry.item).map((entry) => ({ text: entry.text, ask: entry.ask ?? null, from: "outline" })),
   ];
 
+  // 誰に確かめるか: 4 つの事ごとに、答える人を人が選ぶ。AI の仮の割り当て（outline の askTo.assign。無ければ依頼した人）を、頁で先に選んでおく。
+  problems.push(...outlineAskProblems(outline, manifest));
+  const askOptions = askChoices(outline);
+  const ask = OUTLINE_ASK_TOPICS.map((topic) => {
+    const assigned = outline.askTo?.assign?.[topic.key] ?? null;
+    const preset = (assigned ? askOptions.find((choice) => choice.who === "named" && choice.label === assigned) : null) ?? askOptions[0];
+    return { id: topic.id, key: topic.key, name: topic.name, detail: topic.detail, choices: askOptions, preset: preset.value, presetLabel: preset.label };
+  });
+
   const flowEvidence = evidence("B-02");
   const scopeEvidence = evidence("B-03");
   const flowLine = (key) => `${OUTLINE_FLOW_LABELS[key]}: ${outline.flow[key].replaceAll("\n", "・")}`;
@@ -894,15 +924,104 @@ export function briefSheet(manifest, status = briefStatus(manifest)) {
     ...(outline.sketch ? [{ id: "S-02", kind: "check", name: SHEET_NAMES["S-02"], label: "画面のあら絵（話を合わせるための絵で、画面の設計ではない）はこういう物でよい",
       facts: [`${outline.sketch.caption ? `${outline.sketch.caption}　` : ""}※数字は架空`, `列: ${outline.sketch.columns.join("｜")}`, ...outline.sketch.rows.map((row) => `行: ${row.join("｜")}`), ...(outline.sketch.note ? [outline.sketch.note] : [])] }] : []),
     { id: "B-03", kind: "check", name: SHEET_NAMES["B-03"], label: "今回やること・やらないことは合っている",
-      facts: [`やること: ${outline.scope.in.join("、")}`, `やらないこと: ${outline.scope.out.length ? outline.scope.out.join("、") : "（書かれていない）"}`, ...evidenceFacts(scopeEvidence)] },
+      facts: [`やること: ${outline.scope.in.join("、")}`, `やらないこと: ${outline.scope.out.length ? outline.scope.out.join("、") : "（書かれていない）"}`,
+        ...(Array.isArray(outline.writes) ? [`${OUTLINE_WRITES_LABEL}: ${outline.writes.length ? outline.writes.join("、") : OUTLINE_WRITES_NONE}`] : []), ...evidenceFacts(scopeEvidence)] },
     ...received.map((entry) => ({ id: entry.id, kind: "check", name: entry.name, label: `${entry.label}の AI の受け取りは合っている`, facts: [`AI の受け取り: ${entry.text}`, ...evidenceFacts(entry.evidence)] })),
     ...assumptions.map((entry) => ({ id: entry.id, kind: "check", name: entry.name, label: `AI が置いた仮定（あなたは言っていません）: ${entry.text}`, facts: [`なぜ置いたか: ${entry.why}`] })),
     ...concerns.map((entry) => ({ id: entry.id, kind: "choice", name: entry.name, label: `AI が気になった点（ここを決めると、作る物が変わります）: ${entry.question}`,
       facts: [...(entry.note ? [entry.note] : []), ...entry.choices.filter((choice) => choice.effect).map((choice) => `「${choice.label}」を選ぶと: ${choice.effect}`)], choices: entry.choices })),
+    // ask: true は「誰に確かめるか」の項目（preset は、頁が先に選んでおく選択肢の値。other の選択肢は、名前を書いた時だけ答えになる）。
+    ...ask.map((entry) => ({ id: entry.id, kind: "choice", ask: true, name: entry.name, label: `誰に確かめるか: ${entry.name}`,
+      facts: [`先に選んである人: ${entry.presetLabel}`], choices: entry.choices.map((choice) => ({ value: choice.value, label: choice.label, ...(choice.other ? { other: true } : {}) })), preset: entry.preset })),
   ];
   const title = cleanInline(manifest.title);
   return { problems, title, summary: cleanInline(manifest.summary), ui: manifest?.capabilities?.ui !== false, outline, headline: outline.headline, flow: outline.flow, flowEvidence, sketch: outline.sketch ?? null, scope: outline.scope, scopeEvidence,
-    received, assumptions, concerns, open, items };
+    received, assumptions, concerns, open, ask, items,
+    // このアプリでの登録・変更（整理した骨子に writes がある時だけ。空は「見るだけ」）。
+    ...(Array.isArray(outline.writes) ? { writes: outline.writes } : {}),
+    // 成功の姿をまだ聞いていない時（台帳に行が無い）の、書いて答える欄（空でもよい。答える項目 items には入れない: ○× も選択肢も無く、合意を止めない）。
+    success: status.unknowns.some((entry) => entry.item === BRIEF_SUCCESS_ITEM.id && entry.text === "記録なし") ? BRIEF_SUCCESS_ITEM : null };
+}
+
+/** 成功の姿の、書いて答える欄（答えの文では「B-05 成功の姿: 文」の 1 行。空の時は行が無い）と、文の上限、受領証に残す出どころの文。 */
+export const BRIEF_SUCCESS_ITEM = Object.freeze({ id: "B-05", kind: "text", name: SHEET_NAMES["B-05"] });
+export const BRIEF_SUCCESS_LIMIT = 400;
+export const BRIEF_SUCCESS_WRITTEN = "人が骨子の 1 枚に書いた";
+
+/** 答える人の表・未決の「答える人」に書く、依頼した人の呼び名。 */
+export const ASK_REQUESTER = "依頼した人";
+/** 「誰に確かめるか」の答えの出どころ（人が頁か会話で選んだ・答えを省いたので道具の既定）。 */
+export const ASK_CHOSEN = Object.freeze({ human: "人が選んだ", default: "道具の既定（答えを省いた）" });
+
+/**
+ * 整理した骨子の askTo の名前のうち、台帳の人の言葉（引用）にも資料の行（資料の名前と中身）にも字面で出ていない物（1 件ずつ、断る文）。
+ * AI が名前を作るのを断る（空白の違いは見ない）。台帳に無い人は、頁で人が「ほかの人」に名前を書く。
+ */
+export function outlineAskProblems(outline, manifest) {
+  const people = Array.isArray(outline?.askTo?.people) ? outline.askTo.people : [];
+  if (!people.length) return [];
+  const bare = (text) => String(text ?? "").replace(/[\s　]+/gu, "");
+  const texts = BRIEF_ITEMS.flatMap((item) => briefRows(manifest, item.id)).flatMap((row) => {
+    const kind = rowProvenance(row);
+    return kind === "agent" ? [] : kind === "human" ? [row.quote] : [row.answer, row.source];
+  }).map(bare).filter(Boolean);
+  return people.filter((name) => !texts.some((text) => text.includes(bare(name))))
+    .map((name) => `askTo.people の「${name}」は、台帳の人の言葉にも資料の行にも出ていません（会話か資料に出た人・役職の名前だけを書けます。AI が名前を作ってはいけません。出ていない人は、人が頁の「ほかの人」に書きます）`);
+}
+
+/** 「誰に確かめるか」の答えを省けるか（AI の仮の割り当てが 1 つも無く、4 つとも依頼した人が先に選ばれている時だけ）。 */
+export function briefAskOmittable(sheet) {
+  return (sheet?.ask ?? []).every((entry) => entry.preset === entry.choices[0].value);
+}
+
+/**
+ * 「誰に確かめるか」の 4 つの事の答え（項目ごとの答え checks から）。答えの無い事は、依頼した人（道具の既定）。
+ * 「分からない」は依頼した人に確かめる（kind: unknown）。「ほかの人」は、補足に書かれた名前（名前が無ければ投げる）。
+ * @returns {{ id: string, topic: string, who: string, kind: 'requester'|'named'|'other'|'unknown', chosen: string }[]}
+ */
+/**
+ * 骨子の 1 枚で、依頼した人が見て合意した・自分で書いた「聞く相手」（純粋な関数）。展開が未決の答える人にし、答える人の表に足す。
+ * - open: 合意した骨子の「まだ決まっていないこと」の聞く相手（ask）が、骨子の聞く人の一覧（askTo.people）か「誰に確かめるか」で選ばれた人の時。
+ * - notes: 受領証の気になった点の補足（人が書いた文）で、その人たちのうち 1 人だけを名指しした時（named が名指しを読む）。
+ * 2 人以上・一覧に無い名前・名前が無い時は入れない（知らない名前を答える人にしない）。
+ * @param {object} outline 合意した骨子  @param {object[]} checks 受領証の項目ごとの答え  @param {string[]} chosen 「誰に確かめるか」で選ばれた人
+ * @param {(note: string, names: string[]) => string[]} named
+ * @returns {{ names: string[], open: Map<string, string>, notes: Map<string, string> }} open は ask の名前、notes は項目の ID → 名前
+ */
+export function briefAgreedAnswerers(outline, checks, chosen, named) {
+  const listed = [...new Set([...(Array.isArray(outline?.askTo?.people) ? outline.askTo.people : []), ...(Array.isArray(chosen) ? chosen : [])].map((name) => cleanInline(String(name ?? ""))).filter((name) => name && name !== ASK_REQUESTER))];
+  const open = new Map(), notes = new Map();
+  for (const entry of Array.isArray(outline?.open) ? outline.open : []) { const ask = cleanInline(String(entry?.ask ?? "")); if (listed.includes(ask)) open.set(ask, ask); }
+  for (const check of Array.isArray(checks) ? checks : []) {
+    if (typeof check?.id !== "string" || !check.id.startsWith("C-") || !check.note) continue;
+    const found = named(cleanInline(String(check.note)), listed);
+    if (found.length === 1) notes.set(check.id, found[0]);
+  }
+  return { names: [...new Set([...open.values(), ...notes.values()])], open, notes };
+}
+
+export function briefAskAnswers(sheet, checks) {
+  const byId = new Map((Array.isArray(checks) ? checks : []).map((check) => [check?.id, check]));
+  return (sheet?.ask ?? []).map((entry) => {
+    const check = byId.get(entry.id) ?? null;
+    const choice = check ? entry.choices.find((item) => item.value === check.answer) : entry.choices[0];
+    if (!choice) throw new Error(`誰に確かめるか（${entry.name}）の答えが、頁の選択肢のどれでもありません。`);
+    const written = [...cleanInline(String(check?.note ?? "")).replaceAll("|", "／")].slice(0, OUTLINE_ASK_NAME_LIMIT).join("").trim();
+    if (choice.who === "other" && !written) throw new Error(`誰に確かめるか（${entry.name}）で「${choice.label}」が選ばれていますが、名前がありません。`);
+    const who = choice.who === "named" ? choice.label : choice.who === "other" ? written : ASK_REQUESTER;
+    // 「ほかの人」に依頼した人の呼び名を書いた時は、依頼した人として扱う（答える人の表に同じ呼び名を 2 行にしない）。
+    const kind = choice.who === "other" && who === ASK_REQUESTER ? "requester" : choice.who;
+    return { id: entry.id, topic: entry.name, who, kind, chosen: check ? ASK_CHOSEN.human : ASK_CHOSEN.default };
+  });
+}
+
+/**
+ * 骨子の 1 枚の答える項目 1 つの、中身の指紋（sha256）。頁でその項目に出る中身（名前・確かめる文・事実の行・選択肢）から作る。
+ * 見せ直す時に、前の頁と中身が同じ項目かを見分けるのに使う（同じ指紋の項目だけ、前の答えを先に選ぶ）。
+ */
+export function briefItemFingerprint(item) {
+  return sha256(JSON.stringify(["intake-brief-item/1", item?.id ?? null, item?.kind ?? null, item?.name ?? null, item?.label ?? null, item?.facts ?? [],
+    (item?.choices ?? []).map((choice) => [choice.value, choice.label, choice.effect ?? null, choice.ask === true])]));
 }
 
 /**

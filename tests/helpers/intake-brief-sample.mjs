@@ -53,7 +53,7 @@ export const SAMPLE_OUTLINE = Object.freeze({
   open: [{ text: 'どれだけ落ちたら「異常」として目印を付けるか', item: 'B-06', key: '異常' }, { text: 'テーブルの列・何年分あるか・いつ最新の月が入るか', ask: '情報システムの田中さん' }],
 });
 // 見本の題材で作った骨子の 1 枚の、答える項目の ID（頁の並びの順）。
-export const SAMPLE_ITEM_IDS = Object.freeze(['S-01', 'B-02', 'S-02', 'B-03', 'B-01', 'B-05', 'B-06', 'B-04', 'A-01', 'A-02', 'A-03', 'C-01', 'C-02']);
+export const SAMPLE_ITEM_IDS = Object.freeze(['S-01', 'B-02', 'S-02', 'B-03', 'B-01', 'B-05', 'B-06', 'B-04', 'A-01', 'A-02', 'A-03', 'C-01', 'C-02', 'W-01', 'W-02', 'W-03', 'W-04']);
 
 export const outlineFileOf = (id) => `docs/product/intake/${id}/outline.json`;
 
@@ -85,37 +85,71 @@ export function sheetDom(html) {
   const blocks = html.split(' data-b="').slice(1).map((part) => ({
     name: unescapeHtml(part.slice(0, part.indexOf('"'))),
     choice: /^[^"]*"[^>]*\sdata-choice="1"/.test(part),
-    values: [...part.matchAll(/<input type="radio" name="b\d+" value="([^"]*)">/g)].map((match) => unescapeHtml(match[1])),
+    // 書いて答える欄（成功の姿。○×も選択肢も無く、空でもよい）。
+    text: /^[^"]*"[^>]*\sdata-text="1"/.test(part),
+    values: [...part.slice(0, part.search(/ data-b="|$/)).matchAll(/<input type="radio" name="b\d+" value="([^"]*)"(?: checked)?>/g)].map((match) => unescapeHtml(match[1])),
+    // 名前を書いて答える選択肢の値（「誰に確かめるか」の「ほかの人（名前を書く）」。無い欄は null）。
+    other: unescapeHtml(/^[^"]*"[^>]*\sdata-other="([^"]*)"/.exec(part)?.[1] ?? '') || null,
     hasFix: /<input class="fix" type="text"/.test(part), picked: null, note: '',
+    // 気になった点の「ほかの人に聞く」で、押して選べる名前のボタン（data-ask-name）。
+    askNames: [...part.slice(0, part.search(/ data-b="|$/)).matchAll(/<button type="button" class="sub" data-ask-name="([^"]*)">/g)].map((match) => unescapeHtml(match[1])),
+    // 頁が先に選んでいる答え（見せ直しの頁が、前の答えを引き継いだ時）と、先に入れてある補足の文。
+    preset: unescapeHtml(/<input type="radio" name="b\d+" value="([^"]*)" checked>/.exec(part)?.[1] ?? '') || null,
+    presetNote: unescapeHtml(/<input class="fix" type="text" value="([^"]*)"/.exec(part)?.[1] ?? ''),
+    // ○ に直しを書いた時の 2 つの選択（この直しを入れて進める・直した物をもう一度見る）の値。how が人の選んだ値（null は選んでいない）。
+    hows: [...part.slice(0, part.search(/ data-b="|$/)).matchAll(/<input class="how" type="radio" name="h\d+" value="([^"]*)">/g)].map((match) => match[1]), how: null, howClass: 'how',
   }));
   return { head, script: scripts.length === 1 ? scripts[0][1] : null, scriptCount: scripts.length, blocks };
 }
 
 /** 頁の script を動かし、「答えをまとめる」を押した後の文と状態の文を返す（blocks の picked・note が人の選んだ答え）。 */
-export function runSheetScript(dom) {
+// press は、押す名前のボタン（[{ item: 項目の ID, name: 名前 }]。「答えをまとめる」の前に、頁の script が付けた click を動かす）。
+export function runSheetScript(dom, { press = [] } = {}) {
   const out = { value: '', select() {} };
   const state = { className: '', textContent: '' };
   const listeners = {};
   const element = (block) => ({
-    getAttribute: (name) => (name === 'data-b' ? block.name : null),
-    hasAttribute: (name) => name === 'data-choice' && block.choice,
+    getAttribute: (name) => (name === 'data-b' ? block.name : name === 'data-other' ? block.other : null),
+    hasAttribute: (name) => (name === 'data-choice' && block.choice) || (name === 'data-text' && block.text),
     querySelector: (selector) => (selector === 'input[type=radio]:checked' ? (block.picked === null ? null : { value: block.picked })
-      : selector === 'input.fix' ? (block.hasFix ? { value: block.note } : null) : null),
+      : selector === 'input.fix' ? (block.hasFix ? { get value() { return block.note; }, set value(text) { block.note = text; } } : null)
+        : selector === 'input.how:checked' ? (block.how === null ? null : { value: block.how })
+          : selector === 'span.how' ? (block.hows.length ? { get className() { return block.howClass; }, set className(value) { block.howClass = value; } } : null) : null),
+    // 選択肢の radio（頁の並びの順）。checked を真にすると、その値が選ばれる。
+    querySelectorAll: (selector) => (selector === 'input[type=radio]' ? block.values.map((value) => ({ value, get checked() { return block.picked === value; }, set checked(on) { if (on) block.picked = value; } })) : []),
   });
-  const sheet = { getAttribute: (name) => (name === 'data-head' ? dom.head : null), querySelectorAll: (selector) => (selector === '[data-b]' ? dom.blocks.map(element) : []) };
+  // 名前のボタン（頁では、欄の中の段落の中にある: ボタン → 段落 → 欄）。
+  const clicks = [];
+  const askButtons = dom.blocks.flatMap((block) => (block.askNames ?? []).map((name) => ({
+    getAttribute: (attribute) => (attribute === 'data-ask-name' ? name : null), parentNode: { parentNode: element(block) },
+    addEventListener: (type, listener) => { if (type === 'click') clicks.push({ item: block.name.split(' ')[0], name, listener }); },
+  })));
+  const sheet = { getAttribute: (name) => (name === 'data-head' ? dom.head : null), querySelectorAll: (selector) => (selector === '[data-b]' ? dom.blocks.map(element) : selector === 'button[data-ask-name]' ? askButtons : []) };
   const button = (name) => ({ addEventListener: (type, listener) => { if (type === 'click') listeners[name] = listener; } });
   const elements = { brief: sheet, briefOut: out, briefState: state, briefBuild: button('build'), briefCopy: button('copy') };
   vm.runInNewContext(dom.script, { document: { getElementById: (id) => elements[id] ?? null, execCommand() {} }, navigator: {} });
+  for (const wanted of press) {
+    const found = clicks.find((entry) => entry.item === wanted.item && entry.name === wanted.name);
+    if (!found) throw new Error(`頁に、${wanted.item} の「${wanted.name}」のボタンがありません（ある物: ${clicks.map((entry) => `${entry.item} ${entry.name}`).join('、') || 'なし'}）`);
+    found.listener();
+  }
   listeners.build();
   return { text: out.value, state: state.textContent };
 }
 
 // 全部の欄に答える: 確かめる欄は ○（marks で項目の ID ごとに × ？ を指定）、選ぶ欄は choices[ID] 番目（0 から。既定は 0）の選択肢。notes[ID] は直し・補足の文。
-export function answerSheet(dom, { marks = {}, choices = {}, notes = {}, skip = [] } = {}) {
+// how[ID] は、○ に直しを書いた項目で選ぶ方（'go' = この直しを入れて進める・'again' = 直した物をもう一度見る。無ければ選んでいない）。
+// keep: true の時は、頁が先に選んでいる答え（preset）と補足をそのまま使い、先に選ばれていない欄だけを上の決まりで答える。
+// press: 気になった点の名前のボタンを押す（[{ item, name }]。答えを選んだ後に押す）。
+export function answerSheet(dom, { marks = {}, choices = {}, notes = {}, skip = [], how = {}, keep = false, press = [] } = {}) {
   for (const block of dom.blocks) {
     const id = block.name.split(' ')[0];
     block.picked = skip.includes(id) ? null : block.choice ? block.values[choices[id] ?? 0] : (marks[id] ?? '○');
     block.note = notes[id] ?? '';
+    block.how = how[id] ?? null;
+    // 書いて答える欄（成功の姿）は、先に入っている文をそのまま使う。
+    if (keep && block.text && notes[id] === undefined) block.note = block.presetNote;
+    if (keep && block.preset !== null && marks[id] === undefined && choices[id] === undefined) { block.picked = block.preset; block.note = notes[id] ?? block.presetNote; }
   }
-  return runSheetScript(dom);
+  return runSheetScript(dom, { press });
 }

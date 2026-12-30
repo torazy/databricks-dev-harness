@@ -10,7 +10,7 @@
 
 実際の Databricks の環境で確かめたのは、配備の前の読み取りだけの確認 1 件です。アプリの組み立て・Lakebase・Genie・配備は、実際の環境ではまだ通していません（[検証状況](docs/harness/operations/VALIDATION_STATUS.md)）。画面が要らず数字を聞くだけなら、既製の Genie やダッシュボードで足ります。他の基盤（ほかのデータウェアハウスなど）からの移行は対象外です。
 
-**このリポジトリはハーネスの配布版（0.29.0）です。** 案件（作りたい製品）を作る元であり、作った案件を更新する元でもあります。**ハーネスのフォルダーでは開発しません。** 案件はハーネスとは別のフォルダーに作り、そのフォルダーで開発します。
+**このリポジトリはハーネスの配布版（0.30.0）です。** 案件（作りたい製品）を作る元であり、作った案件を更新する元でもあります。**ハーネスのフォルダーでは開発しません。** 案件はハーネスとは別のフォルダーに作り、そのフォルダーで開発します。
 
 ## まず使う
 
@@ -91,7 +91,7 @@ node <ハーネスを置くフォルダー>/tools/update-harness.mjs apply --pla
 
 仕組みを詳しく知る方は、別ページの [ハーネスの構造と開発運用](docs/site/developer.html) へ。
 
-この版の変更点・互換性・移行の注意は [0.29.0リリース案内](docs/harness/releases/0.29.0.md) を、各版の変更点は [docs/harness/releases/](docs/harness/releases/) を参照してください。確かめた範囲と残る導入条件は[検証状況](docs/harness/operations/VALIDATION_STATUS.md)にあります。
+この版の変更点・互換性・移行の注意は [0.30.0リリース案内](docs/harness/releases/0.30.0.md) を、各版の変更点は [docs/harness/releases/](docs/harness/releases/) を参照してください。確かめた範囲と残る導入条件は[検証状況](docs/harness/operations/VALIDATION_STATUS.md)にあります。
 
 ## 確かめる
 

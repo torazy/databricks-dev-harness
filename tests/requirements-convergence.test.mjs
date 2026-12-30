@@ -234,3 +234,14 @@ test('AC-12: requirements check の結果に、まとまりごとの承認を止
   assert.ok(!(await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME)).catch(() => null)), '取り込みの記録は作らない');
   assert.ok(dirname(dir));
 });
+
+test('道具が依頼から立てた問いは、前の版の画面の「決めてよい」の ○ だけでは、後で決めてよいと数えない。問いそのものを画面で聞く', () => {
+  const issue = deferredIssue().replace('| 取消の在庫を戻すか |', '| 依頼の範囲: 取消の在庫を戻すか（依頼の問い） |');
+  const base = baseFiles({ issues: [LIGHT_ISSUE, issue] });
+  const files = withSections([markSection('依頼者', 'aaaaaaaaaaaa', [['ISS-02', '○ そのとおり', { mark: '○' }]])], base);
+  const judged = judge(files, { markedRows: { aaaaaaaaaaaa: { 'ISS-02': deferralPrint(base) } } });
+  assert.deepEqual(ids(judged.blockers.laterUnconfirmed), ['ISS-02']);
+  const { data } = answerPageData(judged.sources, { tier: 3, person: '依頼者', answerImportRecord: judged.recordText });
+  assert.ok(data.qs.some(question => question.id === 'ISS-02'), '問いそのものが出る');
+  assert.ok(!data.ai.some(row => row.id === 'ISS-02'), '印の行は出さない');
+});

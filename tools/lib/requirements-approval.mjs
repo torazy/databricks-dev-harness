@@ -32,13 +32,13 @@
 // （verdict.mjs）は、このモジュールを関数の中で import() する。
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
-import { ANSWER_IMPORT_RECORD_NAME, IMPORT_INTEGRITY_CODES, SCOPE_GAP_STEPS, approvalBlockers, checkAnswerImports } from './requirements-checks.mjs';
+import { answerImportSections, APPROVAL_STOPPING_CHECK_CODES, approvalStopLine, checkRequirements, DEFER_YES_TRACE, deferredIssuesDue, IMPORT_INTEGRITY_CODES, SCOPE_GAP_STEPS, approvalBlockers, checkAnswerImports } from './requirements-checks.mjs';
 import { PRODUCT_DOCUMENT_PATHS, REQUIREMENTS_SET_FILES } from './product-documents.mjs';
 import { DATA_MATRIX_HEADING, compareCodePoints, compareIds, downstreamOf, parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
-import { APPROVAL_SCOPE_ERROR_CODE, compareApprovalSheet, extractRequirementScope, writeRequirementViews } from './requirements-views.mjs';
+import { APPROVAL_SCOPE_ERROR_CODE, compareApprovalSheet, extractRequirementScope, readAnswerImportRecordText, writeRequirementViews } from './requirements-views.mjs';
 import { VIEW_DIRECTORY_NAME } from './requirements-model.mjs';
 import { cleanInline, exists, parseFrontmatter, pathInside } from './shared.mjs';
+import { join } from 'node:path';
 import { AI_FILL_STEP, SCREEN_TRANSITIONS_STEP } from './requirements-next-steps.mjs';
 import { HEAVY_NON_FUNCTIONAL_ASPECTS } from './requirements-weight.mjs';
 
@@ -76,8 +76,66 @@ function unitOf(model, unitPath) {
   return unit;
 }
 
-async function readImportRecordText(dir) {
-  try { return await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+// 表示・点検と同じ口で読む（道具が最初に展開した組の印も同じに渡る）。
+const readImportRecordText = dir => readAnswerImportRecordText(dir);
+
+// 期限の関門。関門ごとの、過ぎた期限（未決の「決める時」）。
+const DUE_WHENS = Object.freeze({ 'ui-mock': ['試作を見て'], 'production-deploy': ['試作を見て', '使い始める前'] });
+const DUE_GATE_NAMES = Object.freeze({ 'ui-mock': '画面の承認', 'production-deploy': '使い始める前の確かめ（本番への反映）' });
+/**
+ * 関門（ui-mock・production-deploy）へ進む時に、期限を過ぎても開いたままの、後回しにした未決（deferredIssuesDue）。
+ * 要件の正本の組が無い案件・読めない組・後回しの答えの無い組では空（関門を新しく止めない）。
+ */
+export async function deferredIssuesDueAt(root, gate) {
+  return (await deferredGateState(root, gate)).due;
+}
+// 関門の様子。due は期限を過ぎた未決。blocked は、判断できない理由（後回しの答えの跡があるのに、組を読めない・その節が取り込みの記録と合わない）。
+// 跡（回答の記録の文書に、取り込みが書く「決まらないまま作り始めてよい（いつまで: …」の文）が 1 つも無い案件では、読めない組でも新しく止めない。
+async function deferredGateState(root, gate) {
+  const none = { due: [], blocked: null };
+  const whens = DUE_WHENS[gate];
+  if (!whens) return none;
+  const dir = pathInside(root, REQUIREMENT_SET_DIRECTORY);
+  if (!await exists(dir)) return none;
+  // 跡のある文書（正本の組の直下の md を、そのまま読む。組として読めない時にも探せるように、モデルを通さない）。
+  const traced = [];
+  try {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
+      const text = (await readFile(join(dir, entry.name), 'utf8')).replace(/\r\n/g, '\n');
+      if (text.includes(DEFER_YES_TRACE)) traced.push({ path: entry.name, text });
+    }
+  } catch { return none; }
+  if (!traced.length) {
+    try {
+      const sources = await readRequirementSources(dir);
+      const model = parseRequirementSet(sources);
+      return { due: deferredIssuesDue(model, checkAnswerImports({ files: sources, model, recordText: await readAnswerImportRecordText(dir) }).verified, whens), blocked: null };
+    } catch { return none; }
+  }
+  let model, verified;
+  try {
+    const sources = await readRequirementSources(dir);
+    model = parseRequirementSet(sources);
+    ({ verified } = checkAnswerImports({ files: sources, model, recordText: await readAnswerImportRecordText(dir) }));
+  } catch (error) {
+    return { due: [], blocked: `後回しにした問いがあるのに、要件の組を読めないので、決まったかを確かめられません（${cleanInline(String(error?.message ?? error))}）。` };
+  }
+  // 跡のある取り込みの節が、照合の通った節に入っているか（文書が回答の記録として読まれていない時も、通っていないと数える）。
+  const unverified = traced.flatMap(({ path, text }) => answerImportSections(text).filter(section => section.text.includes(DEFER_YES_TRACE)
+    && !verified.some(entry => entry.document === path && entry.start === section.start)).map(section => `${path} の「${section.heading}」`));
+  if (unverified.length) return { due: [], blocked: `後回しにした問いの答えのある取り込みの節が、取り込みの記録と合いません（書き換えられたか、記録が無い）: ${unverified.join('、')}。` };
+  return { due: deferredIssuesDue(model, verified, whens), blocked: null };
+}
+/** 期限を過ぎた未決があれば断る（断りの文に、未決の ID・題・決める人・次の手）。 */
+export async function assertDeferredIssuesDecided(root, gate) {
+  const { due, blocked } = await deferredGateState(root, gate);
+  if (blocked) throw new Error(`${DUE_GATE_NAMES[gate]}へ進めません。${blocked}\n次の手: requirements check --tier 2|3 で失敗を直してから、もう一度この関門へ進む。`);
+  if (!due.length) return;
+  const rowNote = { open: '', closed: '。未決の行が、画面の決まった答えの無いまま閉じてあります（AI が、状態を「未決」に戻す）', missing: '。未決の行がありません（AI が、未決の一覧にこの問いの行を戻す）' };
+  throw new Error([`${DUE_GATE_NAMES[gate]}へ進めません。「決まらないまま作り始めてよい」と答えて後回しにした問いに、期限を過ぎても、画面の決まった答えがありません（${due.length} 件）。`,
+    ...due.map(issue => `- ${issue.id}「${issue.title}」（いつまで: ${issue.when}。決める人: ${issue.decider ?? '—'}。後回しにした人: ${issue.person ?? '—'}）${rowNote[issue.row]}`),
+    '次の手: AI が、その未決の決める時を「作る前」に直して（期限までは「次に聞くこと」に並ぶだけで、答える所が出ない）回答の画面を作り直し（requirements views --tier 2|3 --write）、その問いの答える人の回答の画面で、決める人の決めた事を決まった答えとして選んでもらい、書き出しを requirements import で取り込んで、未決を閉じる。正本の行だけを直しても、この関門は外れません。'].join('\n'));
 }
 
 async function readSet(root) {
@@ -99,15 +157,27 @@ export async function requirementApprovalStatus(root, unitPath) {
   const unit = unitOf(model, unitPath);
   const imports = checkAnswerImports({ files: sources, model, recordText: await readImportRecordText(dir) });
   const importErrors = imports.errors.filter(error => IMPORT_INTEGRITY_CODES.includes(error.code));
+  // 承認も止める点検の失敗（聞いてよいかを確かめていない答える人・題が書き換わった答え）。
+  // 正本の組の点検の側の物（答えの反映の漏れ・AI の提案だけの合意）も同じ一覧で見る（段で変わらない失敗なので、段は 2 で読む）。
+  const recordText = await readImportRecordText(dir);
+  const checked = checkRequirements({ files: sources, model, tier: 2, answerImportRecord: recordText });
+  const bindingErrors = [...imports.errors, ...checked.errors].filter(error => APPROVAL_STOPPING_CHECK_CODES.includes(error.code));
   const blockers = approvalBlockers({ model, verified: imports.verified, unit: unit.name });
   const list = rows => rows.map(row => row.id).join('、');
+  // 骨子の直しに「前のまま」「書き直す」と答えた後に、文書がまだ直っていない所（依頼の承認が断る物を、ここで先に止める）。
+  const briefAmendLeft = await (await import('./requirements-reflect.mjs')).briefAmendStops(root);
   const reasons = [
     blockers.stopping.length ? `承認を止める未決 ${blockers.stopping.length} 件（${list(blockers.stopping)}）` : null,
     blockers.unreadable.length ? `承認の列が読めない未決 ${blockers.unreadable.length} 件（${list(blockers.unreadable)}）` : null,
     blockers.heavyWithoutScreen.length ? `画面からの答えが無い重い問い ${blockers.heavyWithoutScreen.length} 件（${list(blockers.heavyWithoutScreen)}）` : null,
     blockers.unmarkedHeavy.length ? `印の無い重い前提 ${blockers.unmarkedHeavy.length} 件（${list(blockers.unmarkedHeavy)}）` : null,
+    blockers.waitingMarks.length ? `名指しした人の印を待つ行 ${blockers.waitingMarks.length} 件（${list(blockers.waitingMarks)}）` : null,
     blockers.laterUnconfirmed.length ? `後で決めてよいかを確かめていない重い問い ${blockers.laterUnconfirmed.length} 件（${list(blockers.laterUnconfirmed)}）` : null,
+    blockers.unlinkedWords.length ? `行き先の無い、人が書いた文 ${blockers.unlinkedWords.length} 件（回答の記録の行き先の表に、入れた行か入れない理由を書く。中身は requirements check に出る）` : null,
     importErrors.length ? `回答の記録の取り込みの照合の失敗 ${importErrors.length} 件（${[...new Set(importErrors.map(error => error.code))].join('、')}）` : null,
+    ...bindingErrors.map(approvalStopLine),
+    ...blockers.answeredValueMissing.map(row => `承認の前に直す事: ${row.detail}`),
+    ...briefAmendLeft,
     blockers.templateRows.length ? `雛形の「未確定」のままの行・節 ${blockers.templateRows.length} 件` : null,
     blockers.uncoveredAspects.length ? `覆っていない非機能の観点 ${blockers.uncoveredAspects.length} 件（${list(blockers.uncoveredAspects)}）` : null,
     blockers.heavyAspectProvisional.length ? `仮の答えを置いた重い非機能の観点 ${blockers.heavyAspectProvisional.length} 件（${list(blockers.heavyAspectProvisional)}）` : null,
@@ -119,7 +189,7 @@ export async function requirementApprovalStatus(root, unitPath) {
   // 理由ごとの次の手（同じ手は 1 回だけ）。
   const nextSteps = [...new Set([
     blockers.templateRows.length || blockers.uncoveredAspects.length || blockers.heavyAspectProvisional.length || blockers.answererMissing.length ? NEXT_STEPS.template : null,
-    blockers.stopping.length || blockers.heavyWithoutScreen.length || blockers.unmarkedHeavy.length ? NEXT_STEPS.screen : null,
+    blockers.stopping.length || blockers.heavyWithoutScreen.length || blockers.unmarkedHeavy.length || blockers.waitingMarks.length ? NEXT_STEPS.screen : null,
     blockers.laterUnconfirmed.length ? NEXT_STEPS.deferral : null,
     blockers.unreadable.length ? NEXT_STEPS.unreadable : null,
     blockers.screenTransitionsMissing.length ? NEXT_STEPS.screenTransitions : null,
@@ -128,8 +198,27 @@ export async function requirementApprovalStatus(root, unitPath) {
   ].filter(Boolean))];
   return {
     ...blockers, path: `${REQUIREMENT_SET_DIRECTORY}/${unit.path}`, importErrors, reasons, nextSteps,
-    canApprove: blockers.canApprove && !importErrors.length,
+    bindingErrors,
+    briefAmendLeft,
+    canApprove: blockers.canApprove && !importErrors.length && !bindingErrors.length && !briefAmendLeft.length,
   };
+}
+
+/**
+ * 承認済みのまとまりの文書（正本の組からの相対パス）。読めない依頼の記録は、承認済みと数えない（書けるかどうかは、承認の範囲の点検が止める）。
+ * @returns {Promise<Set<string>>}
+ */
+export async function approvedUnitPaths(root) {
+  const found = new Set(), dir = pathInside(root, 'docs/product/intake');
+  if (!await exists(dir)) return found;
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    try {
+      const intake = JSON.parse(await readFile(pathInside(root, `docs/product/intake/${entry.name}/intake.json`), 'utf8'));
+      if (intake.approval || intake.status === 'accepted') found.add(String(intake.artifacts?.requirementPath ?? '').replace(`${REQUIREMENT_SET_DIRECTORY}/`, ''));
+    } catch { /* 読めない依頼の記録は、承認済みと数えない */ }
+  }
+  return found;
 }
 
 /**
@@ -158,7 +247,7 @@ export const NEXT_STEPS = Object.freeze({
   // 止める未決・画面の答えの無い重い問い・印の無い重い前提
   screen: '回答の画面を作り直して（requirements views --tier 2|3 --write）答える人に渡し、答えの書き出しを requirements import で取り込んで正本に反映する',
   // 後で決めてよいかを確かめていない重い問い
-  deferral: '回答の画面を作り直して（requirements views --tier 2|3 --write）その問いに答える人に渡し、「〈ID〉は〈決める時〉に決めてよい」の印をもらって requirements import で取り込む（× ？ なら AI が決める時を作る前に直す）',
+  deferral: '回答の画面を作り直して（requirements views --tier 2|3 --write）その問いに答える人に渡し、「〈ID〉は〈決める時〉に決めてよい」の印をもらって requirements import で取り込む（× ？ なら AI が決める時を作る前に直す）。道具が依頼から立てた問いは、印でなく問いそのものが画面に出るので、答え（決まっていなければ「分からない」の続き）をもらう',
   // 承認の 1 枚が無いか古い
   staleSheet: '表示を作り直して（requirements views --tier 2|3 --write）、作り直した承認の 1 枚を人に見せてから承認し直す',
   // 画面があるのに画面の移り変わりの表に行が無い（文は requirements-next-steps.mjs の SCREEN_TRANSITIONS_STEP。点検の知らせの次の手と同じ文）

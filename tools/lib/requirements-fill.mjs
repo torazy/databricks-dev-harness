@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { ANSWER_JSON_HINT, readIntakeJsonFile, removeAnswerFile } from './answer-input.mjs';
 import { briefExpanded, briefNextStep, readBriefAgreement } from './intake-brief.mjs';
 import { allocateIds, ID_RECORD_PATH, REQUIREMENTS_DIRECTORY } from './product-documents.mjs';
-import { approvalScopeStatus, PRODUCT_ROWS_LABEL, requirementScopesStatus } from './requirements-approval.mjs';
+import { approvalScopeStatus, approvedUnitPaths, PRODUCT_ROWS_LABEL, requirementScopesStatus } from './requirements-approval.mjs';
 import { checkRequirements } from './requirements-checks.mjs';
 import { DATA_MATRIX_HEADING, parseRequirementSet, readRequirementSources } from './requirements-model.mjs';
 import { AI_FILL_CODES, answerScreenMessages, intakeFillExampleWords, requirementsNextSteps } from './requirements-next-steps.mjs';
@@ -604,14 +604,7 @@ export async function fillRequirements(root, { file, tier, write = atomicWrite, 
     const unitByTitle = new Map(names.filter(name => !name.includes('/') && frontMatterValue(documents.get(name).lines, 'part')?.value === 'まとまり').map(name => [frontMatterValue(documents.get(name).lines, 'title')?.value, name]));
     const unitOf = new Map([...unitByTitle.values()].map(name => [name, name]));
     for (const name of names.filter(file => file.startsWith('要求/'))) unitOf.set(name, unitByTitle.get(frontMatterValue(documents.get(name).lines, 'まとまり')?.value) ?? null);
-    const approvedUnits = new Set();
-    for (const entry of await readdir(pathInside(root, 'docs/product/intake'), { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-      try {
-        const other = JSON.parse(await readFile(pathInside(root, `docs/product/intake/${entry.name}/intake.json`), 'utf8'));
-        if (other.approval || other.status === 'accepted') approvedUnits.add(String(other.artifacts?.requirementPath ?? '').replace(`${REQUIREMENTS_DIRECTORY}/`, ''));
-      } catch { /* 読めない依頼の記録は、承認済みと数えない（書けるかどうかは、下の承認の範囲の点検が止める） */ }
-    }
+    const approvedUnits = await approvedUnitPaths(root);
     const planned = plan(read.parsed, { documents, unitPath, unitRequirements, answerers, unitOf, approvedUnits });
     if (planned.problems.length) throw refuseAll(planned.problems, read.relativePath);
 

@@ -38,8 +38,8 @@ window.RequirementsAnswerAdapter = (function () {
     load: function (done) { done(D); },
     figure: function (n) { var t = document.getElementById('fig-' + n); return t ? t.content.cloneNode(true) : null; },
     reveal: function (q, choice, done) { done({ ai: q.ai || null, rec: q.rec || null }); },
-    saveLabel: '答えを file に保存する',
-    saveNote: 'file の方が確実です（AI が書き写さず、道具がそのまま正本の「回答の記録」に足します）。文字は、file を渡せない時に使います。',
+    saveLabel: '答えをファイルに保存する',
+    saveNote: 'ファイルの方が確実です（AI が書き写さず、道具がそのまま記録します）。文字は、ファイルを渡せない時に使います。',
     save: function (json, name, report) {
       var blob = new Blob([json], { type: 'application/json' });
       var a = document.createElement('a');
@@ -47,7 +47,7 @@ window.RequirementsAnswerAdapter = (function () {
       a.setAttribute('download', name);
       document.body.appendChild(a); a.click(); a.remove();
       // 頁からは、ファイルが届いたかを確かめられない。届いたとは言わず、確かめる場所と、無い時の手を出す
-      report('　書き出しました。ダウンロードの場所に ' + name + ' があるか確かめてください。あれば、AI に「回答の file を取り込んで」と伝えてください（file の場所も）。無い時は、「文字を写す」を押して AI との会話に貼ってください。');
+      report('　書き出しました。ダウンロードの場所に ' + name + ' があるか確かめてください。保存の画面が出たら、保存を選んでください。ファイルがあれば、AI に「回答のファイルを取り込んで」と伝えてください（ファイルの場所も）。無い時は、「文字を写す」を押して AI との会話に貼ってください。');
     }
   };
 })();

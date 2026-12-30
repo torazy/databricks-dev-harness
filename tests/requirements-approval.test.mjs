@@ -22,7 +22,7 @@ import { REQUIREMENTS_SET_FILES } from '../tools/lib/product-documents.mjs';
 import { acceptanceIds } from '../tools/lib/acceptance.mjs';
 import { readRequirementAcceptance } from '../tools/lib/requirement-acceptance.mjs';
 import { HEAVY_NON_FUNCTIONAL_ASPECTS, NON_FUNCTIONAL_ASPECTS, rowWeight, unitsOf } from '../tools/lib/requirements-weight.mjs';
-import { addIntakeQuestion, createIntake, undecidedAnswers } from '../tools/lib/intake.mjs';
+import { addIntakeQuestion, approvalRequestProblems, approveIntake, createIntake, undecidedAnswers } from '../tools/lib/intake.mjs';
 import { runVerdictCommand, frozenVerdictArtifacts, requirementScopeReview } from '../tools/lib/verdict.mjs';
 import { approveViaBoard } from './helpers/approval-route.mjs';
 import { buildDecisionPage, writeDecisionPage } from '../tools/lib/decision-page.mjs';
@@ -572,6 +572,14 @@ test('画面の印（AC-1）: ？ の補足で名指しされた答える人が�
   const sheet = listApprovalSheets(sourcesOf(sheetFiles), { tier: 3, answerImportRecord: markRecord(sheetFiles['01-回答の記録.md']) }).find(entry => entry.unit === '在庫');
   assert.equal(sheet.canApprove, true, '承認の 1 枚も承認できる');
 
+  // 名指しの人の印がまだ無い: 未決を立てる失敗にせず、承認は止める（その人の画面に出して待つ）。名指しの人が印を付ければ、待ちは終わる。
+  const pending = judgeMarks(withSections([named('依頼者に聞いて')], withRule()), { markedRows });
+  assert.deepEqual([pending.errors, pending.unmarked, pending.canApprove], [[], ['BR-02'], false], '待つ間は、反映の漏れの失敗にしない');
+  const own = withRule(ruleRow({ source: '依頼' }));
+  const pendingOwn = judgeMarks(withSections([named('依頼者に聞いて')], own), { markedRows });
+  assert.deepEqual([pendingOwn.errors, pendingOwn.unmarked, pendingOwn.canApprove], [[], [], false], 'AI が足した重い行でない行も、名指しした人の印を待つ間は承認を止める');
+  const pendingSheet = listApprovalSheets(sourcesOf(printed(withSections([named('依頼者に聞いて')], own), markedRows)), { tier: 3, answerImportRecord: markRecord(printed(withSections([named('依頼者に聞いて')], own), markedRows)['01-回答の記録.md']) }).find(entry => entry.unit === '在庫');
+  assert.equal(pendingSheet.canApprove, false, '承認の 1 枚も承認できない');
   // 名指しの人が ×: ？ は解けず、× は × として反映を求める。
   const crossed = same(both([named('依頼者に聞いて'), fromRequester('×')], withRule()));
   assert.deepEqual([crossed.errors, crossed.unmarked, crossed.canApprove], [['answer-not-reflected BR-02', 'answer-not-reflected BR-02'], ['BR-02'], false], '？ と × のそれぞれに反映が要る');
@@ -2142,7 +2150,7 @@ test('承認の止め（画面の移り変わり）: 承認の 1 枚は「まだ
 });
 
 test('intake approve（画面の移り変わり）: 画面があるのに行が 0 なら断って次の手（表の足し方）を出し、行を書いて表示を作り直すと通る。承認の後に表示だけが古くても承認は古くならない', async t => {
-  const { root, stock } = await twoUnits(t);
+  const { root, stock, ship } = await twoUnits(t);
   const dir = join(root, 'docs/product/requirements');
   await writeFunctions(root);
   const full = await readFile(join(root, FUNCTIONS), 'utf8');
@@ -2168,12 +2176,21 @@ test('intake approve（画面の移り変わり）: 画面があるのに行が 
   // 行を書いて表示を作り直すと通る。出力の tell は図の場所（絶対パス）を持つ。
   await writeFile(join(root, FUNCTIONS), full);
   const rewritten = JSON.parse(run('requirements', 'views', '--tier', '2', '--write').stdout);
-  assert.match(rewritten.tell, /^図を \d+ 枚作りました（[^）]*画面の移り変わり[^）]*）。/);
-  assert.match(rewritten.tell, /承認にはなりません/);
+  // 承認できる状態なので、図の案内の代わりに承認を求める文が出る。図は同じファイルにあると言う。
+  assert.match(rewritten.tell, /^要件を承認できる状態になりました。/);
+  assert.match(rewritten.tell, /\n図（[^）]*画面の移り変わり[^）]*）も、同じファイルの「絵」の所にあります。\n/);
   const place = /: (.+\.html)$/m.exec(rewritten.tell.split('\n')[0])?.[1] ?? rewritten.tell.split('\n').find(line => line.startsWith('- '));
   assert.ok(place && place.includes(join(root, 'docs', 'product', 'requirements', '表示')), `tell の場所は絶対パス: ${rewritten.tell}`);
-  assert.match(rewritten.next, /tell の文を添える/);
+  assert.match(rewritten.next, /tell の文を人に伝えて止まる/);
   await approve(root, stock);
+  // 出荷の依頼の問いに答えが無い間は、承認を頼まない（頼むと、人の承認の言葉の後に道具が断る）。
+  const early = JSON.parse(run('requirements', 'views', '--tier', '2', '--write').stdout);
+  assert.equal(early.tell, undefined, early.tell);
+  assert.match(early.next, /^次のまとまりの承認は、まだ人に頼まない[^\n]*: 出荷。[\s\S]*大事な問いが \d+ 件/);
+  await answerAll(root, ship);
+  // 承認したまとまりの承認は、もう求めない（まだのまとまりだけを言う）。
+  const asked = JSON.parse(run('requirements', 'views', '--tier', '2', '--write').stdout).tell;
+  assert.ok(asked.includes('承認の1枚-出荷.html') && !asked.includes('承認の1枚-在庫.html'), asked);
   assert.equal((await approvalScopeStatus(root, stock.sessionId)).state, 'current');
   // 承認の後に、表示（承認の 1 枚）だけが前の道具の物でも、失敗は表示の違いだけで、承認した範囲の要確認にはならない。作り直すと消える。
   // （合成の材料が初めから持つ失敗は、表示を古くする前の点検の結果と比べて除く。）
@@ -3236,4 +3253,58 @@ test('前の中身（秘密の形の値・前の版の受領証）: 秘密の形
   assert.equal((await approvalScopeStatus(root, session)).state, 'current');
   const [confirmedFile] = await rowFiles(root, session);
   assert.ok(!(await readFile(join(root, ROWS_DIRECTORY, confirmedFile), 'utf8')).includes('hunter2'), '確かめの控えにも書かない');
+});
+
+test('承認を頼む前の確かめ: AI が調べる問いが開いたままなら、承認を頼む文を出さず、答えを記録すると出す。人の言葉の前に断る物は、頼む前に全部分かる', async t => {
+  const { root, stock } = await twoUnits(t);
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+  const path = join(root, 'docs/product/intake', stock.id, 'intake.json');
+  const of = async () => (await approvalRequestProblems(root)).filter(problem => problem.id === stock.id);
+  assert.deepEqual(await of(), [], '材料の前提: 頼める');
+  const manifest = await readJson(path);
+  const agent = manifest.questions.find(item => item.resolutionOwner === 'agent-investigation' && item.material);
+  const kept = JSON.stringify(manifest);
+  Object.assign(agent, { status: 'open', answer: null, answeredVia: null });
+  await writeFile(path, JSON.stringify(manifest));
+  const [open, ...rest] = await of();
+  assert.deepEqual([rest.length, open.path], [0, '10-在庫.md']);
+  assert.match(open.message, new RegExp(`大事な問いが 1 件[\\s\\S]*${agent.id}[\\s\\S]*AI が調べる問い: ${agent.id}`));
+  assert.equal(open.message, await approve(root, stock).then(() => null, error => error.message), '承認の時に出る断りと同じ文');
+  // 人の答えを記録した会話の記録が見つからない時も、承認の言葉をもらう前に分かる。会話の場所の新しさだけの失敗は数えない。
+  await writeFile(path, kept);
+  const moved = JSON.parse(kept);
+  for (const item of moved.questions.filter(entry => entry.answeredVia === 'chat')) item.transcriptSha256 = 'a'.repeat(64);
+  await writeFile(path, JSON.stringify(moved));
+  assert.match((await of())[0]?.message ?? '', /^人に聞き直す問い: Q-/);
+  // 依頼の記録のパスの書き方が違っても、同じまとまりとして見つける（書き方の違いで、確かめが黙って抜けない）。
+  for (const written of ['docs\\\\product\\\\requirements\\\\10-在庫.md', './docs/product/requirements/10-在庫.md', 'docs/product//requirements/10-在庫.md']) {
+    await writeFile(path, JSON.stringify(moved).replaceAll('docs/product/requirements/10-在庫.md', written));
+    assert.deepEqual((await of()).map(problem => problem.path), ['10-在庫.md'], written);
+  }
+  assert.deepEqual(await approvalRequestProblems(root, { paths: new Set(['99-別.md']) }), [], '見るまとまりを絞れる');
+});
+
+test('承認を頼む前の確かめ: 会話の場所が古い・無いだけの失敗は数えない（人が承認の言葉を書くと新しくなる）。本物の承認は、今までどおり断る', async t => {
+  const { root, stock } = await twoUnits(t);
+  await writeRequirementViews(join(root, 'docs/product/requirements'), { tier: 2 });
+  const path = join(root, 'docs/product/intake', stock.id, 'intake.json'), pointers = join(root, '.harness/runtime/conversation');
+  // 識別を残す前の版の答え（transcriptSha256 が無い）は、新しい会話の場所で照らし直す。
+  const manifest = await readJson(path);
+  const chat = manifest.questions.filter(item => item.answeredVia === 'chat');
+  assert.ok(chat.length > 0, '材料の前提: 会話の答えがある');
+  for (const item of chat) delete item.transcriptSha256;
+  await writeFile(path, JSON.stringify(manifest));
+  const problems = async () => (await approvalRequestProblems(root)).filter(problem => problem.id === stock.id);
+  assert.deepEqual(await problems(), [], '場所が新しい');
+  for (const name of await readdir(pointers)) {
+    const value = await readJson(join(pointers, name));
+    await writeFile(join(pointers, name), JSON.stringify({ ...value, recordedAt: new Date(Date.parse(value.recordedAt) - 20 * 60_000).toISOString() }));
+  }
+  assert.deepEqual(await problems(), [], '場所が 20 分前');
+  const refused = await approveIntake(root, { id: stock.id, via: 'chat', quote: 'この内容で承認します。' }).then(() => null, error => error.message);
+  assert.match(refused, /^人に聞き直す問い: Q-/, '本物の承認は断る');
+  await rm(pointers, { recursive: true, force: true });
+  assert.deepEqual(await problems(), [], '場所の記録が無い');
+  // 人が承認の言葉を書くと、会話の場所が新しくなり、承認が通る（頼む前に数えなくてよい理由）。
+  assert.equal((await approve(root, stock)).status, 'accepted');
 });

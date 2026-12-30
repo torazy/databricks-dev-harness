@@ -135,11 +135,12 @@ test('表示の記号を正本の記号に戻して候補の文を添え（最�
 
   const record = JSON.parse(await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME), 'utf8'));
   assert.equal(record.sections.length, 1);
-  assert.deepEqual(Object.keys(record.sections[0]).sort(), ['answerer', 'document', 'exportSha', 'heading', 'route', 'sectionSha256', 'version']);
+  assert.deepEqual(Object.keys(record.sections[0]).sort(), ['answerer', 'document', 'exportSha', 'heading', 'linkRequired', 'route', 'sectionSha256', 'version']);
   assert.equal(record.sections[0].route, 'screen（file の控え）');
   assert.doesNotMatch(JSON.stringify(record), /20\d\d-\d\d-\d\dT/, '作った日時を入れない');
-  // 表示は作り直して書いてある（取り込みの記録の照合と表示の一致は通り、残るのは答えの反映の漏れだけ）。
-  assert.deepEqual(await setCodes(dir), ['answer-not-reflected']);
+  // 表示は作り直して書いてある（取り込みの記録の照合と表示の一致は通り、残るのは答えの反映の漏れと、
+  // 人が書いた文の行き先（取り込んだ直後は、AI がまだ行き先を書いていない）だけ）。
+  assert.deepEqual(await setCodes(dir), ['answer-not-reflected', 'human-words-unlinked']);
 });
 
 test('同じ書き出しを 2 回取り込んでも 1 回分だけ（2 回目は取り込み済み）。版の違う書き出しは断り、回答の記録を変えない', async t => {
@@ -344,8 +345,13 @@ test('印を付けた行ごとに、画面に出した行の文（出どころ�
 test('印 × は不採用か結ぶ未決が、？ は結ぶ開いた未決が無いと answer-not-reflected（印は答えた人ごとの最新の物で、取り込みの順でほかの人の印を上書きしない）', async t => {
   const { root, dir } = await project(t);
   const sheet = await sheetFor(dir, '経理');
-  await importAnswerExport(root, { file: await putExport(root, exportOf(sheet, { marks: { [RULE]: { mark: '×', note: '画面だけで集計する' } } })), tier: 3 });
-  const errors = (await checkRequirementSet(dir, { tier: 3 })).errors;
+  const { exportSha } = await importAnswerExport(root, { file: await putExport(root, exportOf(sheet, { marks: { [RULE]: { mark: '×', note: '画面だけで集計する' } } })), tier: 3 });
+  let errors = (await checkRequirementSet(dir, { tier: 3 })).errors;
+  // 印の横に書いた文の行き先は、行が直ったかと別に求める。
+  assert.deepEqual(errors.map(entry => [entry.code, entry.id]), [['answer-not-reflected', RULE], ['human-words-unlinked', null]]);
+  await replaceOnce(join(dir, ANSWERS), `| ${exportSha} | ${RULE} の印の補足 | 画面だけで集計する | — | — |`, `| ${exportSha} | ${RULE} の印の補足 | 画面だけで集計する | ${RULE} | — |`);
+  await writeRequirementViews(dir, { tier: 3 });
+  errors = (await checkRequirementSet(dir, { tier: 3 })).errors;
   assert.deepEqual(errors.map(entry => [entry.code, entry.id]), [['answer-not-reflected', RULE]]);
   assert.match(errors[0].detail, /不採用・取り下げでなく/);
   const row = (await importRows(dir)).find(answer => answer.id === RULE);
@@ -498,7 +504,8 @@ test('印 × は、取り込みの前から結んでいた未決だけでは反�
   assert.ok(model.definitions['REQ-23'].references.some(reference => reference.id === 'ISS-07'), '材料の REQ-23 は前から ISS-07（開いた未決）に結ぶ');
   const result = await importAnswerExport(root, { file: await putExport(root, exportOf(sheet, { marks: { 'REQ-20': { mark: '×', note: '平日の夜も使う' }, 'REQ-23': { mark: '？' } } })), tier: 3 });
   let errors = (await checkRequirementSet(dir, { tier: 3 })).errors;
-  assert.deepEqual(errors.map(entry => [entry.code, entry.id]), [['answer-not-reflected', 'REQ-20'], ['answer-not-reflected', 'REQ-23']], '正本を何も直さなければ失敗');
+  assert.deepEqual(errors.map(entry => [entry.code, entry.id]), [['answer-not-reflected', 'REQ-20'], ['answer-not-reflected', 'REQ-23'], ['human-words-unlinked', null]], '正本を何も直さなければ失敗');
+  await replaceOnce(join(dir, ANSWERS), `| ${result.exportSha} | REQ-20 の印の補足 | 平日の夜も使う | — | — |`, `| ${result.exportSha} | REQ-20 の印の補足 | 平日の夜も使う | REQ-20 | — |`);
   assert.match(errors[0].detail, new RegExp(`画面の印 ${result.exportSha}`));
 
   // 前から結ぶ開いた未決に、その書き出しの印を足すと通る（× は新しい未決を立ててもよい）。
@@ -636,7 +643,7 @@ test('board の道: 受領と書き出しが合えば取り込み、経路は sc
   assert.equal(row.columns['最初の答え'], 'A');
   const record = JSON.parse(await readFile(join(dir, ANSWER_IMPORT_RECORD_NAME), 'utf8'));
   assert.equal(record.sections.length, 1);
-  assert.deepEqual(Object.keys(record.sections[0]).sort(), ['answerer', 'document', 'exportSha', 'heading', 'receipt', 'receiptSha256', 'route', 'sectionSha256', 'version']);
+  assert.deepEqual(Object.keys(record.sections[0]).sort(), ['answerer', 'document', 'exportSha', 'heading', 'linkRequired', 'receipt', 'receiptSha256', 'route', 'sectionSha256', 'version']);
   assert.equal(record.sections[0].route, 'screen（board）');
   assert.equal(record.sections[0].receipt, 'work/board/board-受領.json', '受領は案件の根からの相対パス（/ 区切り）');
   assert.equal(record.sections[0].receiptSha256, sha256Hex(await readFile(receiptFile)));

@@ -40,7 +40,7 @@ function chooser() {
   if (!token) { notice('端末に出た board の URL（#token= の付いたもの）から開き直してください。'); return; }
   api('/api/requirements').then(function (reply) {
     if (reply.status !== 200 || !reply.data) { notice(reason(reply, '要件を読めません')); return; }
-    if (!reply.data.available) { notice(reply.data.reason || '形 3 の要件の正本の組がありません。'); return; }
+    if (!reply.data.available) { notice(reply.data.reason || 'まだ、答えてもらう要件がありません。'); return; }
     var s = document.getElementById('s-intro');
     s.classList.add('on');
     s.appendChild(node('p', '答える人を選んでください。'));
@@ -181,7 +181,7 @@ var adapter = {
     }, function (error) { done(null, 'AI の見立てを受け取れませんでした: ' + error.message); });
   },
   saveLabel: '答えを board に送って取り込む',
-  saveNote: '送ると board が受け取りの記録を残し、取り込みの道具（requirements import）が正本の「回答の記録」に足します。版が変わっていれば取り込みません。途中で送っても、答えていない所は「確かめていない」として渡ります。',
+  saveNote: '送ると、答えがそのまま記録されます（AI が書き写しません）。送った後に問いや絵が変わっていた時は、その答えは使わず、もう一度聞きます。途中で送っても、答えていない所は「確かめていない」として渡ります。',
   save: function (json, name, report) {
     report('　送っています…');
     api('/api/requirements/answer', json).then(function (reply) {

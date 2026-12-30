@@ -9,7 +9,7 @@ import { readRequirementAcceptance } from "./requirement-acceptance.mjs";
 import { validateUiContract, validateUiApproval } from "./ui-contract.mjs";
 import { validateVerdictContract } from "./verdict.mjs";
 import { readGitState } from "./git-state.mjs";
-import { BRIEF_GATE, briefReceiptPath, intakeById, intakeForSession, intakesForRequirement, unitRequirementPath } from "./intake-brief.mjs";
+import { BRIEF_GATE, BRIEF_SUCCESS_LIMIT, BRIEF_SUCCESS_WRITTEN, briefAskAnswers, briefAskOmittable, briefReceiptPath, intakeById, intakeForSession, intakesForRequirement, unitRequirementPath } from "./intake-brief.mjs";
 import { BRIEF_AGREED_TELL, BRIEF_AGREED_TELL_STEP, briefAgreedLines } from "./requirements-next-steps.mjs";
 import { BRIEF_REPLY_HEAD, BRIEF_REPLY_VERSION_LENGTH, briefReplyVersions, judgeBriefReply, looksLikeBriefReply, parseBriefReply } from "./intake-brief-reply.mjs";
 
@@ -127,6 +127,8 @@ export async function approvalTargets(root, options, sessionFields, { includeEvi
   const fields = sessionFields ?? parseFrontmatter(await readFile(pathInside(root, `work/sessions/${options.session}.md`), "utf8"));
   const artifactHashes = {};
   const result = { artifactHashes };
+  // 期限の関門: 「決まらないまま作り始めてよい」で後回しにした未決が、期限を過ぎても開いたままなら断る（要件の正本の組が無い案件では何もしない）。
+  if (options.gate === "ui-mock" || options.gate === "production-deploy") await (await import("./requirements-approval.mjs")).assertDeferredIssuesDecided(root, options.gate);
   if (options.gate === "product-intent") {
     if (!fields.requirement || fields.requirement === "unassigned") throw new Error("Product intent approval requires a linked requirement.");
     const requirementBytes = await readFile(pathInside(root, fields.requirement));
@@ -677,6 +679,8 @@ function agreedSheet(sheet, checks) {
       return { id: entry.id, question: entry.question, answer: choice.value, label: choice.label, ask: choice.ask === true, ...(check.note ? { note: check.note } : {}), chosen: "人が選んだ" };
     }),
     open: sheet.open.map((entry) => ({ text: entry.text, ask: entry.ask })),
+    // 誰に確かめるか（4 つの事ごとの答える人。人が選んだ物と、答えを省いた時の道具の既定を見分けて残す）。
+    ...((sheet.ask ?? []).length ? { askTo: briefAskAnswers(sheet, checks) } : {}),
   };
 }
 
@@ -719,7 +723,7 @@ export async function createBriefApproval(root, options) {
   const { buildDecisionPage } = await import("./decision-page.mjs");
   const built = await buildDecisionPage(root, pageOptions, { reverifyBrief: false });
   const version = built.version;
-  let route, shown, checks, page = null, reply = null, judged = null, pasted = null, evicted = [];
+  let route, shown, checks, page = null, reply = null, judged = null, pasted = null, evicted = [], successText = "";
   if (input.via === "board") {
     const decision = await readGateBoardDecision(root, input.receipt, { gate: BRIEF_GATE, session });
     shown = decision.pageVersion;
@@ -734,7 +738,10 @@ export async function createBriefApproval(root, options) {
     const found = await findHumanMessage(root, { test: looksLikeBriefReply, env: process.env });
     if (!found.ok) throw new Error(`approval create --from-reply で人の答えを読めません: ${found.reason}\n次の手: ${found.next}`);
     pasted = found;
-    reply = parseBriefReply(found.text, built.items);
+    // 成功の姿をまだ聞いていない骨子では、書いて答える欄の行（B-05 成功の姿: 文）も読む（答える項目には数えない。空でも合意を止めない）。
+    reply = parseBriefReply(found.text, [...built.items, ...(built.brief.sheet.success ? [built.brief.sheet.success] : [])]);
+    successText = cleanInline(reply?.answers.find((entry) => entry.answer === "text")?.note ?? "");
+    if ([...successText].length > BRIEF_SUCCESS_LIMIT) throw new Error(`成功の姿の文が長すぎます（${[...successText].length} 字。${BRIEF_SUCCESS_LIMIT} 字まで）。合意を記録しません。\n次の手: 人に、頁の成功の姿の欄を短くして「答えをまとめる」を押し直し、できた文を貼り直してもらってください。`);
     const again = `\n次の手: approval page --session ${session} --gate ${BRIEF_GATE} --write で骨子の 1 枚を作り直し、出力の tell の文を人に伝えて、頁で選び直して「答えをまとめる」でできた文を会話に貼り直してもらってください。`;
     if (!reply?.versionPrefix) throw new Error(`貼られた答えの先頭の見出し（骨子の確認の答え（題・版））を読めません。合意を記録しません。頁の「答えをまとめる」でできた文を、そのまま貼ってもらってください。${again}`);
     if (reply.versionPrefix !== version.slice(0, BRIEF_REPLY_VERSION_LENGTH)) {
@@ -750,8 +757,13 @@ export async function createBriefApproval(root, options) {
     await assertEntryNotReused(root, pageOptions, found);
     // 読めない行のある答えは、錠の中で断る（今の版への前の合意があれば、取り消してから断る。一番新しい人の答えが合意でないため）。
     assertNoSecrets(found.text);
-    judged = judgeBriefReply(reply, built.items);
-    checks = reply.answers.filter((entry) => entry.answer !== null).map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) }));
+    // 「誰に確かめるか」の項目の字が発言のどこにも無い答え（前の版の頁でまとめた文）は、AI の仮の割り当てが無い骨子の時だけ、その 4 つを省いた答えとして読む
+    // （省いた事は、依頼した人に確かめる。道具の既定として受領証に残す）。
+    const askIds = built.items.filter((item) => item.ask === true).map((item) => item.id);
+    const askLeftOut = askIds.length > 0 && briefAskOmittable(built.brief.sheet) && !askIds.some((id) => found.text.includes(id));
+    judged = judgeBriefReply(reply, askLeftOut ? built.items.filter((item) => item.ask !== true) : built.items);
+    // 受領証の項目ごとの答え。「○（直しを入れて進める） / 文」の項目は、answer: ok と直しの文（note）で残る（どの項目かは judged.amended が持つ）。
+    checks = reply.answers.filter((entry) => entry.answer !== null && entry.answer !== "text").map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) }));
     route = { via: "chat", fromReply: true, quote: reply.block, entryId: found.entryId, entryAt: found.entryAt ?? null, quoteSha256: sha256(reply.block), verifiedAt: timestamp() };
   } else {
     page = await assertShownPage(root, pageOptions, version);
@@ -801,7 +813,11 @@ export async function createBriefApproval(root, options) {
       const added = judged.added.slice(0, BRIEF_REPLY_ADDED_LIMIT).map((line) => ([...line].length > BRIEF_REPLY_ADDED_LENGTH ? `${[...line].slice(0, BRIEF_REPLY_ADDED_LENGTH).join("")}…` : line));
       const record = { at: now, version: current.version, agreed: false, entryId: route.entryId, entryAt: route.entryAt, quoteSha256: route.quoteSha256,
         ...(pasted?.transcriptSha256 ? { transcriptSha256: pasted.transcriptSha256 } : {}), agreeLine: reply.agreeLine,
-        answers: reply.answers.map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}) })), ...(added.length ? { otherLines: added } : {}) };
+        // 見せ直す時の引き継ぎに使う: 人の発言の全文（次の頁を作る時に、会話の記録の同じ発言と照らし直す）と、この頁の項目ごとの中身の指紋。
+        text: pasted.text, fingerprints: current.brief.itemFingerprints,
+        // その時の整理した骨子の写し（見せ直しの頁が、直した骨子と比べて、足した物・消した物を出すのに使う）。
+        ...(ledger.brief?.outline ? { outline: ledger.brief.outline } : {}),
+        answers: reply.answers.map((entry) => ({ id: entry.id, answer: entry.answer, ...(entry.note ? { note: entry.note } : {}), ...(entry.proceed ? { proceed: true } : {}) })), ...(added.length ? { otherLines: added } : {}) };
       // 同じ発言を読み直した時は、記録を重ねない。
       const previous = (Array.isArray(brief.replies) ? brief.replies : []).filter((entry) => !(entry?.entryId === record.entryId && entry?.version === record.version));
       brief.replies = [...previous, record].slice(-BRIEF_REPLY_RECORD_LIMIT);
@@ -833,22 +849,46 @@ export async function createBriefApproval(root, options) {
           : "前の骨子の合意（同じ版）は取り消しました（一番新しい人の答えが合意でないため。intake expand は通りません）。"}${next}` };
       return;
     }
-    assertBoardChecks(BRIEF_GATE, current.items, checks, input.via);
+    // 誰に確かめるか（4 つの事）: 答えを省ける（省いた事は依頼した人に確かめる。道具の既定。会話の道も board の道も同じで、前の版の board が出した
+    // 受領もそのまま通る）。AI の仮の割り当てがある骨子では省けない（AI が選んだ人を、人が見ないまま決まった事にしない。頁で答えてもらう）。
+    const answeredIds = new Set((checks ?? []).map((check) => check.id));
+    const askOmitted = current.items.filter((item) => item.ask === true && !answeredIds.has(item.id)).map((item) => item.id);
+    if (askOmitted.length && !briefAskOmittable(current.brief.sheet)) {
+      throw new Error(`誰に確かめるか（${askOmitted.join("・")}）の答えがありません。この骨子には、AI が仮に割り当てた人がいるので、省けません（AI が選んだ人を、人が見ないまま決まった事にしないため）。合意を記録しません。\n次の手: 骨子の 1 枚（HTML の頁）で答えてもらい、「答えをまとめる」でできた文を会話に貼ってもらって、approval create --session ${session} --gate ${BRIEF_GATE} --via chat --from-reply で記録してください。`);
+    }
+    assertBoardChecks(BRIEF_GATE, current.items.filter((item) => !askOmitted.includes(item.id)), checks, input.via);
+    const nameless = (checks ?? []).filter((check) => !check.note && current.items.some((item) => item.ask === true && item.id === check.id && item.choices.some((choice) => choice.other === true && choice.value === check.answer))).map((check) => check.id);
+    if (nameless.length) {
+      throw new Error(`誰に確かめるか（${nameless.join("・")}）で「ほかの人」が選ばれていますが、名前がありません。合意を記録しません。\n次の手: 骨子の 1 枚（HTML の頁）で、その人の名前を書いてもらい、「答えをまとめる」でできた文を会話に貼ってもらって、approval create --session ${session} --gate ${BRIEF_GATE} --via chat --from-reply で記録してください。`);
+    }
     // ○ の項目に添えた文（board の書き添え）は、合意の後どこにも入らないので、合意にしない（気になった点の補足は、選んだ答えと一緒に記録する）。
-    const noted = (checks ?? []).filter((check) => check.note && current.items.find((item) => item.id === check.id)?.kind !== "choice").map((check) => check.id);
+    // 人が頁で「この直しを入れて進める」を選んで貼った項目（○（直しを入れて進める） / 文）だけは、直しの文つきで合意にする
+    // （道具が人の発言から読んだ時だけ。board の書き添えと、会話の言葉の道の --check には、この形が無い）。
+    const amendedIds = new Set(input.fromReply ? judged.amended.map((entry) => entry.id) : []);
+    const noted = (checks ?? []).filter((check) => check.note && !amendedIds.has(check.id) && current.items.find((item) => item.id === check.id)?.kind !== "choice").map((check) => check.id);
     if (noted.length) {
       throw new Error(`○ の項目に直しの文（書き添え）があります: ${noted.slice(0, 10).join("、")}。添えた文は合意の後どこにも入らないので、合意を記録しません。\n次の手: ${input.via === "board"
-        ? "board の骨子の 1 枚で、直しのある項目を × にして差し戻すか、○ のままでよければ書き添えを空にして合意のボタンを押し直してください。"
+        ? "board の骨子の 1 枚で、直しのある項目を × にして差し戻すか、○ のままでよければ書き添えを空にして合意のボタンを押し直してください。直しを入れてそのまま進める時は、骨子の 1 枚（HTML の頁）で「この直しを入れて進める」を選び、「答えをまとめる」でできた文を会話に貼ってください。"
         : `整理した骨子に反映して、${pageCommand(pageOptions)} で頁を作り直し、人に見せ直してください。`}`);
     }
-    const sheet = agreedSheet(current.brief.sheet, checks);
+    // 引き継いだ項目: 見せ直しの頁が先に選んでおいた答え（前の答え）のまま、人が貼った項目（人が開いて変えた項目は数えない）。
+    const carriedIds = !input.fromReply ? [] : (current.brief.carried ?? []).filter((entry) => {
+      const check = checks.find((item) => item.id === entry.id);
+      return Boolean(check) && check.answer === entry.answer && (current.items.find((item) => item.id === entry.id)?.kind === "choice" || !check.note);
+    }).map((entry) => entry.id);
+    const amendments = amendedIds.size ? judged.amended.map((entry) => ({ id: entry.id, name: entry.name, note: entry.note })) : [];
+    const sheet = { ...agreedSheet(current.brief.sheet, checks),
+      // 人が骨子の 1 枚の成功の姿の欄に書いた文（道具が人の発言から読んだ時だけ）。展開が成功の姿として使い、同じ問いの未決を立てない。
+      ...(input.fromReply && successText && current.brief.sheet.success ? { success: { text: successText, written: BRIEF_SUCCESS_WRITTEN } } : {}) };
     receipt = { schemaVersion: 1, sessionId: session, gate: BRIEF_GATE, decision: "approved", actor: cleanInline(options.actor) || DEFAULT_HUMAN_LABEL, evidence: options.evidence,
       artifactHashes: {}, decidedAt: now, provenance: "human-decision-record; actor is not authenticated by this local command",
       intakeId: manifest.id, briefVersion: current.version,
       // 合意した骨子の中身。brief は台帳の項目ごとの根拠の行、briefSheet は人が確かめた整理（ひとこと・使われ方・範囲・項目ごとの受け取り・
       // ○ の仮定・気になった点の答え）。展開（intake expand）は依頼の記録の台帳を版で照らして使う。
       brief: current.brief.ledger, briefSheet: sheet,
-      route, pageVersion: shown, checks };
+      route, pageVersion: shown, checks,
+      // amendments は、人が頁で「この直しを入れて進める」を選んだ項目と直しの文。carried は、見せ直しの頁で前の答えを引き継いだ項目の ID。
+      ...(amendments.length ? { amendments } : {}), ...(carriedIds.length ? { carried: carriedIds } : {}) };
     let written = null;
     if (receipt.evidence) receipt.artifactHashes[receipt.evidence] = await fileHash(root, receipt.evidence);
     else {
@@ -873,7 +913,13 @@ export async function createBriefApproval(root, options) {
     if (ledger.brief && typeof ledger.brief === "object" && !Array.isArray(ledger.brief)) {
       ledger.brief.confirmed = { version: current.version, decidedAt: now, via: route.via, ...(route.entryId ? { entryId: route.entryId, entryAt: route.entryAt } : {}), receipt: receiptRelative,
         assumptions: sheet.assumptions.map((entry) => ({ id: entry.id, text: entry.text, confirmed: entry.confirmed })),
-        concerns: sheet.concerns.map((entry) => ({ id: entry.id, question: entry.question, answer: entry.label, ask: entry.ask, ...(entry.note ? { note: entry.note } : {}), chosen: entry.chosen })) };
+        concerns: sheet.concerns.map((entry) => ({ id: entry.id, question: entry.question, answer: entry.label, ask: entry.ask, ...(entry.note ? { note: entry.note } : {}), chosen: entry.chosen })),
+        // 直しを入れて進める項目と直しの文（人が頁で選んで貼った物。正は受領証の route.quote と checks の note）。
+        ...(amendments.length ? { amendments } : {}), ...(carriedIds.length ? { carried: carriedIds } : {}) };
+      // 直しのある合意: 合意した整理した骨子の写しを残す（この後に AI が整理した骨子を直す。展開が、写しと直した骨子の違いを全部、人に確かめる）。
+      // 直しの無い合意では、前の合意の写しを残さない。
+      if (amendments.length) ledger.brief.agreed = { version: current.version, outline: ledger.brief.outline };
+      else delete ledger.brief.agreed;
       await writeJson(intakePath, ledger);
     }
     if (input.fromReply) {
@@ -881,9 +927,15 @@ export async function createBriefApproval(root, options) {
         confirmedAssumptions: sheet.assumptions.map((entry) => ({ id: entry.id, text: entry.text })),
         // 気になった点の補足（note）は、選んだ答えと一緒に残す。○ の項目の直しの文・足された文のある答えは、ここへ来ない（合意にしない）。
         chosen: sheet.concerns.map((entry) => ({ id: entry.id, question: entry.question, answer: entry.label, ...(entry.note ? { note: entry.note } : {}) })),
+        // amendments は、人が「この直しを入れて進める」を選んだ項目と直しの文（合意の後に、AI が整理した骨子へ入れる）。
+        ...(amendments.length ? { amendments } : {}),
+        // carried は、見せ直しの頁で前の答えを引き継いだ項目の ID（人が変えなかった物）。
+        ...(carriedIds.length ? { carried: carriedIds } : {}),
         // tell は、待つ前に人にそのまま伝える 1 文（これから何を作り、どれくらい待つか）。
         tell: BRIEF_AGREED_TELL,
-        next: `${BRIEF_AGREED_TELL_STEP}intake expand --id ${manifest.id} で要件の正本の組を作る。` };
+        next: amendedIds.size
+          ? `${BRIEF_AGREED_TELL_STEP}直しの文（amendments）を、書かれた事だけ整理した骨子に入れて記録し直す（JSON のファイルを直して intake brief outline --id ${manifest.id} --file <そのパス>。頼まれていない所は変えない。人の言葉が増えた時も、台帳の行は変えない）→ intake expand --id ${manifest.id} で要件の正本の組を作る（展開が、合意した骨子と直した骨子の違いを全部、人に確かめる問いにする）。`
+          : `${BRIEF_AGREED_TELL_STEP}intake expand --id ${manifest.id} で要件の正本の組を作る。` };
     }
   });
   if (result) {
